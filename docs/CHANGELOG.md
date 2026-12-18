@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)
+
+Released 2026-12-18.
+
+### Compatibility
+
+- No breaking changes; `0.23.1` is a drop-in security and bug-fix release for
+  `0.23.0`.
+- **Additive APIs (non-breaking):**
+  - `zpdf_parser::PdfFile::find_objects_matching_dict(max_results, predicate)`
+    provides a bounded whole-file dictionary scan that returns
+    `Result<Vec<ObjectId>>`, propagating `Error::StreamSizeLimit` when the
+    recovery scan or decode budget is exhausted instead of silently returning a
+    truncated list. (#210, #211)
+  - `zpdf_parser::PdfFile::find_resolved_objects_matching_dict(max_results,
+    predicate)` matches `PdfFile::resolve` semantics on explicit live `null`
+    objects and dangling live references so catalog page fallback scans never
+    count unloadable pages. (#210, #211)
+
+### Security and parser (`zpdf-parser`, `zpdf-document`)
+
+- Eliminate O(n²) CPU denial-of-service in damaged-file recovery and
+  whole-file page/dictionary fallback scans triggered by repeated unsized
+  streams, unclosed literal strings, long `%` comments, overlapping `/ObjStm`
+  containers or member offsets, repeated uncached reference chains, or
+  repeated indirect `/Length` lookups. (#210, #211)
+  - Enforce a per-pass `RecoveryBudget` (raw-byte cap
+    `max(64 KiB, 4 × file_len)` and decoded-byte cap
+    `limits.max_decoded_stream_bytes`, including intermediate multi-stage filter
+    output) in open-time recovery, lazy repair-table builds, encrypted `/ObjStm`
+    indexing, and whole-file dictionary scans.
+  - Add a lazy `EndstreamIndex` (switching to amortized O(n) binary search after
+    64 KiB of linear unsized-stream scanning) and bounded indirect header/stream
+    parsing (`parse_indirect_header_bounded`, `read_stream_bounded`) so valid
+    large streams with indirect `/Length` continue to open while adversarial
+    unsized streams remain linear.
+  - Propagate `Error::StreamSizeLimit` when recovery or decode budgets are
+    exhausted during open-time recovery, lazy repair-table builds (and
+    compressed `repaired_object` lookups), encrypted `/ObjStm` indexing, and
+    dictionary scans instead of silently dropping members or turning objects
+    into `Null`.
+  - Preserve recovery semantics for valid damaged and encrypted PDFs:
+    newest-first `/ObjStm` indexing with direct-object precedence, deferred
+    encrypted `/ObjStm` decoding and compressed `/Root`/catalog discovery after
+    authentication, plaintext decryption before dictionary scan predicates, and
+    repaired fallback for free, missing, or mispointed indirect `/Length`
+    entries.
+
+### Dependencies and distribution
+
+- Bump `taiki-e/install-action` in `.github/workflows/fuzz.yml`. (#205)
+- Rebuild the shipped browser WASM/JS package and source/artifact fingerprint
+  for version 0.23.1.
+
 ## 0.23.0 — First-class tiling patterns, Type 3 glyphs, CFF FontMatrix, and path transparency
 
 Released 2026-11-25.
