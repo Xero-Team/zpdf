@@ -33,6 +33,65 @@ struct DecodedObjStm {
     entries: Vec<(u32, usize)>,
 }
 
+/// Result of lazily building the full-file repair table.
+/// Distinguishes recovery-budget exhaustion (which must surface as
+/// `Error::StreamSizeLimit` instead of turning missing objects into `Null`)
+/// from an ordinary empty/failed scan.
+enum RepairTableState {
+    Ready(XrefTable),
+    Unavailable,
+    BudgetExceeded(u64),
+}
+
+impl RepairTableState {
+    fn as_ready(&self) -> Option<&XrefTable> {
+        match self {
+            Self::Ready(table) => Some(table),
+            Self::Unavailable | Self::BudgetExceeded(_) => None,
+        }
+    }
+}
+
+/// Outcome of inspecting one object during whole-file dictionary scans.
+/// Distinguishes a successfully resolved non-null non-dictionary (e.g. an
+/// integer, array, or stream — which is a definitive non-match and must not
+/// fall back to the repair table) from a missing, free, null, or unparseable
+/// entry (which may be recovered from the repair table).
+enum ScanDictLookup {
+    Dict(PdfDict),
+    NonDict,
+    MissingOrNull,
+}
+
+/// Shared cumulative work state for whole-file dictionary scans
+/// (`find_objects_matching_dict`).
+struct DictScanState {
+    budget: RefCell<recovery::RecoveryBudget>,
+    budget_err: Cell<Option<u64>>,
+    length_cache: RefCell<HashMap<ObjectId, Option<i64>>>,
+    charged_objstms: std::collections::HashSet<u32>,
+    objstm_lex: HashMap<u32, (u64, u64)>,
+}
+
+impl DictScanState {
+    fn new(data_len: usize, limits: &ParseLimits) -> Self {
+        Self {
+            budget: RefCell::new(recovery::RecoveryBudget::new(data_len, limits)),
+            budget_err: Cell::new(None),
+            length_cache: RefCell::new(HashMap::new()),
+            charged_objstms: std::collections::HashSet::new(),
+            objstm_lex: HashMap::new(),
+        }
+    }
+
+    fn take_budget_err(&self) -> Result<()> {
+        if let Some(limit) = self.budget_err.get() {
+            return Err(zpdf_core::Error::StreamSizeLimit(limit));
+        }
+        Ok(())
+    }
+}
+
 pub struct PdfFile {
     data: Arc<[u8]>,
     pub header: PdfHeader,
@@ -62,9 +121,10 @@ pub struct PdfFile {
     objstm_failed: RefCell<std::collections::HashSet<u32>>,
     /// Lazily-built repair table: populated at most once by a full-file object
     /// scan, the first time an xref offset turns out to hold the wrong object
-    /// (or no parseable object at all). The inner `None` means the scan itself
-    /// failed and is not retried. Open-time recovery is independent of this.
-    repair_table: OnceCell<Option<XrefTable>>,
+    /// (or no parseable object at all). Budget exhaustion is preserved so
+    /// callers observe `StreamSizeLimit` instead of silently receiving `Null`.
+    /// Open-time recovery is independent of this.
+    repair_table: OnceCell<RepairTableState>,
     /// Amortized `endstream` offset index shared across parses on this file so
     /// repeated unsized-stream lookups stay O(log k) after one linear pass.
     endstream_index: object_parser::EndstreamIndex,
@@ -168,16 +228,17 @@ impl PdfFile {
             // Resolving a missing/stale /Encrypt reference can build the lazy
             // repair scan before authentication. Upgrade that existing table
             // now too, or missing encrypted members stay invisible forever.
-            // Preserve a memoized failed scan rather than retrying it.
+            // Preserve a memoized failed/budget-exhausted scan rather than retrying it.
             if let Some(repair) = file.repair_table.take() {
-                let repair = repair
-                    .map(|mut table| -> Result<XrefTable> {
+                let repair = match repair {
+                    RepairTableState::Ready(mut table) => {
                         let members = file.encrypted_objstm_members(&table)?;
                         insert_compressed_members(&mut table, members);
                         file.objstm_failed.borrow_mut().clear();
-                        Ok(table)
-                    })
-                    .transpose()?;
+                        RepairTableState::Ready(table)
+                    }
+                    other => other,
+                };
                 file.repair_table = OnceCell::from(repair);
             }
         }
@@ -197,8 +258,12 @@ impl PdfFile {
         if total > self.limits.max_objects as usize {
             return Err(zpdf_core::Error::InvalidXref(0));
         }
-        let mut budget = recovery::RecoveryBudget::new(self.data.len(), &self.limits);
-        let resolve_length = |id| self.indirect_length(id);
+        let budget = RefCell::new(recovery::RecoveryBudget::new(self.data.len(), &self.limits));
+        let budget_err = Cell::new(None);
+        let length_cache = RefCell::new(HashMap::new());
+        let resolve_length = |len_id| {
+            self.indirect_length_budgeted(len_id, table, &budget, &budget_err, &length_cache)
+        };
         let parser = ObjectParser::new_shared(&self.data, &self.limits)
             .with_length_resolver(&resolve_length)
             .with_endstream_index(&self.endstream_index);
@@ -211,9 +276,10 @@ impl PdfFile {
             let Ok(file_offset) = usize::try_from(*offset) else {
                 continue;
             };
+            let remaining_raw = budget.borrow().remaining_raw();
             let (parsed_res, consumed) =
-                parser.parse_indirect_header_bounded(file_offset, budget.remaining_raw());
-            budget.charge_raw(consumed as u64)?;
+                parser.parse_indirect_header_bounded(file_offset, remaining_raw);
+            budget.borrow_mut().charge_raw(consumed as u64)?;
             let Ok(parsed) = parsed_res else {
                 continue;
             };
@@ -231,24 +297,28 @@ impl PdfFile {
             {
                 continue;
             }
-            let (stream_res, charged) =
-                parser.read_stream_bounded(dict, kw_pos, budget.remaining_raw());
-            budget.charge_raw(charged as u64)?;
+            let remaining_raw = budget.borrow().remaining_raw();
+            let (stream_res, charged) = parser.read_stream_bounded(dict, kw_pos, remaining_raw);
+            if let Some(limit) = budget_err.get() {
+                return Err(zpdf_core::Error::StreamSizeLimit(limit));
+            }
+            budget.borrow_mut().charge_raw(charged as u64)?;
             let Ok(stream) = stream_res else {
                 continue;
             };
-            let decoded = match self.decode_objstm_stream_with_limit(
-                id.0,
-                &stream,
-                budget.remaining_decoded(),
-            ) {
-                Ok(decoded) => decoded,
-                Err(zpdf_core::Error::StreamSizeLimit(_)) => {
-                    return Err(zpdf_core::Error::StreamSizeLimit(budget.decoded_limit()));
-                }
-                Err(_) => continue,
-            };
-            budget.charge_decoded(decoded.data.len() as u64)?;
+            let remaining_decoded = budget.borrow().remaining_decoded();
+            let decoded_limit = budget.borrow().decoded_limit();
+            let decoded =
+                match self.decode_objstm_stream_with_limit(id.0, &stream, remaining_decoded) {
+                    Ok(decoded) => decoded,
+                    Err(zpdf_core::Error::StreamSizeLimit(_)) => {
+                        return Err(zpdf_core::Error::StreamSizeLimit(decoded_limit));
+                    }
+                    Err(_) => continue,
+                };
+            budget
+                .borrow_mut()
+                .charge_decoded(decoded.data.len() as u64)?;
             for (index, (num, _)) in decoded.entries.iter().enumerate() {
                 let member = ObjectId(*num, 0);
                 match table.get(member) {
@@ -283,7 +353,7 @@ impl PdfFile {
 
     /// Build the full-file repair-scan table; in an encrypted file, add the
     /// members of object streams the scan could not decrypt.
-    fn build_repair_table(&self) -> Option<XrefTable> {
+    fn build_repair_table(&self) -> RepairTableState {
         let result = recovery::scan_object_table(&self.data, &self.limits).and_then(|mut table| {
             if self.decryptor.is_some() {
                 let members = self.encrypted_objstm_members(&table)?;
@@ -296,11 +366,25 @@ impl PdfFile {
                 // Containers that failed at their xref offset get one retry at
                 // the offset this scan found (see `decode_objstm`).
                 self.objstm_failed.borrow_mut().clear();
-                Some(table)
+                RepairTableState::Ready(table)
+            }
+            Err(zpdf_core::Error::StreamSizeLimit(limit)) => {
+                tracing::warn!("repair object scan exceeded recovery budget ({limit} bytes)");
+                RepairTableState::BudgetExceeded(limit)
             }
             Err(e) => {
                 tracing::warn!("repair object scan failed: {e}");
-                None
+                RepairTableState::Unavailable
+            }
+        }
+    }
+
+    fn repair_table_checked(&self) -> Result<Option<&XrefTable>> {
+        match self.repair_table.get_or_init(|| self.build_repair_table()) {
+            RepairTableState::Ready(table) => Ok(Some(table)),
+            RepairTableState::Unavailable => Ok(None),
+            RepairTableState::BudgetExceeded(limit) => {
+                Err(zpdf_core::Error::StreamSizeLimit(*limit))
             }
         }
     }
@@ -431,21 +515,22 @@ impl PdfFile {
                 index_in_stream,
             }) => match self.extract_from_object_stream(*stream_obj, *index_in_stream, id) {
                 Ok(obj) => obj,
+                Err(e @ zpdf_core::Error::StreamSizeLimit(_)) => return Err(e),
                 // A damaged container or a wrong entry: the object may still
                 // exist elsewhere in the file.
-                Err(e) => self.repaired_object(id).ok_or(e)?,
+                Err(e) => self.repaired_object(id)?.ok_or(e)?,
             },
             // Deleted by an incremental update: the stale bytes the repair
             // scan would find are exactly what the update removed.
             None if self.xref.is_superseded(id) => PdfObject::Null,
-            Some(XrefEntry::Free { .. }) => match self.repaired_object(id) {
+            Some(XrefEntry::Free { .. }) => match self.repaired_object(id)? {
                 Some(obj) => obj,
                 None => {
                     tracing::warn!("reference to free object {id}; treating as null");
                     PdfObject::Null
                 }
             },
-            None => match self.repaired_object(id) {
+            None => match self.repaired_object(id)? {
                 Some(obj) => obj,
                 None => {
                     tracing::warn!("reference to missing object {id}; treating as null");
@@ -532,7 +617,7 @@ impl PdfFile {
             }
             Ok((pid, _)) => {
                 tracing::warn!("xref offset {offset} for {id} holds object {pid}; trying repair");
-                self.repaired_object(id).ok_or_else(|| {
+                self.repaired_object(id)?.ok_or_else(|| {
                     zpdf_core::Error::InvalidObject(
                         offset,
                         format!("xref entry for {id} points at object {pid}"),
@@ -541,7 +626,7 @@ impl PdfFile {
             }
             Err(e) => {
                 tracing::warn!("failed to parse {id} at xref offset {offset} ({e}); trying repair");
-                match self.repaired_object(id) {
+                match self.repaired_object(id)? {
                     Some(obj) => Ok(obj),
                     None => Err(e),
                 }
@@ -573,36 +658,98 @@ impl PdfFile {
         }
     }
 
+    /// Budget-aware, memoized variant of [`Self::indirect_length`] for recovery
+    /// and whole-file scans. Reuses resolved results so repeated streams citing
+    /// the same `/Length` object do not rescan it, and bounds header lexing
+    /// against `budget` so a length followed by a huge comment cannot bypass
+    /// the recovery cap.
+    fn indirect_length_budgeted(
+        &self,
+        id: ObjectId,
+        table: &XrefTable,
+        budget: &RefCell<recovery::RecoveryBudget>,
+        budget_err: &Cell<Option<u64>>,
+        cache: &RefCell<HashMap<ObjectId, Option<i64>>>,
+    ) -> Option<i64> {
+        if budget_err.get().is_some() {
+            return None;
+        }
+        if let Some(&cached) = cache.borrow().get(&id) {
+            return cached;
+        }
+        if let Some(obj) = self.object_cache.borrow().get(&id) {
+            let val = obj.as_i64().ok();
+            cache.borrow_mut().insert(id, val);
+            return val;
+        }
+        let Some(XrefEntry::InUse { offset, .. }) = table.get(id).or_else(|| self.xref.get(id))
+        else {
+            cache.borrow_mut().insert(id, None);
+            return None;
+        };
+        let Ok(file_offset) = usize::try_from(*offset) else {
+            cache.borrow_mut().insert(id, None);
+            return None;
+        };
+        let remaining = budget.borrow().remaining_raw();
+        let (res, consumed) = ObjectParser::new_shared(&self.data, &self.limits)
+            .with_endstream_index(&self.endstream_index)
+            .parse_indirect_header_bounded(file_offset, remaining);
+        if let Err(zpdf_core::Error::StreamSizeLimit(limit)) =
+            budget.borrow_mut().charge_raw(consumed as u64)
+        {
+            budget_err.set(Some(limit));
+            return None;
+        }
+        let val = match res {
+            Ok(parsed) if parsed.id == id && parsed.stream_kw_pos.is_none() => {
+                parsed.obj.as_i64().ok()
+            }
+            _ => None,
+        };
+        cache.borrow_mut().insert(id, val);
+        val
+    }
+
     /// Look up `id` in the repair table, building the table on first use by
     /// running tail-scan recovery over the whole file (memoized; the scan runs
-    /// at most once per `PdfFile`). Returns `None` if the scan failed, the id
-    /// is not in it, or the repaired entry does not actually hold `id`.
-    fn repaired_object(&self, id: ObjectId) -> Option<PdfObject> {
-        let table = self
-            .repair_table
-            .get_or_init(|| self.build_repair_table())
-            .as_ref()?;
-        match table.get(id)? {
+    /// at most once per `PdfFile`). Propagates `Error::StreamSizeLimit` if the
+    /// repair scan exhausted its recovery budget; otherwise returns `Ok(None)`
+    /// if the scan found nothing or the repaired entry does not hold `id`.
+    fn repaired_object(&self, id: ObjectId) -> Result<Option<PdfObject>> {
+        let Some(table) = self.repair_table_checked()? else {
+            return Ok(None);
+        };
+        let Some(entry) = table.get(id) else {
+            return Ok(None);
+        };
+        match entry {
             XrefEntry::InUse { offset, .. } => {
                 let parser = ObjectParser::new_shared(&self.data, &self.limits)
                     .with_endstream_index(&self.endstream_index);
-                let file_offset = usize::try_from(*offset).ok()?;
-                let (pid, mut obj) = parser.parse_indirect_with_id(file_offset).ok()?;
+                let Ok(file_offset) = usize::try_from(*offset) else {
+                    return Ok(None);
+                };
+                let Ok((pid, mut obj)) = parser.parse_indirect_with_id(file_offset) else {
+                    return Ok(None);
+                };
                 if pid != id {
-                    return None;
+                    return Ok(None);
                 }
                 if let Some(dec) = &self.decryptor {
                     dec.decrypt_object(&mut obj, id);
                 }
-                Some(obj)
+                Ok(Some(obj))
             }
             XrefEntry::Compressed {
                 stream_obj,
                 index_in_stream,
-            } => self
-                .extract_from_object_stream(*stream_obj, *index_in_stream, id)
-                .ok(),
-            XrefEntry::Free { .. } => None,
+            } => match self.extract_from_object_stream(*stream_obj, *index_in_stream, id) {
+                Ok(obj) => Ok(Some(obj)),
+                Err(e @ zpdf_core::Error::StreamSizeLimit(_)) => Err(e),
+                Err(_) => Ok(None),
+            },
+            XrefEntry::Free { .. } => Ok(None),
         }
     }
 
@@ -871,7 +1018,7 @@ impl PdfFile {
         // A damaged xref often points a container at stale bytes; an already
         // built repair scan knows where the container really is.
         let decoded = match decoded {
-            Err(e) => match self.repair_table.get().and_then(Option::as_ref) {
+            Err(e) => match self.repair_table.get().and_then(RepairTableState::as_ready) {
                 Some(table) => match table.get(stream_id) {
                     Some(XrefEntry::InUse {
                         offset: repaired, ..
@@ -1020,12 +1167,13 @@ impl PdfFile {
     }
 
     /// Force-build (once) and return the full-file repair-scan table, or `None`
-    /// if the scan found nothing. Shares the `OnceCell` the lazy per-object
-    /// repair uses, so the scan runs at most once per `PdfFile`.
+    /// if the scan found nothing or exceeded its recovery budget. Shares the
+    /// `OnceCell` the lazy per-object repair uses, so the scan runs at most
+    /// once per `PdfFile`.
     pub fn force_repair_scan(&self) -> Option<&XrefTable> {
         self.repair_table
             .get_or_init(|| self.build_repair_table())
-            .as_ref()
+            .as_ready()
     }
 
     /// Every object id known to this file: the live xref unioned with the
@@ -1044,134 +1192,347 @@ impl PdfFile {
     /// Skips stream bodies and bounds cumulative lexing work so damaged files
     /// with unsized streams or unclosed tokens cannot turn whole-file page
     /// recovery into O(n²) work. Bounded by `limits.max_objects`.
+    ///
+    /// Callers that need to distinguish budget exhaustion from an empty scan
+    /// should use [`Self::find_objects_matching_dict`].
     pub fn find_objects_by_type(&self, ty: &str) -> Vec<ObjectId> {
         self.find_objects_matching_dict(self.limits.max_objects as usize, |d| {
             d.get_name("Type").map(|t| t == ty).unwrap_or(false)
         })
+        .unwrap_or_default()
     }
 
     /// All non-stream dictionary objects matching `predicate`, in `(num, gen)`
-    /// order, up to `max_results`. Skips stream bodies on direct objects and
-    /// stops if cumulative raw scan work exceeds the linear recovery budget.
+    /// order, up to `max_results`. Skips stream bodies on direct objects,
+    /// decrypts uncached direct dictionaries before running `predicate`, and
+    /// propagates `Error::StreamSizeLimit` if cumulative scan or decode work
+    /// exceeds the recovery budget instead of returning a truncated list.
     pub fn find_objects_matching_dict(
         &self,
         max_results: usize,
         mut predicate: impl FnMut(&PdfDict) -> bool,
-    ) -> Vec<ObjectId> {
+    ) -> Result<Vec<ObjectId>> {
         let mut out = Vec::new();
         let cap = max_results.min(self.limits.max_objects as usize);
         if cap == 0 {
-            return out;
+            return Ok(out);
         }
-        let mut budget = recovery::RecoveryBudget::new(self.data.len(), &self.limits);
-        let parser = ObjectParser::new_shared(&self.data, &self.limits)
-            .with_endstream_index(&self.endstream_index);
+        let mut ids: Vec<ObjectId> = self.xref.object_ids().collect();
+        if let Some(table) = self.repair_table_checked()? {
+            ids.extend(table.object_ids());
+        }
+        ids.sort_by_key(|id| (id.0, id.1));
+        ids.dedup();
 
-        for id in self.all_object_ids() {
+        let mut state = DictScanState::new(self.data.len(), &self.limits);
+        for id in ids {
             if out.len() >= cap {
                 break;
             }
-            let Ok(dict) = self.resolve_dict_for_scan(id, &parser, &mut budget) else {
-                // Recovery byte budget exhausted; stop scanning immediately.
-                break;
-            };
-            if dict.as_ref().is_some_and(&mut predicate) {
-                out.push(id);
+            if let ScanDictLookup::Dict(dict) =
+                self.resolve_dict_for_scan_depth(id, 0, &mut state)?
+            {
+                if predicate(&dict) {
+                    out.push(id);
+                }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Best-effort non-stream dictionary lookup for whole-document scans
-    /// (`find_objects_by_type`, `scan_page_like`). Direct `InUse` entries are
-    /// parsed without reading stream bodies and charged against `budget`;
-    /// `Err` signals budget exhaustion.
-    fn resolve_dict_for_scan(
+    /// (`find_objects_by_type`, `scan_page_like`). Direct `InUse` entries,
+    /// indirect-reference hops, and compressed `/ObjStm` decodes/member lexes
+    /// are all charged against `state`; `Err` signals budget exhaustion.
+    fn resolve_dict_for_scan_depth(
         &self,
         id: ObjectId,
-        parser: &ObjectParser<'_>,
-        budget: &mut recovery::RecoveryBudget,
-    ) -> Result<Option<PdfDict>> {
+        depth: u32,
+        state: &mut DictScanState,
+    ) -> Result<ScanDictLookup> {
+        const MAX_REF_CHAIN: u32 = 32;
+        if depth > MAX_REF_CHAIN {
+            return Ok(ScanDictLookup::MissingOrNull);
+        }
         if let Some(cached) = self.object_cache.borrow().get(&id) {
-            return Ok(cached.as_dict().ok().cloned());
+            return Ok(match cached.as_ref() {
+                PdfObject::Dict(d) => ScanDictLookup::Dict(d.clone()),
+                PdfObject::Null => ScanDictLookup::MissingOrNull,
+                _ => ScanDictLookup::NonDict,
+            });
         }
 
-        let parse_direct_dict =
-            |offset: u64, budget: &mut recovery::RecoveryBudget| -> Result<Option<PdfDict>> {
-                let Ok(file_offset) = usize::try_from(offset) else {
-                    return Ok(None);
-                };
-                let (res, consumed) =
-                    parser.parse_indirect_header_bounded(file_offset, budget.remaining_raw());
-                budget.charge_raw(consumed as u64)?;
-                let Ok(parsed) = res else {
-                    return Ok(None);
-                };
-                if parsed.id != id || parsed.stream_kw_pos.is_some() {
-                    return Ok(None);
-                }
-                match parsed.obj {
-                    PdfObject::Dict(d) => Ok(Some(d)),
-                    PdfObject::Ref(next) => Ok(self
-                        .resolve(next)
-                        .ok()
-                        .and_then(|o| o.as_dict().ok().cloned())),
-                    _ => Ok(None),
-                }
-            };
-
         let mut tried_offset: Option<u64> = None;
+        let mut tried_compressed: Option<(u32, u32)> = None;
         let primary = match self.xref.get(id) {
             Some(XrefEntry::InUse { offset, .. }) => {
                 tried_offset = Some(*offset);
-                parse_direct_dict(*offset, budget)?
+                self.parse_direct_dict_for_scan(id, *offset, depth, state)?
             }
             Some(XrefEntry::Compressed {
                 stream_obj,
                 index_in_stream,
-            }) => match self.extract_from_object_stream(*stream_obj, *index_in_stream, id) {
-                Ok(PdfObject::Dict(d)) => Some(d),
-                Ok(PdfObject::Ref(next)) => self
-                    .resolve(next)
-                    .ok()
-                    .and_then(|o| o.as_dict().ok().cloned()),
-                _ => None,
-            },
-            None if self.xref.is_superseded(id) => return Ok(None),
-            Some(XrefEntry::Free { .. }) | None => None,
+            }) => {
+                tried_compressed = Some((*stream_obj, *index_in_stream));
+                self.extract_compressed_dict_for_scan(
+                    *stream_obj,
+                    *index_in_stream,
+                    id,
+                    depth,
+                    state,
+                )?
+            }
+            None if self.xref.is_superseded(id) => return Ok(ScanDictLookup::NonDict),
+            Some(XrefEntry::Free { .. }) | None => ScanDictLookup::MissingOrNull,
         };
-        if primary.is_some() {
-            return Ok(primary);
+        match primary {
+            ScanDictLookup::Dict(_) | ScanDictLookup::NonDict => return Ok(primary),
+            ScanDictLookup::MissingOrNull => {}
         }
 
-        // Fall back to the memoized repair table when the live xref missed or
-        // misplaced `id` (skipping a duplicate check at the same file offset).
-        let Some(table) = self
-            .repair_table
-            .get_or_init(|| self.build_repair_table())
-            .as_ref()
-        else {
-            return Ok(None);
+        // Fall back to the memoized repair table only when the live xref entry
+        // was absent, free, null, or unparseable (skipping duplicate offset).
+        let Some(table) = self.repair_table_checked()? else {
+            return Ok(ScanDictLookup::MissingOrNull);
         };
         match table.get(id) {
             Some(XrefEntry::InUse { offset, .. }) if Some(*offset) != tried_offset => {
-                parse_direct_dict(*offset, budget)
+                self.parse_direct_dict_for_scan(id, *offset, depth, state)
             }
             Some(XrefEntry::Compressed {
                 stream_obj,
                 index_in_stream,
-            }) => Ok(
-                match self.extract_from_object_stream(*stream_obj, *index_in_stream, id) {
-                    Ok(PdfObject::Dict(d)) => Some(d),
-                    Ok(PdfObject::Ref(next)) => self
-                        .resolve(next)
-                        .ok()
-                        .and_then(|o| o.as_dict().ok().cloned()),
-                    _ => None,
-                },
-            ),
-            _ => Ok(None),
+            }) if Some((*stream_obj, *index_in_stream)) != tried_compressed => self
+                .extract_compressed_dict_for_scan(*stream_obj, *index_in_stream, id, depth, state),
+            _ => Ok(ScanDictLookup::MissingOrNull),
         }
+    }
+
+    fn parse_direct_dict_for_scan(
+        &self,
+        id: ObjectId,
+        offset: u64,
+        depth: u32,
+        state: &mut DictScanState,
+    ) -> Result<ScanDictLookup> {
+        let Ok(file_offset) = usize::try_from(offset) else {
+            return Ok(ScanDictLookup::MissingOrNull);
+        };
+        let parser = ObjectParser::new_shared(&self.data, &self.limits)
+            .with_endstream_index(&self.endstream_index);
+        let remaining_raw = state.budget.borrow().remaining_raw();
+        let (res, consumed) = parser.parse_indirect_header_bounded(file_offset, remaining_raw);
+        state.budget.borrow_mut().charge_raw(consumed as u64)?;
+        let Ok(parsed) = res else {
+            return Ok(ScanDictLookup::MissingOrNull);
+        };
+        if parsed.id != id {
+            return Ok(ScanDictLookup::MissingOrNull);
+        }
+        if parsed.stream_kw_pos.is_some() {
+            return Ok(ScanDictLookup::NonDict);
+        }
+        let mut obj = parsed.obj;
+        match obj {
+            PdfObject::Dict(_) => {
+                if let Some(dec) = &self.decryptor {
+                    dec.decrypt_object(&mut obj, id);
+                }
+                let PdfObject::Dict(d) = obj else {
+                    unreachable!("decrypt_object preserves Dict variant");
+                };
+                Ok(ScanDictLookup::Dict(d))
+            }
+            PdfObject::Ref(next) => self.resolve_dict_for_scan_depth(next, depth + 1, state),
+            PdfObject::Null => Ok(ScanDictLookup::MissingOrNull),
+            _ => Ok(ScanDictLookup::NonDict),
+        }
+    }
+
+    fn extract_compressed_dict_for_scan(
+        &self,
+        stream_obj_num: u32,
+        index_in_stream: u32,
+        id: ObjectId,
+        depth: u32,
+        state: &mut DictScanState,
+    ) -> Result<ScanDictLookup> {
+        let Some(objstm) = self.get_or_decode_objstm_budgeted(stream_obj_num, state)? else {
+            return Ok(ScanDictLookup::MissingOrNull);
+        };
+        let listed = index_in_stream as usize;
+        let Some(idx) = (match objstm.entries.get(listed) {
+            Some(&(num, _)) if num == id.0 => Some(listed),
+            _ => objstm
+                .entries
+                .iter()
+                .position(|&(num, _)| num == id.0)
+                .or((listed < objstm.entries.len()).then_some(listed)),
+        }) else {
+            return Ok(ScanDictLookup::MissingOrNull);
+        };
+
+        let (_, obj_offset) = objstm.entries[idx];
+        let Some(data_start) = objstm.first.checked_add(obj_offset) else {
+            return Ok(ScanDictLookup::MissingOrNull);
+        };
+        let data_end = if idx + 1 < objstm.entries.len() {
+            let Some(end) = objstm.first.checked_add(objstm.entries[idx + 1].1) else {
+                return Ok(ScanDictLookup::MissingOrNull);
+            };
+            end
+        } else {
+            objstm.data.len()
+        }
+        .min(objstm.data.len());
+        if data_start > data_end {
+            return Ok(ScanDictLookup::MissingOrNull);
+        }
+
+        // Charge per-container member lexing so overlapping member offsets
+        // inside a single ObjStm cannot re-lex a large token quadratically.
+        let lex_entry = state.objstm_lex.entry(stream_obj_num).or_insert_with(|| {
+            let limit = (objstm.data.len() as u64).saturating_mul(4).max(64 * 1024);
+            (0, limit)
+        });
+        let rem = usize::try_from(lex_entry.1.saturating_sub(lex_entry.0)).unwrap_or(usize::MAX);
+        let obj_data = &objstm.data[data_start..data_end];
+        let bounded_end = rem.saturating_add(1).min(obj_data.len());
+        let mut lexer = Lexer::new(&obj_data[..bounded_end], 0, &self.limits);
+        let tok_res = lexer.next_token();
+        lex_entry.0 = lex_entry.0.saturating_add(lexer.furthest_pos() as u64);
+        if lex_entry.0 > lex_entry.1 {
+            return Err(zpdf_core::Error::StreamSizeLimit(lex_entry.1));
+        }
+
+        match tok_res {
+            Ok(PdfObject::Dict(d)) => Ok(ScanDictLookup::Dict(d)),
+            Ok(PdfObject::Ref(next)) => self.resolve_dict_for_scan_depth(next, depth + 1, state),
+            Ok(PdfObject::Null) | Err(_) => Ok(ScanDictLookup::MissingOrNull),
+            Ok(_) => Ok(ScanDictLookup::NonDict),
+        }
+    }
+
+    /// Decode (or fetch from cache) `stream_obj_num` under `state.budget`,
+    /// charging each distinct container's raw read and decoded size to the
+    /// scan budget. Budget exhaustion propagates as `Error::StreamSizeLimit`
+    /// without poisoning `objstm_failed`; malformed containers return `Ok(None)`.
+    fn get_or_decode_objstm_budgeted(
+        &self,
+        stream_obj_num: u32,
+        state: &mut DictScanState,
+    ) -> Result<Option<Arc<DecodedObjStm>>> {
+        if let Some(hit) = self.objstm_cache.borrow().get(&stream_obj_num).cloned() {
+            if state.charged_objstms.insert(stream_obj_num) {
+                state
+                    .budget
+                    .borrow_mut()
+                    .charge_decoded(hit.data.len() as u64)?;
+            }
+            return Ok(Some(hit));
+        }
+        if self.objstm_failed.borrow().contains(&stream_obj_num) {
+            return Ok(None);
+        }
+
+        let stream_id = ObjectId(stream_obj_num, 0);
+        let primary_offset = match self.xref.get(stream_id) {
+            Some(XrefEntry::InUse { offset, .. }) => Some(*offset),
+            _ => None,
+        };
+        let mut decoded = match primary_offset {
+            Some(off) => self.decode_objstm_at_budgeted(stream_obj_num, off, state)?,
+            None => None,
+        };
+        if decoded.is_none() {
+            if let Some(table) = self.repair_table.get().and_then(RepairTableState::as_ready) {
+                if let Some(XrefEntry::InUse {
+                    offset: repaired, ..
+                }) = table.get(stream_id)
+                {
+                    if Some(*repaired) != primary_offset {
+                        decoded =
+                            self.decode_objstm_at_budgeted(stream_obj_num, *repaired, state)?;
+                    }
+                }
+            }
+        }
+        let Some(decoded) = decoded else {
+            self.objstm_failed.borrow_mut().insert(stream_obj_num);
+            return Ok(None);
+        };
+
+        state.charged_objstms.insert(stream_obj_num);
+        let decoded_arc = Arc::new(decoded);
+        let cost = estimate_objstm_bytes(&decoded_arc);
+        let used = self.objstm_cache_bytes.get();
+        if cost <= self.limits.max_objstm_cache_bytes.saturating_sub(used) {
+            self.objstm_cache
+                .borrow_mut()
+                .insert(stream_obj_num, Arc::clone(&decoded_arc));
+            self.objstm_cache_bytes.set(used.saturating_add(cost));
+        }
+        Ok(Some(decoded_arc))
+    }
+
+    fn decode_objstm_at_budgeted(
+        &self,
+        stream_obj_num: u32,
+        offset: u64,
+        state: &DictScanState,
+    ) -> Result<Option<DecodedObjStm>> {
+        let Ok(file_offset) = usize::try_from(offset) else {
+            return Ok(None);
+        };
+        let resolve_length = |len_id| {
+            self.indirect_length_budgeted(
+                len_id,
+                &self.xref,
+                &state.budget,
+                &state.budget_err,
+                &state.length_cache,
+            )
+        };
+        let parser = ObjectParser::new_shared(&self.data, &self.limits)
+            .with_length_resolver(&resolve_length)
+            .with_endstream_index(&self.endstream_index);
+
+        let remaining_raw = state.budget.borrow().remaining_raw();
+        let (parsed_res, consumed) =
+            parser.parse_indirect_header_bounded(file_offset, remaining_raw);
+        state.budget.borrow_mut().charge_raw(consumed as u64)?;
+        let Ok(parsed) = parsed_res else {
+            return Ok(None);
+        };
+        let (PdfObject::Dict(dict), Some(kw_pos)) = (parsed.obj, parsed.stream_kw_pos) else {
+            return Ok(None);
+        };
+        let remaining_raw = state.budget.borrow().remaining_raw();
+        let (stream_res, charged) = parser.read_stream_bounded(dict, kw_pos, remaining_raw);
+        state.take_budget_err()?;
+        state.budget.borrow_mut().charge_raw(charged as u64)?;
+        let Ok(stream) = stream_res else {
+            return Ok(None);
+        };
+
+        let remaining_decoded = state.budget.borrow().remaining_decoded();
+        let decoded_limit = state.budget.borrow().decoded_limit();
+        let decoded = match self.decode_objstm_stream_with_limit(
+            stream_obj_num,
+            &stream,
+            remaining_decoded,
+        ) {
+            Ok(decoded) => decoded,
+            Err(zpdf_core::Error::StreamSizeLimit(_)) => {
+                return Err(zpdf_core::Error::StreamSizeLimit(decoded_limit));
+            }
+            Err(_) => return Ok(None),
+        };
+        state
+            .budget
+            .borrow_mut()
+            .charge_decoded(decoded.data.len() as u64)?;
+        Ok(Some(decoded))
     }
 }
 

@@ -86,13 +86,13 @@ pub fn scan_all_objects(data: &Arc<[u8]>, limits: &ParseLimits) -> Result<(XrefT
     let endstream_index = EndstreamIndex::new();
     let parser = ObjectParser::new_shared(data, limits).with_endstream_index(&endstream_index);
 
-    let (mut table, catalog, xref_stream_dict) =
-        recover_objects(data, limits, &parser, &mut budget, true)?;
+    let recovered = recover_objects(data, limits, &parser, &mut budget, true)?;
+    let mut table = recovered.table;
 
     // When the catalog is a direct object shadowed by a later same-id object,
     // re-point the table entry at its true offset so resolve(/Root) lands on
     // the catalog rather than the shadow.
-    if let Some((id, Some(offset))) = catalog {
+    if let Some((id, Some(offset))) = recovered.catalog {
         table.insert_overwrite(id, XrefEntry::InUse { offset, gen: id.1 });
     }
 
@@ -101,12 +101,11 @@ pub fn scan_all_objects(data: &Arc<[u8]>, limits: &ParseLimits) -> Result<(XrefT
     // the document layer then scans for /Type /Page objects to build the page
     // list. This is what lets headerless / catalog-less fragments render.
     let trailer = recover_trailer(
-        data,
         &table,
-        limits,
         &parser,
-        catalog.map(|(id, _)| id),
-        xref_stream_dict,
+        recovered.catalog.map(|(id, _)| id),
+        recovered.explicit_trailer,
+        recovered.explicit_compressed_root_is_catalog,
         &mut budget,
     )?;
     Ok((table, trailer))
@@ -119,16 +118,26 @@ pub fn scan_object_table(data: &Arc<[u8]>, limits: &ParseLimits) -> Result<XrefT
     let mut budget = RecoveryBudget::new(data.len(), limits);
     let endstream_index = EndstreamIndex::new();
     let parser = ObjectParser::new_shared(data, limits).with_endstream_index(&endstream_index);
-    recover_objects(data, limits, &parser, &mut budget, false).map(|(table, _, _)| table)
+    recover_objects(data, limits, &parser, &mut budget, false).map(|r| r.table)
 }
 
-type RecoveryPassResult = (XrefTable, Option<(ObjectId, Option<u64>)>, Option<PdfDict>);
+struct RecoveryPassResult {
+    table: XrefTable,
+    catalog: Option<(ObjectId, Option<u64>)>,
+    explicit_trailer: Option<PdfDict>,
+    /// When the explicit trailer names a compressed `/Root`, records whether
+    /// that winning member is a catalog — determined during the first `/ObjStm`
+    /// decode so trailer validation never decodes or charges a container twice.
+    explicit_compressed_root_is_catalog: Option<bool>,
+}
 
 /// Single-pass header scan + bounded object inspection + `/ObjStm` indexing.
 ///
 /// Inspects every header without reading stream bodies (skipping `endstream`
-/// scans for all non-`/ObjStm` objects), then decodes only surviving
-/// `/Type /ObjStm` containers once under `budget`.
+/// scans for all non-`/ObjStm` objects), resolves any explicit trailer first
+/// (validating `/Type /XRef` stream bodies before trusting their entries), and
+/// then decodes surviving `/Type /ObjStm` containers newest-first once under
+/// `budget`.
 fn recover_objects(
     data: &Arc<[u8]>,
     limits: &ParseLimits,
@@ -149,7 +158,7 @@ fn recover_objects(
     }
 
     let mut direct_catalog: Option<(ObjectId, u64)> = None;
-    let mut last_xref_stream_dict: Option<PdfDict> = None;
+    let mut xref_streams: Vec<(PdfDict, usize)> = Vec::new();
     let mut objstms: Vec<(ObjectId, PdfDict, usize)> = Vec::new();
 
     for &(id, offset) in &headers {
@@ -177,10 +186,10 @@ fn recover_objects(
             if dict_is_catalog(object_dict(&parsed.obj)) {
                 direct_catalog = Some((id, offset));
             }
-            if parsed.stream_kw_pos.is_some() {
+            if let Some(kw_pos) = parsed.stream_kw_pos {
                 if let PdfObject::Dict(ref d) = parsed.obj {
                     if d.get_name("Type").ok() == Some("XRef") {
-                        last_xref_stream_dict = Some(extract_xref_trailer_entries(d));
+                        xref_streams.push((d.clone(), kw_pos));
                     }
                 }
             }
@@ -195,23 +204,44 @@ fn recover_objects(
         }
     }
 
+    // Locate any explicit trailer BEFORE indexing /ObjStm containers so we know
+    // whether an explicit `/Root` lives in a compressed stream and can validate
+    // it during the single `/ObjStm` decode without decoding or charging twice.
+    let explicit_trailer = if need_catalog_and_trailer {
+        match find_trailer_dict(data, limits, budget)? {
+            Some(d) => Some(d),
+            None => find_valid_xref_stream_dict(xref_streams, parser, budget)?,
+        }
+    } else {
+        None
+    };
+    let explicit_root = explicit_trailer
+        .as_ref()
+        .and_then(|d| d.get_ref("Root").ok());
+
     // Invalid containers remain optional; exhausting the aggregate object or
     // recovery byte budget is fatal just as it is during the direct-header scan.
     let search_compressed_catalog = need_catalog_and_trailer && direct_catalog.is_none();
-    let compressed_catalog = index_objstm_members(
+    let (compressed_catalog, explicit_compressed_root_is_catalog) = index_objstm_members(
         &mut table,
         objstms,
         limits,
         parser,
         budget,
         search_compressed_catalog,
+        explicit_root,
     )?;
 
     let catalog = direct_catalog
         .map(|(id, off)| (id, Some(off)))
         .or_else(|| compressed_catalog.map(|id| (id, None)));
 
-    Ok((table, catalog, last_xref_stream_dict))
+    Ok(RecoveryPassResult {
+        table,
+        catalog,
+        explicit_trailer,
+        explicit_compressed_root_is_catalog,
+    })
 }
 
 /// Linear scanner. Returns `(id, offset)` for every `<int> <int> obj` header,
@@ -309,27 +339,32 @@ fn parse_uint(bytes: &[u8]) -> Option<u32> {
     std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
 }
 
-/// Recover a trailer. Preference order: an explicit `trailer << ... >>` whose
-/// `/Root` actually resolves to a catalog; otherwise the `recovered_catalog`
-/// found during object recovery; otherwise the explicit trailer's (unvalidated)
-/// `/Root` as a last resort; otherwise a Root-less dict so the file still opens
-/// (the document layer scans for `/Type /Page` objects to build the page list).
+/// Recover a trailer. Preference order: an explicit `trailer << ... >>` (or
+/// latest valid `/Type /XRef` stream dict) whose `/Root` actually resolves to a
+/// catalog; otherwise the `recovered_catalog` found during object recovery;
+/// otherwise the explicit trailer's (unvalidated) `/Root` as a last resort;
+/// otherwise a Root-less dict so the file still opens (the document layer scans
+/// for `/Type /Page` objects to build the page list).
 fn recover_trailer(
-    data: &Arc<[u8]>,
     table: &XrefTable,
-    limits: &ParseLimits,
     parser: &ObjectParser<'_>,
     recovered_catalog: Option<ObjectId>,
-    xref_stream_dict: Option<PdfDict>,
+    explicit_trailer: Option<PdfDict>,
+    explicit_compressed_root_is_catalog: Option<bool>,
     budget: &mut RecoveryBudget,
 ) -> Result<PdfDict> {
-    let explicit = find_trailer_dict(data, limits, budget)?.or(xref_stream_dict);
-    if let Some(mut d) = explicit {
+    if let Some(mut d) = explicit_trailer {
         // Trust an explicit /Root only if it genuinely points at a catalog —
         // fuzzed files routinely carry a /Root aimed at a free/wrong object.
         if let Ok(root) = d.get_ref("Root") {
             if recovered_catalog == Some(root)
-                || root_points_at_catalog(table, root, limits, parser, budget)?
+                || root_points_at_catalog(
+                    table,
+                    root,
+                    parser,
+                    explicit_compressed_root_is_catalog,
+                    budget,
+                )?
             {
                 return Ok(d);
             }
@@ -355,31 +390,47 @@ fn recover_trailer(
 fn root_points_at_catalog(
     table: &XrefTable,
     root: ObjectId,
-    limits: &ParseLimits,
     parser: &ObjectParser<'_>,
+    explicit_compressed_root_is_catalog: Option<bool>,
     budget: &mut RecoveryBudget,
 ) -> Result<bool> {
-    let obj = match table.get(root) {
+    match table.get(root) {
         Some(XrefEntry::InUse { offset, .. }) => match usize::try_from(*offset) {
             Ok(file_offset) => {
                 let (res, consumed) =
                     parser.parse_indirect_header_bounded(file_offset, budget.remaining_raw());
                 budget.charge_raw(consumed as u64)?;
-                res.ok().map(|p| p.obj)
+                Ok(res
+                    .ok()
+                    .map(|p| dict_is_catalog(object_dict(&p.obj)))
+                    .unwrap_or(false))
             }
-            Err(_) => None,
+            Err(_) => Ok(false),
         },
-        Some(XrefEntry::Compressed {
-            stream_obj,
-            index_in_stream,
-        }) => decode_objstm_member(table, *stream_obj, *index_in_stream, limits, parser, budget)?,
-        _ => None,
-    };
-    Ok(obj
-        .as_ref()
-        .map(object_dict)
-        .map(dict_is_catalog)
-        .unwrap_or(false))
+        Some(XrefEntry::Compressed { .. }) => {
+            Ok(explicit_compressed_root_is_catalog.unwrap_or(false))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Validate `/Type /XRef` stream candidates from newest to oldest, returning
+/// the trailer entries of the latest candidate whose stream body parses cleanly
+/// under `budget`. A later malformed/truncated `/Type /XRef` header therefore
+/// cannot clobber an earlier valid XRef stream's `/Root` or `/Encrypt`.
+fn find_valid_xref_stream_dict(
+    xref_streams: Vec<(PdfDict, usize)>,
+    parser: &ObjectParser<'_>,
+    budget: &mut RecoveryBudget,
+) -> Result<Option<PdfDict>> {
+    for (dict, kw_pos) in xref_streams.into_iter().rev() {
+        let (res, charged) = parser.read_stream_bounded(dict, kw_pos, budget.remaining_raw());
+        budget.charge_raw(charged as u64)?;
+        if let Ok(stream) = res {
+            return Ok(Some(extract_xref_trailer_entries(&stream.dict)));
+        }
+    }
+    Ok(None)
 }
 
 fn extract_xref_trailer_entries(dict: &PdfDict) -> PdfDict {
@@ -441,43 +492,6 @@ fn dict_is_catalog(dict: Option<&PdfDict>) -> bool {
         && d.get("Parent").is_none()
         && d.get("Contents").is_none()
         && d.get("MediaBox").is_none()
-}
-
-/// Decode and extract one member of an `/ObjStm` container during recovery
-/// (pre-decryptor; encrypted object streams are handled later by the
-/// document-level page scan instead). Returns `Ok(None)` on malformation rather
-/// than erroring — recovery is best-effort — while propagating resource-budget
-/// exhaustion.
-fn decode_objstm_member(
-    table: &XrefTable,
-    stream_obj: u32,
-    index_in_stream: u32,
-    limits: &ParseLimits,
-    parser: &ObjectParser<'_>,
-    budget: &mut RecoveryBudget,
-) -> Result<Option<PdfObject>> {
-    let Some(XrefEntry::InUse { offset, .. }) = table.get(ObjectId(stream_obj, 0)) else {
-        return Ok(None);
-    };
-    let Ok(file_offset) = usize::try_from(*offset) else {
-        return Ok(None);
-    };
-    let (parsed_res, consumed) =
-        parser.parse_indirect_header_bounded(file_offset, budget.remaining_raw());
-    budget.charge_raw(consumed as u64)?;
-    let Ok(parsed) = parsed_res else {
-        return Ok(None);
-    };
-    let (PdfObject::Dict(dict), Some(kw_pos)) = (parsed.obj, parsed.stream_kw_pos) else {
-        return Ok(None);
-    };
-    if dict.get_name("Type").unwrap_or("") != "ObjStm" {
-        return Ok(None);
-    }
-    let Some(objstm) = RecoveredObjStm::decode(dict, kw_pos, limits, parser, budget)? else {
-        return Ok(None);
-    };
-    Ok(objstm.member(index_in_stream, limits))
 }
 
 /// A decoded `/ObjStm` container and its members' `(object_num, offset)` table.
@@ -567,17 +581,17 @@ impl RecoveredObjStm {
         }
         Some(&self.decoded[start..end])
     }
-
-    fn member(&self, index_in_stream: u32, limits: &ParseLimits) -> Option<PdfObject> {
-        let slice = self.member_slice(index_in_stream)?;
-        Lexer::new(slice, 0, limits).next_token().ok()
-    }
 }
 
-/// For each recovered `/Type /ObjStm` candidate, decode it once under `budget`
-/// and add `Compressed` entries for members not already present as direct
-/// objects. When `search_catalog` is true, also inspect newly-indexed members
-/// for a compressed catalog without decoding any container a second time.
+/// For each recovered `/Type /ObjStm` candidate (processed newest-first so an
+/// incremental save's replacement container wins over an older one), decode it
+/// once under `budget` and add `Compressed` entries for members not already
+/// present as direct objects or newer compressed revisions.
+///
+/// When `search_catalog` is true, also inspect newly-indexed members for the
+/// newest compressed catalog. When `explicit_root` matches a newly-indexed
+/// compressed member, record whether that winning member is a catalog during
+/// this first decode so trailer validation never decodes the container twice.
 fn index_objstm_members(
     table: &mut XrefTable,
     objstms: Vec<(ObjectId, PdfDict, usize)>,
@@ -585,19 +599,22 @@ fn index_objstm_members(
     parser: &ObjectParser<'_>,
     budget: &mut RecoveryBudget,
     search_catalog: bool,
-) -> Result<Option<ObjectId>> {
+    explicit_root: Option<ObjectId>,
+) -> Result<(Option<ObjectId>, Option<bool>)> {
     let mut compressed_catalog: Option<ObjectId> = None;
+    let mut explicit_root_is_catalog: Option<bool> = None;
 
-    for (sid, dict, kw_pos) in objstms {
+    for (sid, dict, kw_pos) in objstms.into_iter().rev() {
         let Some(objstm) = RecoveredObjStm::decode(dict, kw_pos, limits, parser, budget)? else {
             tracing::debug!("recovery: failed to decode ObjStm {sid}");
             continue;
         };
 
-        let mut indexed: Vec<(ObjectId, u32)> = Vec::new();
+        let mut to_inspect: Vec<(ObjectId, u32)> = Vec::new();
         for (idx, &(member_num, _)) in objstm.entries.iter().enumerate() {
             let member_id = ObjectId(member_num, 0);
-            // Direct objects already found by tail-scan take precedence.
+            // Direct objects and newer compressed revisions already in `table`
+            // take precedence.
             if table.get(member_id).is_none() {
                 if table.len() >= limits.max_objects as usize {
                     return Err(Error::InvalidXref(0));
@@ -609,21 +626,28 @@ fn index_objstm_members(
                         index_in_stream: idx as u32,
                     },
                 );
-                if search_catalog {
-                    indexed.push((member_id, idx as u32));
+                let need_for_catalog = search_catalog && compressed_catalog.is_none();
+                let need_for_explicit =
+                    explicit_root == Some(member_id) && explicit_root_is_catalog.is_none();
+                if need_for_catalog || need_for_explicit {
+                    to_inspect.push((member_id, idx as u32));
                 }
             }
         }
 
-        if search_catalog && !indexed.is_empty() {
+        if !to_inspect.is_empty() {
             // Guard against overlapping member offsets (e.g. [0, N, 0, N, ...])
             // re-lexing the same decoded ObjStm buffer quadratically.
             let lex_limit = (objstm.decoded.len() as u64)
                 .saturating_mul(RECOVERY_FILE_SIZE_MULTIPLIER)
                 .max(MIN_RECOVERY_RAW_BUDGET);
             let mut lex_used = 0u64;
-            for (member_id, idx) in indexed {
+            let mut container_catalog: Option<ObjectId> = None;
+            for (member_id, idx) in to_inspect {
                 let Some(slice) = objstm.member_slice(idx) else {
+                    if explicit_root == Some(member_id) {
+                        explicit_root_is_catalog = Some(false);
+                    }
                     continue;
                 };
                 let rem = usize::try_from(lex_limit.saturating_sub(lex_used)).unwrap_or(usize::MAX);
@@ -634,15 +658,22 @@ fn index_objstm_members(
                 if lex_used > lex_limit {
                     return Err(Error::StreamSizeLimit(lex_limit));
                 }
-                if let Ok(obj) = res {
-                    if dict_is_catalog(object_dict(&obj)) {
-                        compressed_catalog = Some(member_id);
-                    }
+                let is_cat = res
+                    .ok()
+                    .is_some_and(|obj| dict_is_catalog(object_dict(&obj)));
+                if explicit_root == Some(member_id) {
+                    explicit_root_is_catalog = Some(is_cat);
                 }
+                if search_catalog && compressed_catalog.is_none() && is_cat {
+                    container_catalog = Some(member_id);
+                }
+            }
+            if compressed_catalog.is_none() {
+                compressed_catalog = container_catalog;
             }
         }
     }
-    Ok(compressed_catalog)
+    Ok((compressed_catalog, explicit_root_is_catalog))
 }
 
 fn is_whitespace(b: u8) -> bool {

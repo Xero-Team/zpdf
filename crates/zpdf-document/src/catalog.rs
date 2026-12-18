@@ -34,7 +34,9 @@ impl Catalog {
         // readers degrade to a whole-document scan for /Type /Page; do the same.
         if page_refs.is_empty() {
             warn!("page tree unreachable via /Pages; scanning all objects for /Type /Page");
-            page_refs = file.find_objects_by_type("Page");
+            page_refs = file.find_objects_matching_dict(MAX_PAGE_COUNT, |d| {
+                d.get_name("Type").map(|t| t == "Page").unwrap_or(false)
+            })?;
         }
 
         // Last resort: fuzzed files often byte-flip or drop the page's /Type
@@ -45,7 +47,7 @@ impl Catalog {
         // cannot regress healthy files.
         if page_refs.is_empty() {
             warn!("no /Type /Page objects; scanning for page-shaped dicts");
-            page_refs = Self::scan_page_like(file);
+            page_refs = Self::scan_page_like(file)?;
         }
 
         if page_refs.is_empty() {
@@ -81,7 +83,7 @@ impl Catalog {
     /// or `/Contents`, is not an interior page-tree node (`/Kids`) and not the
     /// catalog (`/Pages`). Used only when `/Type /Page` matching already came up
     /// empty, to recover pages whose `/Type` was corrupted or dropped.
-    fn scan_page_like(file: &PdfFile) -> Vec<ObjectId> {
+    fn scan_page_like(file: &PdfFile) -> Result<Vec<ObjectId>> {
         file.find_objects_matching_dict(MAX_PAGE_COUNT, |dict| {
             dict.get("Kids").is_none()
                 && dict.get("Pages").is_none()

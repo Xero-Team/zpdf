@@ -409,3 +409,280 @@ fn corrupt_flate_objstm_still_skipped_when_within_budget() {
     let file = PdfFile::parse(d).expect("corrupt Flate ObjStm should be skipped leniently");
     assert_eq!(file.trailer.get_ref("Root").unwrap(), ObjectId(10, 0));
 }
+
+#[test]
+fn explicit_compressed_root_reuses_first_objstm_decode() {
+    // Older direct catalog + explicit trailer pointing /Root at a different
+    // catalog inside an /ObjStm whose decoded size equals the exact decode
+    // budget. Validating the explicit /Root must reuse the first decode instead
+    // of decoding and charging the container twice.
+    let body = b"10 0 << /Type /Catalog /Pages 2 0 R >>";
+    let first = b"10 0 ".len();
+    let mut d = b"%PDF-1.5\n".to_vec();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Old true >>\nendobj\n");
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    d.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Type /ObjStm /N 1 /First {first} /Length {} >>\nstream\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(body);
+    d.extend_from_slice(b"\nendstream\nendobj\n");
+    d.extend_from_slice(b"trailer\n<< /Root 10 0 R >>\nstartxref\n999999\n%%EOF\n");
+
+    let file = PdfFile::parse_with_limits(
+        d,
+        ParseLimits {
+            max_decoded_stream_bytes: body.len() as u64,
+            ..Default::default()
+        },
+    )
+    .expect("exact decode budget must suffice when explicit /Root is compressed");
+    assert_eq!(file.trailer.get_ref("Root").unwrap(), ObjectId(10, 0));
+}
+
+#[test]
+fn recovery_prefers_newest_objstm_revision() {
+    // Incremental save replaces object 20 inside a later /ObjStm container.
+    let old_body = b"20 0 << /Type /Page /Version 1 >>";
+    let new_body = b"20 0 << /Type /Page /Version 2 >>";
+    let first = b"20 0 ".len();
+
+    let mut d = b"%PDF-1.5\n".to_vec();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [20 0 R] /Count 1 >>\nendobj\n");
+    d.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /ObjStm /N 1 /First {first} /Length {} >>\nstream\n",
+            old_body.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(old_body);
+    d.extend_from_slice(b"\nendstream\nendobj\n");
+    d.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /ObjStm /N 1 /First {first} /Length {} >>\nstream\n",
+            new_body.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(new_body);
+    d.extend_from_slice(b"\nendstream\nendobj\n");
+    d.extend_from_slice(b"startxref\n999999\n%%EOF\n");
+
+    let file = PdfFile::parse(d).expect("recovery opens file");
+    let obj = file.resolve(ObjectId(20, 0)).unwrap();
+    assert_eq!(obj.as_dict().unwrap().get_i64("Version").unwrap(), 2);
+}
+
+#[test]
+fn malformed_later_xref_stream_does_not_override_valid_earlier_xref_stream() {
+    let mut d = b"%PDF-1.5\n".to_vec();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    d.extend_from_slice(b"4 0 obj\n<< /Producer (valid) >>\nendobj\n");
+    d.extend_from_slice(
+        b"5 0 obj\n<< /Type /XRef /Size 6 /Root 1 0 R /Info 4 0 R /W [1 2 1] /Length 0 >>\nstream\n\nendstream\nendobj\n",
+    );
+    // Later truncated /Type /XRef stream with no endstream and a bogus /Encrypt.
+    d.extend_from_slice(
+        b"6 0 obj\n<< /Type /XRef /Size 7 /Root 1 0 R /Encrypt 99 0 R /W [1 2 1] >>\nstream\ngarbage",
+    );
+
+    let file = PdfFile::parse(d).expect("valid earlier XRef stream should win over malformed one");
+    assert_eq!(file.trailer.get_ref("Info").unwrap(), ObjectId(4, 0));
+    assert!(file.trailer.get("Encrypt").is_none());
+}
+
+#[test]
+fn declared_length_with_long_whitespace_before_endstream_preserves_payload() {
+    // Payload contains literal "endstream"; declared /Length is followed by
+    // >64 spaces before the real `endstream` keyword.
+    let body = b"AAendstreamBB";
+    let ws = " ".repeat(100);
+    let mut d = format!("5 0 obj\n<< /Length {} >>\nstream\n", body.len()).into_bytes();
+    d.extend_from_slice(body);
+    d.extend_from_slice(ws.as_bytes());
+    d.extend_from_slice(b"endstream\nendobj\n");
+
+    let obj = zpdf_parser::ObjectParser::new(&d, &ParseLimits::default())
+        .parse_indirect_at(0)
+        .unwrap();
+    assert_eq!(obj.as_stream().unwrap().data.as_ref(), body);
+}
+
+#[test]
+fn dict_scan_does_not_replace_valid_scalar_with_unfinished_append() {
+    let mut d = b"%PDF-1.4\n".to_vec();
+    let off1 = d.len();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let off2 = d.len();
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    let off3 = d.len();
+    d.extend_from_slice(b"3 0 obj\n42\nendobj\n");
+    let xref_off = d.len();
+    d.extend_from_slice(
+        format!(
+            "xref\n0 4\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n"
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(
+        format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+    );
+    // Unfinished incremental append redefining 3 0 as a /Type /Page dict.
+    d.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+
+    let file = PdfFile::parse(d).unwrap();
+    let pages = file
+        .find_objects_matching_dict(100, |dict| dict.get_name("Type").ok() == Some("Page"))
+        .unwrap();
+    assert!(
+        pages.is_empty(),
+        "valid scalar in live xref must not fall back to appended page: {pages:?}"
+    );
+}
+
+#[test]
+fn dict_scan_propagates_budget_exhaustion_across_objstms_and_refs() {
+    // 1. Multiple distinct compressed /ObjStm containers exceeding max_decoded_stream_bytes.
+    let pad = "C".repeat(200);
+    let body1 = format!("10 0 << /Note ({pad}) >>");
+    let body2 = format!("11 0 << /Note ({pad}) >>");
+    let first = "10 0 ".len();
+    let mut d = b"%PDF-1.5\n".to_vec();
+    let off1 = d.len();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let off2 = d.len();
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    let off3 = d.len();
+    d.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /ObjStm /N 1 /First {first} /Length {} >>\nstream\n{body1}\nendstream\nendobj\n",
+            body1.len()
+        )
+        .as_bytes(),
+    );
+    let off4 = d.len();
+    d.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /ObjStm /N 1 /First {first} /Length {} >>\nstream\n{body2}\nendstream\nendobj\n",
+            body2.len()
+        )
+        .as_bytes(),
+    );
+    let xref_off = d.len();
+    // XRef stream indexing objects 1..=4 (InUse) and 10, 11 (Compressed).
+    let mut entries = Vec::new();
+    let mut push_entry = |ty: u8, f2: u32, f3: u8| {
+        entries.push(ty);
+        entries.extend_from_slice(&f2.to_be_bytes());
+        entries.push(f3);
+    };
+    push_entry(0, 0, 255);
+    push_entry(1, off1 as u32, 0);
+    push_entry(1, off2 as u32, 0);
+    push_entry(1, off3 as u32, 0);
+    push_entry(1, off4 as u32, 0);
+    push_entry(2, 3, 0);
+    push_entry(2, 4, 0);
+    d.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Type /XRef /Size 12 /Index [0 5 10 2] /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n",
+            entries.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(&entries);
+    d.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+    let tight = body1.len() as u64 + 16;
+    let file = PdfFile::parse_with_limits(
+        d,
+        ParseLimits {
+            max_decoded_stream_bytes: tight,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err = file
+        .find_objects_matching_dict(100, |_| false)
+        .expect_err("compressed streams exceeding scan decode budget must error");
+    assert!(matches!(err, Error::StreamSizeLimit(limit) if limit == tight));
+
+    // 2. Many indirect refs pointing at a large uncached target with zero object cache.
+    let mut d2 = b"%PDF-1.4\n".to_vec();
+    let mut offs = Vec::new();
+    offs.push((1u32, d2.len()));
+    d2.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offs.push((2u32, d2.len()));
+    d2.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    let big_target = format!("3 0 obj\n<< /Blob ({}) >>\nendobj\n", "X".repeat(8192));
+    offs.push((3u32, d2.len()));
+    d2.extend_from_slice(big_target.as_bytes());
+    for id in 4..=60u32 {
+        offs.push((id, d2.len()));
+        d2.extend_from_slice(format!("{id} 0 obj\n3 0 R\nendobj\n").as_bytes());
+    }
+    let xref_off2 = d2.len();
+    d2.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes());
+    for (_, off) in &offs {
+        d2.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    d2.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off2}\n%%EOF\n",
+            offs.len() + 1
+        )
+        .as_bytes(),
+    );
+    let file2 = PdfFile::parse_with_limits(
+        d2,
+        ParseLimits {
+            max_object_cache_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err2 = file2
+        .find_objects_matching_dict(100, |_| false)
+        .expect_err("repeated uncached ref hops exceeding raw scan budget must error");
+    assert!(matches!(err2, Error::StreamSizeLimit(_)));
+}
+
+#[test]
+fn lazy_repair_propagates_recovery_budget_exhaustion() {
+    let mut d = b"%PDF-1.4\n".to_vec();
+    let off1 = d.len();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let off2 = d.len();
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    let xref_off = d.len();
+    d.extend_from_slice(
+        format!("xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n")
+            .as_bytes(),
+    );
+    d.extend_from_slice(
+        format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+    );
+    // Append pathological unclosed strings that exhaust the lazy repair scan budget.
+    let mut id = 10u32;
+    while d.len() < 256 * 1024 {
+        d.extend_from_slice(format!("{id} 0 obj (\n").as_bytes());
+        id += 1;
+    }
+
+    let file = PdfFile::parse(d).expect("valid xref opens without recovery");
+    // Resolving a missing object triggers lazy repair; budget exhaustion must
+    // surface as StreamSizeLimit instead of silently turning into PdfObject::Null.
+    let err = file
+        .resolve(ObjectId(999, 0))
+        .expect_err("lazy repair budget exhaustion must error");
+    assert!(
+        matches!(err, Error::StreamSizeLimit(_)),
+        "expected StreamSizeLimit, got {err:?}"
+    );
+}

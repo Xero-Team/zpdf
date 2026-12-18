@@ -2299,6 +2299,35 @@ mod tests {
     }
 
     #[test]
+    fn find_objects_matching_dict_decrypts_uncached_direct_dicts() {
+        let mut pdf = build_rc4_objstm_pdf(b"", false);
+        let file = crate::PdfFile::parse(pdf.clone()).unwrap();
+        let encrypted_contents = file
+            .decryptor()
+            .unwrap()
+            .decrypt_stream_bytes(ObjectId(12, 0), b"secret annotation note");
+        let hex: String = encrypted_contents
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        pdf.extend_from_slice(
+            format!("12 0 obj\n<< /Type /Annot /Contents <{hex}> >>\nendobj\n").as_bytes(),
+        );
+
+        let reopened = crate::PdfFile::parse(pdf).unwrap();
+        // Before calling resolve(), object 12 is uncached; predicate must still see plaintext.
+        let matches = reopened
+            .find_objects_matching_dict(10, |d| {
+                matches!(
+                    d.get("Contents"),
+                    Some(PdfObject::String(s)) if s.0 == b"secret annotation note"
+                )
+            })
+            .unwrap();
+        assert_eq!(matches, vec![ObjectId(12, 0)]);
+    }
+
+    #[test]
     fn encrypted_recovery_uses_latest_container_and_preserves_direct_objects() {
         for lazy in [false, true] {
             let mut pdf = build_rc4_objstm_pdf(b"", lazy);

@@ -11,10 +11,6 @@ use crate::lexer::Lexer;
 // Keep this policy out of from_shared: explicitly requested views never copy.
 const SMALL_STREAM_BYTES: usize = 32;
 
-// Cap trailing whitespace skipped between declared stream end and `endstream`
-// so a pathological stream followed by megabytes of spaces cannot go quadratic.
-const MAX_ENDSTREAM_WS: usize = 64;
-
 // Cumulative linear `endstream` scan bytes after which `EndstreamIndex` builds
 // a sorted file-wide offset table once, turning further unsized-stream lookups
 // from O(n) into O(log k).
@@ -347,18 +343,35 @@ impl<'a> ObjectParser<'a> {
         }
         .and_then(|n| usize::try_from(n).ok());
 
-        let (end, charged) = match declared {
-            Some(len)
-                if pos
-                    .checked_add(len)
-                    .is_some_and(|e| self.endstream_follows(e)) =>
-            {
-                (pos + len, len)
+        let mut extra_charged = 0usize;
+        let declared_end = declared.and_then(|len| {
+            let end = pos.checked_add(len)?;
+            let remaining = max_scan_bytes.map(|b| b.saturating_sub(extra_charged));
+            let (follows, ws_scanned) = self.endstream_follows(end, remaining);
+            extra_charged = extra_charged.saturating_add(ws_scanned);
+            follows.then_some((end, len))
+        });
+
+        let (end, charged) = match declared_end {
+            Some((end, len)) => (end, len.saturating_add(extra_charged)),
+            None => {
+                if let Some(budget) = max_scan_bytes {
+                    if extra_charged > budget {
+                        return (
+                            Err(Error::InvalidObject(
+                                pos as u64,
+                                "stream: endstream whitespace exceeds recovery budget".into(),
+                            )),
+                            extra_charged,
+                        );
+                    }
+                }
+                let remaining = max_scan_bytes.map(|b| b.saturating_sub(extra_charged));
+                match self.scan_for_endstream(pos, remaining) {
+                    (Ok(end), scanned) => (end, scanned.saturating_add(extra_charged)),
+                    (Err(e), scanned) => return (Err(e), scanned.saturating_add(extra_charged)),
+                }
             }
-            _ => match self.scan_for_endstream(pos, max_scan_bytes) {
-                (Ok(end), scanned) => (end, scanned),
-                (Err(e), scanned) => return (Err(e), scanned),
-            },
         };
 
         let length = (end - pos) as u64;
@@ -383,10 +396,19 @@ impl<'a> ObjectParser<'a> {
     }
 
     /// True if (after optional whitespace) the bytes at `at` begin the
-    /// `endstream` keyword. Used to validate a declared /Length before trusting it.
-    fn endstream_follows(&self, at: usize) -> bool {
+    /// `endstream` keyword, along with the number of whitespace bytes scanned.
+    /// Used to validate a declared `/Length` before trusting it; when
+    /// `max_ws_bytes` is `Some`, bounds the whitespace scan to `max_ws_bytes + 1`
+    /// so recovery budgets still charge adversarial whitespace runs.
+    fn endstream_follows(&self, at: usize, max_ws_bytes: Option<usize>) -> (bool, usize) {
         let mut p = at;
-        let limit = at.saturating_add(MAX_ENDSTREAM_WS).min(self.data.len());
+        let limit = match max_ws_bytes {
+            Some(budget) => at
+                .saturating_add(budget)
+                .saturating_add(1)
+                .min(self.data.len()),
+            None => self.data.len(),
+        };
         while p < limit {
             if matches!(
                 self.data[p],
@@ -397,9 +419,12 @@ impl<'a> ObjectParser<'a> {
                 break;
             }
         }
-        self.data
+        let scanned = p.saturating_sub(at);
+        let follows = self
+            .data
             .get(p..)
-            .is_some_and(|s| s.starts_with(b"endstream"))
+            .is_some_and(|s| s.starts_with(b"endstream"));
+        (follows, scanned)
     }
 
     /// Find the stream's data end by scanning for the `endstream` keyword,
