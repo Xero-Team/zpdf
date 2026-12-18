@@ -12,7 +12,7 @@
 //! calls with one covering their concatenation draws the exact same triangles
 //! in the exact same order — bit-identical output, not an approximation.
 
-use crate::record::{MeshRange, PageOp};
+use crate::record::{ImageKey, MeshRange, PageOp};
 
 /// The state a `Draw`/`Image`/`StampClip` op renders under. Two adjacent ops
 /// with an equal key (and contiguous ranges) are merge-eligible. `Other`
@@ -21,10 +21,11 @@ use crate::record::{MeshRange, PageOp};
 /// this bucket (`batch_ops` never attempts to merge an `Other`-keyed op).
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum BatchKey {
-    Draw(u32),       // clip_ref
-    Image(u32, u32), // image_id, clip_ref
-    Glyph(u32),      // clip_ref — a page has exactly one atlas, no id needed
-    StampClip(u32),  // ref_value
+    Draw(u32),            // clip_ref
+    Image(ImageKey, u32), // image_id, clip_ref
+    Tile(u32, u32),       // tile_id, clip_ref
+    Glyph(u32),           // clip_ref — a page has exactly one atlas, no id needed
+    StampClip(u32),       // ref_value
     Other,
 }
 
@@ -34,9 +35,15 @@ fn key_of(op: &PageOp) -> BatchKey {
         PageOp::Image {
             image_id, clip_ref, ..
         } => BatchKey::Image(*image_id, *clip_ref),
+        PageOp::Tile {
+            tile_id, clip_ref, ..
+        } => BatchKey::Tile(*tile_id, *clip_ref),
         PageOp::Glyph { clip_ref, .. } => BatchKey::Glyph(*clip_ref),
         PageOp::StampClip { ref_value, .. } => BatchKey::StampClip(*ref_value),
-        PageOp::ResetStencil | PageOp::PushBlend { .. } | PageOp::PopBlend => BatchKey::Other,
+        PageOp::ResetStencil
+        | PageOp::PushBlend { .. }
+        | PageOp::PopBlend
+        | PageOp::AffineTile { .. } => BatchKey::Other,
     }
 }
 
@@ -73,6 +80,21 @@ fn try_merge(op: &mut PageOp, next: &PageOp) -> bool {
                 clip_ref: c2,
             },
         ) if image_id == i2 && clip_ref == c2 && contiguous(range, r2) => {
+            range.index_count += r2.index_count;
+            true
+        }
+        (
+            PageOp::Tile {
+                range,
+                tile_id,
+                clip_ref,
+            },
+            PageOp::Tile {
+                range: r2,
+                tile_id: t2,
+                clip_ref: c2,
+            },
+        ) if tile_id == t2 && clip_ref == c2 && contiguous(range, r2) => {
             range.index_count += r2.index_count;
             true
         }
@@ -145,7 +167,7 @@ mod tests {
                 index_count,
                 base_vertex: 0,
             },
-            image_id,
+            image_id: ImageKey::Cache(image_id),
             clip_ref,
         }
     }
@@ -244,7 +266,7 @@ mod tests {
                 range, image_id, ..
             } => {
                 assert_eq!(range.index_count, 12);
-                assert_eq!(*image_id, 5);
+                assert_eq!(*image_id, ImageKey::Cache(5));
             }
             _ => panic!("expected Image"),
         }

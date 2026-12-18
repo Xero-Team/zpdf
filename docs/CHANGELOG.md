@@ -2,6 +2,247 @@
 
 ## Unreleased
 
+## 0.23.0 — First-class tiling patterns, Type 3 glyphs, CFF FontMatrix, and path transparency
+
+Released 2026-11-25.
+
+### Compatibility
+
+- **Breaking:** `zpdf_display_list::DisplayList` now stores expanded semantic
+  glyph runs, pattern command ranges, and Type 3 glyph command ranges in private
+  fields accessed via `DisplayList::expanded_glyph_runs`,
+  `push_expanded_glyph_run`, `clear_expanded_glyph_runs`, `pattern_ranges`,
+  `push_pattern_range`, `clear_pattern_ranges`, `is_in_pattern_range`,
+  `type3_glyph_ranges`, `push_type3_glyph_range`, `clear_type3_glyph_ranges`,
+  `is_in_type3_glyph_range`, `clear_command_ranges`, `truncate_commands`, and
+  `owned_heap_bytes` (alongside the new `ExpandedGlyphRun`,
+  `RetainedMaskAccounting`, `RetainedMaskDelta`,
+  `RenderCommand::owned_heap_bytes`, and `Path::heap_bytes`). Construct display
+  lists with `DisplayList::new` rather than struct literals. Callers editing the
+  public `DisplayList::commands` vector after upgrading must treat `commands` as
+  append-only while recorded ranges are live — inserting, removing, or
+  reordering commands before a recorded range leaves its saved indices pointing
+  at different commands (for example, causing `display_list_to_slide` to skip
+  unrelated artwork instead of an expanded Type 3 glyph run). Use
+  `DisplayList::truncate_commands` to drop a suffix while keeping surviving
+  ranges consistent, and call `DisplayList::clear_command_ranges` before any
+  in-place edit that invalidates existing indices. (#156, #199, #155, #200)
+- **Breaking (enum variants):** `zpdf_display_list::Paint` adds
+  `Paint::Tiling(Arc<TilingPattern>)` (alongside the new `TilingPattern`,
+  `TilingOverlapRanges`, `TilingBlendSegment`, `TilingBlendStep`, and
+  `MAX_TILING_OVERLAP_COPIES` items carrying a single pre-interpreted cell
+  `DisplayList`, `/BBox`, `/XStep`, `/YStep`, pattern-to-page matrix, and
+  `/TilingType`) and `Paint::Inherited`. During normal page interpretation,
+  Type 3 glyphs expand with the page graphics state so `d1` fills and strokes
+  inherit the enclosing nonstroking paint directly (for example emitting
+  `Paint::Solid` or `Paint::Tiling`); during standalone glyph replay with
+  `ContentInterpreter::for_type3_glyph()`, `Paint::Inherited` is emitted
+  whenever that enclosing paint still needs to be supplied — `d0` only sets the
+  glyph advance (so a fill emits `Paint::Inherited` until the glyph explicitly
+  sets a fill colour such as `rg`, and stroke colour is tracked independently
+  until an explicit stroking colour such as `RG` runs), while `d1` suppresses
+  colour operators so all fills and strokes emit `Paint::Inherited`. Downstream
+  exhaustive matches on `Paint` must handle both `Paint::Tiling` and
+  `Paint::Inherited` (applying the enclosing text paint for
+  `Paint::Inherited`). (#155, #200)
+- **Breaking (enum variant):** `zpdf_display_list::RenderCommand` adds
+  `RenderCommand::DrawInlineImage(InlineImageDraw)` alongside the new
+  `InlineImage` and `InlineImageDraw` structs carrying a self-contained decoded
+  RGBA8 bitmap directly on the command. Downstream exhaustive matches on
+  `RenderCommand` must handle `RenderCommand::DrawInlineImage`. (#156, #199,
+  #155, #200)
+- **Breaking:** exhaustive `zpdf_font::LoadedFont` struct literals must add
+  `type3_resources: None` and `type3_font_bbox: None` (matching the font
+  constructors and the new `with_type3_resources`, `type3_resources`,
+  `with_type3_font_bbox`, and `type3_font_bbox` methods, alongside the new
+  `Type3Resources`, `Type3XObject`, `Type3ImageXObject`, `Type3FormXObject`,
+  `Type3SoftMask`, `Type3Function`, `Type3Shading` types and
+  `estimated_pdf_{dict,object}_bytes[_within]` helpers). (#155, #200)
+- **Breaking:** exhaustive `zpdf_content::shading::ShadingDef` struct literals
+  must add `bbox: None` (or `Some(rect)` for shadings with an explicit `/BBox`),
+  alongside the new `ShadingDef::finite_geometry_bounds` and
+  `ShadingDef::coords_bounds` methods. (#155, #200)
+- **Breaking (enum variant):** `zpdf_pptx_export::SlideElement` adds the
+  `Opacity { element, alpha }` wrapper variant (alongside `Transformed`) to
+  preserve paint opacity on native editable shapes and text via DrawingML
+  `<a:alpha val="..."/>`. Downstream exhaustive matches on `SlideElement` must
+  handle `SlideElement::Opacity` (unwrapping `element` and multiplying its
+  `alpha` onto inner paints); existing opaque variant constructors are
+  unchanged. (#156, #199, #155, #200)
+- **Additive APIs (non-breaking):**
+  - `zpdf_content::InterpretStats` (already `#[non_exhaustive]`) adds
+    `pub type3_used_dest_bounds: bool`. (#155, #200)
+  - `zpdf_content::interpreter::ContentInterpreter` adds `for_type3_glyph`,
+    `with_type3_resources`, `with_type3_glyph_bbox`,
+    `with_type3_fallback_bounds`, `inverse_map_rect`,
+    `with_anisotropic_stroke_point_limit`, `with_skip_images`, and
+    `with_skip_type3_painting`. (#156, #199, #155, #200)
+  - `zpdf_display_list::SoftMask` adds `SoftMask::transform_with_images`
+    alongside the new `TransformedStroke` enum (`Filled`, `Stroked`, `Empty`);
+    `zpdf_display_list::BlendMode` derives `Hash` and adds
+    `BlendMode::pdf_name`. (#196, #197, #155, #200)
+  - `zpdf_image::ImageCache` adds `mark_placement_dependent`,
+    `is_placement_dependent`, `mark_partial`, `is_partial`, and
+    `type3_image_slot`. (#155, #200)
+  - `zpdf_render_cpu` adds `DEFAULT_RENDER_BUDGET`, `CpuRenderer` methods
+    (`current_surface`, `current_scale`, `is_over_budget`, `set_deadline`,
+    `clear_soft_mask_cache`, `pixmap_dimensions`, `actual_scale`,
+    `is_recording_non_isolated`, `copy_subrect`, `seed_pixmap`), and free
+    functions `collect_type3_mask_inline_images` and `transform_stroke_to_page`.
+    (#156, #199, #155, #200)
+  - `zpdf_writer` adds `PathPaintOptions`, re-exports `BlendMode`, and adds
+    `DocumentBuilder::add_path_with_options` and
+    `DocumentBuilder::add_tagged_path_with_options`. Existing `PathStyle`,
+    `add_path`, and `add_tagged_path` signatures are unchanged, though
+    `add_tagged_path` (like the other `DocumentBuilder::add_tagged_*` methods)
+    now returns `InvalidInput` before mutating page state when passed an empty
+    or NUL-containing custom structure role that succeeded in `0.22.0` (see
+    `### Authoring`). (#196, #197)
+
+### Rendering and performance
+
+- Represent PDF tiling patterns (both coloured `/PaintType 1` and uncoloured
+  `/PaintType 2`) as `Paint::Tiling` instead of expanding per-tile geometry
+  into the flat display list, removing the 4,096-tile solid fallback and
+  command-budget truncation on pattern-heavy pages (e.g. `MOZILLA-1244729-0.pdf`,
+  `PDFBOX-1094-5.pdf`). The CPU backend reuses each rasterized cell while it
+  remains in the bounded per-page tile cache and paints via
+  `tiny_skia::Pattern` with `SpreadMode::Repeat`, handling negative steps,
+  overlapping `/BBox > step`, and arbitrary pattern matrices; SVG export emits
+  deduplicated `<pattern>` definitions, wgpu replays tiles up to 4,096 cells and
+  repeats a GPU-rasterized cell texture above that cap, PowerPoint export
+  rasterizes clipped pattern fills/strokes into slide images, and rich
+  conversion extracts tiling-cell images with bounded transformed placements.
+  (#155, #200)
+
+### Rendering and Type 3 fonts (`zpdf-content`, `zpdf-display-list`, `zpdf-pptx-export`, `zpdf-font`, `zpdf-document`)
+
+- Interpret Type 3 CharProc content streams directly in `ContentInterpreter`
+  with full resource resolution ordered glyph → font → parent (checking both
+  direct and indirect entries within each scope before advancing to parents,
+  preserving explicit inner font rebindings back to page fonts, and resolving
+  Form/Image XObjects, ExtGState, shadings, patterns, colour spaces,
+  properties, and nested fonts), honour `d0` (coloured glyph) vs `d1`
+  (uncoloured glyph locking colours to the enclosing text paint per ISO 32000-1
+  §9.6.5.4), emit the complete command set (including clips, blend groups,
+  shadings, and nested text) across all backends, deduplicate repeated Type 3
+  inline images keyed by colour/resource/intent/footprint, suspend table rule
+  capture during CharProcs, preserve semantic Type 3 runs on `DisplayList` so
+  `zpdf-pptx-export` keeps editable text without double-painting, and support
+  `/BaseEncoding` / named `/Encoding` on Type 3 fonts. (#156, #199)
+
+### Fonts (`zpdf-font`)
+
+- Honour CFF 1.0 top-level and per-FD `FontMatrix` entries (including
+  nibble-encoded real operands and `FDSelect` formats 0 and 3, plus `ttcf`
+  OpenType Collection table lookup) when extracting CFF glyph outlines,
+  transforming coordinates by the effective `FontMatrix` normalized into
+  `units_per_em` space (using the per-FD matrix directly when the Top DICT omits
+  `FontMatrix`, and guarding against extreme floating-point overflow) so
+  non-0.001, anisotropic, and sheared CFF/`CIDFontType0C` fonts render at the
+  correct scale and slant. (#160, #198)
+
+### Authoring (`zpdf-writer`)
+
+- Add `PathPaintOptions`, re-exported `BlendMode`,
+  `DocumentBuilder::add_path_with_options`, and
+  `DocumentBuilder::add_tagged_path_with_options` to support per-path fill
+  opacity (`/ca`), stroke opacity (`/CA`), and standard PDF blend modes (`/BM`,
+  including `BlendMode::Multiply`) via deduplicated `/ExtGState` resources
+  isolated inside per-path `q … Q` scopes, while keeping `PathStyle` and
+  `add_path` fully backward-compatible. (#196, #197)
+- Escape marked-content structure role names as PDF Name tokens (`#XX` escaping
+  per ISO 32000-1 §7.3.5) and validate tag roles (rejecting empty or
+  NUL-containing roles) before mutating page state in
+  `DocumentBuilder::add_tagged_*`. (#196, #197)
+
+### Dependencies and distribution
+
+- Rebuild the shipped browser WASM/JS package and source/artifact fingerprint
+  for version 0.23.0.
+
+## 0.22.0 — Embedded font recovery, rendering precision, and JBIG2 oracle
+
+Released 2026-11-23.
+
+### Compatibility
+
+- **Breaking:** exhaustive `PositionedGlyph` literals must add `code_len: 0`
+  (or an explicit PDF source byte width `1..=4`) or use the new
+  `..PositionedGlyph::default()`. Setting `code_len: 0` on synthetic glyphs
+  infers the width from the logical font's encoding CMap or `/ToUnicode` table,
+  while `ContentInterpreter` records the exact source byte width (`1..=4`)
+  alongside packed big-endian source bytes in `code`. Struct size stays 20 bytes
+  (reusing padding after `glyph_id`); under pre-1.0 semver this ships in the
+  `0.22.0` minor release. (#157, #193)
+- **Breaking:** exhaustive `zpdf_font::LoadedFont` literals must add
+  `direct_composite_gids: false` (matching the font constructors and preserving
+  previous glyph mapping behavior). Setting `direct_composite_gids: true` (via
+  `LoadedFont::enable_direct_composite_gids`) resolves drawing GIDs per source
+  code on substituted Type 0 fonts via `/ToUnicode` and `/Encoding` CMaps while
+  keeping original CID advances. (#157, #193)
+
+### Rendering and font recovery
+
+- Round CPU, GPU and SVG 8-bit colours to the nearest value (`0.5 g` now gives
+  128 rather than 127), including GPU page-clear colours and luminosity
+  soft-mask `/BC` backdrop clears, and round CPU clip and soft-mask products
+  and Type 3 image-mask tints to avoid darkening colours and eroding mask edges.
+  (#183, #191)
+- Fall back to the descriptor-based substitute font path when an embedded font
+  program (`FontFile`, `FontFile2`, or `FontFile3`) fails to decode, fails to
+  parse, or has unreadable glyph outlines — for simple fonts and for Type 0 /
+  CID fonts with a usable Unicode or legacy CMap, known CJK collection, or
+  `/ToUnicode` mapping — keeping PDF glyph placement (`/Widths`,
+  `/MissingWidth`, `/W`, `/DW`, `/W2`, `/DW2`) instead of rendering invisible
+  text. Unmapped composite fonts without such a mapping keep their original or
+  metrics-only entry and may still render invisible text while recording the
+  failure. Honour `/FontWeight` and `/ItalicAngle` alongside `/Flags` and
+  `/StemV` when selecting substitutes, and record fallbacks in
+  `ProcessingDiagnostics::embedded_font_fallbacks` (leaving valid embedded and
+  normal non-embedded fonts unaffected). Successfully recovered pages stay
+  `is_complete()` while retaining `embedded_font_fallbacks`; unrecovered missing
+  visible glyphs record `missing_glyph_outlines` (rejecting visual exports while
+  allowing text-only exports when every character decoded, and incrementing
+  `decode_failures` if decoding also failed). (#157, #193)
+
+### Performance
+
+- Add `ContentInterpreter::with_clip_elision_scale` and
+  `PageInterpretOptions::clip_elision_scale` (wired into CPU rendering in
+  `zpdf-cli`, `zpdf-wasm`, and `zpdf-benches`) to elide axis-aligned rectangle
+  clips (`W`/`W*`, Form XObject `/BBox`, and pattern clips) that cover every
+  affected device pixel of an active clip mask, avoiding redundant
+  `PushClip`/`PopClip` pairs and CPU clip-mask allocations while keeping
+  rendered pixels identical within CPU clip budgets. (#166, #192)
+
+### Testing and JBIG2 conformance
+
+- Add `hayro-jbig2` (pure Rust, `default-features = false`) as a test-only
+  dev-dependency and differential oracle suite (`zpdf-parser/tests/jbig2_oracle.rs`)
+  covering generic/MMR/refinement/text/halftone regions, symbol/pattern
+  dictionaries, `/JBIG2Globals`, checked-in corpus/fuzz seeds, `ParseLimits`
+  budgets, and per-region fault isolation. (#173, #194)
+- Fix five ITU-T T.88 JBIG2 decoding bugs uncovered by the differential oracle:
+  byte-align after Huffman text-region symbol-ID tables (§7.4.3.1.7), skip MQ
+  decoding on `HSKIP` cells in halftone bitplanes while budgeting coded cells
+  for MQ and charging full-grid traversal to the shared region pixel-work
+  allowance (Annex C.5), use `ceil(log2(SBNUMSYMS))` (`0` for 1-symbol
+  dictionaries) for arithmetic `IAID` (§7.4.3.1 / Annex A.3), decode
+  `BMSIZE == 0` Huffman symbol-dictionary collective bitmaps as uncompressed
+  rows charged to `DecodeBudget` while rejecting positive `BMSIZE` extending
+  past the segment (§6.5.9), and slice Huffman text-region refinement payloads
+  to `RSIZE` while reusing refinement contexts across instances (§6.4.11).
+  (#173, #194)
+
+### Dependencies and distribution
+
+- Pin `wasm-bindgen` to `=0.2.130` in `crates/zpdf-wasm/Cargo.toml` and align
+  `crates/zpdf-wasm/README.md` and `build-web.sh` with the shipped package
+  toolchain. (#191, #193)
+- Rebuild the shipped browser WASM/JS package and source/artifact fingerprint
+  for version 0.22.0.
+
 ## 0.21.0 — Glyph-level selection and rendering compatibility
 
 Released 2026-11-21.

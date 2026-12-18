@@ -61,6 +61,11 @@ pub enum OutlineCommand {
 pub struct CidWidths {
     widths: HashMap<u16, f64>,
     default_width: f64,
+    /// True when `default_width` comes from an explicit PDF `/Widths` +
+    /// `/FontDescriptor` (`/MissingWidth`) specification, so a substituted
+    /// simple font must honor it for out-of-range codes instead of reading
+    /// the substitute face's `hmtx`.
+    authoritative_default: bool,
     /// /W2 per-CID vertical metrics: cid → (w1y, vx, vy) in 1/1000 glyph-space
     /// units. `w1y` is the vertical displacement (advance); `(vx, vy)` is the
     /// position vector of the glyph's vertical-mode origin relative to its
@@ -77,8 +82,17 @@ impl CidWidths {
             } else {
                 1000.0
             },
+            authoritative_default: false,
             v_metrics: HashMap::new(),
         }
+    }
+
+    pub fn set_authoritative_default(&mut self, authoritative: bool) {
+        self.authoritative_default = authoritative;
+    }
+
+    pub fn has_authoritative_default(&self) -> bool {
+        self.authoritative_default
     }
 
     pub fn set(&mut self, cid: u16, width: f64) {
@@ -135,6 +149,12 @@ pub struct LoadedFont {
     /// True when `font_data` is a substituted system font rather than the
     /// PDF-embedded program. PDF metrics (/Widths, /W) stay authoritative.
     pub is_substitute: bool,
+    /// True when this substituted Type 0 font resolves physical drawing GIDs
+    /// per source code (via `/ToUnicode` and `/Encoding` CMap) rather than
+    /// routing `glyph_id` through a CID → GID table. Preserves original CID
+    /// advances while avoiding hash-order collisions when multiple source codes
+    /// share one CID.
+    pub direct_composite_gids: bool,
     pub cid_widths: CidWidths,
     pub units_per_em: f64,
     pub ascent: f64,
@@ -174,6 +194,292 @@ pub struct LoadedFont {
     ///
     /// [`set_variations`]: LoadedFont::set_variations
     pub variations: Vec<([u8; 4], f32)>,
+    /// Pre-resolved named resources (`/XObject`, `/ColorSpace`, `/ExtGState`)
+    /// from a Type 3 font's `/Resources` dictionary so CharProcs can execute
+    /// `/Name Do`, `/GS gs`, and named color spaces without a live `PdfFile`.
+    pub type3_resources: Option<Arc<Type3Resources>>,
+    /// Declared non-degenerate `/FontBBox` of a Type 3 font in glyph space,
+    /// used as the shading/replay bounds when a CharProc has no explicit clip.
+    pub type3_font_bbox: Option<zpdf_core::Rect>,
+}
+
+/// Pre-resolved image XObject referenced by a Type 3 font's `/Resources`.
+#[derive(Debug, Clone)]
+pub struct Type3ImageXObject {
+    /// Image dictionary with indirect metadata keys resolved to direct objects.
+    pub dict: zpdf_core::PdfDict,
+    /// Decoded image stream bytes.
+    pub data: Arc<[u8]>,
+    /// Optional resolved `/SMask` image stream.
+    pub smask: Option<Box<Type3ImageXObject>>,
+    /// Optional resolved `/Mask` 1-bpc stencil stream.
+    pub mask_stream: Option<Box<Type3ImageXObject>>,
+}
+
+/// Pre-resolved Form XObject referenced by a Type 3 font's `/Resources`.
+#[derive(Debug, Clone)]
+pub struct Type3FormXObject {
+    pub dict: zpdf_core::PdfDict,
+    pub data: Arc<[u8]>,
+    pub resources: Option<Arc<Type3Resources>>,
+}
+
+/// Pre-resolved XObject resource entry for Type 3 CharProc replay.
+#[derive(Debug, Clone)]
+pub enum Type3XObject {
+    Image(Arc<Type3ImageXObject>),
+    Form(Arc<Type3FormXObject>),
+}
+
+/// Pre-resolved `/SMask` value inside a Type 3 font's `/ExtGState` resource so
+/// standalone CharProc replay can build soft masks without a live `PdfFile`.
+#[derive(Debug, Clone)]
+pub enum Type3SoftMask {
+    /// `/SMask /None` — clears the active soft mask.
+    None,
+    /// `/SMask << /S ... /G <Form> /BC ... /TR ... >>`
+    Dict {
+        /// True for `/S /Alpha`, false for `/S /Luminosity`.
+        is_alpha: bool,
+        /// Pre-resolved transparency group Form XObject (`/G`) and its resources.
+        group: Arc<Type3FormXObject>,
+        /// Backdrop luminosity approximation from `/BC` in `[0, 1]`.
+        backdrop_luma: f32,
+        /// Pre-resolved `/TR` transfer function (including recursive stitching
+        /// sub-functions and stream payloads) when present and not `/Identity`.
+        transfer: Option<Arc<Type3Function>>,
+    },
+}
+
+/// Pre-resolved PDF function node (dict, stream with decoded bytes, or
+/// stitching sub-functions) carried inside [`Type3Shading`] and
+/// [`Type3SoftMask`] so standalone Type 3 replay can evaluate `/Function` and
+/// `/TR` without a live `PdfFile`.
+#[derive(Debug, Clone)]
+pub enum Type3Function {
+    /// Non-stream function dictionary (Type 2 exponential, or Type 3 stitching
+    /// whose child `/Functions` entries are stored in `children`).
+    Dict {
+        dict: zpdf_core::PdfDict,
+        children: Vec<Arc<Type3Function>>,
+    },
+    /// Stream-backed function (Type 0 sampled or Type 4 PostScript calculator).
+    Stream {
+        dict: zpdf_core::PdfDict,
+        data: Arc<[u8]>,
+    },
+}
+
+/// Pre-resolved `/Shading` resource carried by [`Type3Resources`] so standalone
+/// Type 3 CharProc / soft-mask replay can execute `/Name sh` without a live
+/// `PdfFile`.
+#[derive(Debug, Clone)]
+pub struct Type3Shading {
+    /// Resolved shading dictionary (`ShadingType`, `Coords`, `ColorSpace`,
+    /// `Domain`, `Extend`, mesh decode keys, etc.).
+    pub dict: zpdf_core::PdfDict,
+    /// Decoded stream bytes for mesh shadings (Types 4–7); `None` for Types 2–3.
+    pub stream_data: Option<Arc<[u8]>>,
+    /// Pre-resolved `/Function` entry (one multi-output function, N 1-output
+    /// functions, or empty for mesh shadings with direct vertex colors).
+    pub functions: Vec<Arc<Type3Function>>,
+}
+
+/// Resolved named resources carried by a Type 3 [`LoadedFont`] so CharProcs
+/// can resolve `/Name Do`, `/GS gs`, `/Shading sh`, and named `/ColorSpace`
+/// entries during standalone replay across CPU, GPU, SVG, and PPTX backends.
+#[derive(Debug, Clone, Default)]
+pub struct Type3Resources {
+    pub xobjects: HashMap<String, Type3XObject>,
+    pub color_spaces: HashMap<String, zpdf_core::PdfObject>,
+    pub ext_g_states: HashMap<String, zpdf_core::PdfDict>,
+    /// Pre-resolved `/SMask` entries for named `/ExtGState` resources, keyed by
+    /// the same ExtGState resource name.
+    pub ext_g_state_smasks: HashMap<String, Type3SoftMask>,
+    /// Pre-resolved `/Shading` entries referenced by `sh` inside Type 3
+    /// CharProcs, Forms, and `/SMask` transparency groups.
+    pub shadings: HashMap<String, Arc<Type3Shading>>,
+}
+
+#[derive(Default)]
+struct Type3BytesVisited {
+    /// Deduplicates shared `Arc<[u8]>` decoded stream payloads.
+    stream_ptrs: HashSet<usize>,
+    /// Deduplicates shared `Arc<Type3ImageXObject>` nodes.
+    image_ptrs: HashSet<usize>,
+    /// Deduplicates shared `Arc<Type3FormXObject>` nodes (and their nested graphs).
+    form_ptrs: HashSet<usize>,
+    /// Deduplicates shared `Arc<Type3Shading>` nodes.
+    shading_ptrs: HashSet<usize>,
+    /// Deduplicates shared `Arc<Type3Function>` nodes.
+    function_ptrs: HashSet<usize>,
+    /// Deduplicates shared `Type3Resources` maps.
+    resource_ptrs: HashSet<usize>,
+}
+
+impl Type3Function {
+    fn estimated_bytes(root: &Arc<Self>, visited: &mut Type3BytesVisited) -> u64 {
+        let mut bytes = 0u64;
+        let mut stack: Vec<&Arc<Self>> = vec![root];
+        while let Some(func) = stack.pop() {
+            if !visited.function_ptrs.insert(Arc::as_ptr(func) as usize) {
+                continue;
+            }
+            bytes = bytes.saturating_add(std::mem::size_of::<Self>() as u64);
+            match func.as_ref() {
+                Self::Dict { dict, children } => {
+                    bytes = bytes
+                        .saturating_add(estimated_pdf_dict_bytes(dict))
+                        .saturating_add(
+                            (children.capacity() as u64)
+                                .saturating_mul(std::mem::size_of::<Arc<Self>>() as u64),
+                        );
+                    for child in children {
+                        stack.push(child);
+                    }
+                }
+                Self::Stream { dict, data } => {
+                    bytes = bytes.saturating_add(estimated_pdf_dict_bytes(dict));
+                    if visited.stream_ptrs.insert(data.as_ptr() as usize) {
+                        bytes = bytes.saturating_add(data.len() as u64);
+                    }
+                }
+            }
+        }
+        bytes
+    }
+}
+
+impl Type3Resources {
+    pub fn is_empty(&self) -> bool {
+        self.xobjects.is_empty()
+            && self.color_spaces.is_empty()
+            && self.ext_g_states.is_empty()
+            && self.ext_g_state_smasks.is_empty()
+            && self.shadings.is_empty()
+    }
+
+    /// Estimate retained heap bytes across the entire reachable Type 3 resource
+    /// graph using an explicit worklist so every distinct allocation is counted
+    /// exactly once regardless of alias depth or `HashMap` traversal order.
+    pub fn estimated_cache_bytes(&self) -> u64 {
+        let mut visited = Type3BytesVisited::default();
+        let mut worklist: Vec<&Self> = vec![self];
+        let mut bytes = 0u64;
+        while let Some(res) = worklist.pop() {
+            if !visited.resource_ptrs.insert(res as *const Self as usize) {
+                continue;
+            }
+            bytes = bytes
+                .saturating_add(estimated_map_bytes(&res.xobjects))
+                .saturating_add(estimated_map_bytes(&res.color_spaces))
+                .saturating_add(estimated_map_bytes(&res.ext_g_states))
+                .saturating_add(estimated_map_bytes(&res.ext_g_state_smasks))
+                .saturating_add(estimated_map_bytes(&res.shadings));
+            for (name, xobj) in &res.xobjects {
+                bytes = bytes.saturating_add(name.capacity() as u64);
+                match xobj {
+                    Type3XObject::Image(img) => {
+                        if visited.image_ptrs.insert(Arc::as_ptr(img) as usize) {
+                            bytes = bytes
+                                .saturating_add(std::mem::size_of::<Type3ImageXObject>() as u64)
+                                .saturating_add(img.estimated_bytes(&mut visited));
+                        }
+                    }
+                    Type3XObject::Form(form) => {
+                        if visited.form_ptrs.insert(Arc::as_ptr(form) as usize) {
+                            bytes = bytes
+                                .saturating_add(std::mem::size_of::<Type3FormXObject>() as u64)
+                                .saturating_add(estimated_pdf_dict_bytes(&form.dict));
+                            if visited.stream_ptrs.insert(form.data.as_ptr() as usize) {
+                                bytes = bytes.saturating_add(form.data.len() as u64);
+                            }
+                            if let Some(child_res) = &form.resources {
+                                worklist.push(child_res.as_ref());
+                            }
+                        }
+                    }
+                }
+            }
+            for (name, cs) in &res.color_spaces {
+                bytes = bytes
+                    .saturating_add(name.capacity() as u64)
+                    .saturating_add(estimated_pdf_object_bytes(cs));
+            }
+            for (name, gs) in &res.ext_g_states {
+                bytes = bytes
+                    .saturating_add(name.capacity() as u64)
+                    .saturating_add(estimated_pdf_dict_bytes(gs));
+            }
+            for (name, smask) in &res.ext_g_state_smasks {
+                bytes = bytes.saturating_add(name.capacity() as u64);
+                if let Type3SoftMask::Dict {
+                    group, transfer, ..
+                } = smask
+                {
+                    if visited.form_ptrs.insert(Arc::as_ptr(group) as usize) {
+                        bytes = bytes
+                            .saturating_add(std::mem::size_of::<Type3FormXObject>() as u64)
+                            .saturating_add(estimated_pdf_dict_bytes(&group.dict));
+                        if visited.stream_ptrs.insert(group.data.as_ptr() as usize) {
+                            bytes = bytes.saturating_add(group.data.len() as u64);
+                        }
+                        if let Some(child_res) = &group.resources {
+                            worklist.push(child_res.as_ref());
+                        }
+                    }
+                    if let Some(tr) = transfer {
+                        bytes =
+                            bytes.saturating_add(Type3Function::estimated_bytes(tr, &mut visited));
+                    }
+                }
+            }
+            for (name, shading) in &res.shadings {
+                bytes = bytes.saturating_add(name.capacity() as u64);
+                if visited.shading_ptrs.insert(Arc::as_ptr(shading) as usize) {
+                    bytes = bytes
+                        .saturating_add(std::mem::size_of::<Type3Shading>() as u64)
+                        .saturating_add(estimated_pdf_dict_bytes(&shading.dict))
+                        .saturating_add(
+                            (shading.functions.capacity() as u64)
+                                .saturating_mul(std::mem::size_of::<Arc<Type3Function>>() as u64),
+                        );
+                    if let Some(data) = &shading.stream_data {
+                        if visited.stream_ptrs.insert(data.as_ptr() as usize) {
+                            bytes = bytes.saturating_add(data.len() as u64);
+                        }
+                    }
+                    for func in &shading.functions {
+                        bytes = bytes
+                            .saturating_add(Type3Function::estimated_bytes(func, &mut visited));
+                    }
+                }
+            }
+        }
+        bytes
+    }
+}
+
+impl Type3ImageXObject {
+    fn estimated_bytes(&self, visited: &mut Type3BytesVisited) -> u64 {
+        let mut bytes = 0u64;
+        let mut stack: Vec<&Self> = vec![self];
+        while let Some(img) = stack.pop() {
+            bytes = bytes.saturating_add(estimated_pdf_dict_bytes(&img.dict));
+            if visited.stream_ptrs.insert(img.data.as_ptr() as usize) {
+                bytes = bytes.saturating_add(img.data.len() as u64);
+            }
+            if let Some(sm) = &img.smask {
+                bytes = bytes.saturating_add(std::mem::size_of::<Type3ImageXObject>() as u64);
+                stack.push(sm.as_ref());
+            }
+            if let Some(m) = &img.mask_stream {
+                bytes = bytes.saturating_add(std::mem::size_of::<Type3ImageXObject>() as u64);
+                stack.push(m.as_ref());
+            }
+        }
+        bytes
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +573,9 @@ impl LoadedFont {
                 bytes = bytes.saturating_add(name.capacity() as u64);
             }
         }
+        if let Some(res) = &self.type3_resources {
+            bytes = bytes.saturating_add(res.estimated_cache_bytes());
+        }
         bytes
     }
 
@@ -326,6 +635,7 @@ impl LoadedFont {
                 font_data: Some(Arc::from(font_data)),
                 face_index: 0,
                 is_substitute: false,
+                direct_composite_gids: false,
                 cid_widths,
                 units_per_em,
                 ascent,
@@ -340,6 +650,8 @@ impl LoadedFont {
                 cid_cmap: None,
                 dw2: (880.0, -1000.0),
                 variations: Vec::new(),
+                type3_resources: None,
+                type3_font_bbox: None,
             }
         } else {
             Self::new_legacy_data(font_type, base_font, font_data, cid_widths)
@@ -365,6 +677,7 @@ impl LoadedFont {
                 font_data: None,
                 face_index: 0,
                 is_substitute: false,
+                direct_composite_gids: false,
                 cid_widths,
                 units_per_em,
                 ascent: units_per_em * 0.8,
@@ -379,6 +692,8 @@ impl LoadedFont {
                 cid_cmap: None,
                 dw2: (880.0, -1000.0),
                 variations: Vec::new(),
+                type3_resources: None,
+                type3_font_bbox: None,
             }
         } else {
             tracing::debug!(
@@ -390,6 +705,7 @@ impl LoadedFont {
                 font_data: None,
                 face_index: 0,
                 is_substitute: false,
+                direct_composite_gids: false,
                 cid_widths,
                 units_per_em: 1000.0,
                 ascent: 800.0,
@@ -404,6 +720,8 @@ impl LoadedFont {
                 cid_cmap: None,
                 dw2: (880.0, -1000.0),
                 variations: Vec::new(),
+                type3_resources: None,
+                type3_font_bbox: None,
             }
         }
     }
@@ -429,6 +747,7 @@ impl LoadedFont {
             font_data: Some(data),
             face_index,
             is_substitute: true,
+            direct_composite_gids: false,
             cid_widths,
             units_per_em,
             ascent,
@@ -443,6 +762,8 @@ impl LoadedFont {
             cid_cmap: None,
             dw2: (880.0, -1000.0),
             variations: Vec::new(),
+            type3_resources: None,
+            type3_font_bbox: None,
         })
     }
 
@@ -452,11 +773,20 @@ impl LoadedFont {
     /// subset) would be misread as GIDs of the substitute. Call after
     /// /ToUnicode is attached.
     pub fn build_substitute_cid_to_gid(&mut self) {
+        self.build_substitute_cid_to_gid_from(None);
+    }
+
+    /// Like [`Self::build_substitute_cid_to_gid`], borrowing an external
+    /// `/ToUnicode` map when provided so callers can probe substitute coverage
+    /// without cloning the map into `self.to_unicode` first.
+    #[doc(hidden)]
+    pub fn build_substitute_cid_to_gid_from(&mut self, to_unicode: Option<&cmap::ToUnicodeMap>) {
         if !self.is_substitute || !matches!(self.font_type, PdfFontType::Type0CidType2) {
             return;
         }
-        // Unicode-coded CMaps resolve straight to GIDs — no CID table needed.
-        if self.unicode_coded() || self.legacy_substitute() {
+        // Unicode-coded, legacy, and direct per-source-code substitutes resolve
+        // straight to physical GIDs — no CID table needed.
+        if self.uses_direct_composite_gids() {
             return;
         }
         // An absent or empty mapping must not mean CID == substitute GID.
@@ -466,26 +796,29 @@ impl LoadedFont {
         let Ok(face) = ttf_parser::Face::parse(data, self.face_index) else {
             return;
         };
-        let mut map = HashMap::with_capacity(
-            self.to_unicode
-                .as_ref()
-                .map_or(0, |mapping| mapping.iter().len()),
-        );
+        let to_unicode = to_unicode.or(self.to_unicode.as_ref());
+        let mut map = HashMap::with_capacity(to_unicode.map_or(0, |mapping| mapping.iter().len()));
         let has_collection = self
             .cid_cmap
             .as_ref()
             .and_then(|cm| cm.collection())
             .is_some();
-        let to_unicode = self.to_unicode.as_ref();
-        for (code, s) in to_unicode.iter().flat_map(|tu| tu.iter()) {
+        for (code, len, s) in to_unicode.iter().flat_map(|tu| tu.iter_with_lengths()) {
             // glyph_outline receives CIDs, so key the map by CID — under a
             // non-Identity encoding CMap, or an Identity base with explicit
             // overrides, the code is not the CID.
             let cid = match &self.cid_cmap {
                 Some(cm) if !cm.identity || cm.has_explicit_cids() => {
-                    cm.source_key_to_cid(code, to_unicode.and_then(|tu| tu.padded_length(code)))
+                    cm.source_key_to_cid(code, Some(len))
                 }
-                _ => code,
+                _ => {
+                    if len != 2
+                        && to_unicode.is_some_and(|tu| tu.lookup_with_length(code, 2).is_some())
+                    {
+                        continue;
+                    }
+                    code
+                }
             };
             if cid == 0 || cid > u16::MAX as u32 {
                 continue;
@@ -527,6 +860,7 @@ impl LoadedFont {
             font_data: None,
             face_index: 0,
             is_substitute: false,
+            direct_composite_gids: false,
             cid_widths,
             units_per_em: 1000.0,
             ascent: metrics.ascent,
@@ -541,6 +875,8 @@ impl LoadedFont {
             cid_cmap: None,
             dw2: (880.0, -1000.0),
             variations: Vec::new(),
+            type3_resources: None,
+            type3_font_bbox: None,
         })
     }
 
@@ -551,6 +887,7 @@ impl LoadedFont {
             font_data: None,
             face_index: 0,
             is_substitute: false,
+            direct_composite_gids: false,
             cid_widths: CidWidths::new(500.0),
             units_per_em: 1000.0,
             ascent: 800.0,
@@ -565,6 +902,57 @@ impl LoadedFont {
             cid_cmap: None,
             dw2: (880.0, -1000.0),
             variations: Vec::new(),
+            type3_resources: None,
+            type3_font_bbox: None,
+        }
+    }
+
+    /// Return a metrics-only copy of this logical font with its outline program
+    /// bytes removed (`font_data`, `type1`, Type 3 `char_procs`, and GID maps).
+    ///
+    /// Preserves `font_type`, `/W`/`/DW2`/`/Widths`/`/MissingWidth`, `/Encoding`,
+    /// `/ToUnicode`, and composite `cid_cmap` when the full program exceeds the
+    /// font cache budget.
+    pub fn without_font_program(&self) -> Self {
+        let font_type = match &self.font_type {
+            PdfFontType::Type3 {
+                font_matrix,
+                encoding,
+                widths,
+                first_char,
+                ..
+            } => PdfFontType::Type3 {
+                font_matrix: *font_matrix,
+                char_procs: HashMap::new(),
+                encoding: encoding.clone(),
+                widths: widths.clone(),
+                first_char: *first_char,
+            },
+            other => other.clone(),
+        };
+        Self {
+            font_type,
+            base_font: self.base_font.clone(),
+            font_data: None,
+            face_index: 0,
+            is_substitute: self.is_substitute,
+            direct_composite_gids: self.direct_composite_gids,
+            cid_widths: self.cid_widths.clone(),
+            units_per_em: self.units_per_em,
+            ascent: self.ascent,
+            descent: self.descent,
+            cid_to_gid: None,
+            builtin_encoding_gids: None,
+            orphan_gids: Vec::new(),
+            encoding: self.encoding.clone(),
+            to_unicode: self.to_unicode.clone(),
+            symbolic: self.symbolic,
+            type1: None,
+            cid_cmap: self.cid_cmap.clone(),
+            dw2: self.dw2,
+            variations: self.variations.clone(),
+            type3_resources: None,
+            type3_font_bbox: None,
         }
     }
 
@@ -589,6 +977,70 @@ impl LoadedFont {
                 .as_ref()
                 .map(|c| c.is_legacy())
                 .unwrap_or(false)
+    }
+
+    /// True when this Type 0 font resolves physical drawing GIDs directly per
+    /// source code in `show_text` (Unicode CMap, legacy substitute, or a
+    /// loader-selected primary Type 0 substitute) while keeping PDF advances on
+    /// the original CID.
+    pub fn uses_direct_composite_gids(&self) -> bool {
+        self.unicode_coded()
+            || self.legacy_substitute()
+            || (self.is_substitute
+                && self.direct_composite_gids
+                && matches!(self.font_type, PdfFontType::Type0CidType2))
+    }
+
+    /// Opt this substituted Type 0 font into per-source-code physical drawing
+    /// GID resolution instead of synthesizing a CID-keyed `cid_to_gid` map.
+    #[doc(hidden)]
+    pub fn enable_direct_composite_gids(&mut self) {
+        if self.is_substitute && matches!(self.font_type, PdfFontType::Type0CidType2) {
+            self.direct_composite_gids = true;
+        }
+    }
+
+    /// Whether this direct composite substitute can resolve at least one
+    /// non-`.notdef` glyph via a Unicode/legacy CMap, canonical CJK collection,
+    /// or `/ToUnicode` entry mapping a non-zero CID to a glyph in this face.
+    #[doc(hidden)]
+    pub fn has_direct_composite_mapping(&self, to_unicode: Option<&cmap::ToUnicodeMap>) -> bool {
+        if !self.is_substitute || !matches!(self.font_type, PdfFontType::Type0CidType2) {
+            return false;
+        }
+        if self.unicode_coded()
+            || self.legacy_substitute()
+            || self
+                .cid_cmap
+                .as_ref()
+                .and_then(|c| c.collection())
+                .is_some()
+        {
+            return true;
+        }
+        let Some(data) = &self.font_data else {
+            return false;
+        };
+        let Ok(face) = ttf_parser::Face::parse(data, self.face_index) else {
+            return false;
+        };
+        let to_unicode = to_unicode.or(self.to_unicode.as_ref());
+        to_unicode
+            .iter()
+            .flat_map(|tu| tu.iter_with_lengths())
+            .any(|(code, len, s)| {
+                let cid = match &self.cid_cmap {
+                    Some(cm) if !cm.identity || cm.has_explicit_cids() => {
+                        cm.source_key_to_cid(code, Some(len))
+                    }
+                    _ => code,
+                };
+                cid != 0
+                    && cid <= u16::MAX as u32
+                    && FontCharacter::from_text(s)
+                        .and_then(|ch| ch.mapped_glyph_index(&face))
+                        .is_some_and(|gid| gid != 0)
+            })
     }
 
     /// Downgrade a Unicode-coded CMap to Identity when the font program has
@@ -625,15 +1077,31 @@ impl LoadedFont {
         unicode_lookup::lookup::<true>(self, code)
     }
 
+    /// Look up `/ToUnicode` for a segmented PDF character code `(code, raw_code,
+    /// length)`. For composite fonts with an encoding CMap, match the entry's
+    /// actual source byte width in both directions (`<41>` only matches 1-byte
+    /// codes and `<0041>` only matches 2-byte codes), while allowing UTF-16
+    /// surrogate pairs (`code != raw_code`) to fall back to a scalar key.
+    #[doc(hidden)]
+    pub fn lookup_to_unicode(&self, code: u32, raw_code: u32, length: u8) -> Option<&str> {
+        let map = self.to_unicode.as_ref()?;
+        if matches!(self.font_type, PdfFontType::Type0CidType2) && self.cid_cmap.is_some() {
+            map.lookup_with_length(raw_code, length)
+                .or_else(|| (code != raw_code).then(|| map.lookup(code)).flatten())
+        } else {
+            map.lookup_with_length(raw_code, length)
+                .or_else(|| map.lookup(raw_code))
+                .or_else(|| (code != raw_code).then(|| map.lookup(code)).flatten())
+        }
+    }
+
     /// Resolve a Unicode/legacy substitute code to a physical GID. ToUnicode
     /// has priority, including raw UTF-16 source keys and variation sequences.
     /// When it names no single character (`fi`) or one this face lacks, the
     /// CMap's own Unicode for the code still selects the glyph. PDF advances
     /// must be obtained separately from the original CID.
     pub fn composite_unicode_gid(&self, code: u32, raw_code: u32, length: u8) -> Option<u16> {
-        self.to_unicode
-            .as_ref()
-            .and_then(|map| map.lookup(raw_code).or_else(|| map.lookup(code)))
+        self.lookup_to_unicode(code, raw_code, length)
             .and_then(FontCharacter::from_text)
             .and_then(|character| self.character_gid(character))
             .or_else(|| {
@@ -644,6 +1112,54 @@ impl LoadedFont {
                     .font_character()?;
                 self.character_gid(character)
             })
+    }
+
+    /// Resolve a composite PDF source code to a physical GID on this direct
+    /// composite substitute using its own `/ToUnicode` and `/Encoding` CMap.
+    /// PDF advances must be obtained separately from the original CID.
+    #[doc(hidden)]
+    pub fn composite_direct_gid(&self, code: u32, raw_code: u32, length: u8) -> Option<u16> {
+        self.resolve_composite_substitute_gid(self, code, raw_code, length)
+    }
+
+    /// Resolve a composite PDF source code to a physical GID in this direct
+    /// drawing substitute using `primary`'s `/ToUnicode` and `/Encoding` CMap.
+    ///
+    /// Resolving per source code avoids collapsing multiple source codes that
+    /// share a damaged CID into a single `cid_to_gid` slot, while leaving all
+    /// PDF advances on `primary`'s original CID.
+    pub(crate) fn resolve_composite_substitute_gid(
+        &self,
+        primary: &LoadedFont,
+        code: u32,
+        raw_code: u32,
+        length: u8,
+    ) -> Option<u16> {
+        if let Some(text) = primary.lookup_to_unicode(code, raw_code, length) {
+            if let Some(gid) =
+                FontCharacter::from_text(text).and_then(|character| self.character_gid(character))
+            {
+                return Some(gid);
+            }
+            // Match `composite_unicode_gid` for Unicode/legacy CMaps (where the
+            // CMap's own Unicode can still recover a multi-glyph or unmapped
+            // `/ToUnicode`), while matching `build_substitute_cid_to_gid_from`
+            // for canonical CJK collections (never letting the collection
+            // override an explicit `/ToUnicode` miss).
+            let fallback_to_cmap = primary
+                .cid_cmap
+                .as_ref()
+                .is_some_and(|cm| cm.codes_are_unicode || cm.is_legacy());
+            if !fallback_to_cmap {
+                return None;
+            }
+        }
+        let character = primary
+            .cid_cmap
+            .as_ref()?
+            .decode_text(code, length)?
+            .font_character()?;
+        self.character_gid(character)
     }
 
     fn character_gid(&self, character: FontCharacter) -> Option<u16> {
@@ -724,6 +1240,28 @@ impl LoadedFont {
         let mut builder = OutlineBuilder::new();
         face.outline_glyph(gid, &mut builder)?;
 
+        // CFF 1.0 (`CFF `) outlines may carry an arbitrary Top DICT and/or
+        // per-FD `FontMatrix` (non-1000 UPM, anisotropic, or sheared), which
+        // `ttf-parser` does not apply. CFF2 outlines already live in
+        // `head.unitsPerEm` design units (its Top DICT `FontMatrix` is a
+        // uniform reciprocal of `head.unitsPerEm`, and CFF2 FontDICTs permit
+        // only `Private`), so per-FD / post-outline matrix transforms apply
+        // solely to CFF 1.0.
+        if let Some(cff) = face.tables().cff {
+            if let Some(matrix) =
+                cff_effective_font_matrix(data, self.face_index, actual_gid, cff.number_of_glyphs())
+            {
+                apply_font_matrix_commands(&mut builder.commands, matrix, self.units_per_em);
+            }
+        }
+
+        // `Face::glyph_hor_advance` reads exclusively from OpenType `hmtx`
+        // (already in post-FontMatrix `head.unitsPerEm` design units), and bare
+        // CFF streams wrapped via `wrap_cff_in_otf` omit `hmtx` and fall back
+        // to PDF `/Widths`/`/W` (`cid_widths`), which are already in post-
+        // FontMatrix 1/1000 em (= `units_per_em`) units. Outlines above are
+        // normalized into the exact same `units_per_em` coordinate system, so
+        // `advance` must not be scaled a second time.
         let advance = face
             .glyph_hor_advance(gid)
             .map(|a| a as f64)
@@ -742,6 +1280,9 @@ impl LoadedFont {
     ) -> Option<u16> {
         if self.unicode_coded() || self.legacy_substitute() {
             return Some(glyph_id);
+        }
+        if self.is_substitute && self.direct_composite_gids {
+            return (glyph_id != 0).then_some(glyph_id);
         }
         let Some(map) = &self.cid_to_gid else {
             return Some(glyph_id);
@@ -793,22 +1334,394 @@ impl LoadedFont {
             return 0.0;
         }
         // Sample evenly across the (sorted) CID range so several CFF FDs are
-        // exercised, not just one. A glyph with no outline at all (e.g. space)
-        // returns None too, but at the >0.5 trip point a handful cannot matter.
+        // exercised, not just one. Valid blank glyphs (spaces, zero-length
+        // `loca` entries) are excluded; only genuinely missing/unreadable
+        // outlines count as failures.
         cids.sort_unstable();
         let step = (cids.len() / 64).max(1);
         let (mut total, mut fail) = (0u32, 0u32);
         let mut i = 0;
         while i < cids.len() {
-            let gid = ttf_parser::GlyphId(map[&cids[i]]);
-            let mut builder = OutlineBuilder::new();
+            let gid = map[&cids[i]];
             total += 1;
-            if face.outline_glyph(gid, &mut builder).is_none() {
+            if resolution::physical_glyph_state(&face, gid) == resolution::GlyphState::Missing {
                 fail += 1;
             }
             i += step;
         }
         fail as f32 / total as f32
+    }
+
+    /// Whether an embedded font program parsed into usable outline tables.
+    ///
+    /// Returns `false` when neither `ttf-parser` nor the Type 1 parser accepted
+    /// the bytes, when an sfnt/OTF program carries no parseable outline table
+    /// (`glyf`, `CFF `, or `CFF2`), or when more than half of non-blank sampled
+    /// glyphs fail to outline due to corrupt glyph data. Valid empty glyphs
+    /// (such as space, valid zero-contour space records, or zero-length CAD
+    /// `loca` entries) are treated as usable.
+    pub fn has_usable_embedded_outlines(&self) -> bool {
+        self.probe_embedded_outlines() != EmbeddedOutlineProbe::Unusable
+    }
+
+    /// Classify an embedded font program as completely healthy, partially
+    /// corrupt (usable as primary face, but with at least one sampled
+    /// unreadable glyph), or unusable (majority/all sampled glyphs unreadable).
+    #[doc(hidden)]
+    pub fn probe_embedded_outlines(&self) -> EmbeddedOutlineProbe {
+        if self.is_type3() || self.is_substitute {
+            return EmbeddedOutlineProbe::Healthy;
+        }
+        if let Some(t1) = &self.type1 {
+            return t1.probe_outlines();
+        }
+        let Some(data) = &self.font_data else {
+            return EmbeddedOutlineProbe::Unusable;
+        };
+        let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) else {
+            return EmbeddedOutlineProbe::Unusable;
+        };
+        self.apply_variations(&mut face);
+        if face.tables().glyf.is_none()
+            && face.tables().cff.is_none()
+            && face.tables().cff2.is_none()
+        {
+            return EmbeddedOutlineProbe::Unusable;
+        }
+
+        let (mut drawn, mut unreadable) = (0u32, 0u32);
+        let mut cmap_budget = resolution::CMAP_PROBE_BUDGET;
+        let probe = |gid: u16, drawn: &mut u32, unreadable: &mut u32, cmap_budget: &mut usize| {
+            match resolution::physical_glyph_state(&face, gid) {
+                resolution::GlyphState::Drawn => *drawn += 1,
+                resolution::GlyphState::Missing => *unreadable += 1,
+                resolution::GlyphState::Blank => {
+                    if resolution::glyf_blank_is_corrupt(&face, gid, cmap_budget) {
+                        *unreadable += 1;
+                    }
+                }
+            }
+        };
+
+        let mapped_gids: Vec<u16> = self
+            .cid_to_gid
+            .as_ref()
+            .map(|map| {
+                let mut gids: Vec<u16> = map.values().copied().filter(|&g| g != 0).collect();
+                gids.sort_unstable();
+                gids.dedup();
+                gids
+            })
+            .unwrap_or_default();
+
+        if !mapped_gids.is_empty() {
+            let step = (mapped_gids.len() / 64).max(1);
+            let mut i = 0;
+            while i < mapped_gids.len() {
+                probe(
+                    mapped_gids[i],
+                    &mut drawn,
+                    &mut unreadable,
+                    &mut cmap_budget,
+                );
+                i += step;
+            }
+        } else {
+            let num_glyphs = face
+                .tables()
+                .cff
+                .as_ref()
+                .map(|cff| cff.number_of_glyphs())
+                .unwrap_or_else(|| face.number_of_glyphs());
+            if num_glyphs <= 1 {
+                let mut builder = OutlineBuilder::new();
+                if face
+                    .outline_glyph(ttf_parser::GlyphId(0), &mut builder)
+                    .is_some()
+                    || resolution::readable_glyph(&face, 0)
+                {
+                    return EmbeddedOutlineProbe::Healthy;
+                }
+                return EmbeddedOutlineProbe::Unusable;
+            }
+            let count = (num_glyphs as usize) - 1;
+            let step = (count / 64).max(1);
+            let mut gid = 1usize;
+            while gid < num_glyphs as usize {
+                probe(gid as u16, &mut drawn, &mut unreadable, &mut cmap_budget);
+                gid += step;
+            }
+            if drawn == 0 && unreadable == 0 && face.tables().glyf.is_some() {
+                let mut found = 0usize;
+                for g in 1..num_glyphs {
+                    if resolution::glyf_has_non_empty_record(&face, g) {
+                        probe(g, &mut drawn, &mut unreadable, &mut cmap_budget);
+                        found += 1;
+                        if found >= 64 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if unreadable > 0 && unreadable > drawn {
+            EmbeddedOutlineProbe::Unusable
+        } else if unreadable > 0 {
+            EmbeddedOutlineProbe::PartiallyCorrupt
+        } else {
+            EmbeddedOutlineProbe::Healthy
+        }
+    }
+
+    /// Classify a batch of glyph IDs in an embedded font as having a corrupt /
+    /// unreadable embedded outline record (`true`) vs drawn, valid blank, or
+    /// unmapped (`false`), applying the same bounded `glyf` blank-record check
+    /// used by [`Self::probe_embedded_outlines`]. Parses the embedded font
+    /// program at most once per batch.
+    #[doc(hidden)]
+    pub fn classify_embedded_glyphs_unreadable(
+        &self,
+        glyph_ids: &[u16],
+        cmap_budget: &mut usize,
+        mut record: impl FnMut(u16, bool),
+    ) {
+        if self.is_substitute || self.is_type3() || !self.has_font_data() {
+            for &gid in glyph_ids {
+                record(gid, false);
+            }
+            return;
+        }
+        if let Some(t1) = &self.type1 {
+            for &gid in glyph_ids {
+                record(gid, gid != 0 && t1.is_gid_unreadable(gid));
+            }
+            return;
+        }
+        let Some(data) = &self.font_data else {
+            for &gid in glyph_ids {
+                record(gid, false);
+            }
+            return;
+        };
+        let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) else {
+            for &gid in glyph_ids {
+                record(gid, gid != 0);
+            }
+            return;
+        };
+        self.apply_variations(&mut face);
+        let num_glyphs = face.number_of_glyphs();
+        // When the font has an explicit GID mapping (`/CIDToGIDMap`, CFF
+        // charset, Unicode cmap, or simple-font `code_to_gid`), a resolved
+        // nonzero GID outside `num_glyphs` is an unreadable out-of-range
+        // mapping. Absent mappings (`None`) and `.notdef` (0) stay distinct.
+        let explicit_gid_map = self.cid_to_gid.is_some()
+            || !matches!(self.font_type, PdfFontType::Type0CidType2)
+            || self.unicode_coded();
+        for &glyph_id in glyph_ids {
+            let unreadable = if glyph_id == 0 {
+                false
+            } else {
+                match self.drawing_gid_with_face(glyph_id, &face) {
+                    Some(gid) if gid != 0 && (gid < num_glyphs || explicit_gid_map) => {
+                        match resolution::physical_glyph_state(&face, gid) {
+                            resolution::GlyphState::Drawn => false,
+                            resolution::GlyphState::Missing => true,
+                            resolution::GlyphState::Blank => {
+                                match resolution::glyf_blank_header(&face, gid) {
+                                    resolution::GlyfBlankHeader::ZeroLength => false,
+                                    resolution::GlyfBlankHeader::Corrupt => true,
+                                    resolution::GlyfBlankHeader::ValidNonEmpty => {
+                                        resolution::glyf_blank_cmap_probe(&face, gid, cmap_budget)
+                                            .unwrap_or(false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => false,
+                }
+            };
+            record(glyph_id, unreadable);
+        }
+    }
+
+    /// Classify shown embedded `(glyph_id, code, raw_code, length)` tuples in
+    /// one batched face parse, consulting direct PDF text evidence before
+    /// spending `cmap_budget` on reverse scans and keeping an exhausted probe
+    /// distinct from a confirmed readable result.
+    #[doc(hidden)]
+    pub fn classify_embedded_glyphs_with_codes(
+        &self,
+        items: &[(u16, u32, u32, u8)],
+        cmap_budget: &mut usize,
+        mut record: impl FnMut(u16, EmbeddedGlyphHealthOutcome),
+    ) {
+        if self.is_substitute || self.is_type3() {
+            for &(gid, _, _, _) in items {
+                record(gid, EmbeddedGlyphHealthOutcome::Readable);
+            }
+            return;
+        }
+        if let Some(t1) = &self.type1 {
+            for &(gid, code, raw_code, _) in items {
+                let outcome = if gid == 0 {
+                    EmbeddedGlyphHealthOutcome::Readable
+                } else if t1.is_gid_unreadable(gid) {
+                    EmbeddedGlyphHealthOutcome::Unreadable
+                } else if self.to_unicode.is_some() && t1.is_blank_gid(gid) {
+                    EmbeddedGlyphHealthOutcome::CodeDependent {
+                        unreadable: self.blank_hides_text(code, raw_code),
+                    }
+                } else {
+                    EmbeddedGlyphHealthOutcome::Readable
+                };
+                record(gid, outcome);
+            }
+            return;
+        }
+        let Some(data) = &self.font_data else {
+            for &(gid, _, _, _) in items {
+                record(gid, EmbeddedGlyphHealthOutcome::Readable);
+            }
+            return;
+        };
+        let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) else {
+            for &(gid, _, _, _) in items {
+                let outcome = if gid != 0 {
+                    EmbeddedGlyphHealthOutcome::Unreadable
+                } else {
+                    EmbeddedGlyphHealthOutcome::Readable
+                };
+                record(gid, outcome);
+            }
+            return;
+        };
+        self.apply_variations(&mut face);
+        let num_glyphs = face.number_of_glyphs();
+        let explicit_gid_map = self.cid_to_gid.is_some()
+            || !matches!(self.font_type, PdfFontType::Type0CidType2)
+            || self.unicode_coded();
+        for &(glyph_id, code, raw_code, length) in items {
+            let outcome = if glyph_id == 0 {
+                EmbeddedGlyphHealthOutcome::Readable
+            } else {
+                match self.drawing_gid_with_face(glyph_id, &face) {
+                    Some(gid) if gid != 0 && (gid < num_glyphs || explicit_gid_map) => {
+                        match resolution::physical_glyph_state(&face, gid) {
+                            resolution::GlyphState::Drawn => EmbeddedGlyphHealthOutcome::Readable,
+                            resolution::GlyphState::Missing => {
+                                EmbeddedGlyphHealthOutcome::Unreadable
+                            }
+                            resolution::GlyphState::Blank => {
+                                match resolution::glyf_blank_header(&face, gid) {
+                                    resolution::GlyfBlankHeader::ZeroLength => {
+                                        EmbeddedGlyphHealthOutcome::Readable
+                                    }
+                                    resolution::GlyfBlankHeader::Corrupt => {
+                                        EmbeddedGlyphHealthOutcome::Unreadable
+                                    }
+                                    resolution::GlyfBlankHeader::ValidNonEmpty => {
+                                        if let Some(visible) =
+                                            self.direct_code_visibility(code, raw_code, length)
+                                        {
+                                            EmbeddedGlyphHealthOutcome::CodeDependent {
+                                                unreadable: visible,
+                                            }
+                                        } else {
+                                            match resolution::glyf_blank_cmap_probe(
+                                                &face,
+                                                gid,
+                                                cmap_budget,
+                                            ) {
+                                                Some(unreadable) => {
+                                                    EmbeddedGlyphHealthOutcome::CodeDependentFallback {
+                                                        unreadable,
+                                                    }
+                                                }
+                                                None => EmbeddedGlyphHealthOutcome::Exhausted,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => EmbeddedGlyphHealthOutcome::Readable,
+                }
+            };
+            record(glyph_id, outcome);
+        }
+    }
+
+    /// Evaluate a previously cached code-dependent blank glyph (Type 1 custom
+    /// blank with `/ToUnicode` or TrueType valid-header nonempty zero-contour
+    /// record) without reparsing the font face or spending `cmap_budget`.
+    #[doc(hidden)]
+    pub fn code_dependent_blank_is_unreadable(
+        &self,
+        code: u32,
+        raw_code: u32,
+        length: u8,
+    ) -> Option<bool> {
+        if self.type1.is_some() {
+            return Some(self.blank_hides_text(code, raw_code));
+        }
+        self.direct_code_visibility(code, raw_code, length)
+    }
+
+    /// Whether a single shown `(glyph_id, code, raw_code, length)` in this
+    /// embedded font is unreadable, using the same code-aware classification
+    /// as [`Self::classify_embedded_glyphs_with_codes`] (so cache misses after
+    /// `MAX_TRACKED_FONTS` still honor `/ToUnicode` and direct code evidence).
+    #[doc(hidden)]
+    pub fn is_shown_embedded_glyph_unreadable(
+        &self,
+        glyph_id: u16,
+        code: u32,
+        raw_code: u32,
+        length: u8,
+        cmap_budget: &mut usize,
+    ) -> bool {
+        let mut unreadable = false;
+        self.classify_embedded_glyphs_with_codes(
+            &[(glyph_id, code, raw_code, length)],
+            cmap_budget,
+            |_, out| {
+                unreadable = matches!(
+                    out,
+                    EmbeddedGlyphHealthOutcome::Unreadable
+                        | EmbeddedGlyphHealthOutcome::CodeDependent { unreadable: true }
+                        | EmbeddedGlyphHealthOutcome::CodeDependentFallback { unreadable: true }
+                );
+            },
+        );
+        unreadable
+    }
+
+    /// Whether `glyph_id` resolves in this embedded font to a physical glyph
+    /// whose outline record is corrupt/unreadable (including damaged
+    /// zero-contour `glyf` records), charging any blank-record `cmap` scan
+    /// against `cmap_budget`.
+    #[doc(hidden)]
+    pub fn is_embedded_glyph_unreadable_with_budget(
+        &self,
+        glyph_id: u16,
+        cmap_budget: &mut usize,
+    ) -> bool {
+        let mut unreadable = false;
+        self.classify_embedded_glyphs_unreadable(&[glyph_id], cmap_budget, |_, u| unreadable = u);
+        unreadable
+    }
+
+    /// Whether `glyph_id` resolves in this embedded font to a physical glyph
+    /// whose outline record is corrupt/unreadable (including damaged
+    /// zero-contour `glyf` records).
+    #[doc(hidden)]
+    pub fn is_embedded_glyph_unreadable(&self, glyph_id: u16) -> bool {
+        let mut cmap_budget = resolution::CMAP_PROBE_BUDGET;
+        self.is_embedded_glyph_unreadable_with_budget(glyph_id, &mut cmap_budget)
     }
 
     /// Get glyph advance width.
@@ -851,6 +1764,50 @@ impl LoadedFont {
             PdfFontType::Type0CidType2 => 1000.0,
             PdfFontType::Type3 { .. } => self.units_per_em,
             _ => self.units_per_em,
+        }
+    }
+
+    /// Effective glyph name for a 1-byte simple-font character code, following
+    /// the same PDF `/Encoding` → Type 1 built-in `/Encoding` precedence as
+    /// [`Self::code_to_gid`].
+    pub(crate) fn simple_glyph_name(&self, code: u8) -> Option<&str> {
+        if let Some(t1) = &self.type1 {
+            if let Some(enc) = &self.encoding {
+                if let Some(name) = enc.glyph_name(code) {
+                    if t1.gid_for_name(name).is_some()
+                        || glyph_list::glyph_name_to_string(name).is_some()
+                    {
+                        return Some(name);
+                    }
+                }
+            }
+            if let Some(name) = t1.builtin_name(code) {
+                return Some(name);
+            }
+        }
+        self.encoding.as_ref().and_then(|enc| enc.glyph_name(code))
+    }
+
+    /// Copy an embedded Type 1 font's effective code → glyph-name mapping
+    /// (PDF `/Encoding` overlaid onto the Type 1 program's built-in `/Encoding`)
+    /// onto a substitute face that carries no `Type1Font` program.
+    #[doc(hidden)]
+    pub fn inherit_type1_encoding_from(&mut self, primary: &LoadedFont) {
+        if primary.type1.is_none() {
+            return;
+        }
+        let mut merged = encoding::Encoding::empty();
+        let mut any = false;
+        for code in 0u8..=255 {
+            if let Some(name) = primary.simple_glyph_name(code) {
+                if name != ".notdef" {
+                    merged.apply_difference(code, name);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.encoding = Some(merged);
         }
     }
 
@@ -902,6 +1859,25 @@ impl LoadedFont {
             }
         }
 
+        // 1b. For a substituted simple font whose /Encoding did not resolve the
+        //     code (custom subset glyph names, or absent on a symbolic subset),
+        //     consult /ToUnicode against the substitute face's Unicode cmap
+        //     before guessing from raw-byte Symbol/MacRoman/Latin-1 cmap slots.
+        if self.is_substitute {
+            if let Some(gid) = self
+                .to_unicode
+                .as_ref()
+                .and_then(|map| {
+                    map.lookup_with_length(code as u32, 1)
+                        .or_else(|| map.lookup(code as u32))
+                })
+                .and_then(FontCharacter::from_text)
+                .and_then(|ch| ch.mapped_glyph_index(&face))
+            {
+                return Some(gid);
+            }
+        }
+
         // 2. The embedded CFF program's built-in encoding (charcode → GID),
         //    for codes the PDF /Encoding doesn't resolve (symbolic fonts, or
         //    subset fonts whose glyph names the /Encoding tables don't know).
@@ -912,22 +1888,48 @@ impl LoadedFont {
         }
 
         // 3. Built-in cmap subtables — common for symbolic embedded fonts.
+        //    When a substitute carries an explicit encoding (including a Type 1
+        //    program's built-in encoding), never fall through to raw-byte
+        //    MacRoman/PUA/Latin-1 slots that could map a remapped byte (e.g.
+        //    65 -> `/B`) onto an unrelated glyph (`/A`), while preserving
+        //    Windows Symbol / PUA `0xF000 | code` lookup for codes whose
+        //    declared glyph name matches their canonical Symbol slot.
+        let substitute_has_explicit_encoding = self.is_substitute && self.encoding.is_some();
+        let canonical_symbol_code = self.encoding.as_ref().is_some_and(|enc| {
+            enc.is_canonical_symbol_code(code8) || {
+                let base = self.base_font.rsplit('+').next().unwrap_or(&self.base_font);
+                let table = if base.contains("ZapfDingbats") || base.contains("Dingbats") {
+                    Some(&encoding::ZAPF_DINGBATS_ENCODING)
+                } else if base.contains("Symbol") {
+                    Some(&encoding::SYMBOL_ENCODING)
+                } else {
+                    None
+                };
+                table.is_some_and(|t| {
+                    let expected = t[code8 as usize];
+                    expected.is_some() && enc.glyph_name(code8) == expected
+                })
+            }
+        });
+        let allow_symbol_pua = !substitute_has_explicit_encoding || canonical_symbol_code;
         if let Some(cmap) = face.tables().cmap {
             // (3,0) Windows Symbol: try the 0xF000 PUA offset then the raw code.
-            for st in cmap.subtables {
-                if st.platform_id == ttf_parser::PlatformId::Windows && st.encoding_id == 0 {
-                    if let Some(g) = st
-                        .glyph_index(0xF000 | code as u32)
-                        .or_else(|| st.glyph_index(code as u32))
-                    {
-                        return Some(g.0);
+            if allow_symbol_pua {
+                for st in cmap.subtables {
+                    if st.platform_id == ttf_parser::PlatformId::Windows && st.encoding_id == 0 {
+                        if let Some(g) = st
+                            .glyph_index(0xF000 | code as u32)
+                            .or_else(|| st.glyph_index(code as u32))
+                        {
+                            return Some(g.0);
+                        }
                     }
                 }
             }
             // (3,1) Windows Unicode at the 0xF000 PUA offset: symbolic fonts
             // often park their glyphs in the PUA but ship only a Unicode
             // subtable (the raw code is retried as Latin-1 in step 4).
-            if self.symbolic {
+            if self.symbolic && allow_symbol_pua {
                 for st in cmap.subtables {
                     if st.platform_id == ttf_parser::PlatformId::Windows && st.encoding_id == 1 {
                         if let Some(g) = st.glyph_index(0xF000 | code as u32) {
@@ -950,7 +1952,9 @@ impl LoadedFont {
                             return Some(g.0);
                         }
                     }
-                    if self.encoding.is_none() || self.symbolic {
+                    if !substitute_has_explicit_encoding
+                        && (self.encoding.is_none() || self.symbolic)
+                    {
                         if let Some(g) = st.glyph_index(code as u32) {
                             return Some(g.0);
                         }
@@ -968,7 +1972,7 @@ impl LoadedFont {
 
         // 4. Only an unspecified encoding permits the Latin-1 fallback. A
         // declared missing glyph must not turn into a different encoded letter.
-        if self.encoding.is_some() && !self.symbolic {
+        if self.encoding.is_some() && (!self.symbolic || self.is_substitute) {
             return None;
         }
         if let Some(g) = face.glyph_index(code8 as char) {
@@ -1023,6 +2027,12 @@ impl LoadedFont {
         if let Some(w) = self.cid_widths.get_opt(code) {
             return w / 1000.0 * self.units_per_em;
         }
+        // When a substituted simple font supplied PDF /Widths with a descriptor,
+        // codes outside /Widths advance by /MissingWidth rather than the
+        // substitute face's unrelated hmtx.
+        if self.is_substitute && self.cid_widths.has_authoritative_default() {
+            return self.cid_widths.default_width() / 1000.0 * self.units_per_em;
+        }
         if let Some(data) = &self.font_data {
             if let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) {
                 // Match the varied outline: a variable font's hmtx advance must
@@ -1074,11 +2084,7 @@ impl LoadedFont {
     /// with the interpreter keeps a ligature's full Unicode string attached to
     /// the glyph that actually drew it. Unmapped codes may append nothing.
     pub fn append_decoded_code(&self, code: u32, len: u8, raw_code: u32, out: &mut String) {
-        if let Some(s) = self
-            .to_unicode
-            .as_ref()
-            .and_then(|tu| tu.lookup(raw_code).or_else(|| tu.lookup(code)))
-        {
+        if let Some(s) = self.lookup_to_unicode(code, raw_code, len) {
             out.push_str(s);
             return;
         }
@@ -1092,9 +2098,7 @@ impl LoadedFont {
             }
         } else if let Ok(b) = u8::try_from(code) {
             if let Some(s) = self
-                .encoding
-                .as_ref()
-                .and_then(|enc| enc.glyph_name(b))
+                .simple_glyph_name(b)
                 .and_then(glyph_list::glyph_name_to_string)
             {
                 out.push_str(&s);
@@ -1104,12 +2108,181 @@ impl LoadedFont {
         }
     }
 
+    /// Append the Unicode text for one PDF character code represented by its
+    /// packed big-endian source bytes `raw_code` and byte width `code_len`
+    /// (1–4, or 0 when unspecified by a synthetic caller).
+    ///
+    /// For composite fonts with an encoding CMap, re-segments the exact source
+    /// bytes through `cid_cmap.next_code` so UTF-16 surrogate pairs recover
+    /// both their decoded scalar and packed raw bytes for `/ToUnicode` and
+    /// CMap decoding.
+    pub fn append_decoded_source_code(&self, raw_code: u32, code_len: u8, out: &mut String) {
+        if matches!(self.font_type, PdfFontType::Type0CidType2) {
+            let be = raw_code.to_be_bytes();
+            let natural = (4 - raw_code.leading_zeros() / 8).max(1) as u8;
+            if let Some(cm) = &self.cid_cmap {
+                let (code, seg_len) = if (1..=4).contains(&code_len) {
+                    let slice = &be[4 - usize::from(code_len)..];
+                    let (code, seg_len) = cm.next_code(slice);
+                    (code, seg_len as u8)
+                } else {
+                    let exact_for = |len: u8| -> Option<(u32, u8)> {
+                        if len < natural || len > 4 {
+                            return None;
+                        }
+                        let slice = &be[4 - usize::from(len)..];
+                        cm.exact_code(slice)
+                            .filter(|&(_, consumed)| consumed == usize::from(len))
+                            .map(|(code, consumed)| (code, consumed as u8))
+                    };
+                    self.to_unicode
+                        .as_ref()
+                        .and_then(|map| map.source_length(raw_code))
+                        .and_then(exact_for)
+                        .or_else(|| (natural..=4).find_map(exact_for))
+                        .unwrap_or_else(|| {
+                            let fallback_len = self
+                                .to_unicode
+                                .as_ref()
+                                .and_then(|map| map.source_length(raw_code))
+                                .unwrap_or(natural);
+                            let slice = &be[4 - usize::from(fallback_len)..];
+                            let (code, seg_len) = cm.next_code(slice);
+                            (code, seg_len as u8)
+                        })
+                };
+                self.append_decoded_code(code, seg_len, raw_code, out);
+            } else if let Some(map) = &self.to_unicode {
+                let len = if (1..=4).contains(&code_len) {
+                    code_len
+                } else {
+                    map.source_length(raw_code)
+                        .unwrap_or_else(|| natural.max(2))
+                };
+                if let Some(text) = map.lookup_with_length(raw_code, len) {
+                    out.push_str(text);
+                } else {
+                    let slice = &be[4 - usize::from(len)..];
+                    map.append_fixed_width(slice, out);
+                }
+            }
+        } else if let Ok(byte) = u8::try_from(raw_code) {
+            self.append_decoded_code(byte as u32, 1, byte as u32, out);
+        }
+    }
+
+    /// Whether this code decodes to Unicode text through `/ToUnicode`, CMap,
+    /// `/Encoding`, Type 1 built-in encoding, or non-symbolic single-byte
+    /// fallback.
+    #[doc(hidden)]
+    pub fn can_decode_code(&self, code: u32, len: u8, raw_code: u32) -> bool {
+        if self
+            .lookup_to_unicode(code, raw_code, len)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return true;
+        }
+        if matches!(self.font_type, PdfFontType::Type0CidType2) {
+            return self
+                .cid_cmap
+                .as_ref()
+                .and_then(|cm| cm.decode_text(code, len))
+                .is_some();
+        }
+        if let Ok(b) = u8::try_from(code) {
+            if let Some(name) = self.simple_glyph_name(b) {
+                return glyph_list::glyph_name_to_string(name).is_some();
+            }
+            return !self.symbolic && b >= 0x20 && b != 0x7f;
+        }
+        false
+    }
+
     pub fn has_font_data(&self) -> bool {
         self.font_data.is_some() || self.is_type3() || self.type1.is_some()
     }
 
     pub fn is_type3(&self) -> bool {
         matches!(self.font_type, PdfFontType::Type3 { .. })
+    }
+
+    pub fn type3_resources(&self) -> Option<&Type3Resources> {
+        self.type3_resources.as_deref()
+    }
+
+    pub fn with_type3_resources(mut self, resources: Arc<Type3Resources>) -> Self {
+        self.type3_resources = (!resources.is_empty()).then_some(resources);
+        self
+    }
+
+    /// Set the declared `/FontBBox` of a Type 3 font (in glyph space).
+    pub fn with_type3_font_bbox(mut self, bbox: zpdf_core::Rect) -> Self {
+        let b = bbox.normalize();
+        self.type3_font_bbox = (b.x0.is_finite()
+            && b.y0.is_finite()
+            && b.x1.is_finite()
+            && b.y1.is_finite()
+            && b.x1 > b.x0
+            && b.y1 > b.y0)
+            .then_some(b);
+        self
+    }
+
+    /// Declared non-degenerate `/FontBBox` of a Type 3 font in glyph space,
+    /// or `None` when omitted or all-zero (`[0 0 0 0]`, ISO 32000-1 Table 112).
+    pub fn type3_font_bbox(&self) -> Option<zpdf_core::Rect> {
+        self.type3_font_bbox
+    }
+
+    /// True when this is a Type 3 font that still retains at least one decoded
+    /// CharProc program (false for metrics-only Type 3 entries created by
+    /// [`Self::without_font_program`]).
+    #[doc(hidden)]
+    pub fn has_type3_programs(&self) -> bool {
+        matches!(
+            &self.font_type,
+            PdfFontType::Type3 { char_procs, .. } if !char_procs.is_empty()
+        )
+    }
+
+    /// Decode a Type 3 glyph's source code to Unicode ONLY when it has an
+    /// explicit mapping — `/ToUnicode` or a resolved glyph name recognized by
+    /// the Adobe Glyph List (never the raw-byte printable-ASCII fallback).
+    /// Returns `true` if a verified non-empty mapping was appended to `out`.
+    #[doc(hidden)]
+    pub fn append_verified_type3_unicode(
+        &self,
+        raw_code: u32,
+        code_len: u8,
+        out: &mut String,
+    ) -> bool {
+        let len = if (1..=4).contains(&code_len) {
+            code_len
+        } else {
+            1
+        };
+        if let Some(s) = self.lookup_to_unicode(raw_code, raw_code, len) {
+            if !s.is_empty() {
+                out.push_str(s);
+                return true;
+            }
+        }
+        if let Ok(byte) = u8::try_from(raw_code) {
+            let glyph_name = match &self.font_type {
+                PdfFontType::Type3 { encoding, .. } => encoding
+                    .get(byte as usize)
+                    .map(String::as_str)
+                    .filter(|name| !name.is_empty() && *name != ".notdef"),
+                _ => self.simple_glyph_name(byte),
+            };
+            if let Some(s) = glyph_name.and_then(glyph_list::glyph_name_to_string) {
+                if !s.is_empty() {
+                    out.push_str(&s);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// For Type3 fonts: get the content stream bytes for a given char code.
@@ -1124,11 +2297,33 @@ impl LoadedFont {
                 // `encoding` is indexed by absolute character code (the
                 // /Differences codes), unlike /Widths which is /FirstChar-based.
                 let glyph_name = encoding.get(char_code as usize)?;
-                if glyph_name == "g0" || glyph_name.is_empty() {
+                if glyph_name.is_empty() {
                     return None;
                 }
                 let stream = char_procs.get(glyph_name)?;
                 Some((stream, *font_matrix))
+            }
+            _ => None,
+        }
+    }
+
+    /// For Type3 fonts: get the glyph name, shared content stream bytes, and
+    /// `FontMatrix` for a given character code.
+    #[doc(hidden)]
+    pub fn type3_glyph_entry(&self, char_code: u16) -> Option<(String, Arc<[u8]>, [f64; 6])> {
+        match &self.font_type {
+            PdfFontType::Type3 {
+                font_matrix,
+                char_procs,
+                encoding,
+                ..
+            } => {
+                let glyph_name = encoding.get(char_code as usize)?;
+                if glyph_name.is_empty() {
+                    return None;
+                }
+                let stream = char_procs.get(glyph_name)?;
+                Some((glyph_name.clone(), Arc::clone(stream), *font_matrix))
             }
             _ => None,
         }
@@ -1205,8 +2400,101 @@ fn build_cff_cid_to_gid_map(otf_data: &[u8]) -> Option<HashMap<u16, u16>> {
     parse_cff_charset(cff_data)
 }
 
-/// CFF Top DICT operator 12 30 (/ROS) — present iff the font is CID-keyed.
+/// Apply a PostScript/CFF `/FontMatrix` (`[a, b, c, d, e, f]`, mapping glyph
+/// coordinates to 1-em space) to outline commands normalized into
+/// `units_per_em` space: `p' = M(p) * units_per_em`.
+///
+/// Leaves commands bit-exact when `M * units_per_em` is already the identity
+/// matrix (e.g., standard `[0.001, 0, 0, 0.001, 0, 0]` with `units_per_em == 1000`),
+/// and leaves commands unmodified if any transformed coordinate would overflow
+/// to a non-finite `f64` or `f32` value.
+pub(crate) fn apply_font_matrix_commands(
+    commands: &mut [OutlineCommand],
+    font_matrix: [f64; 6],
+    units_per_em: f64,
+) {
+    if !units_per_em.is_finite()
+        || units_per_em <= 0.0
+        || !font_matrix.iter().all(|v| v.is_finite())
+    {
+        return;
+    }
+    let [a, b, c, d, e, f] = font_matrix;
+    let [sa, sb, sc, sd, se, sf] = [
+        a * units_per_em,
+        b * units_per_em,
+        c * units_per_em,
+        d * units_per_em,
+        e * units_per_em,
+        f * units_per_em,
+    ];
+    if ![sa, sb, sc, sd, se, sf].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    if sb == 0.0
+        && sc == 0.0
+        && se == 0.0
+        && sf == 0.0
+        && (sa - 1.0).abs() <= 1e-6
+        && (sd - 1.0).abs() <= 1e-6
+    {
+        return;
+    }
+    let tx = |x: f64, y: f64| -> Option<(f64, f64)> {
+        let nx = sa * x + sc * y + se;
+        let ny = sb * x + sd * y + sf;
+        (nx.is_finite() && ny.is_finite() && (nx as f32).is_finite() && (ny as f32).is_finite())
+            .then_some((nx, ny))
+    };
+    // Validate every transformed coordinate before mutating so extreme finite
+    // matrices/coordinates never leave partial or non-finite outline commands.
+    for cmd in commands.iter() {
+        let ok = match *cmd {
+            OutlineCommand::MoveTo(x, y) | OutlineCommand::LineTo(x, y) => tx(x, y).is_some(),
+            OutlineCommand::QuadTo(x1, y1, x, y) => tx(x1, y1).is_some() && tx(x, y).is_some(),
+            OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
+                tx(x1, y1).is_some() && tx(x2, y2).is_some() && tx(x, y).is_some()
+            }
+            OutlineCommand::Close => true,
+        };
+        if !ok {
+            return;
+        }
+    }
+    for cmd in commands {
+        *cmd = match *cmd {
+            OutlineCommand::MoveTo(x, y) => {
+                let (nx, ny) = tx(x, y).expect("validated finite");
+                OutlineCommand::MoveTo(nx, ny)
+            }
+            OutlineCommand::LineTo(x, y) => {
+                let (nx, ny) = tx(x, y).expect("validated finite");
+                OutlineCommand::LineTo(nx, ny)
+            }
+            OutlineCommand::QuadTo(x1, y1, x, y) => {
+                let (nx1, ny1) = tx(x1, y1).expect("validated finite");
+                let (nx, ny) = tx(x, y).expect("validated finite");
+                OutlineCommand::QuadTo(nx1, ny1, nx, ny)
+            }
+            OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
+                let (nx1, ny1) = tx(x1, y1).expect("validated finite");
+                let (nx2, ny2) = tx(x2, y2).expect("validated finite");
+                let (nx, ny) = tx(x, y).expect("validated finite");
+                OutlineCommand::CurveTo(nx1, ny1, nx2, ny2, nx, ny)
+            }
+            OutlineCommand::Close => OutlineCommand::Close,
+        };
+    }
+}
+
+/// CFF Top/FD DICT operator `12 7` (`/FontMatrix`).
+const CFF_OP_FONT_MATRIX: u16 = 256 + 7;
+/// CFF Top DICT operator `12 30` (`/ROS`) — present iff the font is CID-keyed.
 const CFF_OP_ROS: u16 = 256 + 30;
+/// CFF Top DICT operator `12 36` (`/FDArray`) — offset to Font DICT INDEX.
+const CFF_OP_FD_ARRAY: u16 = 256 + 36;
+/// CFF Top DICT operator `12 37` (`/FDSelect`) — offset to glyph → FD mapping.
+const CFF_OP_FD_SELECT: u16 = 256 + 37;
 
 /// Whether a CFF table is CID-keyed (its Top DICT carries a /ROS operator).
 fn cff_is_cid_keyed(cff: &[u8]) -> bool {
@@ -1553,25 +2841,37 @@ fn standard_encoding() -> [u16; 256] {
 }
 
 fn find_cff_table(data: &[u8]) -> Option<&[u8]> {
-    if data.len() < 12 {
-        return None;
-    }
-    let num_tables = u16::from_be_bytes([data[4], data[5]]) as usize;
-    for i in 0..num_tables {
-        let rec = 12 + i * 16;
-        if rec + 16 > data.len() {
-            break;
+    find_sfnt_table_for_face(data, 0, b"CFF ")
+}
+
+/// Locate an sfnt table (e.g. `b"CFF "` or `b"CFF2"`) inside an sfnt (`OTTO`)
+/// or OpenType Collection (`ttcf`).
+fn find_sfnt_table_for_face<'a>(
+    data: &'a [u8],
+    face_index: u32,
+    tag: &[u8; 4],
+) -> Option<&'a [u8]> {
+    let dir_offset = if data.starts_with(b"ttcf") {
+        let num_fonts = u32::from_be_bytes(*data.get(8..12)?.first_chunk::<4>()?);
+        if face_index >= num_fonts {
+            return None;
         }
-        if &data[rec..rec + 4] == b"CFF " {
-            let offset =
-                u32::from_be_bytes([data[rec + 8], data[rec + 9], data[rec + 10], data[rec + 11]])
-                    as usize;
-            let length = u32::from_be_bytes([
-                data[rec + 12],
-                data[rec + 13],
-                data[rec + 14],
-                data[rec + 15],
-            ]) as usize;
+        let off_pos = 12usize.checked_add((face_index as usize).checked_mul(4)?)?;
+        u32::from_be_bytes(*data.get(off_pos..off_pos + 4)?.first_chunk::<4>()?) as usize
+    } else if face_index == 0 {
+        0
+    } else {
+        return None;
+    };
+    let header = data.get(dir_offset..dir_offset.checked_add(12)?)?;
+    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
+    let records_start = dir_offset.checked_add(12)?;
+    for i in 0..num_tables {
+        let rec = records_start.checked_add(i.checked_mul(16)?)?;
+        let entry = data.get(rec..rec.checked_add(16)?)?;
+        if &entry[0..4] == tag {
+            let offset = u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            let length = u32::from_be_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
             if let Some(table) = offset
                 .checked_add(length)
                 .and_then(|end| data.get(offset..end))
@@ -1861,6 +3161,355 @@ fn parse_top_dict_int(dict_data: &[u8], target_key: u16) -> Option<usize> {
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CffDictOperand {
+    Int(i64),
+    Real(f64),
+    Invalid,
+}
+
+impl CffDictOperand {
+    fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::Int(n) => Some(n as f64),
+            Self::Real(v) if v.is_finite() => Some(v),
+            _ => None,
+        }
+    }
+
+    fn as_usize(self) -> Option<usize> {
+        match self {
+            Self::Int(n) => usize::try_from(n).ok(),
+            _ => None,
+        }
+    }
+}
+
+/// Decode a CFF nibble-encoded real operand (operator byte `30`, Adobe TN #5176
+/// Table 5). Always advances `pos` past the terminating `0xF` nibble (or to
+/// EOF) so malformed reals in unrelated operators do not desynchronize DICT
+/// parsing.
+fn parse_cff_real(dict_data: &[u8], pos: &mut usize) -> Option<f64> {
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    let mut valid = true;
+
+    while *pos < dict_data.len() {
+        let byte = dict_data[*pos];
+        *pos += 1;
+        for nibble in [byte >> 4, byte & 0x0f] {
+            match nibble {
+                0..=9 => {
+                    if len < buf.len() {
+                        buf[len] = b'0' + nibble;
+                        len += 1;
+                    } else {
+                        valid = false;
+                    }
+                }
+                0xa => {
+                    if len < buf.len() {
+                        buf[len] = b'.';
+                        len += 1;
+                    } else {
+                        valid = false;
+                    }
+                }
+                0xb => {
+                    if len < buf.len() {
+                        buf[len] = b'E';
+                        len += 1;
+                    } else {
+                        valid = false;
+                    }
+                }
+                0xc => {
+                    if len + 2 <= buf.len() {
+                        buf[len] = b'E';
+                        buf[len + 1] = b'-';
+                        len += 2;
+                    } else {
+                        valid = false;
+                    }
+                }
+                0xd => valid = false,
+                0xe => {
+                    if len < buf.len() {
+                        buf[len] = b'-';
+                        len += 1;
+                    } else {
+                        valid = false;
+                    }
+                }
+                0xf => {
+                    if !valid || len == 0 {
+                        return None;
+                    }
+                    let text = std::str::from_utf8(&buf[..len]).ok()?;
+                    let value = text.parse::<f64>().ok()?;
+                    return value.is_finite().then_some(value);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct CffTopDictMatrixInfo {
+    font_matrix: Option<[f64; 6]>,
+    has_ros: bool,
+    fd_array_offset: Option<usize>,
+    fd_select_offset: Option<usize>,
+}
+
+/// Walk a CFF DICT (Top DICT or Font DICT), invoking `on_op(key, operands)` for
+/// every operator. Respects the 48-operand CFF stack limit and fails cleanly on
+/// truncated or reserved bytes.
+fn walk_cff_dict(dict_data: &[u8], mut on_op: impl FnMut(u16, &[CffDictOperand])) {
+    let mut pos = 0usize;
+    let mut operands: Vec<CffDictOperand> = Vec::with_capacity(8);
+
+    while pos < dict_data.len() {
+        let b0 = dict_data[pos];
+        match b0 {
+            0..=21 => {
+                let key = if b0 == 12 {
+                    pos += 1;
+                    if pos >= dict_data.len() {
+                        break;
+                    }
+                    256 + dict_data[pos] as u16
+                } else {
+                    b0 as u16
+                };
+                pos += 1;
+                on_op(key, &operands);
+                operands.clear();
+            }
+            28 => {
+                if pos + 2 >= dict_data.len() {
+                    break;
+                }
+                let val = i16::from_be_bytes([dict_data[pos + 1], dict_data[pos + 2]]) as i64;
+                operands.push(CffDictOperand::Int(val));
+                pos += 3;
+            }
+            29 => {
+                if pos + 4 >= dict_data.len() {
+                    break;
+                }
+                let val = i32::from_be_bytes([
+                    dict_data[pos + 1],
+                    dict_data[pos + 2],
+                    dict_data[pos + 3],
+                    dict_data[pos + 4],
+                ]) as i64;
+                operands.push(CffDictOperand::Int(val));
+                pos += 5;
+            }
+            30 => {
+                pos += 1;
+                let op = match parse_cff_real(dict_data, &mut pos) {
+                    Some(v) => CffDictOperand::Real(v),
+                    None => CffDictOperand::Invalid,
+                };
+                operands.push(op);
+            }
+            32..=246 => {
+                operands.push(CffDictOperand::Int(b0 as i64 - 139));
+                pos += 1;
+            }
+            247..=250 => {
+                if pos + 1 >= dict_data.len() {
+                    break;
+                }
+                let val = (b0 as i64 - 247) * 256 + dict_data[pos + 1] as i64 + 108;
+                operands.push(CffDictOperand::Int(val));
+                pos += 2;
+            }
+            251..=254 => {
+                if pos + 1 >= dict_data.len() {
+                    break;
+                }
+                let val = -(b0 as i64 - 251) * 256 - dict_data[pos + 1] as i64 - 108;
+                operands.push(CffDictOperand::Int(val));
+                pos += 2;
+            }
+            // Reserved DICT bytes (22..=27, 31, 255) per Adobe TN #5176
+            // Appendix H and OpenType CFF2 Table 3 (byte 255 is 16.16 fixed-
+            // point only in Type 2/CFF2 charstrings, never in CFF DICTs): stop
+            // to avoid losing alignment.
+            _ => break,
+        }
+        if operands.len() > 48 {
+            break;
+        }
+    }
+}
+
+fn operands_as_font_matrix(operands: &[CffDictOperand]) -> Option<[f64; 6]> {
+    if operands.len() != 6 {
+        return None;
+    }
+    Some([
+        operands[0].as_f64()?,
+        operands[1].as_f64()?,
+        operands[2].as_f64()?,
+        operands[3].as_f64()?,
+        operands[4].as_f64()?,
+        operands[5].as_f64()?,
+    ])
+}
+
+fn parse_cff_top_dict_matrix_info(dict_data: &[u8]) -> CffTopDictMatrixInfo {
+    let mut info = CffTopDictMatrixInfo::default();
+    walk_cff_dict(dict_data, |key, operands| match key {
+        CFF_OP_FONT_MATRIX => {
+            if let Some(m) = operands_as_font_matrix(operands) {
+                info.font_matrix = Some(m);
+            }
+        }
+        CFF_OP_ROS => {
+            info.has_ros = true;
+        }
+        CFF_OP_FD_ARRAY => {
+            info.fd_array_offset = operands.last().and_then(|o| o.as_usize());
+        }
+        CFF_OP_FD_SELECT => {
+            info.fd_select_offset = operands.last().and_then(|o| o.as_usize());
+        }
+        _ => {}
+    });
+    info
+}
+
+fn parse_cff_dict_font_matrix(dict_data: &[u8]) -> Option<[f64; 6]> {
+    let mut matrix = None;
+    walk_cff_dict(dict_data, |key, operands| {
+        if key == CFF_OP_FONT_MATRIX {
+            if let Some(m) = operands_as_font_matrix(operands) {
+                matrix = Some(m);
+            }
+        }
+    });
+    matrix
+}
+
+/// Look up the Font DICT index for `gid` in a CFF 1.0 `FDSelect` table (Adobe
+/// TN #5176 §19: Format 0 and Format 3).
+fn parse_cff_fd_select(cff: &[u8], offset: usize, gid: u16, num_glyphs: u16) -> Option<usize> {
+    let format = *cff.get(offset)?;
+    match format {
+        0 => {
+            if gid >= num_glyphs {
+                return None;
+            }
+            let pos = offset.checked_add(1)?.checked_add(gid as usize)?;
+            Some(*cff.get(pos)? as usize)
+        }
+        3 => {
+            let n_ranges_pos = offset.checked_add(1)?;
+            let n_ranges = u16::from_be_bytes(
+                *cff.get(n_ranges_pos..n_ranges_pos + 2)?
+                    .first_chunk::<2>()?,
+            ) as usize;
+            if n_ranges == 0 {
+                return None;
+            }
+            let ranges_start = n_ranges_pos.checked_add(2)?;
+            let sentinel_pos = ranges_start.checked_add(n_ranges.checked_mul(3)?)?;
+            let sentinel = u16::from_be_bytes(
+                *cff.get(sentinel_pos..sentinel_pos + 2)?
+                    .first_chunk::<2>()?,
+            );
+            if gid >= sentinel {
+                return None;
+            }
+            // Binary search for the last range with `first <= gid`.
+            let range_first = |i: usize| -> u16 {
+                let p = ranges_start + i * 3;
+                u16::from_be_bytes([cff[p], cff[p + 1]])
+            };
+            let mut lo = 0usize;
+            let mut hi = n_ranges;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if range_first(mid) <= gid {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let idx = lo.checked_sub(1)?;
+            let next_first = if idx + 1 < n_ranges {
+                range_first(idx + 1)
+            } else {
+                sentinel
+            };
+            if gid < next_first {
+                Some(cff[ranges_start + idx * 3 + 2] as usize)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Concatenate an FD DICT `FontMatrix` (applied first to charstring coordinates)
+/// with the Top DICT `FontMatrix` (applied second), per Adobe TN #5176 §18.
+fn concat_cff_font_matrix(fd: [f64; 6], top: [f64; 6]) -> [f64; 6] {
+    let [fa, fb, fc, fd_d, fe, ff] = fd;
+    let [ta, tb, tc, td, te, tf] = top;
+    [
+        ta * fa + tc * fb,
+        tb * fa + td * fb,
+        ta * fc + tc * fd_d,
+        tb * fc + td * fd_d,
+        ta * fe + tc * ff + te,
+        tb * fe + td * ff + tf,
+    ]
+}
+
+/// Compute the effective CFF 1.0 `FontMatrix` (top-level × per-FD) for `gid`, or
+/// `None` when neither the Top DICT nor the glyph's FD DICT specifies an
+/// explicit `FontMatrix`.
+fn cff_effective_font_matrix(
+    font_data: &[u8],
+    face_index: u32,
+    gid: u16,
+    num_glyphs: u16,
+) -> Option<[f64; 6]> {
+    let cff = find_sfnt_table_for_face(font_data, face_index, b"CFF ")?;
+    let top_dict = cff_top_dict(cff)?;
+    let info = parse_cff_top_dict_matrix_info(top_dict);
+
+    let fd_matrix = if info.has_ros {
+        let fd_select_offset = info.fd_select_offset?;
+        let fd_array_offset = info.fd_array_offset?;
+        let fd_index = parse_cff_fd_select(cff, fd_select_offset, gid, num_glyphs)?;
+        let fd_dict = cff_index_entry(cff, fd_array_offset, fd_index)?;
+        parse_cff_dict_font_matrix(fd_dict)
+    } else {
+        None
+    };
+
+    // Per FreeType (`src/cff/cffobjs.c`) and `read-fonts`: only concatenate the
+    // FD matrix with the Top DICT matrix when the Top DICT explicitly specifies
+    // a `FontMatrix`; otherwise use the FD matrix directly so a CID font with
+    // omitted Top `FontMatrix` and an FD `[0.001 0 0 0.001 0 0]` is not
+    // double-scaled by 0.001.
+    let effective = match (info.font_matrix, fd_matrix) {
+        (Some(top), Some(fd)) => concat_cff_font_matrix(fd, top),
+        (Some(top), None) => top,
+        (None, Some(fd)) => fd,
+        (None, None) => return None,
+    };
+    effective.iter().all(|v| v.is_finite()).then_some(effective)
+}
+
 fn is_raw_cff(data: &[u8]) -> bool {
     data.len() >= 4 && data[0] == 0x01 && data[1] == 0x00 && data[2] >= 1 && data[2] <= 8
 }
@@ -2012,6 +3661,7 @@ pub struct FontCacheBudget {
     bytes: u64,
     fonts: HashSet<usize>,
     programs: HashSet<usize>,
+    specs: HashSet<usize>,
 }
 
 impl FontCacheBudget {
@@ -2047,9 +3697,404 @@ impl FontCacheBudget {
         true
     }
 
+    /// Atomically admit `fonts` together with optional descriptor metadata
+    /// `spec` only when the combined incremental bytes fit within `max_bytes`.
+    /// Leaves the budget untouched if any component would exceed the limit.
+    pub fn try_admit_with_spec(
+        &mut self,
+        fonts: &[&Arc<LoadedFont>],
+        spec: Option<&Arc<DescriptorSubstituteSpec>>,
+        max_bytes: u64,
+    ) -> bool {
+        let mut added = 0u64;
+        let mut seen_fonts = HashSet::new();
+        let mut seen_programs = HashSet::new();
+        for &font in fonts {
+            let font_key = Arc::as_ptr(font) as usize;
+            if !self.fonts.contains(&font_key) && seen_fonts.insert(font_key) {
+                let Some(next) = added.checked_add(font.estimated_owned_cache_bytes()) else {
+                    return false;
+                };
+                added = next;
+                for data in font.shared_programs() {
+                    let key = data.as_ptr() as usize;
+                    if !self.programs.contains(&key) && seen_programs.insert(key) {
+                        let Some(next) = added.checked_add(data.len() as u64) else {
+                            return false;
+                        };
+                        added = next;
+                    }
+                }
+            }
+        }
+        let mut spec_key = None;
+        if let Some(spec) = spec {
+            let extra = spec.extra_bytes();
+            if extra > 0 {
+                let key = Arc::as_ptr(spec) as usize;
+                if !self.specs.contains(&key) {
+                    let Some(next) = added.checked_add(extra) else {
+                        return false;
+                    };
+                    added = next;
+                    spec_key = Some(key);
+                }
+            }
+        }
+        let Some(total) = self.bytes.checked_add(added).filter(|&t| t <= max_bytes) else {
+            return false;
+        };
+        for &font in fonts {
+            self.record(font, total);
+        }
+        if let Some(key) = spec_key {
+            self.specs.insert(key);
+        }
+        self.bytes = total;
+        true
+    }
+
+    /// Atomically admit two fonts together when both fit within `max_bytes`,
+    /// leaving the budget untouched if the pair would exceed the limit.
+    pub fn try_admit_pair(
+        &mut self,
+        first: &Arc<LoadedFont>,
+        second: &Arc<LoadedFont>,
+        max_bytes: u64,
+    ) -> bool {
+        self.try_admit_with_spec(&[first, second], None, max_bytes)
+    }
+
     pub fn bytes_used(&self) -> u64 {
         self.bytes
     }
+}
+
+/// Per-font `cmap` scan budget shared across bounded blank-record probes.
+#[doc(hidden)]
+pub const CMAP_PROBE_BUDGET: usize = resolution::CMAP_PROBE_BUDGET;
+
+/// Classification outcome for one shown glyph in an embedded font program.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddedGlyphHealthOutcome {
+    /// Confirmed readable (drawn outline, zero-length `loca` blank handled by
+    /// CAD repair, or confirmed non-visible blank). Safe to cache by GID.
+    Readable,
+    /// Physically unreadable outline record (missing, malformed header, failed
+    /// or empty visible Type 1 charstring, or out-of-range GID). Safe to cache
+    /// by GID.
+    Unreadable,
+    /// Physically blank record whose readability depends on the shown PDF code
+    /// (Type 1 blank with `/ToUnicode` or TrueType valid-header nonempty
+    /// zero-contour record resolved via direct PDF evidence). Must not be
+    /// cached as readable or unreadable by GID alone.
+    CodeDependent { unreadable: bool },
+    /// Nonempty zero-contour blank record whose reverse `cmap` probe confirmed
+    /// whether the font's own `cmap` maps a visible scalar (`unreadable: true`)
+    /// or only non-visible/absent scalars (`unreadable: false`) to this GID.
+    /// Cached only as a fallback for shown codes without direct PDF evidence,
+    /// so another source code sharing the same GID with an explicit `/ToUnicode`
+    /// mapping (either visible text or whitespace) still wins.
+    CodeDependentFallback { unreadable: bool },
+    /// Reverse `cmap` probe exhausted its work budget before finding a mapping.
+    /// Distinct from confirmed `Readable` and must not be cached.
+    Exhausted,
+}
+
+/// Result of probing an embedded font program's glyph outlines at load time.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddedOutlineProbe {
+    /// No sampled glyph failed to outline.
+    Healthy,
+    /// Majority of sampled glyphs drew cleanly, but at least one sampled glyph
+    /// was unreadable; keep the embedded face as primary and allow per-glyph
+    /// descriptor substitution for unreadable shown glyphs.
+    PartiallyCorrupt,
+    /// Program failed to parse or majority of sampled glyphs were unreadable;
+    /// switch primary face to a substitute and retain the embedded face as a
+    /// companion for surviving glyphs.
+    Unusable,
+}
+
+/// Descriptor metadata retained for an embedded primary font so a
+/// descriptor-based substitute can be resolved lazily on demand — including
+/// when interpreting from a standalone [`FontCache`] without a `PdfFile`.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct DescriptorSubstituteSpec {
+    /// Override font name from `/FontDescriptor /FontName` only when it differs
+    /// from `primary.base_font` (e.g. when `/BaseFont` was absent). Shared via
+    /// `Arc<DescriptorSubstituteSpec>` across aliases and pages and charged
+    /// once in [`FontCacheBudget`].
+    pub lookup_name: Option<Arc<str>>,
+    pub hints: system::SubstituteHints,
+    /// Recognized CJK CID ordering (`"GB1"`, `"CNS1"`, `"Japan1"`, `"Korea1"`,
+    /// `"KR"`), never retaining arbitrary unbounded PDF strings.
+    pub ordering: Option<&'static str>,
+    /// Object ID of the embedded `/FontFile*` stream for lazy fallback
+    /// diagnostics when an unreadable shown glyph triggers fallback.
+    pub font_file_id: Option<zpdf_core::ObjectId>,
+}
+
+impl DescriptorSubstituteSpec {
+    pub(crate) fn extra_bytes(&self) -> u64 {
+        self.lookup_name
+            .as_ref()
+            .map_or(0, |name| name.len() as u64)
+    }
+
+    /// Copy without the optional `lookup_name` override so zero-byte descriptor
+    /// metadata (hints, ordering, stream object ID) can still be retained when
+    /// an oversized `/FontDescriptor /FontName` does not fit within budget.
+    pub fn without_lookup_name(&self) -> Self {
+        Self {
+            lookup_name: None,
+            hints: self.hints,
+            ordering: self.ordering,
+            font_file_id: self.font_file_id,
+        }
+    }
+}
+
+/// Direction of a paired fallback companion in [`FontCache`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompanionKind {
+    /// Primary is a substitute face; companion is the partially readable
+    /// embedded original used to draw surviving embedded glyphs.
+    EmbeddedOriginal,
+    /// Primary is an embedded face; companion is a descriptor-based substitute
+    /// used only when a shown embedded glyph's outline record proves
+    /// unreadable.
+    DescriptorSubstitute {
+        /// Object ID of the embedded `/FontFile*` stream for lazy fallback
+        /// diagnostics when an unreadable shown glyph triggers fallback.
+        font_file_id: Option<zpdf_core::ObjectId>,
+    },
+}
+
+/// Maximum distinct missed `(code, raw_code, length)` tuples remembered per
+/// logical font on a page so repeated shows of an uncovered code do not
+/// repeatedly reload and re-parse a deferred companion.
+pub(crate) const MAX_COMPANION_MISS_CACHE: usize = 512;
+
+/// Reload source for a fallback companion paired with a [`FontId`] in
+/// [`FontCache`]. Stores only lightweight references (never cloned PDF font
+/// dictionaries or uncharged font streams).
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum CompanionSource {
+    /// Indirect font dictionary object ID in the source PDF.
+    Object(zpdf_core::ObjectId),
+    /// Inline font dictionary inside an indirect Form XObject's `/Resources /Font`.
+    FormInlineFont {
+        form_id: zpdf_core::ObjectId,
+        font_name: String,
+    },
+    /// Inline font dictionary directly inside an indirect `/Resources`
+    /// dictionary's `/Font` subdictionary.
+    ResourcesInlineFont {
+        resources_id: zpdf_core::ObjectId,
+        font_name: String,
+    },
+    /// No external reload source (e.g. direct `FontCache` caller or inline Form).
+    None,
+}
+
+/// Outcome of attempting to load a deferred companion on demand.
+#[doc(hidden)]
+pub enum DeferredCompanionLoad {
+    /// Companion loaded cleanly and can be probed or admitted.
+    Loaded(Arc<LoadedFont>),
+    /// No loader/document was available for this call (transient; do not mark
+    /// the deferred source as failed).
+    Unavailable,
+    /// Definitive load or budget failure at the supplied remaining byte budget
+    /// (e.g. stream exceeded remaining budget or failed to parse). Because
+    /// [`FontCacheBudget`] is non-evicting, retrying at the same or smaller
+    /// remaining budget cannot succeed.
+    FailedForBudget,
+}
+
+pub(crate) struct CompanionEntry {
+    pub(crate) kind: CompanionKind,
+    pub(crate) source: CompanionSource,
+    /// Lightweight descriptor metadata for lazy descriptor-based substitution
+    /// of unreadable embedded glyphs without requiring a `PdfFile`.
+    pub(crate) descriptor_spec: Option<Arc<DescriptorSubstituteSpec>>,
+    /// Optional in-memory standby copy of the companion face, strictly
+    /// charged in `FontCache::standby_bytes` so `bytes_used() <= max_bytes`
+    /// always holds, and reclaimed whenever a primary font, Form font, or
+    /// drawn companion needs the space.
+    pub(crate) standby: Option<Arc<LoadedFont>>,
+    /// Permanent drawing `FontId` admitted into `self.fonts` once a glyph
+    /// actually draws from this companion.
+    pub(crate) admitted: Option<FontId>,
+    /// Highest remaining page-budget allowance for which loading or admitting
+    /// this deferred companion already failed definitively for
+    /// `failed_program_count`.
+    pub(crate) failed_budget: Option<u64>,
+    /// Number of unique shared programs in `self.budget.programs` when
+    /// `failed_budget` was recorded; if another font later admits a shared
+    /// program, a companion sharing it may now fit in incremental bytes.
+    pub(crate) failed_program_count: usize,
+    /// `FontProvider::generation()` observed for `descriptor_spec` caches so
+    /// newly registered faces clear stale failure/miss entries.
+    pub(crate) provider_generation: Option<u64>,
+    /// Bounded set of `(code, raw_code, length)` misses observed on this page
+    /// so repeated shows of a code neither face draws do not re-decode the
+    /// deferred companion, while leaving other codes free to load it.
+    pub(crate) missed_codes: HashSet<(u32, u32, u8)>,
+}
+
+impl CompanionEntry {
+    /// Record a definitive budget failure for `program_count`. When the shared
+    /// program set changes, replace any stale watermark from the old count so
+    /// a lower incremental requirement can still succeed later; within the same
+    /// count retain the highest failed remaining allowance.
+    pub(crate) fn record_budget_failure(&mut self, remaining: u64, program_count: usize) {
+        if self.failed_program_count != program_count {
+            self.failed_budget = Some(remaining);
+            self.failed_program_count = program_count;
+        } else {
+            self.failed_budget = Some(
+                self.failed_budget
+                    .map_or(remaining, |prev| prev.max(remaining)),
+            );
+        }
+    }
+}
+
+enum PdfMeasureNode<'a> {
+    Dict(&'a zpdf_core::PdfDict),
+    Obj(&'a zpdf_core::PdfObject),
+}
+
+fn estimate_pdf_nodes_within(initial: PdfMeasureNode<'_>, max_bytes: u64) -> Option<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![initial];
+    while let Some(node) = stack.pop() {
+        match node {
+            PdfMeasureNode::Dict(d) => {
+                total = total.checked_add(64)?;
+                for (k, v) in &d.0 {
+                    total = total.checked_add(32)?.checked_add(k.0.len() as u64)?;
+                    stack.push(PdfMeasureNode::Obj(v));
+                    let min_pending = (stack.len() as u64).checked_mul(24)?;
+                    if total.checked_add(min_pending)? > max_bytes {
+                        return None;
+                    }
+                }
+            }
+            PdfMeasureNode::Obj(obj) => match obj {
+                zpdf_core::PdfObject::Null
+                | zpdf_core::PdfObject::Bool(_)
+                | zpdf_core::PdfObject::Integer(_)
+                | zpdf_core::PdfObject::Real(_)
+                | zpdf_core::PdfObject::Ref(_) => {
+                    total = total.checked_add(24)?;
+                }
+                zpdf_core::PdfObject::Name(n) => {
+                    total = total.checked_add(32)?.checked_add(n.0.len() as u64)?;
+                }
+                zpdf_core::PdfObject::String(s) => {
+                    total = total
+                        .checked_add(32)?
+                        .checked_add(s.as_bytes().len() as u64)?;
+                }
+                zpdf_core::PdfObject::Array(items) => {
+                    total = total.checked_add(32)?;
+                    let min_items = (items.len() as u64).checked_mul(24)?;
+                    let min_pending = (stack.len() as u64).checked_mul(24)?;
+                    if total.checked_add(min_pending)?.checked_add(min_items)? > max_bytes {
+                        return None;
+                    }
+                    for item in items {
+                        stack.push(PdfMeasureNode::Obj(item));
+                    }
+                }
+                zpdf_core::PdfObject::Dict(d) => {
+                    stack.push(PdfMeasureNode::Dict(d));
+                }
+                zpdf_core::PdfObject::Stream(stream) => {
+                    total = total
+                        .checked_add(64)?
+                        .checked_add(stream.data.len() as u64)?;
+                    stack.push(PdfMeasureNode::Dict(&stream.dict));
+                }
+            },
+        }
+        let min_pending = (stack.len() as u64).checked_mul(24)?;
+        if total.checked_add(min_pending)? > max_bytes {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+/// Iteratively measure the retained byte size of an inline PDF dictionary,
+/// returning `None` if the size exceeds `max_bytes` (or overflows). Iterative
+/// traversal accounts for the entire subtree at any nesting depth without
+/// risking stack overflow or truncating deep objects.
+pub fn estimated_pdf_dict_bytes_within(dict: &zpdf_core::PdfDict, max_bytes: u64) -> Option<u64> {
+    estimate_pdf_nodes_within(PdfMeasureNode::Dict(dict), max_bytes)
+}
+
+/// Iteratively measure the retained byte size of an inline PDF object,
+/// returning `None` if the size exceeds `max_bytes` (or overflows).
+pub fn estimated_pdf_object_bytes_within(
+    obj: &zpdf_core::PdfObject,
+    max_bytes: u64,
+) -> Option<u64> {
+    estimate_pdf_nodes_within(PdfMeasureNode::Obj(obj), max_bytes)
+}
+
+/// Iteratively estimate the retained byte size of an inline PDF dictionary.
+pub fn estimated_pdf_dict_bytes(dict: &zpdf_core::PdfDict) -> u64 {
+    estimated_pdf_dict_bytes_within(dict, u64::MAX).unwrap_or(u64::MAX)
+}
+
+/// Iteratively estimate the retained byte size of an inline PDF object.
+pub fn estimated_pdf_object_bytes(obj: &zpdf_core::PdfObject) -> u64 {
+    estimated_pdf_object_bytes_within(obj, u64::MAX).unwrap_or(u64::MAX)
+}
+
+fn estimate_pdf_dict_bytes_within(dict: &zpdf_core::PdfDict, max_bytes: u64) -> Option<u64> {
+    estimated_pdf_dict_bytes_within(dict, max_bytes)
+}
+
+/// Source dictionary location for an admitted Type 3 font so the content
+/// interpreter can resolve font-level and per-CharProc `/Resources` in
+/// glyph → font → parent order without embedding uncharged PDF dictionaries
+/// into [`LoadedFont`].
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub enum Type3Source {
+    /// Indirect Type 3 font dictionary object in the PDF file.
+    Object(zpdf_core::ObjectId),
+    /// Inline Type 3 font dictionary located under `/Resources /Font /<name>`
+    /// of an indirect container object (Form XObject, tiling pattern, enclosing
+    /// Type 3 font, or CharProc stream). Stores only a lightweight reload
+    /// reference without cloning the dictionary into `FontCache`.
+    ContainerInlineFont {
+        owner_id: zpdf_core::ObjectId,
+        font_name: String,
+    },
+    /// Inline Type 3 font dictionary located directly under `/Font /<name>` of
+    /// an indirect `/Resources` dictionary object.
+    ResourcesInlineFont {
+        resources_id: zpdf_core::ObjectId,
+        font_name: String,
+    },
+    /// Inline Type 3 font dictionary without an indirect container object;
+    /// retained only when its estimated byte size fits in the font cache
+    /// budget and accounted for in [`FontCache::bytes_used`].
+    Inline(Arc<zpdf_core::PdfDict>),
+    /// Owner-less inline Type 3 font whose source dictionary exceeded the font
+    /// cache budget, so its font/glyph `/Resources` scope could not be retained.
+    Unavailable,
 }
 
 /// Page/display-list font store keyed by [`FontId`].
@@ -2063,8 +4108,38 @@ pub struct FontCache {
     name_to_id: HashMap<String, FontId>,
     next_id: FontId,
     budget: FontCacheBudget,
+    /// Permanent bytes charged for owner-less inline Type 3 font dictionaries
+    /// retained in `type3_sources` (`Type3Source::Inline`). Included in
+    /// [`Self::bytes_used`].
+    type3_inline_bytes: u64,
+    /// Bytes currently charged to reclaimable unadmitted `standby` companions
+    /// and optional descriptor lookup-name overrides. Included in
+    /// [`Self::bytes_used`], and reclaimed before rejecting any primary, Form,
+    /// or drawn-companion admission.
+    standby_bytes: u64,
+    /// Unique `Arc<DescriptorSubstituteSpec>` pointers currently charged in
+    /// `standby_bytes`, allowing O(1) accounting across shared resource aliases.
+    standby_specs: HashSet<usize>,
+    /// Whether any companion entry currently retains an in-memory `standby`
+    /// face (whose shared programs might deduplicate with later primary loads).
+    has_standby_companions: bool,
     provider: Option<Arc<FontProvider>>,
     resolution: Option<Box<resolution::ResolutionCache>>,
+    /// Per-font diagnostics for embedded font programs that failed to decode or
+    /// parse and fell back to substitution or metrics-only mode. Empty maps
+    /// allocate nothing, so normal pages pay zero overhead.
+    embedded_fallbacks: HashMap<FontId, zpdf_core::ProcessingDiagnostics>,
+    /// Partially-readable embedded originals paired with a substituted
+    /// `FontId`. Empty maps allocate nothing.
+    embedded_companions: HashMap<FontId, CompanionEntry>,
+    /// Maps each admitted drawing-only companion/fallback `FontId` back to the
+    /// logical PDF `FontId` whose `/ToUnicode`, `/Encoding`, `cid_cmap`, and
+    /// `font_type` govern text decoding (e.g. for PPTX export). Empty maps
+    /// allocate nothing.
+    drawing_font_originals: HashMap<FontId, FontId>,
+    /// Source dictionary location for admitted Type 3 fonts. Empty maps
+    /// allocate nothing.
+    type3_sources: HashMap<FontId, Type3Source>,
 }
 
 impl FontCache {
@@ -2080,9 +4155,662 @@ impl FontCache {
             name_to_id: HashMap::with_capacity(capacity),
             next_id: 0,
             budget: FontCacheBudget::default(),
+            type3_inline_bytes: 0,
+            standby_bytes: 0,
+            standby_specs: HashSet::new(),
+            has_standby_companions: false,
             provider: None,
             resolution: None,
+            embedded_fallbacks: HashMap::new(),
+            embedded_companions: HashMap::new(),
+            drawing_font_originals: HashMap::new(),
+            type3_sources: HashMap::new(),
         }
+    }
+
+    pub(crate) fn permanent_bytes(&self) -> u64 {
+        self.budget
+            .bytes_used()
+            .saturating_add(self.type3_inline_bytes)
+    }
+
+    /// Maximum bytes available for `self.budget` (font programs and owned
+    /// tables) after deducting retained inline Type 3 source dictionaries.
+    pub(crate) fn font_budget_limit(&self, max_bytes: u64) -> u64 {
+        max_bytes.saturating_sub(self.type3_inline_bytes)
+    }
+
+    /// Record a lightweight reload reference for an inline Type 3 font located
+    /// in an indirect container object's `/Resources /Font`. Skips metrics-only
+    /// Type 3 entries and never overwrites a usable source binding, while
+    /// allowing a reloadable reference to replace [`Type3Source::Unavailable`].
+    #[doc(hidden)]
+    pub fn record_type3_container_source(
+        &mut self,
+        id: FontId,
+        owner_id: zpdf_core::ObjectId,
+        font_name: String,
+    ) {
+        if matches!(
+            self.type3_sources.get(&id),
+            Some(existing) if !matches!(existing, Type3Source::Unavailable)
+        ) {
+            return;
+        }
+        if !self.fonts.get(&id).is_some_and(|f| f.has_type3_programs()) {
+            return;
+        }
+        self.type3_sources.insert(
+            id,
+            Type3Source::ContainerInlineFont {
+                owner_id,
+                font_name,
+            },
+        );
+    }
+
+    /// Record a lightweight reload reference for an inline Type 3 font located
+    /// directly under `/Font /<name>` of an indirect `/Resources` dictionary.
+    /// Skips metrics-only Type 3 entries and never overwrites a usable source
+    /// binding, while allowing a reloadable reference to replace
+    /// [`Type3Source::Unavailable`].
+    #[doc(hidden)]
+    pub fn record_type3_resources_source(
+        &mut self,
+        id: FontId,
+        resources_id: zpdf_core::ObjectId,
+        font_name: String,
+    ) {
+        if matches!(
+            self.type3_sources.get(&id),
+            Some(existing) if !matches!(existing, Type3Source::Unavailable)
+        ) {
+            return;
+        }
+        if !self.fonts.get(&id).is_some_and(|f| f.has_type3_programs()) {
+            return;
+        }
+        self.type3_sources.insert(
+            id,
+            Type3Source::ResourcesInlineFont {
+                resources_id,
+                font_name,
+            },
+        );
+    }
+
+    /// Record an owner-less inline Type 3 font dictionary for `id`, charging
+    /// its estimated retained memory against `max_bytes` and [`Self::bytes_used`].
+    ///
+    /// Skips metrics-only Type 3 entries, never overwrites a usable source
+    /// binding (while allowing replacement of [`Type3Source::Unavailable`]),
+    /// and returns `false` without retaining the dictionary when it would
+    /// exceed `max_bytes`.
+    #[doc(hidden)]
+    pub fn record_type3_inline_source_with_limit(
+        &mut self,
+        id: FontId,
+        dict: Arc<zpdf_core::PdfDict>,
+        max_bytes: u64,
+    ) -> bool {
+        if matches!(
+            self.type3_sources.get(&id),
+            Some(existing) if !matches!(existing, Type3Source::Unavailable)
+        ) {
+            return true;
+        }
+        if !self.fonts.get(&id).is_some_and(|f| f.has_type3_programs()) {
+            return false;
+        }
+        let permanent = self.permanent_bytes();
+        let Some(remaining) = max_bytes.checked_sub(permanent) else {
+            return false;
+        };
+        let Some(dict_bytes) = estimate_pdf_dict_bytes_within(&dict, remaining) else {
+            return false;
+        };
+        let new_permanent = permanent + dict_bytes;
+        self.type3_inline_bytes = self.type3_inline_bytes.saturating_add(dict_bytes);
+        self.type3_sources.insert(id, Type3Source::Inline(dict));
+        if new_permanent.saturating_add(self.standby_bytes) > max_bytes {
+            self.reclaim_standby_for(new_permanent, max_bytes);
+        }
+        true
+    }
+
+    /// Record that an owner-less inline Type 3 font's source dictionary could
+    /// not be retained within the cache budget, so callers must not replay its
+    /// CharProcs against an enclosing parent `/Resources` scope.
+    #[doc(hidden)]
+    pub fn record_type3_source_unavailable(&mut self, id: FontId) {
+        if self.type3_sources.contains_key(&id) {
+            return;
+        }
+        if !self.fonts.get(&id).is_some_and(|f| f.has_type3_programs()) {
+            return;
+        }
+        self.type3_sources.insert(id, Type3Source::Unavailable);
+    }
+
+    /// Look up the source PDF dictionary location for Type 3 font `id`.
+    #[doc(hidden)]
+    pub fn type3_source(&self, id: FontId) -> Option<&Type3Source> {
+        self.type3_sources.get(&id)
+    }
+
+    fn standby_extra_bytes(
+        &self,
+        candidate_standby: Option<&Arc<LoadedFont>>,
+        candidate_spec: Option<&Arc<DescriptorSubstituteSpec>>,
+    ) -> Option<u64> {
+        if self.embedded_companions.is_empty()
+            && candidate_standby.is_none()
+            && candidate_spec.is_none()
+        {
+            return Some(0);
+        }
+        let mut added = 0u64;
+        let mut seen_fonts = HashSet::new();
+        let mut seen_programs = HashSet::new();
+        let standby_iter = self
+            .embedded_companions
+            .values()
+            .filter_map(|entry| entry.standby.as_ref());
+        for font in standby_iter.chain(candidate_standby) {
+            let font_key = Arc::as_ptr(font) as usize;
+            if !self.budget.fonts.contains(&font_key) && seen_fonts.insert(font_key) {
+                added = added.checked_add(font.estimated_owned_cache_bytes())?;
+                for data in font.shared_programs() {
+                    let key = data.as_ptr() as usize;
+                    if !self.budget.programs.contains(&key) && seen_programs.insert(key) {
+                        added = added.checked_add(data.len() as u64)?;
+                    }
+                }
+            }
+        }
+        let mut seen_specs = HashSet::new();
+        let spec_iter = self.embedded_companions.values().filter_map(|entry| {
+            entry
+                .admitted
+                .is_none()
+                .then_some(entry.descriptor_spec.as_ref())
+                .flatten()
+        });
+        for spec in spec_iter.chain(candidate_spec) {
+            let extra = spec.extra_bytes();
+            if extra > 0 && seen_specs.insert(Arc::as_ptr(spec) as usize) {
+                added = added.checked_add(extra)?;
+            }
+        }
+        Some(added)
+    }
+
+    pub(crate) fn recompute_standby_bytes(&mut self) {
+        self.standby_specs.clear();
+        self.has_standby_companions = false;
+        if self.embedded_companions.is_empty() {
+            self.standby_bytes = 0;
+            return;
+        }
+        let mut added = 0u64;
+        let mut seen_fonts = HashSet::new();
+        let mut seen_programs = HashSet::new();
+        for entry in self.embedded_companions.values() {
+            if let Some(font) = entry.standby.as_ref() {
+                self.has_standby_companions = true;
+                let font_key = Arc::as_ptr(font) as usize;
+                if !self.budget.fonts.contains(&font_key) && seen_fonts.insert(font_key) {
+                    added = added.saturating_add(font.estimated_owned_cache_bytes());
+                    for data in font.shared_programs() {
+                        let key = data.as_ptr() as usize;
+                        if !self.budget.programs.contains(&key) && seen_programs.insert(key) {
+                            added = added.saturating_add(data.len() as u64);
+                        }
+                    }
+                }
+            }
+            if entry.admitted.is_none() {
+                if let Some(spec) = entry.descriptor_spec.as_ref() {
+                    let extra = spec.extra_bytes();
+                    if extra > 0 && self.standby_specs.insert(Arc::as_ptr(spec) as usize) {
+                        added = added.saturating_add(extra);
+                    }
+                }
+            }
+        }
+        self.standby_bytes = added;
+    }
+
+    /// Reclaim optional descriptor lookup-name overrides and unadmitted standby
+    /// companions until `permanent_total + self.standby_bytes <= max_bytes`, so
+    /// primary font programs, Form fonts, and drawn companions always take
+    /// priority over optional standby metadata regardless of resource order.
+    pub(crate) fn reclaim_standby_for(&mut self, permanent_total: u64, max_bytes: u64) {
+        if self.standby_bytes == 0 {
+            return;
+        }
+        // Fast path: when no standby companion faces could have deduplicated
+        // against a newly added program and total bytes already fit, avoid
+        // scanning `embedded_companions` (keeps loading N aliases O(N)).
+        if !self.has_standby_companions
+            && permanent_total.saturating_add(self.standby_bytes) <= max_bytes
+        {
+            return;
+        }
+        self.recompute_standby_bytes();
+        if permanent_total.saturating_add(self.standby_bytes) <= max_bytes {
+            return;
+        }
+        // Reclaim optional `/FontDescriptor /FontName` lookup-name overrides
+        // first (grouping aliases that share one `Arc<DescriptorSubstituteSpec>`
+        // so stripping frees the shared bytes immediately in O(N) total work),
+        // keeping zero-byte hints/ordering/ID intact.
+        let mut spec_groups: HashMap<usize, (FontId, u64, Vec<FontId>)> = HashMap::new();
+        for (&id, entry) in &self.embedded_companions {
+            if entry.admitted.is_none() {
+                if let Some(spec) = entry.descriptor_spec.as_ref() {
+                    let extra = spec.extra_bytes();
+                    if extra > 0 {
+                        let ptr = Arc::as_ptr(spec) as usize;
+                        spec_groups
+                            .entry(ptr)
+                            .and_modify(|(min_id, _, ids)| {
+                                *min_id = (*min_id).min(id);
+                                ids.push(id);
+                            })
+                            .or_insert_with(|| (id, extra, vec![id]));
+                    }
+                }
+            }
+        }
+        let mut ordered_groups: Vec<(FontId, usize, u64, Vec<FontId>)> = spec_groups
+            .into_iter()
+            .map(|(ptr, (min_id, extra, ids))| (min_id, ptr, extra, ids))
+            .collect();
+        ordered_groups.sort_unstable_by_key(|&(min_id, _, _, _)| min_id);
+        for (_, ptr, extra, ids) in ordered_groups {
+            let mut stripped_replacement: Option<Arc<DescriptorSubstituteSpec>> = None;
+            for id in ids {
+                if let Some(entry) = self.embedded_companions.get_mut(&id) {
+                    if let Some(spec) = entry.descriptor_spec.as_ref() {
+                        let repl = stripped_replacement
+                            .get_or_insert_with(|| Arc::new(spec.without_lookup_name()));
+                        entry.descriptor_spec = Some(Arc::clone(repl));
+                    }
+                }
+            }
+            if self.standby_specs.remove(&ptr) {
+                self.standby_bytes = self.standby_bytes.saturating_sub(extra);
+            }
+            if permanent_total.saturating_add(self.standby_bytes) <= max_bytes {
+                return;
+            }
+        }
+        let mut standby_ids: Vec<FontId> = self
+            .embedded_companions
+            .iter()
+            .filter_map(|(&id, entry)| entry.standby.is_some().then_some(id))
+            .collect();
+        standby_ids.sort_unstable();
+        for id in standby_ids {
+            if let Some(entry) = self.embedded_companions.get_mut(&id) {
+                entry.standby = None;
+            }
+            self.recompute_standby_bytes();
+            if permanent_total.saturating_add(self.standby_bytes) <= max_bytes {
+                break;
+            }
+        }
+    }
+
+    /// Pair a substituted font `id` with an optional reload `source` and an
+    /// optional in-memory `standby` embedded original within `max_bytes`.
+    ///
+    /// When `standby` fits within `max_bytes` alongside existing permanent and
+    /// standby fonts, it is retained as a budget-charged, reclaimable standby
+    /// copy (so callers invoking `ContentInterpreter::with_fonts` without a
+    /// `PdfFile` can still recover surviving embedded glyphs). When `standby`
+    /// exceeds `max_bytes`, it is dropped immediately and only the lightweight
+    /// `source` reference (if any) is recorded. Returns `true` when `standby`
+    /// was retained.
+    #[doc(hidden)]
+    pub fn record_companion(
+        &mut self,
+        id: FontId,
+        kind: CompanionKind,
+        source: CompanionSource,
+        standby: Option<Arc<LoadedFont>>,
+        max_bytes: u64,
+    ) -> bool {
+        if !self.fonts.contains_key(&id) {
+            return false;
+        }
+        if let Some(existing) = self.embedded_companions.get(&id) {
+            return existing.admitted.is_some() || existing.standby.is_some();
+        }
+        let retained_standby = match standby {
+            Some(comp) => {
+                let permanent = self.permanent_bytes();
+                match self
+                    .standby_extra_bytes(Some(&comp), None)
+                    .and_then(|sb| permanent.checked_add(sb))
+                {
+                    Some(total) if total <= max_bytes => {
+                        self.standby_bytes = total - permanent;
+                        self.has_standby_companions = true;
+                        Some(comp)
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let retained = retained_standby.is_some();
+        if retained
+            || !matches!(source, CompanionSource::None)
+            || matches!(kind, CompanionKind::DescriptorSubstitute { .. })
+        {
+            self.embedded_companions.insert(
+                id,
+                CompanionEntry {
+                    kind,
+                    source,
+                    descriptor_spec: None,
+                    standby: retained_standby,
+                    admitted: None,
+                    failed_budget: None,
+                    failed_program_count: 0,
+                    provider_generation: self.provider.as_ref().map(|p| p.generation()),
+                    missed_codes: HashSet::new(),
+                },
+            );
+        }
+        retained
+    }
+
+    /// Record lightweight descriptor metadata for an embedded primary font so
+    /// unreadable shown glyphs can lazily resolve a descriptor-based substitute
+    /// without retaining uncharged font bytes or needing a `PdfFile`.
+    /// Any optional `lookup_name` override is shared by `Arc` and charged
+    /// incrementally in reclaimable standby bytes so primary font programs
+    /// always take priority over optional descriptor names and loading many
+    /// shared resource aliases stays O(N).
+    #[doc(hidden)]
+    pub fn record_descriptor_substitute(
+        &mut self,
+        id: FontId,
+        spec: Arc<DescriptorSubstituteSpec>,
+        max_bytes: u64,
+    ) {
+        if !self.fonts.contains_key(&id) || self.embedded_companions.contains_key(&id) {
+            return;
+        }
+        let extra = spec.extra_bytes();
+        let spec = if extra == 0 {
+            spec
+        } else {
+            let key = Arc::as_ptr(&spec) as usize;
+            if self.standby_specs.contains(&key) {
+                spec
+            } else {
+                match self
+                    .permanent_bytes()
+                    .checked_add(self.standby_bytes)
+                    .and_then(|used| used.checked_add(extra))
+                {
+                    Some(total) if total <= max_bytes => {
+                        self.standby_specs.insert(key);
+                        self.standby_bytes += extra;
+                        spec
+                    }
+                    _ => Arc::new(spec.without_lookup_name()),
+                }
+            }
+        };
+        let font_file_id = spec.font_file_id;
+        self.embedded_companions.insert(
+            id,
+            CompanionEntry {
+                kind: CompanionKind::DescriptorSubstitute { font_file_id },
+                source: CompanionSource::None,
+                descriptor_spec: Some(spec),
+                standby: None,
+                admitted: None,
+                failed_budget: None,
+                failed_program_count: 0,
+                provider_generation: self.provider.as_ref().map(|p| p.generation()),
+                missed_codes: HashSet::new(),
+            },
+        );
+    }
+
+    /// Pair a substituted font `id` with an indirect PDF font dictionary whose
+    /// partially readable embedded original can be loaded on demand if an
+    /// uncovered glyph actually needs it. Retains no font program bytes and
+    /// charges zero cache budget until used.
+    #[doc(hidden)]
+    pub fn record_deferred_companion_ref(&mut self, id: FontId, font_ref: zpdf_core::ObjectId) {
+        let _ = self.record_companion(
+            id,
+            CompanionKind::EmbeddedOriginal,
+            CompanionSource::Object(font_ref),
+            None,
+            u64::MAX,
+        );
+    }
+
+    /// Pair a substituted font `id` with an already-loaded embedded original
+    /// when `max_bytes` allows, charging the page cache budget before retaining
+    /// the `Arc`. Returns `false` and drops `embedded` if `id` is absent or
+    /// retaining `embedded` would exceed `max_bytes`.
+    #[doc(hidden)]
+    pub fn record_embedded_companion(
+        &mut self,
+        id: FontId,
+        embedded: Arc<LoadedFont>,
+        max_bytes: u64,
+    ) -> bool {
+        self.record_companion(
+            id,
+            CompanionKind::EmbeddedOriginal,
+            CompanionSource::None,
+            Some(embedded),
+            max_bytes,
+        )
+    }
+
+    /// Companion kind registered for `id`, if any.
+    #[doc(hidden)]
+    pub fn companion_kind(&self, id: FontId) -> Option<CompanionKind> {
+        self.embedded_companions.get(&id).map(|entry| entry.kind)
+    }
+
+    /// Whether `id` has a paired embedded-original companion available (either
+    /// deferred, standby, or already admitted) for uncovered substitute glyphs.
+    #[doc(hidden)]
+    pub fn has_embedded_companion(&self, id: FontId) -> bool {
+        self.embedded_companions
+            .get(&id)
+            .is_some_and(|entry| matches!(entry.kind, CompanionKind::EmbeddedOriginal))
+    }
+
+    /// Whether `id` has a paired embedded-original companion that can still be
+    /// probed within `max_bytes` (admitted, standby, or an unfailed deferred
+    /// source). Descriptor-substitute companions on healthy embedded fonts are
+    /// excluded so normal text shows stay on the ordinary fast path unless a
+    /// shown glyph actually proves unreadable.
+    #[doc(hidden)]
+    pub fn has_embedded_companion_for_budget(&self, id: FontId, max_bytes: u64) -> bool {
+        if self.embedded_companions.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.embedded_companions.get(&id) else {
+            return false;
+        };
+        if !matches!(entry.kind, CompanionKind::EmbeddedOriginal) {
+            return false;
+        }
+        self.companion_entry_probeable(entry, max_bytes)
+    }
+
+    /// Whether `id` has a paired descriptor-substitute companion that can still
+    /// be probed within `max_bytes` for an unreadable shown embedded glyph.
+    #[doc(hidden)]
+    pub fn has_descriptor_substitute_for_budget(&self, id: FontId, max_bytes: u64) -> bool {
+        if self.embedded_companions.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.embedded_companions.get(&id) else {
+            return false;
+        };
+        if !matches!(entry.kind, CompanionKind::DescriptorSubstitute { .. }) {
+            return false;
+        }
+        self.companion_entry_probeable(entry, max_bytes)
+    }
+
+    fn companion_entry_probeable(&self, entry: &CompanionEntry, max_bytes: u64) -> bool {
+        if entry.admitted.is_some() || entry.standby.is_some() {
+            return true;
+        }
+        if entry.descriptor_spec.is_none() && matches!(entry.source, CompanionSource::None) {
+            return false;
+        }
+        let remaining = max_bytes.saturating_sub(self.permanent_bytes());
+        if entry.descriptor_spec.is_some() {
+            let current_gen = self.provider.as_ref().map(|p| p.generation());
+            if entry.provider_generation != current_gen {
+                return true;
+            }
+            if entry.failed_program_count != self.budget.programs.len() {
+                return true;
+            }
+            // A descriptor substitute sharing an already-admitted program with
+            // zero owned mapping bytes can still fit when `remaining == 0`;
+            // let `admission_total` decide unless it already failed here.
+            return !entry.failed_budget.is_some_and(|limit| remaining <= limit);
+        }
+        if remaining == 0 {
+            return false;
+        }
+        !entry.failed_budget.is_some_and(|limit| remaining <= limit)
+    }
+
+    /// Whether `id` currently retains an in-memory embedded companion program
+    /// in this page cache (either admitted or in reclaimable standby).
+    #[doc(hidden)]
+    pub fn has_retained_embedded_companion(&self, id: FontId) -> bool {
+        self.embedded_companions
+            .get(&id)
+            .is_some_and(|entry| entry.admitted.is_some() || entry.standby.is_some())
+    }
+
+    /// Whether `id`'s embedded companion has been permanently admitted as a
+    /// drawing face for glyphs that actually used it.
+    #[doc(hidden)]
+    pub fn has_admitted_embedded_companion(&self, id: FontId) -> bool {
+        self.embedded_companions
+            .get(&id)
+            .is_some_and(|entry| entry.admitted.is_some())
+    }
+
+    /// Admit `font` under `name` within `max_bytes`, preserving logical PDF
+    /// metrics/mappings and attaching diagnostics if the program exceeds the
+    /// cache budget.
+    ///
+    /// When the full font program exceeds `max_bytes`, this records a
+    /// `StreamSizeLimit` resource-limit diagnostic, retries admission with
+    /// [`LoadedFont::without_font_program`] (keeping composite segmentation,
+    /// `/W`, `/DW2`, `/Widths`, `/Encoding`, and `/ToUnicode`), and falls back
+    /// to a zero-byte placeholder only if even the logical font does not fit.
+    /// Returns `Err(diagnostics)` only when no entry (not even a placeholder)
+    /// could be admitted.
+    pub fn admit_with_diagnostics(
+        &mut self,
+        name: String,
+        font: Arc<LoadedFont>,
+        mut diagnostics: zpdf_core::ProcessingDiagnostics,
+        object_id: Option<zpdf_core::ObjectId>,
+        max_bytes: u64,
+    ) -> Result<FontId, zpdf_core::ProcessingDiagnostics> {
+        let existed = self.name_to_id.contains_key(&name);
+        if let Some(fid) =
+            self.try_insert_shared_with_limit(name.clone(), Arc::clone(&font), max_bytes)
+        {
+            if !existed && font.has_type3_programs() {
+                if let Some(id) = object_id {
+                    self.type3_sources.insert(fid, Type3Source::Object(id));
+                }
+            }
+            if !diagnostics.is_empty() {
+                self.record_embedded_fallback(fid, diagnostics);
+            }
+            return Ok(fid);
+        }
+        let limit_err = zpdf_core::Error::StreamSizeLimit(max_bytes);
+        if let Some(id) = object_id {
+            diagnostics.record_object_failure(id, &limit_err);
+        } else {
+            diagnostics.record_decode_failure(&limit_err);
+        }
+        let metrics_only = font.without_font_program();
+        let fid = self
+            .try_insert_with_limit(name.clone(), metrics_only, max_bytes)
+            .or_else(|| {
+                self.try_insert_with_limit(
+                    name,
+                    LoadedFont::new_placeholder(font.base_font.clone()),
+                    max_bytes,
+                )
+            });
+        match fid {
+            Some(fid) => {
+                self.record_embedded_fallback(fid, diagnostics);
+                Ok(fid)
+            }
+            None => Err(diagnostics),
+        }
+    }
+
+    /// Record fallback diagnostics associated with `id` when its embedded font
+    /// program failed to decode or parse.
+    pub fn record_embedded_fallback(
+        &mut self,
+        id: FontId,
+        diagnostics: zpdf_core::ProcessingDiagnostics,
+    ) {
+        if diagnostics.is_empty() {
+            return;
+        }
+        self.embedded_fallbacks
+            .entry(id)
+            .and_modify(|existing| existing.merge(diagnostics))
+            .or_insert(diagnostics);
+    }
+
+    /// Diagnostics recorded for `id` when its embedded font program failed and
+    /// fell back, or `None` for valid embedded and normal non-embedded fonts.
+    pub fn embedded_fallback(&self, id: FontId) -> Option<zpdf_core::ProcessingDiagnostics> {
+        if self.embedded_fallbacks.is_empty() {
+            return None;
+        }
+        self.embedded_fallbacks.get(&id).copied()
+    }
+
+    /// Aggregate diagnostics across all fonts in this cache whose embedded
+    /// programs failed to decode or parse.
+    pub fn diagnostics(&self) -> zpdf_core::ProcessingDiagnostics {
+        let mut all = zpdf_core::ProcessingDiagnostics::default();
+        if !self.embedded_fallbacks.is_empty() {
+            let mut ids: Vec<FontId> = self.embedded_fallbacks.keys().copied().collect();
+            ids.sort_unstable();
+            for id in ids {
+                if let Some(&diag) = self.embedded_fallbacks.get(&id) {
+                    all.merge(diag);
+                }
+            }
+        }
+        all
     }
 
     /// Carry the document's provider into nested Form XObject font loading.
@@ -2109,6 +4837,15 @@ impl FontCache {
 
     pub fn get(&self, id: FontId) -> Option<&LoadedFont> {
         self.fonts.get(&id).map(|font| font.as_ref())
+    }
+
+    /// Return the logical PDF font whose text mappings (`/ToUnicode`,
+    /// `/Encoding`, `cid_cmap`, `font_type`, and `base_font`) govern `id`,
+    /// following any admitted drawing-only companion/fallback face back to its
+    /// original PDF font.
+    pub fn logical_font(&self, id: FontId) -> Option<&LoadedFont> {
+        let logical_id = self.drawing_font_originals.get(&id).copied().unwrap_or(id);
+        self.fonts.get(&logical_id).map(|font| font.as_ref())
     }
 
     pub fn get_by_name(&self, name: &str) -> Option<(FontId, &LoadedFont)> {
@@ -2158,11 +4895,21 @@ impl FontCache {
             return Some(existing_id);
         }
 
-        let new_total = self.budget.admission_total(&font, max_bytes)?;
+        let prev_total = self.budget.bytes_used();
+        let prev_programs = self.budget.programs.len();
+        let font_limit = self.font_budget_limit(max_bytes);
+        let new_total = self.budget.admission_total(&font, font_limit)?;
         let id = self.next_free_id()?;
         self.budget.record(&font, new_total);
         self.name_to_id.insert(name, id);
         self.fonts.insert(id, font);
+        let new_permanent = new_total.saturating_add(self.type3_inline_bytes);
+        if new_total != prev_total
+            || self.budget.programs.len() != prev_programs
+            || new_permanent.saturating_add(self.standby_bytes) > max_bytes
+        {
+            self.reclaim_standby_for(new_permanent, max_bytes);
+        }
         Some(id)
     }
 
@@ -2188,9 +4935,11 @@ impl FontCache {
         self.fonts.is_empty()
     }
 
-    /// Estimated retained programs and mappings, accounting for shared ownership.
+    /// Estimated retained programs, inline Type 3 source metadata, and
+    /// mappings, accounting for shared ownership and any retained reclaimable
+    /// standby companions.
     pub fn bytes_used(&self) -> u64 {
-        self.budget.bytes_used()
+        self.permanent_bytes().saturating_add(self.standby_bytes)
     }
 }
 
@@ -2475,12 +5224,679 @@ mod tests {
                     let _ = parse_cff_encoding(&data);
                     let _ = parse_cff_orphan_gids(&data);
                     let _ = parse_cff_charset(&data);
+                    let _ = parse_cff_top_dict_matrix_info(&data);
+                    let _ = parse_cff_dict_font_matrix(&data);
+                    let _ = parse_cff_fd_select(&data, 0, 0, 10);
+                    let _ = cff_effective_font_matrix(&data, 0, 0, 10);
                     for pos in 0..=data.len() {
                         let _ = skip_cff_index(&data, pos);
                     }
                 });
                 assert!(result.is_ok(), "panicked for len={len}, fill={fill:#x}");
             }
+        }
+    }
+
+    fn encode_cff_int(buf: &mut Vec<u8>, v: i32) {
+        buf.push(29);
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn encode_cff_real(buf: &mut Vec<u8>, s: &str) {
+        buf.push(30);
+        let mut nibbles = Vec::new();
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'0'..=b'9' => nibbles.push(bytes[i] - b'0'),
+                b'.' => nibbles.push(0xa),
+                b'-' => nibbles.push(0xe),
+                b'e' | b'E' => {
+                    if bytes.get(i + 1) == Some(&b'-') {
+                        nibbles.push(0xc);
+                        i += 1;
+                    } else {
+                        nibbles.push(0xb);
+                    }
+                }
+                other => panic!("unexpected char in CFF real: {}", other as char),
+            }
+            i += 1;
+        }
+        nibbles.push(0xf);
+        if nibbles.len() % 2 == 1 {
+            nibbles.push(0xf);
+        }
+        for pair in nibbles.as_chunks::<2>().0 {
+            buf.push((pair[0] << 4) | pair[1]);
+        }
+    }
+
+    fn encode_cff_matrix(buf: &mut Vec<u8>, m: &[&str; 6]) {
+        for s in m {
+            encode_cff_real(buf, s);
+        }
+        buf.extend_from_slice(&[12, 7]);
+    }
+
+    fn encode_cff_index(items: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(items.len() as u16).to_be_bytes());
+        if items.is_empty() {
+            return out;
+        }
+        out.push(2); // 2-byte offsets
+        let mut offset = 1u16;
+        out.extend_from_slice(&offset.to_be_bytes());
+        for item in items {
+            offset = offset.checked_add(item.len() as u16).unwrap();
+            out.extend_from_slice(&offset.to_be_bytes());
+        }
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    /// Type 2 charstring for a rectangle from (100, 100) to (300, 500).
+    fn rect_charstring() -> Vec<u8> {
+        vec![
+            239, 239, 21, // 100 100 rmoveto
+            247, 92, 6, // 200 hlineto
+            248, 36, 7, // 400 vlineto
+            251, 92, 6, // -200 hlineto
+            252, 36, 7,  // -400 vlineto
+            14, // endchar
+        ]
+    }
+
+    fn build_synthetic_simple_cff(top_matrix: Option<[&str; 6]>) -> Vec<u8> {
+        let name_idx = encode_cff_index(&[b"TestCFF"]);
+        let string_idx = encode_cff_index(&[]);
+        let gsubr_idx = encode_cff_index(&[]);
+        let rect = rect_charstring();
+        let notdef = vec![14u8]; // endchar
+        let charstrings_idx = encode_cff_index(&[&notdef, &rect]);
+        let charset = vec![0u8, 0x00, 0x01]; // format 0: GID 1 -> SID 1 (space)
+        let private_dict = vec![139u8, 20]; // defaultWidthX = 0
+
+        // Compute top dict size via fixed 5-byte integer offsets.
+        let build_top = |charset_off: usize, cs_off: usize, priv_off: usize| -> Vec<u8> {
+            let mut d = Vec::new();
+            if let Some(m) = &top_matrix {
+                encode_cff_matrix(&mut d, m);
+            }
+            encode_cff_int(&mut d, charset_off as i32);
+            d.push(15);
+            encode_cff_int(&mut d, cs_off as i32);
+            d.push(17);
+            encode_cff_int(&mut d, private_dict.len() as i32);
+            encode_cff_int(&mut d, priv_off as i32);
+            d.push(18);
+            d
+        };
+
+        let dummy_top = build_top(0, 0, 0);
+        let top_idx_len = encode_cff_index(&[&dummy_top]).len();
+        let charset_off = 4 + name_idx.len() + top_idx_len + string_idx.len() + gsubr_idx.len();
+        let cs_off = charset_off + charset.len();
+        let priv_off = cs_off + charstrings_idx.len();
+        let top = build_top(charset_off, cs_off, priv_off);
+        let top_idx = encode_cff_index(&[&top]);
+        assert_eq!(top_idx.len(), top_idx_len);
+
+        let mut cff = vec![1u8, 0, 4, 1];
+        cff.extend_from_slice(&name_idx);
+        cff.extend_from_slice(&top_idx);
+        cff.extend_from_slice(&string_idx);
+        cff.extend_from_slice(&gsubr_idx);
+        cff.extend_from_slice(&charset);
+        cff.extend_from_slice(&charstrings_idx);
+        cff.extend_from_slice(&private_dict);
+        cff
+    }
+
+    fn build_synthetic_cid_cff(
+        top_matrix: Option<[&str; 6]>,
+        fd0_matrix: Option<[&str; 6]>,
+        fd1_matrix: Option<[&str; 6]>,
+        fd_select_format3: bool,
+    ) -> Vec<u8> {
+        let name_idx = encode_cff_index(&[b"TestCIDCFF"]);
+        let string_idx = encode_cff_index(&[b"Adobe", b"Identity"]);
+        let gsubr_idx = encode_cff_index(&[]);
+        let notdef = vec![14u8];
+        let rect = rect_charstring();
+        let charstrings_idx = encode_cff_index(&[&notdef, &rect, &rect]);
+        // Format 0 charset: GID 1 -> CID 1, GID 2 -> CID 2.
+        let charset = vec![0u8, 0x00, 0x01, 0x00, 0x02];
+        let fd_select = if fd_select_format3 {
+            // Format 3: nRanges=2, [0..2)->FD 0, [2..3)->FD 1, sentinel=3.
+            vec![3u8, 0, 2, 0, 0, 0, 0, 2, 1, 0, 3]
+        } else {
+            // Format 0: GID 0->FD 0, GID 1->FD 0, GID 2->FD 1.
+            vec![0u8, 0, 0, 1]
+        };
+        let private_dict = vec![139u8, 20];
+
+        let build_fd = |m: &Option<[&str; 6]>, priv_off: usize| -> Vec<u8> {
+            let mut d = Vec::new();
+            if let Some(mat) = m {
+                encode_cff_matrix(&mut d, mat);
+            }
+            encode_cff_int(&mut d, private_dict.len() as i32);
+            encode_cff_int(&mut d, priv_off as i32);
+            d.push(18);
+            d
+        };
+
+        let build_top =
+            |charset_off: usize, cs_off: usize, fd_arr_off: usize, fd_sel_off: usize| -> Vec<u8> {
+                let mut d = Vec::new();
+                // ROS: SID 391 ("Adobe"), SID 392 ("Identity"), Supplement 0
+                encode_cff_int(&mut d, 391);
+                encode_cff_int(&mut d, 392);
+                encode_cff_int(&mut d, 0);
+                d.extend_from_slice(&[12, 30]);
+                if let Some(mat) = &top_matrix {
+                    encode_cff_matrix(&mut d, mat);
+                }
+                encode_cff_int(&mut d, charset_off as i32);
+                d.push(15);
+                encode_cff_int(&mut d, cs_off as i32);
+                d.push(17);
+                encode_cff_int(&mut d, fd_arr_off as i32);
+                d.extend_from_slice(&[12, 36]);
+                encode_cff_int(&mut d, fd_sel_off as i32);
+                d.extend_from_slice(&[12, 37]);
+                d
+            };
+
+        let dummy_top = build_top(0, 0, 0, 0);
+        let top_idx_len = encode_cff_index(&[&dummy_top]).len();
+        let dummy_fd0 = build_fd(&fd0_matrix, 0);
+        let dummy_fd1 = build_fd(&fd1_matrix, 0);
+        let fd_array_len = encode_cff_index(&[&dummy_fd0, &dummy_fd1]).len();
+
+        let charset_off = 4 + name_idx.len() + top_idx_len + string_idx.len() + gsubr_idx.len();
+        let cs_off = charset_off + charset.len();
+        let fd_sel_off = cs_off + charstrings_idx.len();
+        let fd_arr_off = fd_sel_off + fd_select.len();
+        let priv_off = fd_arr_off + fd_array_len;
+
+        let top = build_top(charset_off, cs_off, fd_arr_off, fd_sel_off);
+        let top_idx = encode_cff_index(&[&top]);
+        let fd0 = build_fd(&fd0_matrix, priv_off);
+        let fd1 = build_fd(&fd1_matrix, priv_off);
+        let fd_array = encode_cff_index(&[&fd0, &fd1]);
+        assert_eq!(top_idx.len(), top_idx_len);
+        assert_eq!(fd_array.len(), fd_array_len);
+
+        let mut cff = vec![1u8, 0, 4, 1];
+        cff.extend_from_slice(&name_idx);
+        cff.extend_from_slice(&top_idx);
+        cff.extend_from_slice(&string_idx);
+        cff.extend_from_slice(&gsubr_idx);
+        cff.extend_from_slice(&charset);
+        cff.extend_from_slice(&charstrings_idx);
+        cff.extend_from_slice(&fd_select);
+        cff.extend_from_slice(&fd_array);
+        cff.extend_from_slice(&private_dict);
+        cff
+    }
+
+    fn outline_bbox(outline: &GlyphOutline) -> (f64, f64, f64, f64) {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut visit = |x: f64, y: f64| {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        };
+        for cmd in &outline.commands {
+            match *cmd {
+                OutlineCommand::MoveTo(x, y) | OutlineCommand::LineTo(x, y) => visit(x, y),
+                OutlineCommand::QuadTo(x1, y1, x, y) => {
+                    visit(x1, y1);
+                    visit(x, y);
+                }
+                OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
+                    visit(x1, y1);
+                    visit(x2, y2);
+                    visit(x, y);
+                }
+                OutlineCommand::Close => {}
+            }
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    #[test]
+    fn cff_top_dict_font_matrix_scales_and_shears_outlines() {
+        // 2000-unit FontMatrix [0.0005 0 0 0.0005 0 0]: raw [100..300] x [100..500]
+        // becomes [50..150] x [50..250] in 1000-UPM space.
+        let cff_half = build_synthetic_simple_cff(Some(["5E-4", "0", "0", "0.0005", "0", "0"]));
+        let font_half = LoadedFont::new_with_data(
+            PdfFontType::Type1,
+            "HalfScale".into(),
+            cff_half,
+            CidWidths::new(1000.0),
+        );
+        let outline = font_half.glyph_outline(1).expect("gid 1 outline");
+        let (x0, y0, x1, y1) = outline_bbox(&outline);
+        assert!((x0 - 50.0).abs() < 1e-6, "x0={x0}");
+        assert!((y0 - 50.0).abs() < 1e-6, "y0={y0}");
+        assert!((x1 - 150.0).abs() < 1e-6, "x1={x1}");
+        assert!((y1 - 250.0).abs() < 1e-6, "y1={y1}");
+
+        // Sheared + translated matrix [0.001 0 0.0002 0.0005 0.01 -0.02]:
+        // x' = x + 0.2*y + 10, y' = 0.5*y - 20.
+        // Corner (100,100) -> (130, 30); (300,500) -> (410, 230).
+        let cff_shear =
+            build_synthetic_simple_cff(Some(["0.001", "0", "0.0002", "0.0005", "0.01", "-0.02"]));
+        let font_shear = LoadedFont::new_with_data(
+            PdfFontType::Type1,
+            "Sheared".into(),
+            cff_shear,
+            CidWidths::new(1000.0),
+        );
+        let outline = font_shear.glyph_outline(1).expect("gid 1 outline");
+        let (x0, y0, x1, y1) = outline_bbox(&outline);
+        assert!((x0 - 130.0).abs() < 1e-6, "x0={x0}");
+        assert!((y0 - 30.0).abs() < 1e-6, "y0={y0}");
+        assert!((x1 - 410.0).abs() < 1e-6, "x1={x1}");
+        assert!((y1 - 230.0).abs() < 1e-6, "y1={y1}");
+    }
+
+    #[test]
+    fn cff_cid_per_fd_font_matrix_honored_for_format0_and_format3() {
+        for fd_select_format3 in [false, true] {
+            // Common Adobe CID layout: Top DICT has identity [1 0 0 1 0 0],
+            // FD 0 has [0.001 0 0 0.001 0 0] (1x), FD 1 has [0.0005 0 0 0.0005 0 0] (0.5x).
+            let cff = build_synthetic_cid_cff(
+                Some(["1", "0", "0", "1", "0", "0"]),
+                Some(["0.001", "0", "0", "0.001", "0", "0"]),
+                Some(["0.0005", "0", "0", "0.0005", "0", "0"]),
+                fd_select_format3,
+            );
+            let font = LoadedFont::new_with_data(
+                PdfFontType::Type0CidType2,
+                "CidPerFd".into(),
+                cff,
+                CidWidths::new(1000.0),
+            );
+            let b1 = outline_bbox(&font.glyph_outline(1).expect("cid 1"));
+            assert!((b1.0 - 100.0).abs() < 1e-6 && (b1.2 - 300.0).abs() < 1e-6);
+            assert!((b1.1 - 100.0).abs() < 1e-6 && (b1.3 - 500.0).abs() < 1e-6);
+
+            let b2 = outline_bbox(&font.glyph_outline(2).expect("cid 2"));
+            assert!((b2.0 - 50.0).abs() < 1e-6 && (b2.2 - 150.0).abs() < 1e-6);
+            assert!((b2.1 - 50.0).abs() < 1e-6 && (b2.3 - 250.0).abs() < 1e-6);
+        }
+
+        // Verify concatenation order: FD matrix applies first in charstring space,
+        // then Top DICT matrix applies.
+        // FD 1: scale 0.5 and translate (0, 200) -> (100,100) becomes (50, 250), (300,500) becomes (150, 450).
+        // Top:  [0.001 0 0.0002 0.001 0 0] (shears x by +0.2*y):
+        //   (50, 250)  -> (50 + 50, 250) = (100, 250)
+        //   (150, 450) -> (150 + 90, 450) = (240, 450)
+        let cff_concat = build_synthetic_cid_cff(
+            Some(["0.001", "0", "0.0002", "0.001", "0", "0"]),
+            None,
+            Some(["0.5", "0", "0", "0.5", "0", "200"]),
+            true,
+        );
+        let font_concat = LoadedFont::new_with_data(
+            PdfFontType::Type0CidType2,
+            "CidConcat".into(),
+            cff_concat,
+            CidWidths::new(1000.0),
+        );
+        // CID 1 (FD 0, no FD matrix): only Top shear applies: (100,100)->(120,100), (300,500)->(400,500).
+        let b1 = outline_bbox(&font_concat.glyph_outline(1).expect("cid 1"));
+        assert!(
+            (b1.0 - 120.0).abs() < 1e-6 && (b1.2 - 400.0).abs() < 1e-6,
+            "{b1:?}"
+        );
+        assert!(
+            (b1.1 - 100.0).abs() < 1e-6 && (b1.3 - 500.0).abs() < 1e-6,
+            "{b1:?}"
+        );
+
+        // CID 2 (FD 1): FD first, then Top -> [100..240] x [250..450].
+        let b2 = outline_bbox(&font_concat.glyph_outline(2).expect("cid 2"));
+        assert!(
+            (b2.0 - 100.0).abs() < 1e-6 && (b2.2 - 240.0).abs() < 1e-6,
+            "{b2:?}"
+        );
+        assert!(
+            (b2.1 - 250.0).abs() < 1e-6 && (b2.3 - 450.0).abs() < 1e-6,
+            "{b2:?}"
+        );
+
+        // Omitted Top DICT FontMatrix + present FD FontMatrix: must use the FD
+        // matrix directly without double-scaling by default 0.001.
+        let cff_omitted_top = build_synthetic_cid_cff(
+            None,
+            Some(["0.001", "0", "0", "0.001", "0", "0"]),
+            Some(["0.0005", "0", "0", "0.0005", "0", "0"]),
+            true,
+        );
+        let font_omitted_top = LoadedFont::new_with_data(
+            PdfFontType::Type0CidType2,
+            "CidOmittedTop".into(),
+            cff_omitted_top,
+            CidWidths::new(1000.0),
+        );
+        let b1 = outline_bbox(&font_omitted_top.glyph_outline(1).expect("cid 1"));
+        assert!(
+            (b1.0 - 100.0).abs() < 1e-6 && (b1.2 - 300.0).abs() < 1e-6,
+            "{b1:?}"
+        );
+        assert!(
+            (b1.1 - 100.0).abs() < 1e-6 && (b1.3 - 500.0).abs() < 1e-6,
+            "{b1:?}"
+        );
+        let b2 = outline_bbox(&font_omitted_top.glyph_outline(2).expect("cid 2"));
+        assert!(
+            (b2.0 - 50.0).abs() < 1e-6 && (b2.2 - 150.0).abs() < 1e-6,
+            "{b2:?}"
+        );
+        assert!(
+            (b2.1 - 50.0).abs() < 1e-6 && (b2.3 - 250.0).abs() < 1e-6,
+            "{b2:?}"
+        );
+    }
+
+    #[test]
+    fn cff_real_decoder_rejects_reserved_and_non_finite_values() {
+        let mut pos = 0;
+        assert_eq!(parse_cff_real(&[0x5c, 0x4f], &mut pos), Some(5e-4));
+        assert_eq!(pos, 2);
+
+        // Reserved nibble 0xd must fail cleanly while still advancing past 0xf.
+        let mut pos = 0;
+        assert_eq!(parse_cff_real(&[0x1d, 0x0f, 0x99], &mut pos), None);
+        assert_eq!(pos, 2);
+
+        // Overflowing exponent -> infinity -> rejected cleanly.
+        let mut pos = 0;
+        assert_eq!(parse_cff_real(&[0x1b, 0x99, 0x9f], &mut pos), None);
+        assert_eq!(pos, 3);
+    }
+
+    #[test]
+    fn overflowing_font_matrix_leaves_outline_finite_and_unmodified() {
+        // Finite CFF matrices that overflow f64 or f32 when multiplied by
+        // units_per_em / coordinates must not inject non-finite outline points.
+        for extreme in [
+            ["1E307", "0", "0", "1E307", "0", "0"],
+            ["1E36", "0", "0", "1E36", "0", "0"],
+        ] {
+            let cff = build_synthetic_simple_cff(Some(extreme));
+            let font = LoadedFont::new_with_data(
+                PdfFontType::Type1,
+                "ExtremeMatrix".into(),
+                cff,
+                CidWidths::new(1000.0),
+            );
+            let outline = font.glyph_outline(1).expect("gid 1 outline remains usable");
+            let (x0, y0, x1, y1) = outline_bbox(&outline);
+            assert!((x0 - 100.0).abs() < 1e-6 && (x1 - 300.0).abs() < 1e-6);
+            assert!((y0 - 100.0).abs() < 1e-6 && (y1 - 500.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn cff2_non_1000_upem_glyph_outline_uses_design_units_and_ignores_fd_font_matrix() {
+        fn encode_cff2_index(items: &[&[u8]]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+            if items.is_empty() {
+                return out;
+            }
+            out.push(2);
+            let mut offset = 1u16;
+            out.extend_from_slice(&offset.to_be_bytes());
+            for item in items {
+                offset = offset.checked_add(item.len() as u16).unwrap();
+                out.extend_from_slice(&offset.to_be_bytes());
+            }
+            for item in items {
+                out.extend_from_slice(item);
+            }
+            out
+        }
+
+        // CFF2 variable charstring for gid 1 in 2000-UPEM design units:
+        // default master (wght=400) draws rectangle (200, 200) -> (600, 1000);
+        // bold master (wght=900, region 0 scalar=1.0) widens right edge by +200
+        // via CFF2 `blend` (op 16) to (200, 200) -> (800, 1000).
+        fn encode_cs_int(out: &mut Vec<u8>, v: i32) {
+            if (-107..=107).contains(&v) {
+                out.push((v + 139) as u8);
+            } else if (108..=1131).contains(&v) {
+                let d = v - 108;
+                out.push((247 + d / 256) as u8);
+                out.push((d % 256) as u8);
+            } else if (-1131..=-108).contains(&v) {
+                let d = -v - 108;
+                out.push((251 + d / 256) as u8);
+                out.push((d % 256) as u8);
+            } else {
+                panic!("unexpected test charstring int {v}");
+            }
+        }
+        let mut rect_cs = Vec::new();
+        encode_cs_int(&mut rect_cs, 200);
+        encode_cs_int(&mut rect_cs, 200);
+        rect_cs.push(21); // rmoveto -> (200, 200)
+        encode_cs_int(&mut rect_cs, 400);
+        encode_cs_int(&mut rect_cs, 200);
+        encode_cs_int(&mut rect_cs, 1);
+        rect_cs.push(16); // blend (n=1, k=1): dx = 400 + 200 * scalar
+        encode_cs_int(&mut rect_cs, 0);
+        rect_cs.push(5); // rlineto -> (600 + 200*scalar, 200)
+        encode_cs_int(&mut rect_cs, 0);
+        encode_cs_int(&mut rect_cs, 800);
+        rect_cs.push(5); // rlineto -> (600 + 200*scalar, 1000)
+        encode_cs_int(&mut rect_cs, -400);
+        encode_cs_int(&mut rect_cs, -200);
+        encode_cs_int(&mut rect_cs, 1);
+        rect_cs.push(16); // blend (n=1, k=1): dx = -400 - 200 * scalar
+        encode_cs_int(&mut rect_cs, 0);
+        rect_cs.push(5); // rlineto -> (200, 1000)
+
+        let char_strings = encode_cff2_index(&[&[], &rect_cs]);
+        let global_subrs = encode_cff2_index(&[]);
+
+        // Conforming CFF2 VariationStore paired with `fvar` (`wght` 400..900):
+        // 1 axis, 1 region [start=0.0, peak=1.0, end=1.0] in F2DOT14, and 1
+        // ItemVariationData subtable referencing region 0.
+        let mut vstore = Vec::new();
+        vstore.extend_from_slice(&30u16.to_be_bytes()); // length = 30
+        vstore.extend_from_slice(&1u16.to_be_bytes()); // format = 1
+        vstore.extend_from_slice(&12u32.to_be_bytes()); // variationRegionListOffset = 12
+        vstore.extend_from_slice(&1u16.to_be_bytes()); // itemVariationDataCount = 1
+        vstore.extend_from_slice(&22u32.to_be_bytes()); // itemVariationDataOffsets[0] = 22
+                                                        // VariationRegionList (offset 12, 10 bytes):
+        vstore.extend_from_slice(&1u16.to_be_bytes()); // axisCount = 1
+        vstore.extend_from_slice(&1u16.to_be_bytes()); // regionCount = 1
+        vstore.extend_from_slice(&0i16.to_be_bytes()); // startCoord = 0.0
+        vstore.extend_from_slice(&0x4000i16.to_be_bytes()); // peakCoord = 1.0 (F2DOT14)
+        vstore.extend_from_slice(&0x4000i16.to_be_bytes()); // endCoord = 1.0 (F2DOT14)
+                                                            // ItemVariationData[0] (offset 22, 8 bytes):
+        vstore.extend_from_slice(&0u16.to_be_bytes()); // itemCount = 0 (deltas inline in charstrings)
+        vstore.extend_from_slice(&0u16.to_be_bytes()); // wordDeltaCount = 0
+        vstore.extend_from_slice(&1u16.to_be_bytes()); // regionIndexCount = 1
+        vstore.extend_from_slice(&0u16.to_be_bytes()); // regionIndexes[0] = 0
+
+        let build_cff2_sfnt = |include_unsupported_fd_matrix: bool| -> Vec<u8> {
+            // Fixed-width 5-byte DICT integers (`29 <i32>`) keep Top DICT byte
+            // length invariant when plugging in final table offsets.
+            let push_i32 = |out: &mut Vec<u8>, v: i32| {
+                out.push(29);
+                out.extend_from_slice(&v.to_be_bytes());
+            };
+            let mut fd = Vec::new();
+            if include_unsupported_fd_matrix {
+                // Unsupported in CFF2 FontDICT (OpenType CFF2 allows only
+                // PrivateDICTOffset); must NOT rescale gid 1.
+                encode_cff_matrix(&mut fd, &["0.002", "0", "0", "0.002", "0", "0"]);
+            }
+            // Per OpenType CFF2 FontDICT spec, an empty Private DICT encodes
+            // both size and offset as `0 0`.
+            push_i32(&mut fd, 0); // Private DICT size = 0
+            push_i32(&mut fd, 0); // Private DICT offset = 0
+            fd.push(18); // Private
+            let fd_array = encode_cff2_index(&[&fd]);
+
+            let build_top = |cs_off: usize, fd_arr_off: usize, vstore_off: usize| -> Vec<u8> {
+                let mut d = Vec::new();
+                // Conforming 2000-UPEM Top DICT FontMatrix = 1 / 2000.
+                encode_cff_matrix(&mut d, &["0.0005", "0", "0", "0.0005", "0", "0"]);
+                push_i32(&mut d, cs_off as i32);
+                d.push(17); // CharStrings
+                push_i32(&mut d, fd_arr_off as i32);
+                d.extend_from_slice(&[12, 36]); // FDArray
+                push_i32(&mut d, vstore_off as i32);
+                d.push(24); // vstore
+                d
+            };
+
+            let top_len = build_top(0, 0, 0).len();
+            let cs_off = 5 + top_len + global_subrs.len();
+            let fd_arr_off = cs_off + char_strings.len();
+            let vstore_off = fd_arr_off + fd_array.len();
+            let top = build_top(cs_off, fd_arr_off, vstore_off);
+            assert_eq!(top.len(), top_len);
+
+            let mut cff2 = vec![2u8, 0, 5];
+            cff2.extend_from_slice(&(top.len() as u16).to_be_bytes());
+            cff2.extend_from_slice(&top);
+            cff2.extend_from_slice(&global_subrs);
+            cff2.extend_from_slice(&char_strings);
+            cff2.extend_from_slice(&fd_array);
+            cff2.extend_from_slice(&vstore);
+
+            // Conforming `fvar` table declaring one `wght` axis [400, 400, 900].
+            let mut fvar = Vec::new();
+            fvar.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // majorVersion=1, minorVersion=0
+            fvar.extend_from_slice(&16u16.to_be_bytes()); // axesArrayOffset = 16
+            fvar.extend_from_slice(&2u16.to_be_bytes()); // reserved = 2
+            fvar.extend_from_slice(&1u16.to_be_bytes()); // axisCount = 1
+            fvar.extend_from_slice(&20u16.to_be_bytes()); // axisSize = 20
+            fvar.extend_from_slice(&0u16.to_be_bytes()); // instanceCount = 0
+            fvar.extend_from_slice(&8u16.to_be_bytes()); // instanceSize = axisCount * 4 + 4
+            fvar.extend_from_slice(b"wght");
+            fvar.extend_from_slice(&(400i32 << 16).to_be_bytes()); // minValue = 400.0
+            fvar.extend_from_slice(&(400i32 << 16).to_be_bytes()); // defaultValue = 400.0
+            fvar.extend_from_slice(&(900i32 << 16).to_be_bytes()); // maxValue = 900.0
+            fvar.extend_from_slice(&0u16.to_be_bytes()); // flags = 0
+            fvar.extend_from_slice(&256u16.to_be_bytes()); // axisNameID
+
+            // Conforming OpenType variable sfnt (`OTTO`) with `CFF2`, `fvar`,
+            // `head` (UPEM=2000), `hhea`, `hmtx` (gid 1 advance=1200), and
+            // `maxp` (v0.5, numGlyphs=2).
+            let mut head = vec![0u8; 54];
+            head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+            head[18..20].copy_from_slice(&2000u16.to_be_bytes()); // unitsPerEm = 2000
+            head[40..42].copy_from_slice(&2000i16.to_be_bytes());
+            head[42..44].copy_from_slice(&2000i16.to_be_bytes());
+
+            let mut hhea = vec![0u8; 36];
+            hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            hhea[4..6].copy_from_slice(&1600i16.to_be_bytes()); // ascender
+            hhea[6..8].copy_from_slice(&(-400i16).to_be_bytes()); // descender
+            hhea[34..36].copy_from_slice(&2u16.to_be_bytes()); // numberOfHMetrics = 2
+
+            let mut hmtx = Vec::new();
+            hmtx.extend_from_slice(&1000u16.to_be_bytes()); // gid 0 advance
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+            hmtx.extend_from_slice(&1200u16.to_be_bytes()); // gid 1 advance
+            hmtx.extend_from_slice(&200i16.to_be_bytes());
+
+            let mut maxp = Vec::new();
+            maxp.extend_from_slice(&0x0000_5000u32.to_be_bytes()); // CFF/CFF2 version 0.5
+            maxp.extend_from_slice(&2u16.to_be_bytes()); // numGlyphs = 2
+
+            let tables: [(&[u8; 4], &[u8]); 6] = [
+                (b"CFF2", &cff2),
+                (b"fvar", &fvar),
+                (b"head", &head),
+                (b"hhea", &hhea),
+                (b"hmtx", &hmtx),
+                (b"maxp", &maxp),
+            ];
+            let num_tables = tables.len() as u16;
+            let mut sfnt = Vec::new();
+            sfnt.extend_from_slice(b"OTTO");
+            sfnt.extend_from_slice(&num_tables.to_be_bytes());
+            sfnt.extend_from_slice(&64u16.to_be_bytes());
+            sfnt.extend_from_slice(&2u16.to_be_bytes());
+            sfnt.extend_from_slice(&(num_tables * 16 - 64).to_be_bytes());
+            let mut offset = 12 + tables.len() * 16;
+            for (tag, data) in tables {
+                sfnt.extend_from_slice(tag);
+                sfnt.extend_from_slice(&0u32.to_be_bytes());
+                sfnt.extend_from_slice(&(offset as u32).to_be_bytes());
+                sfnt.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                offset += (data.len() + 3) & !3;
+            }
+            for (_, data) in tables {
+                sfnt.extend_from_slice(data);
+                while sfnt.len() % 4 != 0 {
+                    sfnt.push(0);
+                }
+            }
+            sfnt
+        };
+
+        for include_unsupported_fd_matrix in [false, true] {
+            let sfnt = build_cff2_sfnt(include_unsupported_fd_matrix);
+            let mut font = LoadedFont::new_with_data(
+                PdfFontType::TrueType,
+                "SyntheticCFF2".into(),
+                sfnt,
+                CidWidths::new(1000.0),
+            );
+            assert_eq!(font.units_per_em, 2000.0);
+
+            // Default master (wght=400): outline stays in 2000-UPEM design units.
+            let outline = font
+                .glyph_outline(1)
+                .expect("gid 1 CFF2 outline must extract through LoadedFont::glyph_outline");
+            assert_eq!(outline.advance_width, 1200.0);
+            let (x0, y0, x1, y1) = outline_bbox(&outline);
+            assert!(
+                (x0 - 200.0).abs() < 1e-6 && (x1 - 600.0).abs() < 1e-6,
+                "CFF2 default x bbox must stay in 2000-UPEM design units (fd_matrix={include_unsupported_fd_matrix}): got ({x0}, {x1})"
+            );
+            assert!(
+                (y0 - 200.0).abs() < 1e-6 && (y1 - 1000.0).abs() < 1e-6,
+                "CFF2 default y bbox must stay in 2000-UPEM design units (fd_matrix={include_unsupported_fd_matrix}): got ({y0}, {y1})"
+            );
+
+            // Bold master (wght=900): real CFF2 `blend` delta widens x1 from 600 to 800
+            // while remaining in 2000-UPEM design units and ignoring FD FontMatrix.
+            font.set_variations(Some(900.0), None, None, false);
+            let bold_outline = font
+                .glyph_outline(1)
+                .expect("varied gid 1 CFF2 outline must extract");
+            let (bx0, by0, bx1, by1) = outline_bbox(&bold_outline);
+            assert!(
+                (bx0 - 200.0).abs() < 1e-6 && (bx1 - 800.0).abs() < 1e-6,
+                "CFF2 varied x bbox must widen to (200, 800) in 2000-UPEM units (fd_matrix={include_unsupported_fd_matrix}): got ({bx0}, {bx1})"
+            );
+            assert!(
+                (by0 - 200.0).abs() < 1e-6 && (by1 - 1000.0).abs() < 1e-6,
+                "CFF2 varied y bbox must stay (200, 1000) in 2000-UPEM units (fd_matrix={include_unsupported_fd_matrix}): got ({by0}, {by1})"
+            );
         }
     }
 
@@ -2504,6 +5920,46 @@ mod tests {
         // the font's 1000-unit advance scale here. The content interpreter
         // applies the divisor when converting this value to text space.
         assert!((font.simple_glyph_advance(33, 1) - 1400.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn type3_explicit_g0_char_proc_is_accessible_in_both_accessors() {
+        let mut char_procs = HashMap::new();
+        let g0_stream: Arc<[u8]> = Arc::from(b"500 0 d0 0 0 400 400 re f".as_slice());
+        char_procs.insert("g0".into(), Arc::clone(&g0_stream));
+        let mut encoding = vec![String::new(); 256];
+        encoding[65] = "g0".into();
+
+        let font_matrix = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0];
+        let font = LoadedFont::new_with_data(
+            PdfFontType::Type3 {
+                font_matrix,
+                char_procs,
+                encoding,
+                widths: vec![500.0],
+                first_char: 65,
+            },
+            "Type3G0".into(),
+            Vec::new(),
+            CidWidths::new(500.0),
+        );
+
+        let (stream, matrix) = font
+            .type3_glyph_stream(65)
+            .expect("explicitly encoded /g0 CharProc must resolve in type3_glyph_stream");
+        assert_eq!(stream, g0_stream.as_ref());
+        assert_eq!(matrix, font_matrix);
+
+        let (name, entry_stream, entry_matrix) = font
+            .type3_glyph_entry(65)
+            .expect("explicitly encoded /g0 CharProc must resolve in type3_glyph_entry");
+        assert_eq!(name, "g0");
+        assert_eq!(entry_stream.as_ref(), g0_stream.as_ref());
+        assert_eq!(entry_matrix, font_matrix);
+
+        // Unassigned slots (empty string) still return None.
+        assert!(font.type3_glyph_stream(66).is_none());
+        assert!(font.type3_glyph_entry(66).is_none());
     }
 
     /// `/Widths` starts at `/FirstChar`: a code below it has no entry and
@@ -2640,6 +6096,1536 @@ mod tests {
         assert_eq!(
             cache.try_insert_with_limit("D".into(), LoadedFont::new_placeholder("D".into()), 8),
             Some(2)
+        );
+    }
+
+    /// Build a minimal TrueType sfnt with custom per-glyph `glyf` records and an
+    /// optional Unicode format-4 + MacRoman format-0 `cmap`.
+    fn build_glyf_sfnt(
+        glyph_records: &[Vec<u8>],
+        cmap_entries: &[(u16, u16)],
+        mac_roman: bool,
+    ) -> Vec<u8> {
+        let num_glyphs = glyph_records.len() as u16;
+        let mut head = head_table();
+        head[50..52].copy_from_slice(&1u16.to_be_bytes()); // long loca
+
+        let mut glyf = Vec::new();
+        let mut loca = Vec::with_capacity((glyph_records.len() + 1) * 4);
+        for rec in glyph_records {
+            loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+            glyf.extend_from_slice(rec);
+            while !glyf.len().is_multiple_of(4) {
+                glyf.push(0);
+            }
+        }
+        loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+        if !cmap_entries.is_empty() || mac_roman {
+            // Build cmap with optional (1,0) MacRoman format 0 and (3,1) Unicode format 4.
+            let mut subtables: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+            if mac_roman {
+                let mut f0 = vec![0u8; 262];
+                f0[0..2].copy_from_slice(&0u16.to_be_bytes());
+                f0[2..4].copy_from_slice(&262u16.to_be_bytes());
+                for &(cp, gid) in cmap_entries {
+                    if cp < 256 {
+                        f0[6 + cp as usize] = gid as u8;
+                    }
+                }
+                subtables.push((1, 0, f0));
+            }
+            if !cmap_entries.is_empty() {
+                let mut sorted = cmap_entries.to_vec();
+                sorted.sort_by_key(|&(cp, _)| cp);
+                let seg_count = sorted.len() + 1;
+                let seg_count_x2 = (seg_count * 2) as u16;
+                let mut f4 = Vec::new();
+                f4.extend_from_slice(&4u16.to_be_bytes()); // format
+                let len_pos = f4.len();
+                f4.extend_from_slice(&0u16.to_be_bytes()); // length placeholder
+                f4.extend_from_slice(&0u16.to_be_bytes()); // language
+                f4.extend_from_slice(&seg_count_x2.to_be_bytes());
+                let search_range = 2 * (1u16 << (seg_count as u16).ilog2());
+                f4.extend_from_slice(&search_range.to_be_bytes());
+                f4.extend_from_slice(&((seg_count as u16).ilog2() as u16).to_be_bytes());
+                f4.extend_from_slice(&(seg_count_x2 - search_range).to_be_bytes());
+                for &(cp, _) in &sorted {
+                    f4.extend_from_slice(&cp.to_be_bytes());
+                }
+                f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+                f4.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+                for &(cp, _) in &sorted {
+                    f4.extend_from_slice(&cp.to_be_bytes());
+                }
+                f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
+                for &(cp, gid) in &sorted {
+                    let delta = gid.wrapping_sub(cp) as i16;
+                    f4.extend_from_slice(&delta.to_be_bytes());
+                }
+                f4.extend_from_slice(&1i16.to_be_bytes());
+                for _ in 0..seg_count {
+                    f4.extend_from_slice(&0u16.to_be_bytes());
+                }
+                let f4_len = f4.len() as u16;
+                f4[len_pos..len_pos + 2].copy_from_slice(&f4_len.to_be_bytes());
+                subtables.push((3, 1, f4));
+            }
+            let header_len = 4 + subtables.len() * 8;
+            let mut cmap = Vec::new();
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+            cmap.extend_from_slice(&(subtables.len() as u16).to_be_bytes());
+            let mut off = header_len as u32;
+            for (pid, eid, data) in &subtables {
+                cmap.extend_from_slice(&pid.to_be_bytes());
+                cmap.extend_from_slice(&eid.to_be_bytes());
+                cmap.extend_from_slice(&off.to_be_bytes());
+                off += data.len() as u32;
+            }
+            for (_, _, data) in subtables {
+                cmap.extend_from_slice(&data);
+            }
+            tables.push((*b"cmap", cmap));
+        }
+        tables.push((*b"glyf", glyf));
+        tables.push((*b"head", head));
+        tables.push((*b"hhea", hhea_table()));
+        tables.push((*b"loca", loca));
+        tables.push((*b"maxp", maxp_table(num_glyphs)));
+        build_sfnt(&tables)
+    }
+
+    fn simple_rect_glyf() -> Vec<u8> {
+        let mut g = Vec::new();
+        g.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours = 1
+        g.extend_from_slice(&0i16.to_be_bytes()); // xMin
+        g.extend_from_slice(&0i16.to_be_bytes()); // yMin
+        g.extend_from_slice(&500i16.to_be_bytes()); // xMax
+        g.extend_from_slice(&700i16.to_be_bytes()); // yMax
+        g.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3
+        g.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+        g.extend_from_slice(&[1, 1, 1, 1]); // 4 on-curve points, 16-bit deltas
+        for dx in [0i16, 500, 0, -500] {
+            g.extend_from_slice(&dx.to_be_bytes());
+        }
+        for dy in [0i16, 0, 700, 0] {
+            g.extend_from_slice(&dy.to_be_bytes());
+        }
+        g
+    }
+
+    #[test]
+    fn substitute_consults_tounicode_before_macroman_cmap_slots() {
+        let sfnt = build_glyf_sfnt(
+            &[vec![], simple_rect_glyf(), simple_rect_glyf()],
+            &[(0x41, 1), (0x42, 2)],
+            true,
+        );
+        let mut font = LoadedFont::new_substitute(
+            PdfFontType::TrueType,
+            "SubMac".into(),
+            Arc::from(sfnt),
+            0,
+            CidWidths::new(500.0),
+        )
+        .expect("substitute");
+        font.symbolic = true;
+        font.encoding = None;
+        font.to_unicode = Some(cmap::ToUnicodeMap::parse(
+            b"1 beginbfchar <41> <0042> endbfchar",
+        ));
+
+        // 0x41 maps to 'B' (GID 2) via /ToUnicode, NOT 'A' (GID 1) via MacRoman cmap.
+        assert_eq!(font.code_to_gid(0x41), Some(2));
+        // Codes absent from /ToUnicode still fall back to raw cmap slots.
+        assert_eq!(font.code_to_gid(0x42), Some(2));
+    }
+
+    #[test]
+    fn zero_contour_space_glyph_is_usable_while_zeroed_visible_glyf_is_rejected() {
+        // Valid 10-byte zero-contour header (numberOfContours = 0, bbox = 0).
+        let zero_contour_10 = vec![0u8; 10];
+
+        // 1. Space-only /CIDToGIDMap mapping GID 1 with a 10-byte zero-contour header.
+        let space_cid_sfnt = build_glyf_sfnt(&[vec![], zero_contour_10.clone()], &[], false);
+        let mut cid_font = LoadedFont::new_with_data(
+            PdfFontType::Type0CidType2,
+            "SpaceOnlyCID".into(),
+            space_cid_sfnt,
+            CidWidths::new(500.0),
+        );
+        cid_font.cid_to_gid = Some(HashMap::from([(1u16, 1u16)]));
+        assert!(
+            cid_font.has_usable_embedded_outlines(),
+            "valid 10-byte zero-contour space glyph must be accepted"
+        );
+
+        // 2. Simple space-only subset mapping U+0020 -> GID 1 (10-byte zero-contour header).
+        let space_simple_sfnt =
+            build_glyf_sfnt(&[vec![], zero_contour_10.clone()], &[(0x20, 1)], false);
+        let space_simple = LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "SpaceOnlySimple".into(),
+            space_simple_sfnt,
+            CidWidths::new(500.0),
+        );
+        assert!(space_simple.has_usable_embedded_outlines());
+
+        // 3. Zero-contour 10-byte header mapped to visible 'A' in cmap -> rejected.
+        let hidden_a_sfnt = build_glyf_sfnt(&[vec![], zero_contour_10], &[(0x41, 1)], false);
+        let hidden_a = LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "HiddenVisibleA".into(),
+            hidden_a_sfnt,
+            CidWidths::new(500.0),
+        );
+        assert!(!hidden_a.has_usable_embedded_outlines());
+
+        // 4. Wiped 32-byte all-zero glyf payload -> rejected even without cmap.
+        let wiped_sfnt = build_glyf_sfnt(&[vec![], vec![0u8; 32]], &[], false);
+        let mut wiped = LoadedFont::new_with_data(
+            PdfFontType::Type0CidType2,
+            "WipedGlyf".into(),
+            wiped_sfnt,
+            CidWidths::new(500.0),
+        );
+        wiped.cid_to_gid = Some(HashMap::from([(1u16, 1u16)]));
+        assert!(!wiped.has_usable_embedded_outlines());
+
+        // 5. Valid zero-contour space with phantom-point hinting instructions
+        //    (10-byte header + instructionLength=6 + 6 instruction bytes,
+        //    4-byte aligned to 20 bytes) -> accepted.
+        let mut hinted_space = vec![0u8; 10];
+        hinted_space.extend_from_slice(&6u16.to_be_bytes());
+        hinted_space.extend_from_slice(&[0xB0, 0x00, 0xB0, 0x01, 0x20, 0x00]);
+        let hinted_sfnt = build_glyf_sfnt(&[vec![], hinted_space], &[], false);
+        let mut hinted = LoadedFont::new_with_data(
+            PdfFontType::Type0CidType2,
+            "HintedSpaceCID".into(),
+            hinted_sfnt,
+            CidWidths::new(500.0),
+        );
+        hinted.cid_to_gid = Some(HashMap::from([(1u16, 1u16)]));
+        assert!(
+            hinted.has_usable_embedded_outlines(),
+            "zero-contour space glyph with valid hinting instructions must be accepted"
+        );
+
+        // 6. Zero-contour glyph with truncated instructionLength past slice bounds -> rejected.
+        let mut truncated_instr = vec![0u8; 10];
+        truncated_instr.extend_from_slice(&40u16.to_be_bytes());
+        truncated_instr.extend_from_slice(&[0xB0, 0x00, 0x00, 0x00]);
+        let truncated_sfnt = build_glyf_sfnt(&[vec![], truncated_instr], &[], false);
+        let mut truncated = LoadedFont::new_with_data(
+            PdfFontType::Type0CidType2,
+            "TruncatedInstrCID".into(),
+            truncated_sfnt,
+            CidWidths::new(500.0),
+        );
+        truncated.cid_to_gid = Some(HashMap::from([(1u16, 1u16)]));
+        assert!(!truncated.has_usable_embedded_outlines());
+    }
+
+    #[test]
+    fn embedded_outline_failure_rate_excludes_valid_blank_glyphs() {
+        // 1 drawn glyph (GID 1) + 2 valid zero-length loca blank glyphs (GIDs 2, 3).
+        let sfnt = build_glyf_sfnt(&[vec![], simple_rect_glyf(), vec![], vec![]], &[], false);
+        let mut font = LoadedFont::new_with_data(
+            PdfFontType::Type0CidType2,
+            "ValidCJKWithBlanks".into(),
+            sfnt,
+            CidWidths::new(1000.0),
+        );
+        font.cid_to_gid = Some(HashMap::from([(1, 1), (2, 2), (3, 3)]));
+        assert!(font.has_usable_embedded_outlines());
+        assert_eq!(font.embedded_outline_failure_rate(), 0.0);
+    }
+
+    #[test]
+    fn cmap_blank_probe_is_range_aware_and_strictly_bounded() {
+        let build_with_cmap_groups = |format: u16, groups: &[(u32, u32, u32)]| -> Vec<u8> {
+            let mut head = head_table();
+            head[50..52].copy_from_slice(&1u16.to_be_bytes()); // long loca
+            let zero_contour = vec![0u8; 10];
+            let mut glyf = Vec::new();
+            let mut loca = Vec::new();
+            // GID 0 = empty, GID 1 = 10-byte zero-contour header
+            loca.extend_from_slice(&0u32.to_be_bytes());
+            loca.extend_from_slice(&0u32.to_be_bytes());
+            glyf.extend_from_slice(&zero_contour);
+            glyf.extend_from_slice(&[0, 0]); // 4-byte align
+            loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+
+            let subtable_len = (16 + groups.len() * 12) as u32;
+            let mut subtable = Vec::with_capacity(subtable_len as usize);
+            subtable.extend_from_slice(&format.to_be_bytes());
+            subtable.extend_from_slice(&0u16.to_be_bytes()); // reserved
+            subtable.extend_from_slice(&subtable_len.to_be_bytes());
+            subtable.extend_from_slice(&0u32.to_be_bytes()); // language
+            subtable.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+            for &(s, e, g) in groups {
+                subtable.extend_from_slice(&s.to_be_bytes());
+                subtable.extend_from_slice(&e.to_be_bytes());
+                subtable.extend_from_slice(&g.to_be_bytes());
+            }
+            let mut cmap = Vec::new();
+            cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+            cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+            cmap.extend_from_slice(&3u16.to_be_bytes()); // Windows
+            cmap.extend_from_slice(&10u16.to_be_bytes()); // Unicode full repertoire
+            cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+            cmap.extend_from_slice(&subtable);
+
+            build_sfnt(&[
+                (*b"cmap", cmap),
+                (*b"glyf", glyf),
+                (*b"head", head),
+                (*b"hhea", hhea_table()),
+                (*b"loca", loca),
+                (*b"maxp", maxp_table(2)),
+            ])
+        };
+
+        // 1. Adversarial Format 12 spanning the full u32 space: 0x41 -> GID 1
+        //    must finish in O(1) without expanding 4.29B codepoints, and reject.
+        let huge_f12 = build_with_cmap_groups(12, &[(0x41, u32::MAX, 1)]);
+        let font_f12 = LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "HugeFormat12".into(),
+            huge_f12,
+            CidWidths::new(500.0),
+        );
+        assert!(!font_f12.has_usable_embedded_outlines());
+
+        // 2. Adversarial Format 13 mapping [0..=u32::MAX] -> GID 1 must finish
+        //    in O(1) and detect visible scalars in the range.
+        let huge_f13 = build_with_cmap_groups(13, &[(0, u32::MAX, 1)]);
+        let font_f13 = LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "HugeFormat13".into(),
+            huge_f13,
+            CidWidths::new(500.0),
+        );
+        assert!(!font_f13.has_usable_embedded_outlines());
+
+        // 3. Adversarial Format 13 covering only surrogates/PUA (non-visible)
+        //    leaves the zero-contour blank glyph accepted in O(1).
+        let pua_f13 = build_with_cmap_groups(13, &[(0xD800, 0xF8FF, 1)]);
+        let font_pua = LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "PuaFormat13".into(),
+            pua_f13,
+            CidWidths::new(500.0),
+        );
+        assert!(font_pua.has_usable_embedded_outlines());
+
+        // 4. Oversized group count past CMAP_PROBE_BUDGET stops early and
+        //    leaves the probe inconclusive rather than stalling font load.
+        let mut many_groups: Vec<(u32, u32, u32)> = (0..resolution::CMAP_PROBE_BUDGET as u32 + 128)
+            .map(|i| (0x1000 + i, 0x1000 + i, 2))
+            .collect();
+        many_groups.push((0x0041, 0x0041, 1));
+        let huge_groups = build_with_cmap_groups(12, &many_groups);
+        let font_budget = LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "BudgetExhaustedCmap".into(),
+            huge_groups,
+            CidWidths::new(500.0),
+        );
+        assert!(
+            font_budget.has_usable_embedded_outlines(),
+            "exhausted cmap probe budget must leave the blank check inconclusive"
+        );
+    }
+
+    #[test]
+    fn embedded_companion_is_charged_against_page_budget_on_retention() {
+        let primary_bytes = include_bytes!("../tests/fixtures/coverage-primary.ttf");
+        let primary = Arc::new(
+            LoadedFont::new_substitute(
+                PdfFontType::TrueType,
+                "PrimarySub".into(),
+                Arc::from(primary_bytes.as_slice()),
+                0,
+                CidWidths::new(1000.0),
+            )
+            .unwrap(),
+        );
+        let companion = Arc::new(LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "EmbeddedOriginal".into(),
+            primary_bytes.to_vec(),
+            CidWidths::new(1000.0),
+        ));
+        let primary_cost = primary.estimated_cache_bytes();
+        let companion_cost = companion.estimated_cache_bytes();
+        let combined_cost = primary_cost + companion_cost;
+
+        // 1. Budget fits primary, rejects unused companion: no strong Arc retained.
+        let mut tight = FontCache::new();
+        let fid = tight
+            .try_insert_shared_with_limit("F1".into(), Arc::clone(&primary), combined_cost - 1)
+            .expect("primary fits");
+        let weak_font = Arc::downgrade(&companion);
+        let weak_data = Arc::downgrade(companion.font_data.as_ref().unwrap());
+        assert!(!tight.record_embedded_companion(fid, Arc::clone(&companion), combined_cost - 1));
+        assert!(!tight.has_embedded_companion(fid));
+        assert_eq!(tight.bytes_used(), primary_cost);
+        drop(companion);
+        assert!(
+            weak_font.upgrade().is_none() && weak_data.upgrade().is_none(),
+            "rejected companion must not be retained by FontCache"
+        );
+
+        // 2. Budget fits both: companion is charged immediately upon retention,
+        //    and lazy drawing admission does not double-charge it.
+        let companion = Arc::new(LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "EmbeddedOriginal".into(),
+            primary_bytes.to_vec(),
+            CidWidths::new(1000.0),
+        ));
+        let mut ample = FontCache::new();
+        let fid = ample
+            .try_insert_shared_with_limit("F1".into(), primary, combined_cost)
+            .expect("primary fits");
+        assert!(ample.record_embedded_companion(fid, companion, combined_cost));
+        assert!(ample.has_embedded_companion(fid));
+        assert_eq!(ample.bytes_used(), combined_cost);
+
+        let resolved = ample
+            .resolve_embedded_companion_glyph(
+                DrawingGlyph {
+                    font_id: fid,
+                    glyph_id: 0,
+                },
+                b'A' as u32,
+                b'A' as u32,
+                1,
+                combined_cost,
+            )
+            .expect("uncovered glyph resolves from retained companion");
+        assert_ne!(resolved.font_id, fid);
+        assert_eq!(
+            ample.bytes_used(),
+            combined_cost,
+            "drawing admission must not double-charge an already-budgeted companion"
+        );
+    }
+
+    #[test]
+    fn deferred_companion_remembers_budget_failures_without_poisoning_glyph_misses() {
+        let primary_bytes = include_bytes!("../tests/fixtures/coverage-primary.ttf");
+        let primary = Arc::new(
+            LoadedFont::new_substitute(
+                PdfFontType::TrueType,
+                "PrimarySub".into(),
+                Arc::from(primary_bytes.as_slice()),
+                0,
+                CidWidths::new(1000.0),
+            )
+            .unwrap(),
+        );
+        let companion = Arc::new(LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "EmbeddedOriginal".into(),
+            primary_bytes.to_vec(),
+            CidWidths::new(1000.0),
+        ));
+        let primary_cost = primary.estimated_cache_bytes();
+        let companion_cost = companion.estimated_cache_bytes();
+        let tight = primary_cost + companion_cost / 2;
+        let ample = primary_cost + companion_cost;
+
+        // 1. Definitive FailedForBudget: never retried at same or smaller budget
+        //    across distinct missing glyphs, but retries if budget is raised.
+        let mut cache = FontCache::new();
+        let fid = cache
+            .try_insert_shared_with_limit("F1".into(), Arc::clone(&primary), tight)
+            .unwrap();
+        cache.record_deferred_companion_ref(fid, zpdf_core::ObjectId(10, 0));
+        let mut load_calls = 0usize;
+        for ch in *b"ABC" {
+            let res = cache.resolve_embedded_companion_glyph_with(
+                DrawingGlyph {
+                    font_id: fid,
+                    glyph_id: 0,
+                },
+                ch as u32,
+                ch as u32,
+                1,
+                tight,
+                |_, _| {
+                    load_calls += 1;
+                    DeferredCompanionLoad::FailedForBudget
+                },
+            );
+            assert!(res.is_none());
+        }
+        assert_eq!(
+            load_calls, 1,
+            "definitive load/budget failure must not retry subsequent missing glyphs"
+        );
+        assert!(!cache.has_embedded_companion_for_budget(fid, tight));
+        // Smaller budget also short-circuits without calling load_deferred.
+        assert!(cache
+            .resolve_embedded_companion_glyph_with(
+                DrawingGlyph {
+                    font_id: fid,
+                    glyph_id: 0,
+                },
+                b'D' as u32,
+                b'D' as u32,
+                1,
+                tight - 1,
+                |_, _| {
+                    load_calls += 1;
+                    DeferredCompanionLoad::FailedForBudget
+                },
+            )
+            .is_none());
+        assert_eq!(load_calls, 1);
+        // Raising max_bytes past the failed watermark allows a retry that succeeds.
+        assert!(cache.has_embedded_companion_for_budget(fid, ample));
+        let resolved = cache.resolve_embedded_companion_glyph_with(
+            DrawingGlyph {
+                font_id: fid,
+                glyph_id: 0,
+            },
+            b'A' as u32,
+            b'A' as u32,
+            1,
+            ample,
+            |_, _| {
+                load_calls += 1;
+                DeferredCompanionLoad::Loaded(Arc::clone(&companion))
+            },
+        );
+        assert!(resolved.is_some());
+        assert_eq!(load_calls, 2);
+
+        // 2. Post-load admission failure (Loaded exceeds max_bytes) also records
+        //    the failed watermark and stops retrying at the same budget.
+        let mut cache_admit = FontCache::new();
+        let fid_admit = cache_admit
+            .try_insert_shared_with_limit("F1".into(), Arc::clone(&primary), ample - 1)
+            .unwrap();
+        cache_admit.record_deferred_companion_ref(fid_admit, zpdf_core::ObjectId(11, 0));
+        let mut admit_calls = 0usize;
+        for ch in *b"AB" {
+            assert!(cache_admit
+                .resolve_embedded_companion_glyph_with(
+                    DrawingGlyph {
+                        font_id: fid_admit,
+                        glyph_id: 0,
+                    },
+                    ch as u32,
+                    ch as u32,
+                    1,
+                    ample - 1,
+                    |_, _| {
+                        admit_calls += 1;
+                        DeferredCompanionLoad::Loaded(Arc::clone(&companion))
+                    },
+                )
+                .is_none());
+        }
+        assert_eq!(admit_calls, 1);
+
+        // 3. Glyph-specific miss and transient Unavailable do NOT poison the budget.
+        let mut cache_miss = FontCache::new();
+        let fid_miss = cache_miss
+            .try_insert_shared_with_limit("F1".into(), primary, ample)
+            .unwrap();
+        cache_miss.record_deferred_companion_ref(fid_miss, zpdf_core::ObjectId(12, 0));
+        // Transient Unavailable leaves companion retryable at the same budget.
+        assert!(cache_miss
+            .resolve_embedded_companion_glyph(
+                DrawingGlyph {
+                    font_id: fid_miss,
+                    glyph_id: 0,
+                },
+                b'A' as u32,
+                b'A' as u32,
+                1,
+                ample,
+            )
+            .is_none());
+        assert!(cache_miss.has_embedded_companion_for_budget(fid_miss, ample));
+        // Glyph-specific miss (code 0x1F600 absent from coverage-primary.ttf)
+        // must not admit the companion OR poison subsequent glyphs at the same
+        // budget, AND repeated misses for the same code must hit the bounded
+        // page-local miss cache without reloading the deferred companion again.
+        let mut miss_load_calls = 0usize;
+        for _ in 0..5 {
+            assert!(cache_miss
+                .resolve_embedded_companion_glyph_with(
+                    DrawingGlyph {
+                        font_id: fid_miss,
+                        glyph_id: 0,
+                    },
+                    0x1F600,
+                    0x1F600,
+                    2,
+                    ample,
+                    |_, _| {
+                        miss_load_calls += 1;
+                        DeferredCompanionLoad::Loaded(Arc::clone(&companion))
+                    },
+                )
+                .is_none());
+        }
+        assert_eq!(
+            miss_load_calls, 1,
+            "repeated misses for the same code must not reload the deferred companion"
+        );
+        assert!(!cache_miss.has_retained_embedded_companion(fid_miss));
+        assert_eq!(cache_miss.bytes_used(), primary_cost);
+        assert!(cache_miss.has_embedded_companion_for_budget(fid_miss, ample));
+        // Subsequent drawable glyph 'A' still succeeds and admits the companion.
+        let ok = cache_miss.resolve_embedded_companion_glyph_with(
+            DrawingGlyph {
+                font_id: fid_miss,
+                glyph_id: 0,
+            },
+            b'A' as u32,
+            b'A' as u32,
+            1,
+            ample,
+            |_, _| {
+                miss_load_calls += 1;
+                DeferredCompanionLoad::Loaded(Arc::clone(&companion))
+            },
+        );
+        assert!(ok.is_some());
+        assert_eq!(miss_load_calls, 2);
+        assert!(cache_miss.has_retained_embedded_companion(fid_miss));
+        assert_eq!(cache_miss.bytes_used(), ample);
+    }
+
+    #[test]
+    fn descriptor_substitute_reuses_glyph_classification_and_run_candidate_across_misses() {
+        let primary_bytes = include_bytes!("../tests/fixtures/coverage-primary.ttf");
+        let bold_bytes = include_bytes!("../tests/fixtures/coverage-bold.ttf");
+        // BOLD_TTF contains only 'A' (not 'B' or 'C').
+        let provider = Arc::new(FontProvider::memory_only());
+        provider
+            .register_with_aliases(bold_bytes.as_slice(), 0, &["ReuseRunCandidate"])
+            .unwrap();
+
+        let mut primary = LoadedFont::new_with_data(
+            PdfFontType::TrueType,
+            "ABCDEF+ReuseRunCandidate".into(),
+            primary_bytes.to_vec(),
+            CidWidths::new(1000.0),
+        );
+        primary.encoding = Some(encoding::Encoding::win_ansi());
+        let gid_a = primary.code_to_gid(b'A' as u16).unwrap();
+        let gid_b = primary.code_to_gid(b'B' as u16).unwrap();
+        let gid_c = primary.code_to_gid(b'C' as u16).unwrap();
+        let primary = Arc::new(primary);
+
+        let mut cache = FontCache::new().with_provider(provider);
+        let max_bytes = 4 * 1024 * 1024;
+        let fid = cache
+            .try_insert_shared_with_limit("F1".into(), primary, max_bytes)
+            .unwrap();
+        cache.record_descriptor_substitute(
+            fid,
+            Arc::new(DescriptorSubstituteSpec {
+                lookup_name: None,
+                hints: system::SubstituteHints::default(),
+                ordering: None,
+                font_file_id: None,
+            }),
+            max_bytes,
+        );
+
+        let mut run_candidate: Option<Arc<LoadedFont>> = None;
+
+        // 1. Passing cached `original_unreadable = Some(false)` short-circuits
+        //    before building or admitting any substitute.
+        assert!(cache
+            .resolve_embedded_companion_glyph_in_run(
+                DrawingGlyph {
+                    font_id: fid,
+                    glyph_id: gid_a,
+                },
+                b'A' as u32,
+                b'A' as u32,
+                1,
+                max_bytes,
+                Some(false),
+                None,
+                Some(&mut run_candidate),
+                |_, _| DeferredCompanionLoad::Unavailable,
+            )
+            .is_none());
+        assert!(run_candidate.is_none());
+        assert!(!cache.has_admitted_embedded_companion(fid));
+
+        // 2. First distinct miss ('B', absent from BOLD_TTF) builds the
+        //    descriptor substitute once into `run_candidate` without admitting.
+        assert!(cache
+            .resolve_embedded_companion_glyph_in_run(
+                DrawingGlyph {
+                    font_id: fid,
+                    glyph_id: gid_b,
+                },
+                b'B' as u32,
+                b'B' as u32,
+                1,
+                max_bytes,
+                Some(true),
+                None,
+                Some(&mut run_candidate),
+                |_, _| DeferredCompanionLoad::Unavailable,
+            )
+            .is_none());
+        assert!(!cache.has_admitted_embedded_companion(fid));
+        let candidate_ptr = Arc::as_ptr(
+            run_candidate
+                .as_ref()
+                .expect("descriptor substitute cached for current run"),
+        );
+
+        // 3. Second distinct miss ('C', also absent from BOLD_TTF) reuses the
+        //    exact same `Arc<LoadedFont>` without rebuilding or admitting.
+        assert!(cache
+            .resolve_embedded_companion_glyph_in_run(
+                DrawingGlyph {
+                    font_id: fid,
+                    glyph_id: gid_c,
+                },
+                b'C' as u32,
+                b'C' as u32,
+                1,
+                max_bytes,
+                Some(true),
+                None,
+                Some(&mut run_candidate),
+                |_, _| DeferredCompanionLoad::Unavailable,
+            )
+            .is_none());
+        assert!(!cache.has_admitted_embedded_companion(fid));
+        assert_eq!(
+            Arc::as_ptr(run_candidate.as_ref().unwrap()),
+            candidate_ptr,
+            "second distinct miss must reuse the same constructed substitute"
+        );
+
+        // 4. First covered glyph ('A') permanently admits that exact candidate.
+        let drawn = cache
+            .resolve_embedded_companion_glyph_in_run(
+                DrawingGlyph {
+                    font_id: fid,
+                    glyph_id: gid_a,
+                },
+                b'A' as u32,
+                b'A' as u32,
+                1,
+                max_bytes,
+                Some(true),
+                None,
+                Some(&mut run_candidate),
+                |_, _| DeferredCompanionLoad::Unavailable,
+            )
+            .expect("covered glyph 'A' must draw from reused substitute");
+        assert!(cache.has_admitted_embedded_companion(fid));
+        assert_eq!(
+            cache.get(drawn.font_id).unwrap() as *const LoadedFont,
+            candidate_ptr,
+            "admitted drawing font must be the reused run candidate"
+        );
+    }
+
+    #[test]
+    fn descriptor_budget_watermark_resets_when_shared_program_set_changes() {
+        let primary_bytes = include_bytes!("../tests/fixtures/coverage-primary.ttf");
+        // Register PRIMARY_TTF (~18 KB) under two distinct names sharing one Arc<[u8]>.
+        let provider = Arc::new(FontProvider::memory_only());
+        provider
+            .register_with_aliases(primary_bytes.as_slice(), 0, &["WatermarkF1", "WatermarkF2"])
+            .unwrap();
+
+        let make_primary = |name: &str| {
+            let mut f = LoadedFont::new_with_data(
+                PdfFontType::TrueType,
+                name.into(),
+                primary_bytes.to_vec(),
+                CidWidths::new(1000.0),
+            );
+            f.encoding = Some(encoding::Encoding::win_ansi());
+            Arc::new(f)
+        };
+        let f1 = make_primary("ABCDEF+WatermarkF1");
+        let f2 = make_primary("GHIJKL+WatermarkF2");
+        let gid_a = f1.code_to_gid(b'A' as u16).unwrap();
+
+        // Measure the exact full and incremental (shared-program) costs of a
+        // descriptor substitute for f1/f2.
+        let mut probe_cache = FontCache::new().with_provider(Arc::clone(&provider));
+        let pf1 = probe_cache
+            .try_insert_shared_with_limit("F1".into(), Arc::clone(&f1), u64::MAX)
+            .unwrap();
+        probe_cache.record_descriptor_substitute(
+            pf1,
+            Arc::new(DescriptorSubstituteSpec {
+                lookup_name: None,
+                hints: system::SubstituteHints::default(),
+                ordering: None,
+                font_file_id: None,
+            }),
+            u64::MAX,
+        );
+        let sub_drawn = probe_cache
+            .resolve_embedded_companion_glyph_in_run(
+                DrawingGlyph {
+                    font_id: pf1,
+                    glyph_id: gid_a,
+                },
+                b'A' as u32,
+                b'A' as u32,
+                1,
+                u64::MAX,
+                Some(true),
+                None,
+                None,
+                |_, _| DeferredCompanionLoad::Unavailable,
+            )
+            .unwrap();
+        let sub_full_cost = probe_cache
+            .get(sub_drawn.font_id)
+            .unwrap()
+            .estimated_cache_bytes();
+        let sub_owned_cost = sub_full_cost - primary_bytes.len() as u64;
+        assert!(sub_owned_cost > 0 && sub_owned_cost + 4096 < sub_full_cost);
+
+        let mut cache = FontCache::new().with_provider(provider);
+        let fid1 = cache
+            .try_insert_shared_with_limit("F1".into(), f1, u64::MAX)
+            .unwrap();
+        let fid2 = cache
+            .try_insert_shared_with_limit("F2".into(), f2, u64::MAX)
+            .unwrap();
+        for fid in [fid1, fid2] {
+            cache.record_descriptor_substitute(
+                fid,
+                Arc::new(DescriptorSubstituteSpec {
+                    lookup_name: None,
+                    hints: system::SubstituteHints::default(),
+                    ordering: None,
+                    font_file_id: None,
+                }),
+                u64::MAX,
+            );
+        }
+        let base_used = cache.bytes_used();
+
+        // 1. F1 needs `sub_full_cost` (program not yet admitted), fails with
+        //    `sub_owned_cost + 2048` free (< `sub_full_cost`).
+        let lim1 = base_used + sub_owned_cost + 2048;
+        assert!(cache
+            .resolve_embedded_companion_glyph_in_run(
+                DrawingGlyph {
+                    font_id: fid1,
+                    glyph_id: gid_a,
+                },
+                b'A' as u32,
+                b'A' as u32,
+                1,
+                lim1,
+                Some(true),
+                None,
+                None,
+                |_, _| DeferredCompanionLoad::Unavailable,
+            )
+            .is_none());
+
+        // 2. F2 admits the shared PRIMARY_TTF program (program count grows!).
+        assert!(cache
+            .resolve_embedded_companion_glyph_in_run(
+                DrawingGlyph {
+                    font_id: fid2,
+                    glyph_id: gid_a,
+                },
+                b'A' as u32,
+                b'A' as u32,
+                1,
+                u64::MAX,
+                Some(true),
+                None,
+                None,
+                |_, _| DeferredCompanionLoad::Unavailable,
+            )
+            .is_some());
+        let after_f2 = cache.bytes_used();
+
+        // 3. F1 now needs only `sub_owned_cost`, fails at `sub_owned_cost - 1`
+        //    free. Because `program_count` changed, the watermark must reset to
+        //    `sub_owned_cost - 1` instead of retaining the older larger value!
+        assert!(cache
+            .resolve_embedded_companion_glyph_in_run(
+                DrawingGlyph {
+                    font_id: fid1,
+                    glyph_id: gid_a,
+                },
+                b'A' as u32,
+                b'A' as u32,
+                1,
+                after_f2 + sub_owned_cost - 1,
+                Some(true),
+                None,
+                None,
+                |_, _| DeferredCompanionLoad::Unavailable,
+            )
+            .is_none());
+
+        // 4. Raising the budget to `after_f2 + sub_owned_cost` (still LESS free
+        //    space than step 1's `sub_owned_cost + 2048`!) MUST now succeed!
+        assert!(
+            cache.has_descriptor_substitute_for_budget(fid1, after_f2 + sub_owned_cost),
+            "reset watermark must allow retry once incremental cost fits"
+        );
+        assert!(
+            cache
+                .resolve_embedded_companion_glyph_in_run(
+                    DrawingGlyph {
+                        font_id: fid1,
+                        glyph_id: gid_a,
+                    },
+                    b'A' as u32,
+                    b'A' as u32,
+                    1,
+                    after_f2 + sub_owned_cost,
+                    Some(true),
+                    None,
+                    None,
+                    |_, _| DeferredCompanionLoad::Unavailable,
+                )
+                .is_some(),
+            "F1 must admit at incremental `sub_owned_cost` after program-count watermark reset"
+        );
+    }
+
+    fn sample_type3_font(glyph_name: &str, code: usize) -> LoadedFont {
+        let mut char_procs = HashMap::new();
+        char_procs.insert(
+            glyph_name.to_string(),
+            Arc::<[u8]>::from(b"1000 0 d0 0 0 10 10 re f".as_slice()),
+        );
+        let mut encoding = vec![String::new(); code + 1];
+        encoding[code] = glyph_name.to_string();
+        LoadedFont::new_with_data(
+            PdfFontType::Type3 {
+                font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+                char_procs,
+                encoding,
+                widths: vec![1000.0],
+                first_char: code as u16,
+            },
+            "SampleType3".into(),
+            Vec::new(),
+            CidWidths::new(1000.0),
+        )
+    }
+
+    #[test]
+    fn repeated_type3_admission_preserves_original_source_object() {
+        let mut cache = FontCache::new();
+        let f1 = Arc::new(sample_type3_font("A", 65));
+        let f2 = Arc::new(sample_type3_font("B", 66));
+
+        let id1 = cache
+            .admit_with_diagnostics(
+                "F1".into(),
+                f1,
+                zpdf_core::ProcessingDiagnostics::default(),
+                Some(zpdf_core::ObjectId(10, 0)),
+                u64::MAX,
+            )
+            .expect("first admit");
+        let id2 = cache
+            .admit_with_diagnostics(
+                "F1".into(),
+                f2,
+                zpdf_core::ProcessingDiagnostics::default(),
+                Some(zpdf_core::ObjectId(20, 0)),
+                u64::MAX,
+            )
+            .expect("second admit reuses slot");
+
+        assert_eq!(id1, id2);
+        assert!(
+            matches!(
+                cache.type3_source(id1),
+                Some(Type3Source::Object(zpdf_core::ObjectId(10, 0)))
+            ),
+            "repeated admission must keep the first font's source object"
+        );
+    }
+
+    #[test]
+    fn type3_inline_source_respects_budget_and_skips_metrics_only_entries() {
+        // Build a large inline Type 3 dictionary (> 4 KiB).
+        let mut huge_dict = zpdf_core::PdfDict::new();
+        huge_dict.insert(
+            zpdf_core::PdfName::new("Payload"),
+            zpdf_core::PdfObject::String(zpdf_core::PdfString::new(vec![b'x'; 8192])),
+        );
+        let huge_arc = Arc::new(huge_dict);
+
+        // Small budget fits the tiny Type 3 font itself, but NOT the 8 KiB inline dict.
+        let mut cache = FontCache::new();
+        let font = Arc::new(sample_type3_font("A", 65));
+        let base_cost = font.estimated_cache_bytes();
+        let small_budget = base_cost + 512;
+        let fid = cache
+            .admit_with_diagnostics(
+                "FInline".into(),
+                font,
+                zpdf_core::ProcessingDiagnostics::default(),
+                None,
+                small_budget,
+            )
+            .expect("font fits small budget");
+        assert!(
+            !cache.record_type3_inline_source_with_limit(fid, Arc::clone(&huge_arc), small_budget),
+            "oversized inline dict must be rejected under small budget"
+        );
+        assert!(cache.type3_source(fid).is_none());
+        assert!(cache.bytes_used() <= small_budget);
+
+        // Large budget admits the inline dict and charges it to `bytes_used()`.
+        let before = cache.bytes_used();
+        assert!(cache.record_type3_inline_source_with_limit(
+            fid,
+            Arc::clone(&huge_arc),
+            before + 16_384,
+        ));
+        assert!(matches!(
+            cache.type3_source(fid),
+            Some(Type3Source::Inline(_))
+        ));
+        assert!(
+            cache.bytes_used() >= before + 8192,
+            "retained inline Type 3 dict must be charged in bytes_used()"
+        );
+
+        // Metrics-only Type 3 entry (from `without_font_program`) must not retain a source.
+        let metrics_only = Arc::new(sample_type3_font("A", 65).without_font_program());
+        assert!(!metrics_only.has_type3_programs());
+        let metrics_fid = cache
+            .try_insert_shared_with_limit("FMetrics".into(), metrics_only, u64::MAX)
+            .expect("metrics-only fits");
+        assert!(!cache.record_type3_inline_source_with_limit(metrics_fid, huge_arc, u64::MAX));
+        cache.record_type3_container_source(
+            metrics_fid,
+            zpdf_core::ObjectId(99, 0),
+            "FMetrics".into(),
+        );
+        assert!(cache.type3_source(metrics_fid).is_none());
+    }
+
+    #[test]
+    fn verified_type3_unicode_rejects_raw_byte_fallback_for_custom_glyph_names() {
+        let logo_at_65 = sample_type3_font("logo", 65);
+        let mut out = String::new();
+        assert!(
+            !logo_at_65.append_verified_type3_unicode(65, 1, &mut out),
+            "custom /logo at printable code 65 must not fall back to 'A'"
+        );
+        assert!(out.is_empty());
+
+        let letter_at_65 = sample_type3_font("A", 65);
+        assert!(letter_at_65.append_verified_type3_unicode(65, 1, &mut out));
+        assert_eq!(out, "A");
+
+        let mut mapped_logo = sample_type3_font("logo", 65);
+        mapped_logo.to_unicode = Some(cmap::ToUnicodeMap::parse(
+            b"begincmap 1 begincodespacerange <00> <FF> endcodespacerange \
+              1 beginbfchar <41> <0058> endbfchar endcmap",
+        ));
+        out.clear();
+        assert!(mapped_logo.append_verified_type3_unicode(65, 1, &mut out));
+        assert_eq!(out, "X");
+    }
+
+    #[test]
+    fn type3_inline_source_accounts_deeply_nested_dictionaries() {
+        // Nest an 8 KiB string 24 levels deep (past the old depth-16 cap) to
+        // verify the entire subtree is accounted against `max_bytes`.
+        let mut inner = zpdf_core::PdfObject::String(zpdf_core::PdfString::new(vec![b'z'; 8192]));
+        for _ in 0..24 {
+            let mut d = zpdf_core::PdfDict::new();
+            d.insert(zpdf_core::PdfName::new("Nested"), inner);
+            inner = zpdf_core::PdfObject::Dict(d);
+        }
+        let zpdf_core::PdfObject::Dict(deep_dict) = inner else {
+            unreachable!();
+        };
+        let deep_arc = Arc::new(deep_dict);
+
+        let mut cache = FontCache::new();
+        let font = Arc::new(sample_type3_font("A", 65));
+        let base_cost = font.estimated_cache_bytes();
+        let tight_budget = base_cost + 4096;
+        let fid = cache
+            .admit_with_diagnostics(
+                "FDeep".into(),
+                font,
+                zpdf_core::ProcessingDiagnostics::default(),
+                None,
+                tight_budget,
+            )
+            .expect("font fits tight budget");
+        assert!(
+            !cache.record_type3_inline_source_with_limit(fid, Arc::clone(&deep_arc), tight_budget),
+            "deeply nested 8 KiB string past depth 16 must not bypass the byte limit"
+        );
+        assert!(cache.type3_source(fid).is_none());
+        assert!(cache.bytes_used() <= tight_budget);
+
+        let ample_budget = base_cost + 32_768;
+        assert!(cache.record_type3_inline_source_with_limit(fid, deep_arc, ample_budget));
+        assert!(
+            cache.bytes_used() >= base_cost + 8192,
+            "retained deep dictionary must charge its full subtree ({} vs base {})",
+            cache.bytes_used(),
+            base_cost
+        );
+    }
+
+    #[test]
+    fn type3_inline_bytes_bound_provider_fallback_and_descriptor_substitute() {
+        let fallback_ttf = include_bytes!("../tests/fixtures/coverage-bold.ttf");
+        let provider = Arc::new(FontProvider::memory_only());
+        provider
+            .register_with_aliases(fallback_ttf.as_slice(), 0, &["FallbackFace"])
+            .expect("register fallback");
+
+        let mut cache = FontCache::new().with_provider(provider);
+
+        // Measure the exact incremental cost of the fallback face (`fallback_ttf`).
+        let fallback_probe = LoadedFont::new_substitute(
+            PdfFontType::TrueType,
+            "FallbackFace".into(),
+            Arc::<[u8]>::from(fallback_ttf.as_slice()),
+            0,
+            CidWidths::new(1000.0),
+        )
+        .expect("probe fallback");
+        let fallback_cost = fallback_probe.estimated_cache_bytes();
+
+        // Admit a Type 3 font plus a large inline dictionary so `type3_inline_bytes`
+        // exceeds `fallback_cost` and consumes most of the budget.
+        let t3_font = Arc::new(sample_type3_font("A", 65));
+        let t3_id = cache
+            .admit_with_diagnostics(
+                "FT3".into(),
+                t3_font,
+                zpdf_core::ProcessingDiagnostics::default(),
+                None,
+                u64::MAX,
+            )
+            .expect("admit Type 3");
+        let mut dict = zpdf_core::PdfDict::new();
+        dict.insert(
+            zpdf_core::PdfName::new("Pad"),
+            zpdf_core::PdfObject::String(zpdf_core::PdfString::new(vec![
+                b'p';
+                (fallback_cost as usize)
+                    + 4096
+            ])),
+        );
+        assert!(cache.record_type3_inline_source_with_limit(t3_id, Arc::new(dict), u64::MAX));
+
+        // Admit a primary placeholder font that needs provider fallback for 'A'.
+        let mut primary = LoadedFont::new_placeholder("FallbackFace".into());
+        primary.encoding = Some(encoding::Encoding::win_ansi());
+        let primary_id = cache
+            .try_insert_shared_with_limit("F1".into(), Arc::new(primary), u64::MAX)
+            .expect("admit primary");
+
+        // Set `max_bytes` strictly between `budget.bytes_used() + fallback_cost`
+        // and `permanent_bytes() + fallback_cost`: without deducting
+        // `type3_inline_bytes`, both `record_descriptor_substitute` and
+        // `admit_drawing_font` would exceed `max_bytes`.
+        let permanent = cache.permanent_bytes();
+        let tight_max = permanent + fallback_cost.saturating_sub(1);
+        assert!(
+            cache.budget.bytes_used() + fallback_cost <= tight_max,
+            "test setup requires fallback to fit `budget.bytes_used()` alone"
+        );
+
+        // 1. `record_descriptor_substitute` must strip an oversized lookup_name
+        //    rather than taking `bytes_used()` above `tight_max`.
+        let long_name = "X".repeat((fallback_cost as usize) + 512);
+        cache.record_descriptor_substitute(
+            primary_id,
+            Arc::new(DescriptorSubstituteSpec {
+                lookup_name: Some(long_name.into()),
+                hints: system::SubstituteHints::default(),
+                ordering: None,
+                font_file_id: None,
+            }),
+            tight_max,
+        );
+        assert!(
+            cache.bytes_used() <= tight_max,
+            "descriptor substitute standby bytes ({}) must not exceed tight_max ({tight_max})",
+            cache.bytes_used()
+        );
+
+        // 2. Provider fallback admission (`admit_drawing_font`) must refuse when
+        //    `permanent_bytes() + fallback_cost > tight_max`.
+        let original = DrawingGlyph {
+            font_id: primary_id,
+            glyph_id: 0,
+        };
+        let resolved =
+            cache.resolve_drawing_glyph(original, b'A' as u32, b'A' as u32, 1, tight_max);
+        assert_eq!(
+            resolved.font_id, primary_id,
+            "provider fallback must not admit past max_bytes once type3_inline_bytes is charged"
+        );
+        assert!(
+            cache.bytes_used() <= tight_max,
+            "bytes_used() ({}) exceeded tight_max ({tight_max})",
+            cache.bytes_used()
+        );
+
+        // 3. Raising the limit to cover `permanent_bytes() + fallback_cost`
+        //    lets a fresh resolution admit the fallback cleanly within budget.
+        let generous_max = permanent + fallback_cost + 1024;
+        cache.resolution = None;
+        let resolved_ok =
+            cache.resolve_drawing_glyph(original, b'A' as u32, b'A' as u32, 1, generous_max);
+        assert_ne!(
+            resolved_ok.font_id, primary_id,
+            "provider fallback should succeed once max_bytes covers permanent_bytes + fallback_cost"
+        );
+        assert!(cache.bytes_used() <= generous_max);
+    }
+
+    #[test]
+    fn type3_unmapped_code_does_not_verify_via_simple_default_encoding() {
+        let mut char_procs = std::collections::HashMap::new();
+        char_procs.insert(
+            "logo".to_string(),
+            Arc::<[u8]>::from(b"500 0 d0".as_slice()),
+        );
+        let mut t3_encoding = vec![String::new(); 67];
+        t3_encoding[66] = "logo".to_string();
+        let mut font = LoadedFont::new_with_data(
+            PdfFontType::Type3 {
+                font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+                char_procs,
+                encoding: t3_encoding,
+                widths: vec![500.0],
+                first_char: 66,
+            },
+            "SparseType3".into(),
+            Vec::new(),
+            CidWidths::new(500.0),
+        );
+        // Simulate `attach_text_mappings` installing StandardEncoding (where 65 => "A").
+        font.encoding = Some(encoding::Encoding::from_base(&encoding::STANDARD_ENCODING));
+
+        let mut out = String::new();
+        assert!(
+            !font.append_verified_type3_unicode(65, 1, &mut out),
+            "code 65 absent from Type 3 /Encoding must not verify as 'A' via default simple_encoding"
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn type3_unavailable_source_can_be_upgraded_to_reloadable_reference() {
+        let mut char_procs = HashMap::new();
+        char_procs.insert("A".into(), Arc::from(b"500 0 d0 0 0 10 10 re f".as_slice()));
+        let font = LoadedFont::new_with_data(
+            PdfFontType::Type3 {
+                font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+                char_procs,
+                encoding: vec!["A".into()],
+                widths: vec![500.0],
+                first_char: 0,
+            },
+            "T3Upgrade".into(),
+            Vec::new(),
+            CidWidths::new(500.0),
+        );
+        let mut cache = FontCache::new();
+        let fid = cache.insert("F1".into(), font);
+        cache.record_type3_source_unavailable(fid);
+        assert!(matches!(
+            cache.type3_source(fid),
+            Some(Type3Source::Unavailable)
+        ));
+
+        let container_id = zpdf_core::ObjectId(12, 0);
+        cache.record_type3_container_source(fid, container_id, "F3".into());
+        assert!(matches!(
+            cache.type3_source(fid),
+            Some(Type3Source::ContainerInlineFont {
+                owner_id,
+                font_name
+            }) if *owner_id == container_id && font_name == "F3"
+        ));
+
+        // Once upgraded to a usable source, later calls must not overwrite it.
+        cache.record_type3_resources_source(fid, zpdf_core::ObjectId(99, 0), "F9".into());
+        assert!(matches!(
+            cache.type3_source(fid),
+            Some(Type3Source::ContainerInlineFont { owner_id, .. }) if *owner_id == container_id
+        ));
+    }
+
+    #[test]
+    fn type3_shared_form_aliases_charge_nested_resources_once() {
+        // Build a nested resource graph carrying a substantial metadata payload
+        // (an Indexed color space lookup table + ExtGState + image dict).
+        let mut inner = Type3Resources::default();
+        inner.color_spaces.insert(
+            "CS_BIG".into(),
+            zpdf_core::PdfObject::Array(vec![
+                zpdf_core::PdfObject::Name(zpdf_core::PdfName::new("Indexed")),
+                zpdf_core::PdfObject::Name(zpdf_core::PdfName::new("DeviceRGB")),
+                zpdf_core::PdfObject::Integer(255),
+                zpdf_core::PdfObject::String(zpdf_core::PdfString::new(vec![0xAA; 4096])),
+            ]),
+        );
+        let mut gs = zpdf_core::PdfDict::new();
+        gs.insert(
+            zpdf_core::PdfName::new("D"),
+            zpdf_core::PdfObject::Array(vec![
+                zpdf_core::PdfObject::Array(
+                    (0..256).map(|_| zpdf_core::PdfObject::Integer(4)).collect(),
+                ),
+                zpdf_core::PdfObject::Integer(0),
+            ]),
+        );
+        inner.ext_g_states.insert("GS_DASH".into(), gs);
+        let inner_arc = Arc::new(inner);
+        let inner_bytes = inner_arc.estimated_cache_bytes();
+        assert!(
+            inner_bytes > 10_000,
+            "nested resource map should report substantial metadata size, got {inner_bytes}"
+        );
+
+        let shared_form = Arc::new(Type3FormXObject {
+            dict: zpdf_core::PdfDict::new(),
+            data: Arc::from(&b"0 0 10 10 re f"[..]),
+            resources: Some(Arc::clone(&inner_arc)),
+        });
+
+        let mut single = Type3Resources::default();
+        single
+            .xobjects
+            .insert("F1".into(), Type3XObject::Form(Arc::clone(&shared_form)));
+        let single_bytes = single.estimated_cache_bytes();
+
+        let mut aliased = Type3Resources::default();
+        aliased
+            .xobjects
+            .insert("F1".into(), Type3XObject::Form(Arc::clone(&shared_form)));
+        aliased
+            .xobjects
+            .insert("F2".into(), Type3XObject::Form(Arc::clone(&shared_form)));
+        let aliased_bytes = aliased.estimated_cache_bytes();
+
+        assert!(
+            aliased_bytes >= single_bytes + 2,
+            "two aliases must still charge the second name entry ({aliased_bytes} vs {single_bytes})"
+        );
+        assert!(
+            aliased_bytes - single_bytes < inner_bytes / 4,
+            "shared Form aliases must count the nested resource graph only once: single={single_bytes}, aliased={aliased_bytes}, inner={inner_bytes}"
+        );
+    }
+
+    #[test]
+    fn type3_resource_metadata_counts_toward_font_cache_admission() {
+        let mut res = Type3Resources::default();
+        // Large Indexed color space lookup table + large ExtGState dash array +
+        // Image dictionary metadata, with tiny stream bytes.
+        res.color_spaces.insert(
+            "CS_INDEXED".into(),
+            zpdf_core::PdfObject::Array(vec![
+                zpdf_core::PdfObject::Name(zpdf_core::PdfName::new("Indexed")),
+                zpdf_core::PdfObject::Name(zpdf_core::PdfName::new("DeviceRGB")),
+                zpdf_core::PdfObject::Integer(255),
+                zpdf_core::PdfObject::String(zpdf_core::PdfString::new(vec![0x55; 8192])),
+            ]),
+        );
+        let mut gs = zpdf_core::PdfDict::new();
+        gs.insert(
+            zpdf_core::PdfName::new("D"),
+            zpdf_core::PdfObject::Array(vec![
+                zpdf_core::PdfObject::Array(
+                    (0..512).map(|_| zpdf_core::PdfObject::Integer(2)).collect(),
+                ),
+                zpdf_core::PdfObject::Integer(0),
+            ]),
+        );
+        res.ext_g_states.insert("GS_D".into(), gs);
+        let mut img_dict = zpdf_core::PdfDict::new();
+        img_dict.insert(
+            zpdf_core::PdfName::new("ColorSpace"),
+            zpdf_core::PdfObject::String(zpdf_core::PdfString::new(vec![0x33; 4096])),
+        );
+        res.xobjects.insert(
+            "Im1".into(),
+            Type3XObject::Image(Arc::new(Type3ImageXObject {
+                dict: img_dict,
+                data: Arc::from(&[0u8; 4][..]),
+                smask: None,
+                mask_stream: None,
+            })),
+        );
+
+        let mut char_procs = HashMap::new();
+        char_procs.insert("A".into(), Arc::from(&b"1 0 d0"[..]));
+        let font = Arc::new(
+            LoadedFont::new_with_data(
+                PdfFontType::Type3 {
+                    font_matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    char_procs,
+                    encoding: vec!["A".into()],
+                    widths: vec![1.0],
+                    first_char: 0,
+                },
+                "T3MetaBudget".into(),
+                Vec::new(),
+                CidWidths::new(1.0),
+            )
+            .with_type3_resources(Arc::new(res)),
+        );
+
+        let est = font.estimated_cache_bytes();
+        assert!(
+            est > 20_000,
+            "retained ColorSpace/ExtGState/Image dict metadata must be charged (>20 KiB), got {est}"
+        );
+
+        let mut budget = FontCacheBudget::default();
+        assert!(
+            !budget.try_admit(&font, 4096),
+            "FontCacheBudget with 4 KiB limit must reject Type 3 font whose retained PDF metadata is {est} bytes"
+        );
+        assert_eq!(budget.bytes_used(), 0);
+        assert!(
+            budget.try_admit(&font, est),
+            "FontCacheBudget matching estimated size ({est}) must admit the font"
+        );
+    }
+
+    #[test]
+    fn type3_form_accounting_is_independent_of_shallow_and_deep_alias_order() {
+        // Leaf Form with a substantial retained image + ColorSpace payload.
+        let mut leaf_res = Type3Resources::default();
+        leaf_res.color_spaces.insert(
+            "CS_LEAF".into(),
+            zpdf_core::PdfObject::Array(vec![
+                zpdf_core::PdfObject::Name(zpdf_core::PdfName::new("Indexed")),
+                zpdf_core::PdfObject::Name(zpdf_core::PdfName::new("DeviceRGB")),
+                zpdf_core::PdfObject::Integer(255),
+                zpdf_core::PdfObject::String(zpdf_core::PdfString::new(vec![0x77; 8192])),
+            ]),
+        );
+        leaf_res.xobjects.insert(
+            "ImgLeaf".into(),
+            Type3XObject::Image(Arc::new(Type3ImageXObject {
+                dict: zpdf_core::PdfDict::new(),
+                data: Arc::from(vec![0xFFu8; 4096]),
+                smask: None,
+                mask_stream: None,
+            })),
+        );
+        let leaf_res_bytes = leaf_res.estimated_cache_bytes();
+        assert!(leaf_res_bytes > 12_000);
+
+        let leaf_form = Arc::new(Type3FormXObject {
+            dict: zpdf_core::PdfDict::new(),
+            data: Arc::from(&b"0 0 1 1 re f"[..]),
+            resources: Some(Arc::new(leaf_res)),
+        });
+
+        // Wrap `leaf_form` in a 9-level chain so the deep path reaches `leaf_form`
+        // past the old depth-8 cutoff.
+        let mut deep_chain = Arc::clone(&leaf_form);
+        for _ in 0..9 {
+            let mut r = Type3Resources::default();
+            r.xobjects
+                .insert("Next".into(), Type3XObject::Form(Arc::clone(&deep_chain)));
+            deep_chain = Arc::new(Type3FormXObject {
+                dict: zpdf_core::PdfDict::new(),
+                data: Arc::from(&b"/Next Do"[..]),
+                resources: Some(Arc::new(r)),
+            });
+        }
+
+        // Build many equivalent `(shallow, deep)` roots with distinct 4-char key
+        // pairs so randomized HashMap iteration hits both shallow-first and
+        // deep-first traversal orders. Every instance must report the EXACT same
+        // retained byte size and always include `leaf_res_bytes`.
+        let make_font = |shallow_key: &str, deep_key: &str| -> Arc<LoadedFont> {
+            let mut root = Type3Resources::default();
+            root.xobjects.insert(
+                shallow_key.into(),
+                Type3XObject::Form(Arc::clone(&leaf_form)),
+            );
+            root.xobjects
+                .insert(deep_key.into(), Type3XObject::Form(Arc::clone(&deep_chain)));
+            let mut char_procs = HashMap::new();
+            char_procs.insert("A".into(), Arc::from(&b"1 0 d0"[..]));
+            Arc::new(
+                LoadedFont::new_with_data(
+                    PdfFontType::Type3 {
+                        font_matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                        char_procs,
+                        encoding: vec!["A".into()],
+                        widths: vec![1.0],
+                        first_char: 0,
+                    },
+                    "T3OrderIndep".into(),
+                    Vec::new(),
+                    CidWidths::new(1.0),
+                )
+                .with_type3_resources(Arc::new(root)),
+            )
+        };
+
+        let mut costs = Vec::new();
+        for i in 0..16 {
+            let k1 = format!("A{i:03}");
+            let k2 = format!("B{i:03}");
+            let f_ab = make_font(&k1, &k2);
+            let f_ba = make_font(&k2, &k1);
+            let c_ab = f_ab.estimated_cache_bytes();
+            let c_ba = f_ba.estimated_cache_bytes();
+            assert_eq!(
+                c_ab, c_ba,
+                "equivalent shallow/deep aliases must have identical estimated_cache_bytes"
+            );
+            assert!(
+                c_ab > leaf_res_bytes,
+                "leaf_form retained resources ({leaf_res_bytes}) must always be charged, got {c_ab}"
+            );
+            // Admission must behave identically for both orderings around the boundary.
+            let mut b1 = FontCacheBudget::default();
+            let mut b2 = FontCacheBudget::default();
+            assert!(!b1.try_admit(&f_ab, c_ab - 1));
+            assert!(!b2.try_admit(&f_ba, c_ba - 1));
+            assert!(b1.try_admit(&f_ab, c_ab));
+            assert!(b2.try_admit(&f_ba, c_ba));
+            costs.push(c_ab);
+        }
+        assert!(
+            costs.iter().all(|&c| c == costs[0]),
+            "all equivalent alias orderings must produce identical admission cost, got {costs:?}"
         );
     }
 }
