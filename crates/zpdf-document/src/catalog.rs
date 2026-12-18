@@ -34,7 +34,9 @@ impl Catalog {
         // readers degrade to a whole-document scan for /Type /Page; do the same.
         if page_refs.is_empty() {
             warn!("page tree unreachable via /Pages; scanning all objects for /Type /Page");
-            page_refs = file.find_objects_by_type("Page");
+            page_refs = file.find_resolved_objects_matching_dict(MAX_PAGE_COUNT, |d| {
+                d.get_name("Type").map(|t| t == "Page").unwrap_or(false)
+            })?;
         }
 
         // Last resort: fuzzed files often byte-flip or drop the page's /Type
@@ -45,7 +47,7 @@ impl Catalog {
         // cannot regress healthy files.
         if page_refs.is_empty() {
             warn!("no /Type /Page objects; scanning for page-shaped dicts");
-            page_refs = Self::scan_page_like(file);
+            page_refs = Self::scan_page_like(file)?;
         }
 
         if page_refs.is_empty() {
@@ -81,22 +83,12 @@ impl Catalog {
     /// or `/Contents`, is not an interior page-tree node (`/Kids`) and not the
     /// catalog (`/Pages`). Used only when `/Type /Page` matching already came up
     /// empty, to recover pages whose `/Type` was corrupted or dropped.
-    fn scan_page_like(file: &PdfFile) -> Vec<ObjectId> {
-        file.all_object_ids()
-            .into_iter()
-            .filter(|&id| {
-                let Ok(obj) = file.resolve(id) else {
-                    return false;
-                };
-                let Ok(dict) = obj.as_dict() else {
-                    return false;
-                };
-                dict.get("Kids").is_none()
-                    && dict.get("Pages").is_none()
-                    && (dict.get("MediaBox").is_some() || dict.get("Contents").is_some())
-            })
-            .take(MAX_PAGE_COUNT)
-            .collect()
+    fn scan_page_like(file: &PdfFile) -> Result<Vec<ObjectId>> {
+        file.find_resolved_objects_matching_dict(MAX_PAGE_COUNT, |dict| {
+            dict.get("Kids").is_none()
+                && dict.get("Pages").is_none()
+                && (dict.get("MediaBox").is_some() || dict.get("Contents").is_some())
+        })
     }
 
     /// Resolve `/Root` → `/Pages`, tolerating an absent/null/non-dict Root or a
@@ -289,5 +281,22 @@ mod tests {
         let refs: Vec<&str> = objects.iter().map(|s| s.as_str()).collect();
         let doc = PdfDocument::open(build_pdf(&refs)).expect("fallback recovers the pruned leaf");
         assert_eq!(doc.page_count(), 1);
+    }
+
+    #[test]
+    fn typed_page_scan_skips_explicit_live_null_with_appended_ref_to_page() {
+        let mut pdf = build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [] /Count 0 >>",
+            "null",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        ]);
+        // Appended indirect ref at object 3 outside the live xref: `resolve(3)`
+        // still returns Null, so the typed page scan must not record 3 alongside 4.
+        pdf.extend_from_slice(b"3 0 obj\n4 0 R\nendobj\n");
+
+        let doc = PdfDocument::open(pdf).expect("open");
+        assert_eq!(doc.page_count(), 1);
+        assert!(doc.page(0).is_ok());
     }
 }

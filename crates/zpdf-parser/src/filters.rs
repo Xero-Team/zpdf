@@ -5,6 +5,7 @@ use zpdf_core::{Error, ParseLimits, PdfDict, PdfName, PdfObject, Result};
 pub(crate) struct DecodeBudget {
     remaining: u64,
     total_consumed: u64,
+    exhausted: bool,
 }
 
 impl DecodeBudget {
@@ -12,12 +13,22 @@ impl DecodeBudget {
         Self {
             remaining: limit,
             total_consumed: 0,
+            exhausted: false,
         }
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    pub(crate) fn total_consumed(&self) -> u64 {
+        self.total_consumed
     }
 
     /// Reserve bytes for output. Returns error if budget exhausted.
     pub(crate) fn reserve(&mut self, bytes: u64) -> Result<()> {
         if bytes > self.remaining {
+            self.exhausted = true;
             return Err(Error::StreamDecode(format!(
                 "decoded stream exceeds budget: {} bytes already consumed, {} more requested, {} limit",
                 self.total_consumed, bytes, self.total_consumed.saturating_add(self.remaining)
@@ -41,6 +52,20 @@ pub fn decode_stream_with_limits(
     decode_stream_borrowed_with_limits(data, dict, limits).map(std::borrow::Cow::into_owned)
 }
 
+/// Like [`decode_stream_with_limits`], but reports [`DecodeBudget`] exhaustion
+/// anywhere in the filter chain as [`Error::StreamSizeLimit`] and returns
+/// `(result, bytes_charged)` so recovery and scan paths charge intermediate
+/// filter output reservations on both success and normal decode failures.
+/// Unfiltered streams charge their output length once.
+pub(crate) fn decode_stream_with_budget_error(
+    data: &[u8],
+    dict: &PdfDict,
+    limits: &ParseLimits,
+) -> (Result<Vec<u8>>, u64) {
+    let (res, charged) = decode_stream_borrowed_inner(data, dict, limits, true);
+    (res.map(std::borrow::Cow::into_owned), charged)
+}
+
 /// Decode while borrowing unchanged input (no filters, Crypt-only, or JPX
 /// passthrough). All filter and cumulative-output limits still apply. A caller
 /// retaining the result must also retain its input, or call `into_owned()`.
@@ -49,29 +74,51 @@ pub fn decode_stream_borrowed_with_limits<'a>(
     dict: &PdfDict,
     limits: &ParseLimits,
 ) -> Result<std::borrow::Cow<'a, [u8]>> {
+    decode_stream_borrowed_inner(data, dict, limits, false).0
+}
+
+fn decode_stream_borrowed_inner<'a>(
+    data: &'a [u8],
+    dict: &PdfDict,
+    limits: &ParseLimits,
+    budget_as_size_limit: bool,
+) -> (Result<std::borrow::Cow<'a, [u8]>>, u64) {
     let filters = match dict.get("Filter") {
         Some(PdfObject::Name(n)) => vec![n.clone()],
-        Some(PdfObject::Array(arr)) => arr
-            .iter()
-            .map(|obj| match obj {
-                PdfObject::Name(n) => Ok(n.clone()),
-                _ => Err(Error::TypeMismatch {
-                    expected: "Name",
-                    actual: obj.type_name(),
-                }),
-            })
-            .collect::<Result<Vec<_>>>()?,
+        Some(PdfObject::Array(arr)) => {
+            let parsed = arr
+                .iter()
+                .map(|obj| match obj {
+                    PdfObject::Name(n) => Ok(n.clone()),
+                    _ => Err(Error::TypeMismatch {
+                        expected: "Name",
+                        actual: obj.type_name(),
+                    }),
+                })
+                .collect::<Result<Vec<_>>>();
+            match parsed {
+                Ok(v) => v,
+                Err(e) => return (Err(e), 0),
+            }
+        }
         Some(_) => {
-            return Err(Error::TypeMismatch {
-                expected: "Name or Array",
-                actual: "other",
-            })
+            return (
+                Err(Error::TypeMismatch {
+                    expected: "Name or Array",
+                    actual: "other",
+                }),
+                0,
+            )
         }
         None => {
-            if data.len() as u64 > limits.max_decoded_stream_bytes {
-                return Err(Error::StreamSizeLimit(limits.max_decoded_stream_bytes));
+            let len = data.len() as u64;
+            if len > limits.max_decoded_stream_bytes {
+                return (
+                    Err(Error::StreamSizeLimit(limits.max_decoded_stream_bytes)),
+                    0,
+                );
             }
-            return Ok(std::borrow::Cow::Borrowed(data));
+            return (Ok(std::borrow::Cow::Borrowed(data)), len);
         }
     };
 
@@ -94,20 +141,37 @@ pub fn decode_stream_borrowed_with_limits<'a>(
         let params = decode_parms[i].as_ref();
 
         // Apply filter to current data
+        let map_err = |err: Error, budget: &DecodeBudget| {
+            if budget_as_size_limit && budget.is_exhausted() {
+                Error::StreamSizeLimit(limits.max_decoded_stream_bytes)
+            } else {
+                err
+            }
+        };
         let decoded = if filter.as_str() == "JPXDecode" {
             // The image decoder, not this byte pipeline, decodes JPX. Keep its
             // codestream in place, but charge the same filter-chain budget.
-            budget.reserve(current.len() as u64)?;
+            if let Err(e) = budget.reserve(current.len() as u64) {
+                return (Err(map_err(e, &budget)), budget.total_consumed());
+            }
             current
         } else {
-            std::borrow::Cow::Owned(apply_filter(filter, &current, params, limits, &mut budget)?)
+            let out = match apply_filter(filter, &current, params, limits, &mut budget) {
+                Ok(out) => out,
+                Err(e) => return (Err(map_err(e, &budget)), budget.total_consumed()),
+            };
+            std::borrow::Cow::Owned(out)
         };
 
         // Apply predictor if specified
         current = if let Some(p) = params {
             let predictor = p.get_i64("Predictor").unwrap_or(1);
             if predictor == 2 || predictor >= 10 {
-                std::borrow::Cow::Owned(apply_predictor(decoded.into_owned(), p, &mut budget)?)
+                let out = match apply_predictor(decoded.into_owned(), p, &mut budget) {
+                    Ok(out) => out,
+                    Err(e) => return (Err(map_err(e, &budget)), budget.total_consumed()),
+                };
+                std::borrow::Cow::Owned(out)
             } else {
                 // Predictor 1 (and unknown values) is a no-op. Keep ownership of
                 // the filter output instead of cloning the entire stream.
@@ -121,11 +185,19 @@ pub fn decode_stream_borrowed_with_limits<'a>(
     // An empty /Filter array or a chain containing only /Crypt applies no
     // decoding, so the output is the raw stream and must still respect the
     // decoded-size limit (the None branch above does the same).
-    if !applied && current.len() as u64 > limits.max_decoded_stream_bytes {
-        return Err(Error::StreamSizeLimit(limits.max_decoded_stream_bytes));
+    if !applied {
+        let len = current.len() as u64;
+        if len > limits.max_decoded_stream_bytes {
+            return (
+                Err(Error::StreamSizeLimit(limits.max_decoded_stream_bytes)),
+                0,
+            );
+        }
+        return (Ok(current), len);
     }
 
-    Ok(current)
+    let charged = budget.total_consumed().max(current.len() as u64);
+    (Ok(current), charged)
 }
 
 /// Decode a PDF stream through its filter chain using default limits.
@@ -858,6 +930,7 @@ fn validate_jpeg_dimensions(
     // Check decoded byte size (width × height × channels) against budget
     let decoded_size = pixel_count.saturating_mul(c);
     if decoded_size > budget.remaining {
+        budget.exhausted = true;
         return Err(Error::StreamDecode(format!(
             "JPEG output {w}×{h}×{c} = {decoded_size} bytes exceeds remaining budget {}",
             budget.remaining
