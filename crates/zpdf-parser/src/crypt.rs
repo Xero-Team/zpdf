@@ -2236,6 +2236,69 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_recovery_propagates_filtered_objstm_budget_exhaustion() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut pdf = build_rc4_objstm_pdf(b"", false);
+        let file = crate::PdfFile::parse(pdf.clone()).unwrap();
+        let pad = format!("({})", "B".repeat(200));
+        let mut decoded_each = 0u64;
+        for (id, member) in [(8u32, 20u32), (9u32, 21u32)] {
+            let header = format!("{member} 0 ");
+            let plain = [header.as_bytes(), pad.as_bytes()].concat();
+            decoded_each = plain.len() as u64;
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&plain).unwrap();
+            let compressed = enc.finish().unwrap();
+            let encrypted = file
+                .decryptor()
+                .unwrap()
+                .decrypt_stream_bytes(ObjectId(id, 0), &compressed);
+            pdf.extend_from_slice(
+                format!(
+                    "{id} 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N 1 /First {} /Length {} >>\nstream\n",
+                    header.len(),
+                    encrypted.len()
+                )
+                .as_bytes(),
+            );
+            pdf.extend_from_slice(&encrypted);
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+
+        // Large enough for each Flate container individually (plus the existing
+        // tiny page-tree ObjStm), but smaller than both new containers combined.
+        let tight = decoded_each + 128;
+        let err = crate::PdfFile::parse_with_limits(
+            pdf.clone(),
+            crate::ParseLimits {
+                max_decoded_stream_bytes: tight,
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("encrypted Flate ObjStm cumulative budget exhaustion must error");
+        assert!(
+            matches!(err, zpdf_core::Error::StreamSizeLimit(limit) if limit == tight),
+            "expected StreamSizeLimit({tight}), got {err:?}"
+        );
+
+        let roomy = decoded_each * 2 + 256;
+        let recovered = crate::PdfFile::parse_with_limits(
+            pdf,
+            crate::ParseLimits {
+                max_decoded_stream_bytes: roomy,
+                ..Default::default()
+            },
+        )
+        .expect("sufficient budget recovers all encrypted Flate containers");
+        assert!(recovered.resolve(ObjectId(20, 0)).is_ok());
+        assert!(recovered.resolve(ObjectId(21, 0)).is_ok());
+    }
+
+    #[test]
     fn encrypted_recovery_uses_latest_container_and_preserves_direct_objects() {
         for lazy in [false, true] {
             let mut pdf = build_rc4_objstm_pdf(b"", lazy);

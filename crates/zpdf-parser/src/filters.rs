@@ -5,6 +5,7 @@ use zpdf_core::{Error, ParseLimits, PdfDict, PdfName, PdfObject, Result};
 pub(crate) struct DecodeBudget {
     remaining: u64,
     total_consumed: u64,
+    exhausted: bool,
 }
 
 impl DecodeBudget {
@@ -12,12 +13,18 @@ impl DecodeBudget {
         Self {
             remaining: limit,
             total_consumed: 0,
+            exhausted: false,
         }
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.exhausted
     }
 
     /// Reserve bytes for output. Returns error if budget exhausted.
     pub(crate) fn reserve(&mut self, bytes: u64) -> Result<()> {
         if bytes > self.remaining {
+            self.exhausted = true;
             return Err(Error::StreamDecode(format!(
                 "decoded stream exceeds budget: {} bytes already consumed, {} more requested, {} limit",
                 self.total_consumed, bytes, self.total_consumed.saturating_add(self.remaining)
@@ -41,6 +48,17 @@ pub fn decode_stream_with_limits(
     decode_stream_borrowed_with_limits(data, dict, limits).map(std::borrow::Cow::into_owned)
 }
 
+/// Like [`decode_stream_with_limits`], but reports [`DecodeBudget`] exhaustion
+/// anywhere in the filter chain as [`Error::StreamSizeLimit`] so recovery paths
+/// can distinguish cumulative budget exhaustion from malformed stream data.
+pub(crate) fn decode_stream_with_budget_error(
+    data: &[u8],
+    dict: &PdfDict,
+    limits: &ParseLimits,
+) -> Result<Vec<u8>> {
+    decode_stream_borrowed_inner(data, dict, limits, true).map(std::borrow::Cow::into_owned)
+}
+
 /// Decode while borrowing unchanged input (no filters, Crypt-only, or JPX
 /// passthrough). All filter and cumulative-output limits still apply. A caller
 /// retaining the result must also retain its input, or call `into_owned()`.
@@ -48,6 +66,15 @@ pub fn decode_stream_borrowed_with_limits<'a>(
     data: &'a [u8],
     dict: &PdfDict,
     limits: &ParseLimits,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    decode_stream_borrowed_inner(data, dict, limits, false)
+}
+
+fn decode_stream_borrowed_inner<'a>(
+    data: &'a [u8],
+    dict: &PdfDict,
+    limits: &ParseLimits,
+    budget_as_size_limit: bool,
 ) -> Result<std::borrow::Cow<'a, [u8]>> {
     let filters = match dict.get("Filter") {
         Some(PdfObject::Name(n)) => vec![n.clone()],
@@ -94,20 +121,33 @@ pub fn decode_stream_borrowed_with_limits<'a>(
         let params = decode_parms[i].as_ref();
 
         // Apply filter to current data
+        let map_err = |err: Error, budget: &DecodeBudget| {
+            if budget_as_size_limit && budget.is_exhausted() {
+                Error::StreamSizeLimit(limits.max_decoded_stream_bytes)
+            } else {
+                err
+            }
+        };
         let decoded = if filter.as_str() == "JPXDecode" {
             // The image decoder, not this byte pipeline, decodes JPX. Keep its
             // codestream in place, but charge the same filter-chain budget.
-            budget.reserve(current.len() as u64)?;
+            budget
+                .reserve(current.len() as u64)
+                .map_err(|e| map_err(e, &budget))?;
             current
         } else {
-            std::borrow::Cow::Owned(apply_filter(filter, &current, params, limits, &mut budget)?)
+            let out = apply_filter(filter, &current, params, limits, &mut budget)
+                .map_err(|e| map_err(e, &budget))?;
+            std::borrow::Cow::Owned(out)
         };
 
         // Apply predictor if specified
         current = if let Some(p) = params {
             let predictor = p.get_i64("Predictor").unwrap_or(1);
             if predictor == 2 || predictor >= 10 {
-                std::borrow::Cow::Owned(apply_predictor(decoded.into_owned(), p, &mut budget)?)
+                let out = apply_predictor(decoded.into_owned(), p, &mut budget)
+                    .map_err(|e| map_err(e, &budget))?;
+                std::borrow::Cow::Owned(out)
             } else {
                 // Predictor 1 (and unknown values) is a no-op. Keep ownership of
                 // the filter output instead of cloning the entire stream.

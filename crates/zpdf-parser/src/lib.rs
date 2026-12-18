@@ -243,7 +243,9 @@ impl PdfFile {
                 budget.remaining_decoded(),
             ) {
                 Ok(decoded) => decoded,
-                Err(e @ zpdf_core::Error::StreamSizeLimit(_)) => return Err(e),
+                Err(zpdf_core::Error::StreamSizeLimit(_)) => {
+                    return Err(zpdf_core::Error::StreamSizeLimit(budget.decoded_limit()));
+                }
                 Err(_) => continue,
             };
             budget.charge_decoded(decoded.data.len() as u64)?;
@@ -967,7 +969,7 @@ impl PdfFile {
         decode_limits.max_decoded_stream_bytes = decode_limits
             .max_decoded_stream_bytes
             .min(max_decoded_bytes);
-        let decoded = filters::decode_stream_with_limits(&raw, &stream.dict, &decode_limits)?;
+        let decoded = filters::decode_stream_with_budget_error(&raw, &stream.dict, &decode_limits)?;
 
         // Parse the header: N pairs of (obj_num, offset_within_data). Capacity is
         // bounded by the header length to avoid a huge allocation on a bogus /N.

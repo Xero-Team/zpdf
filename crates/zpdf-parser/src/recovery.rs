@@ -63,6 +63,10 @@ impl RecoveryBudget {
         Ok(())
     }
 
+    pub(crate) fn decoded_limit(&self) -> u64 {
+        self.decoded_limit
+    }
+
     pub(crate) fn remaining_decoded(&self) -> u64 {
         self.decoded_limit.saturating_sub(self.decoded_used)
     }
@@ -510,12 +514,17 @@ impl RecoveredObjStm {
 
         let mut decode_limits = limits.clone();
         decode_limits.max_decoded_stream_bytes = budget.remaining_decoded();
-        let decoded =
-            match filters::decode_stream_with_limits(&stream.data, &stream.dict, &decode_limits) {
-                Ok(decoded) => decoded,
-                Err(e @ Error::StreamSizeLimit(_)) => return Err(e),
-                Err(_) => return Ok(None),
-            };
+        let decoded = match filters::decode_stream_with_budget_error(
+            &stream.data,
+            &stream.dict,
+            &decode_limits,
+        ) {
+            Ok(decoded) => decoded,
+            Err(Error::StreamSizeLimit(_)) => {
+                return Err(Error::StreamSizeLimit(budget.decoded_limit()))
+            }
+            Err(_) => return Ok(None),
+        };
         budget.charge_decoded(decoded.len() as u64)?;
 
         let header = &decoded[..first.min(decoded.len())];

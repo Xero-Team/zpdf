@@ -1,7 +1,16 @@
+use std::io::Write;
 use std::time::{Duration, Instant};
 
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use zpdf_core::{Error, ObjectId, ParseLimits};
 use zpdf_parser::PdfFile;
+
+fn zlib_compress(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
 
 fn build_unsized_streams_pdf(target_bytes: usize, with_eof_endstream: bool) -> Vec<u8> {
     let mut d = b"%PDF-1.4\n".to_vec();
@@ -298,4 +307,105 @@ fn legitimate_damaged_pdf_with_unsized_streams_still_recovers() {
         b"BT /F1 12 Tf (Hello) Tj ET"
     );
     assert_eq!(file.find_objects_by_type("Page"), vec![ObjectId(3, 0)]);
+}
+
+#[test]
+fn cumulative_flate_objstm_budget_exhaustion_errors() {
+    // Two Flate-compressed /ObjStm containers that each fit individually under
+    // `max_decoded_stream_bytes`, but exceed it cumulatively. Recovery must
+    // propagate `Error::StreamSizeLimit` instead of silently dropping the
+    // second container's members.
+    let pad = "A".repeat(200);
+    let body1 = format!("10 0 ({pad})");
+    let first1 = "10 0 ".len();
+    let body2 = format!("11 0 ({pad})");
+    let first2 = "11 0 ".len();
+    let z1 = zlib_compress(body1.as_bytes());
+    let z2 = zlib_compress(body2.as_bytes());
+
+    let mut d = b"%PDF-1.5\n".to_vec();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    d.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N 1 /First {first1} /Length {} >>\nstream\n",
+            z1.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(&z1);
+    d.extend_from_slice(b"\nendstream\nendobj\n");
+    d.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N 1 /First {first2} /Length {} >>\nstream\n",
+            z2.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(&z2);
+    d.extend_from_slice(b"\nendstream\nendobj\n");
+    d.extend_from_slice(b"startxref\n999999\n%%EOF\n");
+
+    let single_len = body1.len() as u64;
+    let combined_len = (body1.len() + body2.len()) as u64;
+    let tight_limit = single_len + 16;
+    assert!(tight_limit < combined_len);
+
+    let err = PdfFile::parse_with_limits(
+        d.clone(),
+        ParseLimits {
+            max_decoded_stream_bytes: tight_limit,
+            ..Default::default()
+        },
+    )
+    .err()
+    .expect("cumulative Flate ObjStm decode budget exhaustion must error");
+    assert!(
+        matches!(err, Error::StreamSizeLimit(limit) if limit == tight_limit),
+        "expected StreamSizeLimit({tight_limit}), got {err:?}"
+    );
+
+    let file = PdfFile::parse_with_limits(
+        d,
+        ParseLimits {
+            max_decoded_stream_bytes: combined_len,
+            ..Default::default()
+        },
+    )
+    .expect("exact cumulative budget must recover both containers");
+    assert!(file.resolve(ObjectId(10, 0)).is_ok());
+    assert!(file.resolve(ObjectId(11, 0)).is_ok());
+}
+
+#[test]
+fn corrupt_flate_objstm_still_skipped_when_within_budget() {
+    let body = b"10 0 << /Type /Catalog /Pages 2 0 R >>";
+    let first = b"10 0 ".len();
+    let valid_z = zlib_compress(body);
+    let corrupt_z = b"not valid zlib data at all!!";
+
+    let mut d = b"%PDF-1.5\n".to_vec();
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    d.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N 1 /First {first} /Length {} >>\nstream\n",
+            corrupt_z.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(corrupt_z);
+    d.extend_from_slice(b"\nendstream\nendobj\n");
+    d.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N 1 /First {first} /Length {} >>\nstream\n",
+            valid_z.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(&valid_z);
+    d.extend_from_slice(b"\nendstream\nendobj\n");
+    d.extend_from_slice(b"startxref\n999999\n%%EOF\n");
+
+    let file = PdfFile::parse(d).expect("corrupt Flate ObjStm should be skipped leniently");
+    assert_eq!(file.trailer.get_ref("Root").unwrap(), ObjectId(10, 0));
 }
