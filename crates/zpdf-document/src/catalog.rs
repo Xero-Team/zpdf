@@ -82,21 +82,11 @@ impl Catalog {
     /// catalog (`/Pages`). Used only when `/Type /Page` matching already came up
     /// empty, to recover pages whose `/Type` was corrupted or dropped.
     fn scan_page_like(file: &PdfFile) -> Vec<ObjectId> {
-        file.all_object_ids()
-            .into_iter()
-            .filter(|&id| {
-                let Ok(obj) = file.resolve(id) else {
-                    return false;
-                };
-                let Ok(dict) = obj.as_dict() else {
-                    return false;
-                };
-                dict.get("Kids").is_none()
-                    && dict.get("Pages").is_none()
-                    && (dict.get("MediaBox").is_some() || dict.get("Contents").is_some())
-            })
-            .take(MAX_PAGE_COUNT)
-            .collect()
+        file.find_objects_matching_dict(MAX_PAGE_COUNT, |dict| {
+            dict.get("Kids").is_none()
+                && dict.get("Pages").is_none()
+                && (dict.get("MediaBox").is_some() || dict.get("Contents").is_some())
+        })
     }
 
     /// Resolve `/Root` → `/Pages`, tolerating an absent/null/non-dict Root or a

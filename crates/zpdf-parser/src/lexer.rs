@@ -3,6 +3,10 @@ use zpdf_core::{Error, ObjectId, ParseLimits, PdfName, PdfObject, PdfString, Res
 pub struct Lexer<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Furthest byte index reached by this lexer (including speculative
+    /// reference lookahead that later rewound `pos`), used to account for
+    /// cumulative recovery scan work without adding per-byte overhead.
+    furthest_pos: usize,
     limits: &'a ParseLimits,
     depth: u32,
 }
@@ -12,6 +16,7 @@ impl<'a> Lexer<'a> {
         Self {
             data,
             pos,
+            furthest_pos: pos,
             limits,
             depth: 0,
         }
@@ -36,7 +41,12 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn set_pos(&mut self, pos: usize) {
+        self.furthest_pos = self.furthest_pos.max(self.pos);
         self.pos = pos;
+    }
+
+    pub(crate) fn furthest_pos(&self) -> usize {
+        self.furthest_pos.max(self.pos)
     }
 
     pub fn is_eof(&self) -> bool {
@@ -391,6 +401,7 @@ impl<'a> Lexer<'a> {
                 }
                 return Ok(PdfObject::Null);
             }
+            self.furthest_pos = self.furthest_pos.max(self.pos);
             self.pos = saved;
             Ok(PdfObject::Integer(num))
         } else {
