@@ -11,13 +11,15 @@
 //!  * Objects that live only inside an /ObjStm are found via an optional second
 //!    pass (`index_objstm_members`) once the direct objects are located.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use zpdf_core::{Error, ObjectId, ParseLimits, PdfDict, PdfName, PdfObject, Result};
 
 use crate::filters;
 use crate::lexer::Lexer;
-use crate::object_parser::{EndstreamIndex, ObjectParser};
+use crate::object_parser::{EndstreamIndex, ObjectParser, ParsedIndirectHeader};
 use crate::xref::{XrefEntry, XrefTable};
 
 /// Maximum ratio of cumulative recovery raw bytes (lexed + scanned + raw ObjStm
@@ -86,7 +88,7 @@ pub fn scan_all_objects(data: &Arc<[u8]>, limits: &ParseLimits) -> Result<(XrefT
     let endstream_index = EndstreamIndex::new();
     let parser = ObjectParser::new_shared(data, limits).with_endstream_index(&endstream_index);
 
-    let recovered = recover_objects(data, limits, &parser, &mut budget, true)?;
+    let recovered = recover_objects(data, limits, &parser, &mut budget, true, true)?;
     let mut table = recovered.table;
 
     // When the catalog is a direct object shadowed by a later same-id object,
@@ -115,10 +117,28 @@ pub fn scan_all_objects(data: &Arc<[u8]>, limits: &ParseLimits) -> Result<(XrefT
 /// xref misplaces: no catalog search or trailer recovery, which only opening a
 /// file needs.
 pub fn scan_object_table(data: &Arc<[u8]>, limits: &ParseLimits) -> Result<XrefTable> {
+    scan_object_table_inner(data, limits, true)
+}
+
+/// Like [`scan_object_table`], but skips pre-decryption `/ObjStm` decoding when
+/// the caller already has a decryptor and will index decrypted object streams
+/// immediately afterward.
+pub(crate) fn scan_direct_object_table(
+    data: &Arc<[u8]>,
+    limits: &ParseLimits,
+) -> Result<XrefTable> {
+    scan_object_table_inner(data, limits, false)
+}
+
+fn scan_object_table_inner(
+    data: &Arc<[u8]>,
+    limits: &ParseLimits,
+    index_objstms: bool,
+) -> Result<XrefTable> {
     let mut budget = RecoveryBudget::new(data.len(), limits);
     let endstream_index = EndstreamIndex::new();
     let parser = ObjectParser::new_shared(data, limits).with_endstream_index(&endstream_index);
-    recover_objects(data, limits, &parser, &mut budget, false).map(|r| r.table)
+    recover_objects(data, limits, &parser, &mut budget, false, index_objstms).map(|r| r.table)
 }
 
 struct RecoveryPassResult {
@@ -144,6 +164,7 @@ fn recover_objects(
     parser: &ObjectParser<'_>,
     budget: &mut RecoveryBudget,
     need_catalog_and_trailer: bool,
+    index_objstms: bool,
 ) -> Result<RecoveryPassResult> {
     let headers = scan_object_headers(data, limits)?;
 
@@ -161,44 +182,48 @@ fn recover_objects(
     let mut xref_streams: Vec<(PdfDict, usize)> = Vec::new();
     let mut objstms: Vec<(ObjectId, PdfDict, usize)> = Vec::new();
 
-    for &(id, offset) in &headers {
-        let is_surviving = matches!(
-            table.get(id),
-            Some(XrefEntry::InUse { offset: cur, .. }) if *cur == offset
-        );
-        if !need_catalog_and_trailer && !is_surviving {
-            continue;
-        }
-        let Ok(file_offset) = usize::try_from(offset) else {
-            continue;
-        };
-        let (parsed_res, consumed) =
-            parser.parse_indirect_header_bounded(file_offset, budget.remaining_raw());
-        budget.charge_raw(consumed as u64)?;
-        let Ok(parsed) = parsed_res else {
-            continue;
-        };
-        if parsed.id != id {
-            continue;
-        }
-
-        if need_catalog_and_trailer {
-            if dict_is_catalog(object_dict(&parsed.obj)) {
-                direct_catalog = Some((id, offset));
+    if need_catalog_and_trailer || index_objstms {
+        for &(id, offset) in &headers {
+            let is_surviving = matches!(
+                table.get(id),
+                Some(XrefEntry::InUse { offset: cur, .. }) if *cur == offset
+            );
+            if !need_catalog_and_trailer && !is_surviving {
+                continue;
             }
-            if let Some(kw_pos) = parsed.stream_kw_pos {
-                if let PdfObject::Dict(ref d) = parsed.obj {
-                    if d.get_name("Type").ok() == Some("XRef") {
-                        xref_streams.push((d.clone(), kw_pos));
+            let Ok(file_offset) = usize::try_from(offset) else {
+                continue;
+            };
+            let (parsed_res, consumed) =
+                parser.parse_indirect_header_bounded(file_offset, budget.remaining_raw());
+            budget.charge_raw(consumed as u64)?;
+            let Ok(parsed) = parsed_res else {
+                continue;
+            };
+            if parsed.id != id {
+                continue;
+            }
+
+            if need_catalog_and_trailer {
+                if dict_is_catalog(object_dict(&parsed.obj))
+                    && catalog_body_readable(parser, &parsed, budget)?
+                {
+                    direct_catalog = Some((id, offset));
+                }
+                if let Some(kw_pos) = parsed.stream_kw_pos {
+                    if let PdfObject::Dict(ref d) = parsed.obj {
+                        if d.get_name("Type").ok() == Some("XRef") {
+                            xref_streams.push((d.clone(), kw_pos));
+                        }
                     }
                 }
             }
-        }
 
-        if is_surviving {
-            if let (PdfObject::Dict(d), Some(kw_pos)) = (parsed.obj, parsed.stream_kw_pos) {
-                if d.get_name("Type").unwrap_or("") == "ObjStm" {
-                    objstms.push((id, d, kw_pos));
+            if index_objstms && is_surviving {
+                if let (PdfObject::Dict(d), Some(kw_pos)) = (parsed.obj, parsed.stream_kw_pos) {
+                    if d.get_name("Type").unwrap_or("") == "ObjStm" {
+                        objstms.push((id, d, kw_pos));
+                    }
                 }
             }
         }
@@ -219,18 +244,32 @@ fn recover_objects(
         .as_ref()
         .and_then(|d| d.get_ref("Root").ok());
 
+    // Defer `/ObjStm` decoding when the explicit trailer carries `/Encrypt`:
+    // pre-authentication ciphertext (e.g. AES IV + padding) can exceed the
+    // decoded-size check on disk even when the decrypted plaintext fits. The
+    // authenticated pass (`PdfFile::encrypted_objstm_members`) indexes them
+    // immediately after building the decryptor.
+    let is_encrypted = explicit_trailer
+        .as_ref()
+        .is_some_and(|d| d.get("Encrypt").is_some());
+
     // Invalid containers remain optional; exhausting the aggregate object or
     // recovery byte budget is fatal just as it is during the direct-header scan.
     let search_compressed_catalog = need_catalog_and_trailer && direct_catalog.is_none();
-    let (compressed_catalog, explicit_compressed_root_is_catalog) = index_objstm_members(
-        &mut table,
-        objstms,
-        limits,
-        parser,
-        budget,
-        search_compressed_catalog,
-        explicit_root,
-    )?;
+    let (compressed_catalog, explicit_compressed_root_is_catalog) =
+        if index_objstms && !is_encrypted {
+            index_objstm_members(
+                data,
+                &mut table,
+                objstms,
+                limits,
+                budget,
+                search_compressed_catalog,
+                explicit_root,
+            )?
+        } else {
+            (None, None)
+        };
 
     let catalog = direct_catalog
         .map(|(id, off)| (id, Some(off)))
@@ -242,6 +281,23 @@ fn recover_objects(
         explicit_trailer,
         explicit_compressed_root_is_catalog,
     })
+}
+
+/// For a catalog-shaped indirect object, verify its stream body is readable
+/// when a `stream` keyword follows the dict. Prevents a later unterminated
+/// stream header from overwriting an earlier valid catalog, while keeping
+/// readable stream-shaped catalogs accepted.
+fn catalog_body_readable(
+    parser: &ObjectParser<'_>,
+    parsed: &ParsedIndirectHeader,
+    budget: &mut RecoveryBudget,
+) -> Result<bool> {
+    let (PdfObject::Dict(dict), Some(kw_pos)) = (&parsed.obj, parsed.stream_kw_pos) else {
+        return Ok(true);
+    };
+    let (res, charged) = parser.read_stream_bounded(dict.clone(), kw_pos, budget.remaining_raw());
+    budget.charge_raw(charged as u64)?;
+    Ok(res.is_ok())
 }
 
 /// Linear scanner. Returns `(id, offset)` for every `<int> <int> obj` header,
@@ -400,10 +456,13 @@ fn root_points_at_catalog(
                 let (res, consumed) =
                     parser.parse_indirect_header_bounded(file_offset, budget.remaining_raw());
                 budget.charge_raw(consumed as u64)?;
-                Ok(res
-                    .ok()
-                    .map(|p| dict_is_catalog(object_dict(&p.obj)))
-                    .unwrap_or(false))
+                let Ok(parsed) = res else {
+                    return Ok(false);
+                };
+                if !dict_is_catalog(object_dict(&parsed.obj)) {
+                    return Ok(false);
+                }
+                catalog_body_readable(parser, &parsed, budget)
             }
             Err(_) => Ok(false),
         },
@@ -507,7 +566,8 @@ impl RecoveredObjStm {
         kw_pos: usize,
         limits: &ParseLimits,
         parser: &ObjectParser<'_>,
-        budget: &mut RecoveryBudget,
+        budget: &RefCell<RecoveryBudget>,
+        budget_err: &Cell<Option<u64>>,
     ) -> Result<Option<Self>> {
         let (Ok(n_raw), Ok(first_raw)) = (dict.get_i64("N"), dict.get_i64("First")) else {
             return Ok(None);
@@ -519,53 +579,60 @@ impl RecoveredObjStm {
             return Ok(None);
         }
 
-        let (stream_res, charged) =
-            parser.read_stream_bounded(dict, kw_pos, budget.remaining_raw());
-        budget.charge_raw(charged as u64)?;
+        let remaining_raw = budget.borrow().remaining_raw();
+        let (stream_res, charged) = parser.read_stream_bounded(dict, kw_pos, remaining_raw);
+        if let Some(limit) = budget_err.get() {
+            return Err(Error::StreamSizeLimit(limit));
+        }
+        budget.borrow_mut().charge_raw(charged as u64)?;
         let Ok(stream) = stream_res else {
             return Ok(None);
         };
 
         let mut decode_limits = limits.clone();
-        decode_limits.max_decoded_stream_bytes = budget.remaining_decoded();
-        let decoded = match filters::decode_stream_with_budget_error(
-            &stream.data,
-            &stream.dict,
-            &decode_limits,
-        ) {
-            Ok(decoded) => decoded,
-            Err(Error::StreamSizeLimit(_)) => {
-                return Err(Error::StreamSizeLimit(budget.decoded_limit()))
+        decode_limits.max_decoded_stream_bytes = budget.borrow().remaining_decoded();
+        let decoded_limit = budget.borrow().decoded_limit();
+        let (decoded_res, decode_charged) =
+            filters::decode_stream_with_budget_error(&stream.data, &stream.dict, &decode_limits);
+        match decoded_res {
+            Ok(decoded) => {
+                budget.borrow_mut().charge_decoded(decode_charged)?;
+                let header = &decoded[..first.min(decoded.len())];
+                let mut hlex = Lexer::new(header, 0, limits);
+                // A malformed pair (or a /N larger than the pairs present) ends
+                // the header, as in `PdfFile::decode_objstm`; earlier members
+                // stay usable.
+                let mut entries = Vec::with_capacity(n.min(header.len()));
+                for _ in 0..n {
+                    let pair = (hlex.next_token(), hlex.next_token());
+                    let (Ok(num_tok), Ok(offset_tok)) = pair else {
+                        break;
+                    };
+                    let num = num_tok.as_i64().ok().and_then(|v| u32::try_from(v).ok());
+                    let offset = offset_tok
+                        .as_i64()
+                        .ok()
+                        .and_then(|o| usize::try_from(o).ok());
+                    let (Some(member_num), Some(offset)) = (num, offset) else {
+                        break;
+                    };
+                    entries.push((member_num, offset));
+                }
+                Ok(Some(Self {
+                    decoded,
+                    first,
+                    entries,
+                }))
             }
-            Err(_) => return Ok(None),
-        };
-        budget.charge_decoded(decoded.len() as u64)?;
-
-        let header = &decoded[..first.min(decoded.len())];
-        let mut hlex = Lexer::new(header, 0, limits);
-        // A malformed pair (or a /N larger than the pairs present) ends the
-        // header, as in `PdfFile::decode_objstm`; earlier members stay usable.
-        let mut entries = Vec::with_capacity(n.min(header.len()));
-        for _ in 0..n {
-            let pair = (hlex.next_token(), hlex.next_token());
-            let (Ok(num_tok), Ok(offset_tok)) = pair else {
-                break;
-            };
-            let num = num_tok.as_i64().ok().and_then(|v| u32::try_from(v).ok());
-            let offset = offset_tok
-                .as_i64()
-                .ok()
-                .and_then(|o| usize::try_from(o).ok());
-            let (Some(member_num), Some(offset)) = (num, offset) else {
-                break;
-            };
-            entries.push((member_num, offset));
+            Err(Error::StreamSizeLimit(_)) => Err(Error::StreamSizeLimit(decoded_limit)),
+            Err(_) => {
+                // Charge any intermediate filter work performed before the
+                // stream failed normally so repeated failing multi-stage chains
+                // cannot bypass the cumulative decoded budget.
+                budget.borrow_mut().charge_decoded(decode_charged)?;
+                Ok(None)
+            }
         }
-        Ok(Some(Self {
-            decoded,
-            first,
-            entries,
-        }))
     }
 
     fn member_slice(&self, index_in_stream: u32) -> Option<&[u8]> {
@@ -592,11 +659,12 @@ impl RecoveredObjStm {
 /// newest compressed catalog. When `explicit_root` matches a newly-indexed
 /// compressed member, record whether that winning member is a catalog during
 /// this first decode so trailer validation never decodes the container twice.
+#[allow(clippy::too_many_arguments)]
 fn index_objstm_members(
+    data: &Arc<[u8]>,
     table: &mut XrefTable,
     objstms: Vec<(ObjectId, PdfDict, usize)>,
     limits: &ParseLimits,
-    parser: &ObjectParser<'_>,
     budget: &mut RecoveryBudget,
     search_catalog: bool,
     explicit_root: Option<ObjectId>,
@@ -604,76 +672,139 @@ fn index_objstm_members(
     let mut compressed_catalog: Option<ObjectId> = None;
     let mut explicit_root_is_catalog: Option<bool> = None;
 
-    for (sid, dict, kw_pos) in objstms.into_iter().rev() {
-        let Some(objstm) = RecoveredObjStm::decode(dict, kw_pos, limits, parser, budget)? else {
-            tracing::debug!("recovery: failed to decode ObjStm {sid}");
-            continue;
+    // Snapshot direct object offsets so `/ObjStm` containers with indirect
+    // `/Length N 0 R` can resolve their length against the recovered table
+    // without borrowing `table` across mutable member insertions.
+    let direct_offsets: HashMap<ObjectId, u64> = table
+        .object_ids()
+        .filter_map(|id| match table.get(id) {
+            Some(XrefEntry::InUse { offset, .. }) => Some((id, *offset)),
+            _ => None,
+        })
+        .collect();
+
+    let budget_cell = RefCell::new(std::mem::replace(
+        budget,
+        RecoveryBudget::new(data.len(), limits),
+    ));
+    let budget_err = Cell::new(None);
+    let length_cache: RefCell<HashMap<ObjectId, Option<i64>>> = RefCell::new(HashMap::new());
+    let endstream_index = EndstreamIndex::new();
+    let resolve_length = |len_id: ObjectId| -> Option<i64> {
+        if budget_err.get().is_some() {
+            return None;
+        }
+        if let Some(&cached) = length_cache.borrow().get(&len_id) {
+            return cached;
+        }
+        let Some(&offset) = direct_offsets.get(&len_id) else {
+            length_cache.borrow_mut().insert(len_id, None);
+            return None;
         };
-
-        let mut to_inspect: Vec<(ObjectId, u32)> = Vec::new();
-        for (idx, &(member_num, _)) in objstm.entries.iter().enumerate() {
-            let member_id = ObjectId(member_num, 0);
-            // Direct objects and newer compressed revisions already in `table`
-            // take precedence.
-            if table.get(member_id).is_none() {
-                if table.len() >= limits.max_objects as usize {
-                    return Err(Error::InvalidXref(0));
-                }
-                table.insert_overwrite(
-                    member_id,
-                    XrefEntry::Compressed {
-                        stream_obj: sid.0,
-                        index_in_stream: idx as u32,
-                    },
-                );
-                let need_for_catalog = search_catalog && compressed_catalog.is_none();
-                let need_for_explicit =
-                    explicit_root == Some(member_id) && explicit_root_is_catalog.is_none();
-                if need_for_catalog || need_for_explicit {
-                    to_inspect.push((member_id, idx as u32));
-                }
-            }
+        let Ok(file_offset) = usize::try_from(offset) else {
+            length_cache.borrow_mut().insert(len_id, None);
+            return None;
+        };
+        let remaining = budget_cell.borrow().remaining_raw();
+        let (res, consumed) = ObjectParser::new_shared(data, limits)
+            .with_endstream_index(&endstream_index)
+            .parse_indirect_header_bounded(file_offset, remaining);
+        if let Err(Error::StreamSizeLimit(limit)) =
+            budget_cell.borrow_mut().charge_raw(consumed as u64)
+        {
+            budget_err.set(Some(limit));
+            return None;
         }
+        let val = match res {
+            Ok(parsed) if parsed.id == len_id && parsed.stream_kw_pos.is_none() => {
+                parsed.obj.as_i64().ok()
+            }
+            _ => None,
+        };
+        length_cache.borrow_mut().insert(len_id, val);
+        val
+    };
+    let parser = ObjectParser::new_shared(data, limits)
+        .with_length_resolver(&resolve_length)
+        .with_endstream_index(&endstream_index);
 
-        if !to_inspect.is_empty() {
-            // Guard against overlapping member offsets (e.g. [0, N, 0, N, ...])
-            // re-lexing the same decoded ObjStm buffer quadratically.
-            let lex_limit = (objstm.decoded.len() as u64)
-                .saturating_mul(RECOVERY_FILE_SIZE_MULTIPLIER)
-                .max(MIN_RECOVERY_RAW_BUDGET);
-            let mut lex_used = 0u64;
-            let mut container_catalog: Option<ObjectId> = None;
-            for (member_id, idx) in to_inspect {
-                let Some(slice) = objstm.member_slice(idx) else {
-                    if explicit_root == Some(member_id) {
-                        explicit_root_is_catalog = Some(false);
+    let result = (|| -> Result<(Option<ObjectId>, Option<bool>)> {
+        for (sid, dict, kw_pos) in objstms.into_iter().rev() {
+            let Some(objstm) =
+                RecoveredObjStm::decode(dict, kw_pos, limits, &parser, &budget_cell, &budget_err)?
+            else {
+                tracing::debug!("recovery: failed to decode ObjStm {sid}");
+                continue;
+            };
+
+            let mut to_inspect: Vec<(ObjectId, u32)> = Vec::new();
+            for (idx, &(member_num, _)) in objstm.entries.iter().enumerate() {
+                let member_id = ObjectId(member_num, 0);
+                // Direct objects and newer compressed revisions already in `table`
+                // take precedence.
+                if table.get(member_id).is_none() {
+                    if table.len() >= limits.max_objects as usize {
+                        return Err(Error::InvalidXref(0));
                     }
-                    continue;
-                };
-                let rem = usize::try_from(lex_limit.saturating_sub(lex_used)).unwrap_or(usize::MAX);
-                let end = rem.saturating_add(1).min(slice.len());
-                let mut lex = Lexer::new(&slice[..end], 0, limits);
-                let res = lex.next_token();
-                lex_used = lex_used.saturating_add(lex.furthest_pos() as u64);
-                if lex_used > lex_limit {
-                    return Err(Error::StreamSizeLimit(lex_limit));
-                }
-                let is_cat = res
-                    .ok()
-                    .is_some_and(|obj| dict_is_catalog(object_dict(&obj)));
-                if explicit_root == Some(member_id) {
-                    explicit_root_is_catalog = Some(is_cat);
-                }
-                if search_catalog && compressed_catalog.is_none() && is_cat {
-                    container_catalog = Some(member_id);
+                    table.insert_overwrite(
+                        member_id,
+                        XrefEntry::Compressed {
+                            stream_obj: sid.0,
+                            index_in_stream: idx as u32,
+                        },
+                    );
+                    let need_for_catalog = search_catalog && compressed_catalog.is_none();
+                    let need_for_explicit =
+                        explicit_root == Some(member_id) && explicit_root_is_catalog.is_none();
+                    if need_for_catalog || need_for_explicit {
+                        to_inspect.push((member_id, idx as u32));
+                    }
                 }
             }
-            if compressed_catalog.is_none() {
-                compressed_catalog = container_catalog;
+
+            if !to_inspect.is_empty() {
+                // Guard against overlapping member offsets (e.g. [0, N, 0, N, ...])
+                // re-lexing the same decoded ObjStm buffer quadratically.
+                let lex_limit = (objstm.decoded.len() as u64)
+                    .saturating_mul(RECOVERY_FILE_SIZE_MULTIPLIER)
+                    .max(MIN_RECOVERY_RAW_BUDGET);
+                let mut lex_used = 0u64;
+                let mut container_catalog: Option<ObjectId> = None;
+                for (member_id, idx) in to_inspect {
+                    let Some(slice) = objstm.member_slice(idx) else {
+                        if explicit_root == Some(member_id) {
+                            explicit_root_is_catalog = Some(false);
+                        }
+                        continue;
+                    };
+                    let rem =
+                        usize::try_from(lex_limit.saturating_sub(lex_used)).unwrap_or(usize::MAX);
+                    let end = rem.saturating_add(1).min(slice.len());
+                    let mut lex = Lexer::new(&slice[..end], 0, limits);
+                    let res = lex.next_token();
+                    lex_used = lex_used.saturating_add(lex.furthest_pos() as u64);
+                    if lex_used > lex_limit {
+                        return Err(Error::StreamSizeLimit(lex_limit));
+                    }
+                    let is_cat = res
+                        .ok()
+                        .is_some_and(|obj| dict_is_catalog(object_dict(&obj)));
+                    if explicit_root == Some(member_id) {
+                        explicit_root_is_catalog = Some(is_cat);
+                    }
+                    if search_catalog && compressed_catalog.is_none() && is_cat {
+                        container_catalog = Some(member_id);
+                    }
+                }
+                if compressed_catalog.is_none() {
+                    compressed_catalog = container_catalog;
+                }
             }
         }
-    }
-    Ok((compressed_catalog, explicit_root_is_catalog))
+        Ok((compressed_catalog, explicit_root_is_catalog))
+    })();
+    *budget = budget_cell.into_inner();
+    result
 }
 
 fn is_whitespace(b: u8) -> bool {

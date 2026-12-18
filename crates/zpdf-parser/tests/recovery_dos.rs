@@ -686,3 +686,283 @@ fn lazy_repair_propagates_recovery_budget_exhaustion() {
         "expected StreamSizeLimit, got {err:?}"
     );
 }
+
+#[test]
+fn cached_null_still_falls_back_to_repaired_page_in_dict_scan() {
+    // Live xref points object 3 at `null`; an appended object 3 is a valid /Page.
+    // Resolving 3 first caches `PdfObject::Null`, yet the dictionary scan must
+    // still consult the repair table and discover the repaired page.
+    let mut d = b"%PDF-1.4\n".to_vec();
+    let off1 = d.len();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let off2 = d.len();
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    let off3 = d.len();
+    d.extend_from_slice(b"3 0 obj\nnull\nendobj\n");
+    let xref_off = d.len();
+    d.extend_from_slice(
+        format!(
+            "xref\n0 4\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n"
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(
+        format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+    );
+    d.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n",
+    );
+
+    let file = PdfFile::parse(d).unwrap();
+    assert_eq!(
+        file.resolve(ObjectId(3, 0)).unwrap(),
+        zpdf_core::PdfObject::Null
+    );
+    let pages = file
+        .find_objects_matching_dict(10, |dict| dict.get_name("Type").ok() == Some("Page"))
+        .unwrap();
+    assert_eq!(pages, vec![ObjectId(3, 0)]);
+}
+
+#[test]
+fn objstm_size_limit_persists_on_repeat_and_allows_smaller_repaired_revision() {
+    let big_body = format!("10 0 << /Note ({}) >>", "A".repeat(400));
+    let big_z = zlib_compress(big_body.as_bytes());
+    let small_body = b"10 0 << /Type /Page /Ok true >>";
+    let small_z = zlib_compress(small_body);
+    let first = "10 0 ".len();
+
+    let build = |append_smaller: bool| {
+        let mut d = b"%PDF-1.5\n".to_vec();
+        let off1 = d.len();
+        d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = d.len();
+        d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let off3 = d.len();
+        d.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N 1 /First {first} /Length {} >>\nstream\n",
+                big_z.len()
+            )
+            .as_bytes(),
+        );
+        d.extend_from_slice(&big_z);
+        d.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = d.len();
+        let mut entries = Vec::new();
+        let mut push = |ty: u8, f2: u32, f3: u8| {
+            entries.push(ty);
+            entries.extend_from_slice(&f2.to_be_bytes());
+            entries.push(f3);
+        };
+        push(0, 0, 255);
+        push(1, off1 as u32, 0);
+        push(1, off2 as u32, 0);
+        push(1, off3 as u32, 0);
+        push(2, 3, 0);
+        d.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /XRef /Size 11 /Index [0 4 10 1] /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n",
+                entries.len()
+            )
+            .as_bytes(),
+        );
+        d.extend_from_slice(&entries);
+        d.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+        );
+        if append_smaller {
+            d.extend_from_slice(
+                format!(
+                    "3 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N 1 /First {first} /Length {} >>\nstream\n",
+                    small_z.len()
+                )
+                .as_bytes(),
+            );
+            d.extend_from_slice(&small_z);
+            d.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        d
+    };
+
+    let limit = 128u64;
+    // Without a smaller replacement, repeated resolves must keep returning StreamSizeLimit.
+    let file_no_rep = PdfFile::parse_with_limits(
+        build(false),
+        ParseLimits {
+            max_decoded_stream_bytes: limit,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        file_no_rep.resolve(ObjectId(10, 0)),
+        Err(Error::StreamSizeLimit(l)) if l == limit
+    ));
+    assert!(matches!(
+        file_no_rep.resolve(ObjectId(10, 0)),
+        Err(Error::StreamSizeLimit(l)) if l == limit
+    ));
+
+    // With a smaller replacement container at a newer offset, repair recovers it.
+    let file_rep = PdfFile::parse_with_limits(
+        build(true),
+        ParseLimits {
+            max_decoded_stream_bytes: limit,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let obj = file_rep.resolve(ObjectId(10, 0)).unwrap();
+    assert_eq!(obj.as_dict().unwrap().get_name("Type").unwrap(), "Page");
+}
+
+#[test]
+fn dict_scan_reuses_objstm_when_persistent_cache_is_zero() {
+    // One ObjStm holding 4 members with `max_objstm_cache_bytes = 0` and
+    // `max_decoded_stream_bytes` equal to just 1x the container size.
+    // Reusing the decoded container within the scan avoids charging it 4x.
+    let m1 = "<< /Type /Page /P 1 >>";
+    let m2 = "<< /Type /Page /P 2 >>";
+    let m3 = "<< /Type /Page /P 3 >>";
+    let m4 = "<< /Type /Page /P 4 >>";
+    let o1 = 0;
+    let o2 = m1.len() + 1;
+    let o3 = o2 + m2.len() + 1;
+    let o4 = o3 + m3.len() + 1;
+    let header = format!("10 {o1} 11 {o2} 12 {o3} 13 {o4} ");
+    let body = format!("{header}{m1} {m2} {m3} {m4}");
+
+    let mut d = b"%PDF-1.5\n".to_vec();
+    let off1 = d.len();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let off2 = d.len();
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    let off3 = d.len();
+    d.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /ObjStm /N 4 /First {} /Length {} >>\nstream\n{body}\nendstream\nendobj\n",
+            header.len(),
+            body.len()
+        )
+        .as_bytes(),
+    );
+    let xref_off = d.len();
+    let mut entries = Vec::new();
+    let mut push = |ty: u8, f2: u32, f3: u8| {
+        entries.push(ty);
+        entries.extend_from_slice(&f2.to_be_bytes());
+        entries.push(f3);
+    };
+    push(0, 0, 255);
+    push(1, off1 as u32, 0);
+    push(1, off2 as u32, 0);
+    push(1, off3 as u32, 0);
+    for idx in 0..4u8 {
+        push(2, 3, idx);
+    }
+    d.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /XRef /Size 14 /Index [0 4 10 4] /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n",
+            entries.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(&entries);
+    d.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+    let file = PdfFile::parse_with_limits(
+        d,
+        ParseLimits {
+            max_objstm_cache_bytes: 0,
+            max_decoded_stream_bytes: body.len() as u64,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pages = file
+        .find_objects_matching_dict(10, |dict| dict.get_name("Type").ok() == Some("Page"))
+        .unwrap();
+    assert_eq!(
+        pages,
+        vec![
+            ObjectId(10, 0),
+            ObjectId(11, 0),
+            ObjectId(12, 0),
+            ObjectId(13, 0),
+        ]
+    );
+}
+
+#[test]
+fn unreadable_later_catalog_stream_does_not_overwrite_valid_catalog() {
+    let mut d = b"%PDF-1.4\n".to_vec();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    // Unterminated stream whose header dict looks like a catalog must not win.
+    d.extend_from_slice(b"9 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nstream\ngarbage without end");
+
+    let file = PdfFile::parse(d).expect("valid earlier catalog should survive");
+    assert_eq!(file.trailer.get_ref("Root").unwrap(), ObjectId(1, 0));
+}
+
+#[test]
+fn recovered_objstm_resolves_indirect_length_past_embedded_endstream() {
+    // Uncompressed /ObjStm containing literal "endstream" inside a string before
+    // its catalog member, with a defined indirect `/Length 9 0 R`.
+    let m1 = "(literal endstream marker)";
+    let m2 = "<< /Type /Catalog /Pages 2 0 R >>";
+    let header = format!("10 0 11 {} ", m1.len() + 1);
+    let body = format!("{header}{m1} {m2}");
+
+    let mut d = b"%PDF-1.5\n".to_vec();
+    d.extend_from_slice(format!("9 0 obj\n{}\nendobj\n", body.len()).as_bytes());
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    d.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /ObjStm /N 2 /First {} /Length 9 0 R >>\nstream\n{body}\nendstream\nendobj\n",
+            header.len()
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(b"startxref\n999999\n%%EOF\n");
+
+    let file = PdfFile::parse(d).expect("indirect /Length ObjStm should recover catalog");
+    assert_eq!(file.trailer.get_ref("Root").unwrap(), ObjectId(11, 0));
+}
+
+#[test]
+fn intermediate_filter_work_is_charged_even_when_later_stage_fails() {
+    // Each /ObjStm runs [/ASCIIHexDecode /FlateDecode]: stage 1 decodes 200
+    // non-zlib bytes (consuming 200 bytes of budget), then stage 2 fails with a
+    // normal corrupt-deflate error. Two such containers must still exhaust a
+    // 300-byte cumulative decode budget instead of skipping uncharged.
+    let garbage_hex = "FF".repeat(200);
+    let mut d = b"%PDF-1.5\n".to_vec();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    for id in [3u32, 4u32] {
+        d.extend_from_slice(
+            format!(
+                "{id} 0 obj\n<< /Type /ObjStm /Filter [/ASCIIHexDecode /FlateDecode] /N 1 /First 4 /Length {} >>\nstream\n{garbage_hex}\nendstream\nendobj\n",
+                garbage_hex.len()
+            )
+            .as_bytes(),
+        );
+    }
+    d.extend_from_slice(b"startxref\n999999\n%%EOF\n");
+
+    let err = PdfFile::parse_with_limits(
+        d,
+        ParseLimits {
+            max_decoded_stream_bytes: 300,
+            ..Default::default()
+        },
+    )
+    .err()
+    .expect("intermediate filter reservations before stage-2 failure must charge budget");
+    assert!(
+        matches!(err, Error::StreamSizeLimit(300)),
+        "expected StreamSizeLimit(300), got {err:?}"
+    );
+}
