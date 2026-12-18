@@ -34,7 +34,7 @@ impl Catalog {
         // readers degrade to a whole-document scan for /Type /Page; do the same.
         if page_refs.is_empty() {
             warn!("page tree unreachable via /Pages; scanning all objects for /Type /Page");
-            page_refs = file.find_objects_matching_dict(MAX_PAGE_COUNT, |d| {
+            page_refs = file.find_resolved_objects_matching_dict(MAX_PAGE_COUNT, |d| {
                 d.get_name("Type").map(|t| t == "Page").unwrap_or(false)
             })?;
         }
@@ -281,5 +281,22 @@ mod tests {
         let refs: Vec<&str> = objects.iter().map(|s| s.as_str()).collect();
         let doc = PdfDocument::open(build_pdf(&refs)).expect("fallback recovers the pruned leaf");
         assert_eq!(doc.page_count(), 1);
+    }
+
+    #[test]
+    fn typed_page_scan_skips_explicit_live_null_with_appended_ref_to_page() {
+        let mut pdf = build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [] /Count 0 >>",
+            "null",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        ]);
+        // Appended indirect ref at object 3 outside the live xref: `resolve(3)`
+        // still returns Null, so the typed page scan must not record 3 alongside 4.
+        pdf.extend_from_slice(b"3 0 obj\n4 0 R\nendobj\n");
+
+        let doc = PdfDocument::open(pdf).expect("open");
+        assert_eq!(doc.page_count(), 1);
+        assert!(doc.page(0).is_ok());
     }
 }

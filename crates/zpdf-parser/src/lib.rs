@@ -1447,9 +1447,9 @@ impl PdfFile {
     }
 
     /// Like [`Self::find_objects_matching_dict`], but matches [`Self::resolve`]
-    /// semantics on explicit live `null` objects (treating an explicit `null`
-    /// in the live xref as a non-match rather than substituting a repaired
-    /// dictionary that `resolve()` will not return). Used by page-shaped
+    /// semantics on explicit live `null` objects and dangling live references
+    /// (treating them as non-matches rather than substituting a repaired
+    /// dictionary that `resolve()` will not return). Used by catalog page
     /// fallback scans whose results are passed directly to `PdfPage::from_object`.
     pub fn find_resolved_objects_matching_dict(
         &self,
