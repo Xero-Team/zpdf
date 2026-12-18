@@ -2375,6 +2375,72 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_recovery_retains_encrypt_trailer_and_finds_compressed_catalog_when_root_missing() {
+        let mut pdf = build_rc4_objstm_pdf(b"", false);
+        let base = crate::PdfFile::parse(pdf.clone()).unwrap();
+        let decryptor = base.decryptor().unwrap();
+
+        // Remove the direct catalog object (1 0 obj) and drop `/Root 1 0 R` from the
+        // trailer so recovery has `/Encrypt` + `/ID` but no direct catalog or `/Root`.
+        let cat_start = pdf
+            .windows(b"1 0 obj".len())
+            .position(|w| w == b"1 0 obj")
+            .unwrap();
+        let cat_end = pdf[cat_start..]
+            .windows(b"endobj\n".len())
+            .position(|w| w == b"endobj\n")
+            .unwrap()
+            + cat_start
+            + b"endobj\n".len();
+        pdf.drain(cat_start..cat_end);
+
+        let root_pos = pdf
+            .windows(b"/Root 1 0 R".len())
+            .rposition(|w| w == b"/Root 1 0 R")
+            .unwrap();
+        pdf.drain(root_pos..root_pos + b"/Root 1 0 R".len());
+
+        // Append an encrypted string object and an encrypted /ObjStm carrying the only catalog.
+        let encrypted_secret = decryptor.decrypt_stream_bytes(ObjectId(31, 0), b"secret-title");
+        let hex: String = encrypted_secret
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        pdf.extend_from_slice(format!("31 0 obj\n<< /Title <{hex}> >>\nendobj\n").as_bytes());
+
+        let header = "30 0 ";
+        let body = "<< /Type /Catalog /Pages 2 0 R >>";
+        let encrypted_objstm =
+            decryptor.decrypt_stream_bytes(ObjectId(32, 0), format!("{header}{body}").as_bytes());
+        pdf.extend_from_slice(
+            format!(
+                "32 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n",
+                header.len(),
+                encrypted_objstm.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&encrypted_objstm);
+        pdf.extend_from_slice(b"\nendstream\nendobj\nstartxref\n9999999\n%%EOF\n");
+
+        let reopened = crate::PdfFile::parse(pdf).unwrap();
+        assert!(reopened.is_encrypted());
+        assert!(reopened.decryptor().is_some());
+        assert_eq!(
+            reopened.trailer.get_ref("Root").unwrap(),
+            ObjectId(30, 0),
+            "authenticated recovery should select the compressed catalog when /Root is missing"
+        );
+        let title_obj = reopened.resolve(ObjectId(31, 0)).unwrap();
+        assert_eq!(
+            title_obj.as_dict().unwrap().get("Title"),
+            Some(&PdfObject::String(zpdf_core::PdfString(
+                b"secret-title".to_vec()
+            )))
+        );
+    }
+
+    #[test]
     fn encrypted_recovery_uses_latest_container_and_preserves_direct_objects() {
         for lazy in [false, true] {
             let mut pdf = build_rc4_objstm_pdf(b"", lazy);

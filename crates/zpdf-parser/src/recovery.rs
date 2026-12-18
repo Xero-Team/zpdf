@@ -82,18 +82,23 @@ impl RecoveryBudget {
     }
 }
 
-/// `(explicit_root, fallback_direct_catalog)` preserved when `/ObjStm` indexing
-/// is deferred for an encrypted document.
-pub(crate) type DeferredEncryptedRoot = (ObjectId, Option<ObjectId>);
+/// Deferred encrypted-root metadata preserved when `/ObjStm` indexing is
+/// postponed until after authentication.
+pub(crate) struct DeferredEncryptedRoot {
+    /// Explicit `/Root` reference from the trailer when present (needs
+    /// validation against decrypted `/ObjStm` members).
+    pub(crate) explicit_root: Option<ObjectId>,
+    /// Direct catalog discovered during header scan, used as fallback if
+    /// `explicit_root` does not resolve to a catalog.
+    pub(crate) fallback_catalog: Option<ObjectId>,
+}
 
 /// Outcome of open-time recovery returned to `PdfFile::parse_with_password_and_limits`.
 pub(crate) struct OpenRecovery {
     pub(crate) table: XrefTable,
     pub(crate) trailer: PdfDict,
-    /// When the explicit trailer carried `/Encrypt` and a `/Root` not yet
-    /// present as a direct object, `/ObjStm` indexing was deferred until after
-    /// authentication. Holds `(explicit_root, fallback_direct_catalog)` so the
-    /// authenticated pass validates `explicit_root` before falling back.
+    /// Present when `/ObjStm` indexing was deferred for `/Encrypt` and `/Root`
+    /// still needs validation or compressed-catalog discovery after authentication.
     pub(crate) deferred_encrypted_root: Option<DeferredEncryptedRoot>,
 }
 
@@ -466,7 +471,13 @@ fn recover_trailer(
             // object stream. Preserve `root` until the authenticated pass
             // indexes those containers and validates it.
             if deferred_encrypted_objstms && table.get(root).is_none() {
-                return Ok((d, Some((root, recovered_catalog))));
+                return Ok((
+                    d,
+                    Some(DeferredEncryptedRoot {
+                        explicit_root: Some(root),
+                        fallback_catalog: recovered_catalog,
+                    }),
+                ));
             }
         }
         if let Some(root) = recovered_catalog {
@@ -475,6 +486,21 @@ fn recover_trailer(
         }
         if d.get_ref("Root").is_ok() {
             return Ok((d, None)); // best effort; document layer falls back to a page scan
+        }
+        // Keep an encrypted trailer (retaining `/Encrypt` and `/ID`) even when
+        // `/Root` is absent so `build_decryptor` runs and the authenticated
+        // pass can recover a compressed catalog from `/ObjStm`.
+        if deferred_encrypted_objstms {
+            return Ok((
+                d,
+                Some(DeferredEncryptedRoot {
+                    explicit_root: None,
+                    fallback_catalog: None,
+                }),
+            ));
+        }
+        if d.get("Encrypt").is_some() {
+            return Ok((d, None));
         }
     }
 

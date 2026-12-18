@@ -109,9 +109,12 @@ impl DictScanState {
     }
 }
 
-/// `(members, explicit_root_is_catalog)` returned by
-/// `PdfFile::encrypted_objstm_members`.
-type EncryptedObjStmMembers = (Vec<(ObjectId, u32, u32)>, Option<bool>);
+/// Result returned by `PdfFile::encrypted_objstm_members`.
+struct EncryptedObjStmMembers {
+    members: Vec<(ObjectId, u32, u32)>,
+    explicit_root_is_catalog: Option<bool>,
+    compressed_catalog: Option<ObjectId>,
+}
 
 pub struct PdfFile {
     data: Arc<[u8]>,
@@ -184,7 +187,7 @@ impl PdfFile {
         // it fails structurally OR yields a trailer whose /Root doesn't resolve.
         let normal = xref::parse_xref_and_trailer(&data, &limits);
         let mut recovered = false;
-        let mut deferred_encrypted_root: Option<(ObjectId, Option<ObjectId>)> = None;
+        let mut deferred_encrypted_root: Option<recovery::DeferredEncryptedRoot> = None;
         let (xref, trailer) = match normal {
             Ok((xref, trailer)) if root_resolves(&data, &xref, &trailer, &limits) => {
                 (xref, trailer)
@@ -246,13 +249,23 @@ impl PdfFile {
         file.decryptor = file.build_decryptor(password)?;
         if file.decryptor.is_some() {
             if recovered {
-                let explicit_root = deferred_encrypted_root.map(|(root, _)| root);
-                let (members, explicit_root_is_catalog) =
-                    file.encrypted_objstm_members(&file.xref, explicit_root)?;
-                insert_compressed_members(&mut file.xref, members);
-                if let Some((_, fallback_catalog)) = deferred_encrypted_root {
-                    if explicit_root_is_catalog != Some(true) {
-                        if let Some(fallback) = fallback_catalog {
+                let explicit_root = deferred_encrypted_root
+                    .as_ref()
+                    .and_then(|d| d.explicit_root);
+                let search_compressed_catalog = deferred_encrypted_root
+                    .as_ref()
+                    .is_some_and(|d| d.fallback_catalog.is_none());
+                let indexed = file.encrypted_objstm_members(
+                    &file.xref,
+                    explicit_root,
+                    search_compressed_catalog,
+                )?;
+                insert_compressed_members(&mut file.xref, indexed.members);
+                if let Some(deferred) = deferred_encrypted_root {
+                    if indexed.explicit_root_is_catalog != Some(true) {
+                        if let Some(fallback) =
+                            deferred.fallback_catalog.or(indexed.compressed_catalog)
+                        {
                             file.trailer
                                 .insert(PdfName::new("Root"), PdfObject::Ref(fallback));
                         }
@@ -266,8 +279,8 @@ impl PdfFile {
             if let Some(repair) = file.repair_table.take() {
                 let repair = match repair {
                     RepairTableState::Ready(mut table) => {
-                        let (members, _) = file.encrypted_objstm_members(&table, None)?;
-                        insert_compressed_members(&mut table, members);
+                        let indexed = file.encrypted_objstm_members(&table, None, false)?;
+                        insert_compressed_members(&mut table, indexed.members);
                         file.objstm_failed.borrow_mut().clear();
                         RepairTableState::Ready(table)
                     }
@@ -292,12 +305,14 @@ impl PdfFile {
         &self,
         table: &XrefTable,
         explicit_root: Option<ObjectId>,
+        search_compressed_catalog: bool,
     ) -> Result<EncryptedObjStmMembers> {
         // Keep only one candidate per object, bounded before insertion. Process
         // containers newest-first by file offset so the winning compressed
         // revision is visited first; scanned direct objects keep precedence.
         let mut members: HashMap<ObjectId, (u64, u32, u32)> = HashMap::new();
         let mut explicit_root_is_catalog: Option<bool> = None;
+        let mut compressed_catalog: Option<ObjectId> = None;
         let mut total = table.len();
         if total > self.limits.max_objects as usize {
             return Err(zpdf_core::Error::InvalidXref(0));
@@ -372,6 +387,7 @@ impl PdfFile {
                     continue;
                 }
             };
+            let mut to_inspect: Vec<(ObjectId, usize)> = Vec::new();
             for (index, (num, _)) in decoded.entries.iter().enumerate() {
                 let member = ObjectId(*num, 0);
                 match table.get(member) {
@@ -396,32 +412,65 @@ impl PdfFile {
                     total += 1;
                 }
                 members.insert(member, (offset, id.0, index as u32));
-                if explicit_root == Some(member) && explicit_root_is_catalog.is_none() {
-                    let is_cat = decoded
-                        .entries
-                        .get(index)
-                        .and_then(|&(_, obj_off)| {
-                            let start = decoded.first.checked_add(obj_off)?;
-                            let end = match decoded.entries.get(index + 1) {
-                                Some(&(_, next)) => decoded.first.checked_add(next)?,
-                                None => decoded.data.len(),
-                            }
-                            .min(decoded.data.len());
-                            (start <= end).then(|| &decoded.data[start..end])
-                        })
-                        .and_then(|slice| Lexer::new(slice, 0, &self.limits).next_token().ok())
+                let need_explicit =
+                    explicit_root == Some(member) && explicit_root_is_catalog.is_none();
+                let need_catalog = search_compressed_catalog && compressed_catalog.is_none();
+                if need_explicit || need_catalog {
+                    to_inspect.push((member, index));
+                }
+            }
+            if !to_inspect.is_empty() {
+                let lex_limit = (decoded.data.len() as u64).saturating_mul(4).max(64 * 1024);
+                let mut lex_used = 0u64;
+                let mut container_catalog: Option<ObjectId> = None;
+                for (member, index) in to_inspect {
+                    let slice = decoded.entries.get(index).and_then(|&(_, obj_off)| {
+                        let start = decoded.first.checked_add(obj_off)?;
+                        let end = match decoded.entries.get(index + 1) {
+                            Some(&(_, next)) => decoded.first.checked_add(next)?,
+                            None => decoded.data.len(),
+                        }
+                        .min(decoded.data.len());
+                        (start <= end).then(|| &decoded.data[start..end])
+                    });
+                    let Some(slice) = slice else {
+                        if explicit_root == Some(member) {
+                            explicit_root_is_catalog = Some(false);
+                        }
+                        continue;
+                    };
+                    let rem =
+                        usize::try_from(lex_limit.saturating_sub(lex_used)).unwrap_or(usize::MAX);
+                    let end = rem.saturating_add(1).min(slice.len());
+                    let mut lex = Lexer::new(&slice[..end], 0, &self.limits);
+                    let res = lex.next_token();
+                    lex_used = lex_used.saturating_add(lex.furthest_pos() as u64);
+                    if lex_used > lex_limit {
+                        return Err(zpdf_core::Error::StreamSizeLimit(lex_limit));
+                    }
+                    let is_cat = res
+                        .ok()
                         .is_some_and(|obj| recovery::dict_is_catalog(recovery::object_dict(&obj)));
-                    explicit_root_is_catalog = Some(is_cat);
+                    if explicit_root == Some(member) {
+                        explicit_root_is_catalog = Some(is_cat);
+                    }
+                    if search_compressed_catalog && compressed_catalog.is_none() && is_cat {
+                        container_catalog = Some(member);
+                    }
+                }
+                if compressed_catalog.is_none() {
+                    compressed_catalog = container_catalog;
                 }
             }
         }
-        Ok((
-            members
+        Ok(EncryptedObjStmMembers {
+            members: members
                 .into_iter()
                 .map(|(id, (_, stream, index))| (id, stream, index))
                 .collect(),
             explicit_root_is_catalog,
-        ))
+            compressed_catalog,
+        })
     }
 
     /// Build the full-file repair-scan table; in an encrypted file, skip
@@ -435,8 +484,8 @@ impl PdfFile {
         };
         let result = base.and_then(|mut table| {
             if self.decryptor.is_some() {
-                let (members, _) = self.encrypted_objstm_members(&table, None)?;
-                insert_compressed_members(&mut table, members);
+                let indexed = self.encrypted_objstm_members(&table, None, false)?;
+                insert_compressed_members(&mut table, indexed.members);
             }
             Ok(table)
         });
@@ -762,7 +811,13 @@ impl PdfFile {
             cache.borrow_mut().insert(id, val);
             return val;
         }
-        let Some(XrefEntry::InUse { offset, .. }) = table.get(id).or_else(|| self.xref.get(id))
+        let Some(XrefEntry::InUse { offset, .. }) =
+            table.get(id).or_else(|| self.xref.get(id)).or_else(|| {
+                self.repair_table
+                    .get()
+                    .and_then(RepairTableState::as_ready)
+                    .and_then(|t| t.get(id))
+            })
         else {
             cache.borrow_mut().insert(id, None);
             return None;
@@ -1333,6 +1388,28 @@ impl PdfFile {
     pub fn find_objects_matching_dict(
         &self,
         max_results: usize,
+        predicate: impl FnMut(&PdfDict) -> bool,
+    ) -> Result<Vec<ObjectId>> {
+        self.find_objects_matching_dict_inner(max_results, true, predicate)
+    }
+
+    /// Like [`Self::find_objects_matching_dict`], but matches [`Self::resolve`]
+    /// semantics on explicit live `null` objects (treating an explicit `null`
+    /// in the live xref as a non-match rather than substituting a repaired
+    /// dictionary that `resolve()` will not return). Used by page-shaped
+    /// fallback scans whose results are passed directly to `PdfPage::from_object`.
+    pub fn find_resolved_objects_matching_dict(
+        &self,
+        max_results: usize,
+        predicate: impl FnMut(&PdfDict) -> bool,
+    ) -> Result<Vec<ObjectId>> {
+        self.find_objects_matching_dict_inner(max_results, false, predicate)
+    }
+
+    fn find_objects_matching_dict_inner(
+        &self,
+        max_results: usize,
+        repair_explicit_null: bool,
         mut predicate: impl FnMut(&PdfDict) -> bool,
     ) -> Result<Vec<ObjectId>> {
         let mut out = Vec::new();
@@ -1353,7 +1430,7 @@ impl PdfFile {
                 break;
             }
             if let ScanDictLookup::Dict(dict) =
-                self.resolve_dict_for_scan_depth(id, 0, &mut state)?
+                self.resolve_dict_for_scan_depth(id, 0, repair_explicit_null, &mut state)?
             {
                 if predicate(&dict) {
                     out.push(id);
@@ -1371,6 +1448,7 @@ impl PdfFile {
         &self,
         id: ObjectId,
         depth: u32,
+        repair_explicit_null: bool,
         state: &mut DictScanState,
     ) -> Result<ScanDictLookup> {
         const MAX_REF_CHAIN: u32 = 32;
@@ -1381,7 +1459,7 @@ impl PdfFile {
         if let Some(cached) = self.object_cache.borrow().get(&id) {
             match cached.as_ref() {
                 PdfObject::Dict(d) => return Ok(ScanDictLookup::Dict(d.clone())),
-                PdfObject::Null => cached_null = true,
+                PdfObject::Null if repair_explicit_null => cached_null = true,
                 _ => return Ok(ScanDictLookup::NonDict),
             }
         }
@@ -1409,7 +1487,24 @@ impl PdfFile {
             match self.xref.get(id) {
                 Some(XrefEntry::InUse { offset, .. }) => {
                     tried_offset = Some(*offset);
-                    self.parse_direct_dict_for_scan(id, *offset, depth, state)?
+                    let has_distinct_repair = self
+                        .repair_table
+                        .get()
+                        .and_then(RepairTableState::as_ready)
+                        .and_then(|t| t.get(id))
+                        .is_some_and(|entry| match entry {
+                            XrefEntry::InUse { offset: rep, .. } => *rep != *offset,
+                            XrefEntry::Compressed { .. } => true,
+                            XrefEntry::Free { .. } => false,
+                        });
+                    self.parse_direct_dict_for_scan(
+                        id,
+                        *offset,
+                        depth,
+                        repair_explicit_null,
+                        has_distinct_repair,
+                        state,
+                    )?
                 }
                 Some(XrefEntry::Compressed {
                     stream_obj,
@@ -1421,6 +1516,7 @@ impl PdfFile {
                         *index_in_stream,
                         id,
                         depth,
+                        repair_explicit_null,
                         state,
                     )?
                 }
@@ -1434,19 +1530,26 @@ impl PdfFile {
         }
 
         // Fall back to the memoized repair table only when the live xref entry
-        // was absent, free, null, or unparseable (skipping duplicate offset).
+        // was absent, free, null (when `repair_explicit_null`), or unparseable
+        // (skipping duplicate offset).
         let Some(table) = self.repair_table_checked()? else {
             return Ok(ScanDictLookup::MissingOrNull);
         };
         match table.get(id) {
-            Some(XrefEntry::InUse { offset, .. }) if Some(*offset) != tried_offset => {
-                self.parse_direct_dict_for_scan(id, *offset, depth, state)
-            }
+            Some(XrefEntry::InUse { offset, .. }) if Some(*offset) != tried_offset => self
+                .parse_direct_dict_for_scan(id, *offset, depth, repair_explicit_null, false, state),
             Some(XrefEntry::Compressed {
                 stream_obj,
                 index_in_stream,
             }) if Some((*stream_obj, *index_in_stream)) != tried_compressed => self
-                .extract_compressed_dict_for_scan(*stream_obj, *index_in_stream, id, depth, state),
+                .extract_compressed_dict_for_scan(
+                    *stream_obj,
+                    *index_in_stream,
+                    id,
+                    depth,
+                    repair_explicit_null,
+                    state,
+                ),
             _ => Ok(ScanDictLookup::MissingOrNull),
         }
     }
@@ -1456,12 +1559,24 @@ impl PdfFile {
         id: ObjectId,
         offset: u64,
         depth: u32,
+        repair_explicit_null: bool,
+        validate_stream_on_distinct_repair: bool,
         state: &mut DictScanState,
     ) -> Result<ScanDictLookup> {
         let Ok(file_offset) = usize::try_from(offset) else {
             return Ok(ScanDictLookup::MissingOrNull);
         };
+        let resolve_length = |len_id| {
+            self.indirect_length_budgeted(
+                len_id,
+                &self.xref,
+                &state.budget,
+                &state.budget_err,
+                &state.length_cache,
+            )
+        };
         let parser = ObjectParser::new_shared(&self.data, &self.limits)
+            .with_length_resolver(&resolve_length)
             .with_endstream_index(&self.endstream_index);
         let remaining_raw = state.budget.borrow().remaining_raw();
         let (res, consumed) = parser.parse_indirect_header_bounded(file_offset, remaining_raw);
@@ -1472,7 +1587,24 @@ impl PdfFile {
         if parsed.id != id {
             return Ok(ScanDictLookup::MissingOrNull);
         }
-        if parsed.stream_kw_pos.is_some() {
+        if let Some(kw_pos) = parsed.stream_kw_pos {
+            // Only validate the primary stream boundary when repair has a
+            // distinct candidate for `id`: ordinary unsized-stream files still
+            // skip all stream bodies in O(1), while an unterminated live stream
+            // shadowed by an appended page falls back to repair just as
+            // `resolve(id)` does.
+            if validate_stream_on_distinct_repair {
+                if let PdfObject::Dict(dict) = parsed.obj {
+                    let remaining_raw = state.budget.borrow().remaining_raw();
+                    let (stream_res, charged) =
+                        parser.read_stream_bounded(dict, kw_pos, remaining_raw);
+                    state.take_budget_err()?;
+                    state.budget.borrow_mut().charge_raw(charged as u64)?;
+                    if stream_res.is_err() {
+                        return Ok(ScanDictLookup::MissingOrNull);
+                    }
+                }
+            }
             return Ok(ScanDictLookup::NonDict);
         }
         let mut obj = parsed.obj;
@@ -1486,8 +1618,14 @@ impl PdfFile {
                 };
                 Ok(ScanDictLookup::Dict(d))
             }
-            PdfObject::Ref(next) => self.resolve_dict_for_scan_depth(next, depth + 1, state),
-            PdfObject::Null => Ok(ScanDictLookup::MissingOrNull),
+            PdfObject::Ref(next) => {
+                self.resolve_dict_for_scan_depth(next, depth + 1, repair_explicit_null, state)
+            }
+            PdfObject::Null => Ok(if repair_explicit_null {
+                ScanDictLookup::MissingOrNull
+            } else {
+                ScanDictLookup::NonDict
+            }),
             _ => Ok(ScanDictLookup::NonDict),
         }
     }
@@ -1498,6 +1636,7 @@ impl PdfFile {
         index_in_stream: u32,
         id: ObjectId,
         depth: u32,
+        repair_explicit_null: bool,
         state: &mut DictScanState,
     ) -> Result<ScanDictLookup> {
         let Some(objstm) = self.get_or_decode_objstm_budgeted(stream_obj_num, state)? else {
@@ -1550,8 +1689,15 @@ impl PdfFile {
 
         match tok_res {
             Ok(PdfObject::Dict(d)) => Ok(ScanDictLookup::Dict(d)),
-            Ok(PdfObject::Ref(next)) => self.resolve_dict_for_scan_depth(next, depth + 1, state),
-            Ok(PdfObject::Null) | Err(_) => Ok(ScanDictLookup::MissingOrNull),
+            Ok(PdfObject::Ref(next)) => {
+                self.resolve_dict_for_scan_depth(next, depth + 1, repair_explicit_null, state)
+            }
+            Ok(PdfObject::Null) => Ok(if repair_explicit_null {
+                ScanDictLookup::MissingOrNull
+            } else {
+                ScanDictLookup::NonDict
+            }),
+            Err(_) => Ok(ScanDictLookup::MissingOrNull),
             Ok(_) => Ok(ScanDictLookup::NonDict),
         }
     }

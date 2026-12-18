@@ -980,3 +980,70 @@ fn intermediate_filter_work_is_charged_even_when_later_stage_fails() {
         "expected StreamSizeLimit(300), got {err:?}"
     );
 }
+
+#[test]
+fn unterminated_live_stream_falls_back_to_repaired_page_in_dict_scan() {
+    let mut d = b"%PDF-1.4\n".to_vec();
+    let off1 = d.len();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let off2 = d.len();
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    let off3 = d.len();
+    // Unterminated live stream with no `endstream` anywhere in the file.
+    d.extend_from_slice(b"3 0 obj\n<< >>\nstream\nunterminated\n");
+    let xref_off = d.len();
+    d.extend_from_slice(
+        format!(
+            "xref\n0 4\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n"
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(
+        format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+    );
+    // Appended valid /Page at object 3 (which `resolve(3)` recovers).
+    d.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n",
+    );
+
+    let file = PdfFile::parse(d).unwrap();
+    let pages = file
+        .find_objects_matching_dict(10, |dict| dict.get_name("Type").ok() == Some("Page"))
+        .unwrap();
+    assert_eq!(pages, vec![ObjectId(3, 0)]);
+}
+
+#[test]
+fn resolved_dict_scan_skips_explicit_live_null_even_with_appended_page() {
+    let mut d = b"%PDF-1.4\n".to_vec();
+    let off1 = d.len();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let off2 = d.len();
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    let off3 = d.len();
+    d.extend_from_slice(b"3 0 obj\nnull\nendobj\n");
+    let off4 = d.len();
+    d.extend_from_slice(b"4 0 obj\n<< /MediaBox [0 0 100 100] >>\nendobj\n");
+    let xref_off = d.len();
+    d.extend_from_slice(
+        format!(
+            "xref\n0 5\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \n"
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(
+        format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+    );
+    // Appended untyped page at object 3 (which `resolve(3)` will NOT return).
+    d.extend_from_slice(b"3 0 obj\n<< /MediaBox [0 0 200 200] >>\nendobj\n");
+
+    let file = PdfFile::parse(d).unwrap();
+    let page_like = file
+        .find_resolved_objects_matching_dict(10, |dict| {
+            dict.get("Kids").is_none()
+                && dict.get("Pages").is_none()
+                && dict.get("MediaBox").is_some()
+        })
+        .unwrap();
+    assert_eq!(page_like, vec![ObjectId(4, 0)]);
+}

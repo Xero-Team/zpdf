@@ -84,7 +84,7 @@ impl Catalog {
     /// catalog (`/Pages`). Used only when `/Type /Page` matching already came up
     /// empty, to recover pages whose `/Type` was corrupted or dropped.
     fn scan_page_like(file: &PdfFile) -> Result<Vec<ObjectId>> {
-        file.find_objects_matching_dict(MAX_PAGE_COUNT, |dict| {
+        file.find_resolved_objects_matching_dict(MAX_PAGE_COUNT, |dict| {
             dict.get("Kids").is_none()
                 && dict.get("Pages").is_none()
                 && (dict.get("MediaBox").is_some() || dict.get("Contents").is_some())
