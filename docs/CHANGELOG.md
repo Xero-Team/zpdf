@@ -28,19 +28,21 @@ Released 2026-12-18.
   streams, unclosed literal strings, long `%` comments, overlapping `/ObjStm`
   containers or member offsets, repeated uncached reference chains, or
   repeated indirect `/Length` lookups. (#210, #211)
-  - Enforce a cumulative `RecoveryBudget` (raw-byte cap
+  - Enforce a per-pass `RecoveryBudget` (raw-byte cap
     `max(64 KiB, 4 × file_len)` and decoded-byte cap
     `limits.max_decoded_stream_bytes`, including intermediate multi-stage filter
-    output) across open-time recovery, lazy repair, encrypted `/ObjStm`
+    output) in open-time recovery, lazy repair-table builds, encrypted `/ObjStm`
     indexing, and whole-file dictionary scans.
   - Add a lazy `EndstreamIndex` (switching to amortized O(n) binary search after
     64 KiB of linear unsized-stream scanning) and bounded indirect header/stream
     parsing (`parse_indirect_header_bounded`, `read_stream_bounded`) so valid
     large streams with indirect `/Length` continue to open while adversarial
     unsized streams remain linear.
-  - Propagate `Error::StreamSizeLimit` across open-time recovery, lazy repair
-    (`repaired_object`), encrypted `/ObjStm` indexing, and dictionary scans
-    instead of silently dropping members or turning objects into `Null`.
+  - Propagate `Error::StreamSizeLimit` when recovery or decode budgets are
+    exhausted during open-time recovery, lazy repair-table builds (and
+    compressed `repaired_object` lookups), encrypted `/ObjStm` indexing, and
+    dictionary scans instead of silently dropping members or turning objects
+    into `Null`.
   - Preserve recovery semantics for valid damaged and encrypted PDFs:
     newest-first `/ObjStm` indexing with direct-object precedence, deferred
     encrypted `/ObjStm` decoding and compressed `/Root`/catalog discovery after
