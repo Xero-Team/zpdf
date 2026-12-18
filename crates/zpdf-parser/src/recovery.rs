@@ -484,12 +484,10 @@ fn recover_trailer(
             d.insert(PdfName::new("Root"), PdfObject::Ref(root));
             return Ok((d, None));
         }
-        if d.get_ref("Root").is_ok() {
-            return Ok((d, None)); // best effort; document layer falls back to a page scan
-        }
-        // Keep an encrypted trailer (retaining `/Encrypt` and `/ID`) even when
-        // `/Root` is absent so `build_decryptor` runs and the authenticated
-        // pass can recover a compressed catalog from `/ObjStm`.
+        // When `/ObjStm` indexing was deferred for `/Encrypt` and no direct
+        // catalog was found, let the authenticated pass search encrypted
+        // object streams for a catalog — both when `/Root` is absent and when
+        // `/Root` points at a direct non-catalog (e.g. a `/Pages` node).
         if deferred_encrypted_objstms {
             return Ok((
                 d,
@@ -498,6 +496,9 @@ fn recover_trailer(
                     fallback_catalog: None,
                 }),
             ));
+        }
+        if d.get_ref("Root").is_ok() {
+            return Ok((d, None)); // best effort; document layer falls back to a page scan
         }
         if d.get("Encrypt").is_some() {
             return Ok((d, None));

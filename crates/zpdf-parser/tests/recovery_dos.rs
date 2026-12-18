@@ -1047,3 +1047,118 @@ fn resolved_dict_scan_skips_explicit_live_null_even_with_appended_page() {
         .unwrap();
     assert_eq!(page_like, vec![ObjectId(4, 0)]);
 }
+
+#[test]
+fn resolved_dict_scan_skips_dangling_live_ref_even_with_appended_page() {
+    let mut d = b"%PDF-1.4\n".to_vec();
+    let off1 = d.len();
+    d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let off2 = d.len();
+    d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    let off3 = d.len();
+    // Live object 3 is a dangling reference to missing object 99.
+    d.extend_from_slice(b"3 0 obj\n99 0 R\nendobj\n");
+    let off4 = d.len();
+    d.extend_from_slice(b"4 0 obj\n<< /MediaBox [0 0 100 100] >>\nendobj\n");
+    let xref_off = d.len();
+    d.extend_from_slice(
+        format!(
+            "xref\n0 5\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \n"
+        )
+        .as_bytes(),
+    );
+    d.extend_from_slice(
+        format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+    );
+    // Appended untyped page at object 3 (which `resolve(3)` will NOT return).
+    d.extend_from_slice(b"3 0 obj\n<< /MediaBox [0 0 200 200] >>\nendobj\n");
+
+    let file = PdfFile::parse(d).unwrap();
+    assert_eq!(
+        file.resolve(ObjectId(3, 0)).unwrap(),
+        zpdf_core::PdfObject::Null
+    );
+    let page_like = file
+        .find_resolved_objects_matching_dict(10, |dict| {
+            dict.get("Kids").is_none()
+                && dict.get("Pages").is_none()
+                && dict.get("MediaBox").is_some()
+        })
+        .unwrap();
+    assert_eq!(page_like, vec![ObjectId(4, 0)]);
+}
+
+#[test]
+fn free_or_mispointed_indirect_length_falls_back_to_repaired_integer_in_objstm() {
+    for mispoint_length in [false, true] {
+        // Object stream 3 holds member 10 (containing literal `endstream`) and
+        // member 11 (a /Page dict after that literal). Its /Length is indirect
+        // object 9, which the live xref either marks Free or mispoints at obj 1.
+        let obj10 = b"(embedded endstream marker)";
+        let obj11 = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>";
+        let header = format!("10 0 11 {} ", obj10.len());
+        let mut stm = header.as_bytes().to_vec();
+        stm.extend_from_slice(obj10);
+        stm.extend_from_slice(obj11);
+
+        let mut d = b"%PDF-1.5\n".to_vec();
+        let off1 = d.len();
+        d.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = d.len();
+        d.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let off3 = d.len();
+        d.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Type /ObjStm /N 2 /First {} /Length 9 0 R >>\nstream\n",
+                header.len()
+            )
+            .as_bytes(),
+        );
+        d.extend_from_slice(&stm);
+        d.extend_from_slice(b"\nendstream\nendobj\n");
+        // Physical length object 9 exists in the file, but xref marks it free or mispointed.
+        d.extend_from_slice(format!("9 0 obj\n{}\nendobj\n", stm.len()).as_bytes());
+
+        let xref_off = d.len();
+        let entry9 = if mispoint_length {
+            format!("{off1:010} 00000 n \n")
+        } else {
+            "0000000000 00001 f \n".to_string()
+        };
+        d.extend_from_slice(
+            format!(
+                "xref\n0 4\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n9 1\n{entry9}"
+            )
+            .as_bytes(),
+        );
+        d.extend_from_slice(
+            format!("trailer\n<< /Size 12 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        // Disable the persistent ObjStm cache so `resolve(11)` after the scan
+        // exercises direct `indirect_length()` as well as `indirect_length_budgeted()`.
+        let file = PdfFile::parse_with_limits(
+            d,
+            ParseLimits {
+                max_objstm_cache_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pages = file
+            .find_objects_matching_dict(12, |dict| dict.get_name("Type").ok() == Some("Page"))
+            .unwrap();
+        assert_eq!(
+            pages,
+            vec![ObjectId(11, 0)],
+            "mispoint_length={mispoint_length}: scan must recover page 11 past embedded endstream"
+        );
+        let page11 = file.resolve(ObjectId(11, 0)).unwrap();
+        assert_eq!(
+            page11.as_dict().unwrap().get_name("Type").ok(),
+            Some("Page"),
+            "mispoint_length={mispoint_length}: direct resolve with disabled objstm cache must also load page 11"
+        );
+    }
+}

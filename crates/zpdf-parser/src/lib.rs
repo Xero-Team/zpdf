@@ -772,19 +772,45 @@ impl PdfFile {
         if let Some(obj) = self.object_cache.borrow().get(&id) {
             return obj.as_i64().ok();
         }
-        let Some(XrefEntry::InUse { offset, .. }) = self.xref.get(id) else {
-            return None;
-        };
-        let offset = usize::try_from(*offset).ok()?;
-        match ObjectParser::new_shared(&self.data, &self.limits)
-            .with_endstream_index(&self.endstream_index)
-            .parse_indirect_header(offset)
-        {
-            Ok(parsed) if parsed.id == id && parsed.stream_kw_pos.is_none() => {
-                parsed.obj.as_i64().ok()
+        let try_offset = |offset: u64| -> Option<Option<i64>> {
+            let offset = usize::try_from(offset).ok()?;
+            match ObjectParser::new_shared(&self.data, &self.limits)
+                .with_endstream_index(&self.endstream_index)
+                .parse_indirect_header(offset)
+            {
+                Ok(parsed) if parsed.id == id => Some(if parsed.stream_kw_pos.is_none() {
+                    parsed.obj.as_i64().ok()
+                } else {
+                    None
+                }),
+                _ => None,
             }
-            _ => None,
+        };
+        let mut tried_offset = None;
+        match self.xref.get(id) {
+            Some(XrefEntry::InUse { offset, .. }) => {
+                tried_offset = Some(*offset);
+                if let Some(val) = try_offset(*offset) {
+                    return val;
+                }
+            }
+            Some(XrefEntry::Compressed { .. }) => return None,
+            None if self.xref.is_superseded(id) => return None,
+            Some(XrefEntry::Free { .. }) | None => {}
         }
+        if let Some(XrefEntry::InUse { offset, .. }) = self
+            .repair_table
+            .get()
+            .and_then(RepairTableState::as_ready)
+            .and_then(|t| t.get(id))
+        {
+            if Some(*offset) != tried_offset {
+                if let Some(val) = try_offset(*offset) {
+                    return val;
+                }
+            }
+        }
+        None
     }
 
     /// Budget-aware, memoized variant of [`Self::indirect_length`] for recovery
@@ -811,37 +837,64 @@ impl PdfFile {
             cache.borrow_mut().insert(id, val);
             return val;
         }
-        let Some(XrefEntry::InUse { offset, .. }) =
-            table.get(id).or_else(|| self.xref.get(id)).or_else(|| {
+        if matches!(table.get(id), Some(XrefEntry::Compressed { .. }))
+            || (table.get(id).is_none()
+                && (matches!(self.xref.get(id), Some(XrefEntry::Compressed { .. }))
+                    || (self.xref.get(id).is_none() && self.xref.is_superseded(id))))
+        {
+            cache.borrow_mut().insert(id, None);
+            return None;
+        }
+        // Try in-use offsets in precedence order (`table`, then live `self.xref`,
+        // then an already-ready `repair_table`), skipping Free entries and
+        // falling back when an offset fails to parse or fails ID validation.
+        let mut offsets: [Option<u64>; 3] = [None; 3];
+        let mut n_offsets = 0;
+        let mut push_offset = |entry: Option<&XrefEntry>| {
+            if let Some(XrefEntry::InUse { offset, .. }) = entry {
+                if !offsets[..n_offsets].contains(&Some(*offset)) {
+                    offsets[n_offsets] = Some(*offset);
+                    n_offsets += 1;
+                }
+            }
+        };
+        push_offset(table.get(id));
+        push_offset(self.xref.get(id));
+        if !self.xref.is_superseded(id) {
+            push_offset(
                 self.repair_table
                     .get()
                     .and_then(RepairTableState::as_ready)
-                    .and_then(|t| t.get(id))
-            })
-        else {
-            cache.borrow_mut().insert(id, None);
-            return None;
-        };
-        let Ok(file_offset) = usize::try_from(*offset) else {
-            cache.borrow_mut().insert(id, None);
-            return None;
-        };
-        let remaining = budget.borrow().remaining_raw();
-        let (res, consumed) = ObjectParser::new_shared(&self.data, &self.limits)
-            .with_endstream_index(&self.endstream_index)
-            .parse_indirect_header_bounded(file_offset, remaining);
-        if let Err(zpdf_core::Error::StreamSizeLimit(limit)) =
-            budget.borrow_mut().charge_raw(consumed as u64)
-        {
-            budget_err.set(Some(limit));
-            return None;
+                    .and_then(|t| t.get(id)),
+            );
         }
-        let val = match res {
-            Ok(parsed) if parsed.id == id && parsed.stream_kw_pos.is_none() => {
-                parsed.obj.as_i64().ok()
+
+        let mut val = None;
+        for offset in offsets[..n_offsets].iter().flatten().copied() {
+            let Ok(file_offset) = usize::try_from(offset) else {
+                continue;
+            };
+            let remaining = budget.borrow().remaining_raw();
+            let (res, consumed) = ObjectParser::new_shared(&self.data, &self.limits)
+                .with_endstream_index(&self.endstream_index)
+                .parse_indirect_header_bounded(file_offset, remaining);
+            if let Err(zpdf_core::Error::StreamSizeLimit(limit)) =
+                budget.borrow_mut().charge_raw(consumed as u64)
+            {
+                budget_err.set(Some(limit));
+                return None;
             }
-            _ => None,
-        };
+            if let Ok(parsed) = res {
+                if parsed.id == id {
+                    val = if parsed.stream_kw_pos.is_none() {
+                        parsed.obj.as_i64().ok()
+                    } else {
+                        None
+                    };
+                    break;
+                }
+            }
+        }
         cache.borrow_mut().insert(id, val);
         val
     }
@@ -1618,9 +1671,17 @@ impl PdfFile {
                 };
                 Ok(ScanDictLookup::Dict(d))
             }
-            PdfObject::Ref(next) => {
-                self.resolve_dict_for_scan_depth(next, depth + 1, repair_explicit_null, state)
-            }
+            PdfObject::Ref(next) => match self.resolve_dict_for_scan_depth(
+                next,
+                depth + 1,
+                repair_explicit_null,
+                state,
+            )? {
+                ScanDictLookup::MissingOrNull if !repair_explicit_null => {
+                    Ok(ScanDictLookup::NonDict)
+                }
+                other => Ok(other),
+            },
             PdfObject::Null => Ok(if repair_explicit_null {
                 ScanDictLookup::MissingOrNull
             } else {
@@ -1689,9 +1750,17 @@ impl PdfFile {
 
         match tok_res {
             Ok(PdfObject::Dict(d)) => Ok(ScanDictLookup::Dict(d)),
-            Ok(PdfObject::Ref(next)) => {
-                self.resolve_dict_for_scan_depth(next, depth + 1, repair_explicit_null, state)
-            }
+            Ok(PdfObject::Ref(next)) => match self.resolve_dict_for_scan_depth(
+                next,
+                depth + 1,
+                repair_explicit_null,
+                state,
+            )? {
+                ScanDictLookup::MissingOrNull if !repair_explicit_null => {
+                    Ok(ScanDictLookup::NonDict)
+                }
+                other => Ok(other),
+            },
             Ok(PdfObject::Null) => Ok(if repair_explicit_null {
                 ScanDictLookup::MissingOrNull
             } else {
