@@ -2328,6 +2328,53 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_recovery_preserves_explicit_compressed_root_over_older_direct_catalog() {
+        let mut pdf = build_rc4_objstm_pdf(b"", false);
+        let base = crate::PdfFile::parse(pdf.clone()).unwrap();
+        // Add an older direct catalog (obj 15) and a newer compressed catalog
+        // (obj 25) inside an encrypted /ObjStm (obj 16), and point the explicit
+        // trailer's /Root at 25 0 R.
+        let header = "25 0 ";
+        let body = "<< /Type /Catalog /Pages 2 0 R /New true >>";
+        let encrypted_objstm = base
+            .decryptor()
+            .unwrap()
+            .decrypt_stream_bytes(ObjectId(16, 0), format!("{header}{body}").as_bytes());
+        pdf.extend_from_slice(b"15 0 obj\n<< /Type /Catalog /Pages 2 0 R /Old true >>\nendobj\n");
+        pdf.extend_from_slice(
+            format!(
+                "16 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n",
+                header.len(),
+                encrypted_objstm.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&encrypted_objstm);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let root_pos = pdf
+            .windows(b"/Root 1 0 R".len())
+            .rposition(|w| w == b"/Root 1 0 R")
+            .unwrap();
+        pdf.splice(
+            root_pos..root_pos + b"/Root 1 0 R".len(),
+            b"/Root 25 0 R".iter().copied(),
+        );
+        pdf.extend_from_slice(b"startxref\n9999999\n%%EOF\n");
+
+        let reopened = crate::PdfFile::parse(pdf).unwrap();
+        assert_eq!(
+            reopened.trailer.get_ref("Root").unwrap(),
+            ObjectId(25, 0),
+            "authenticated recovery must validate and keep the compressed explicit /Root"
+        );
+        let root = reopened.resolve(ObjectId(25, 0)).unwrap();
+        assert_eq!(
+            root.as_dict().unwrap().get("New"),
+            Some(&PdfObject::Bool(true))
+        );
+    }
+
+    #[test]
     fn encrypted_recovery_uses_latest_container_and_preserves_direct_objects() {
         for lazy in [false, true] {
             let mut pdf = build_rc4_objstm_pdf(b"", lazy);

@@ -82,8 +82,34 @@ impl RecoveryBudget {
     }
 }
 
+/// `(explicit_root, fallback_direct_catalog)` preserved when `/ObjStm` indexing
+/// is deferred for an encrypted document.
+pub(crate) type DeferredEncryptedRoot = (ObjectId, Option<ObjectId>);
+
+/// Outcome of open-time recovery returned to `PdfFile::parse_with_password_and_limits`.
+pub(crate) struct OpenRecovery {
+    pub(crate) table: XrefTable,
+    pub(crate) trailer: PdfDict,
+    /// When the explicit trailer carried `/Encrypt` and a `/Root` not yet
+    /// present as a direct object, `/ObjStm` indexing was deferred until after
+    /// authentication. Holds `(explicit_root, fallback_direct_catalog)` so the
+    /// authenticated pass validates `explicit_root` before falling back.
+    pub(crate) deferred_encrypted_root: Option<DeferredEncryptedRoot>,
+}
+
 /// Entry point for recovery. Single linear pass + trailer recovery.
+#[cfg(test)]
 pub fn scan_all_objects(data: &Arc<[u8]>, limits: &ParseLimits) -> Result<(XrefTable, PdfDict)> {
+    let outcome = scan_all_objects_for_open(data, limits)?;
+    Ok((outcome.table, outcome.trailer))
+}
+
+/// Internal open-time recovery entry point that preserves deferred encrypted
+/// `/Root` validation until `PdfFile::encrypted_objstm_members` runs.
+pub(crate) fn scan_all_objects_for_open(
+    data: &Arc<[u8]>,
+    limits: &ParseLimits,
+) -> Result<OpenRecovery> {
     let mut budget = RecoveryBudget::new(data.len(), limits);
     let endstream_index = EndstreamIndex::new();
     let parser = ObjectParser::new_shared(data, limits).with_endstream_index(&endstream_index);
@@ -102,15 +128,20 @@ pub fn scan_all_objects(data: &Arc<[u8]>, limits: &ParseLimits) -> Result<(XrefT
     // return a (possibly Root-less) trailer so the file opens, and
     // the document layer then scans for /Type /Page objects to build the page
     // list. This is what lets headerless / catalog-less fragments render.
-    let trailer = recover_trailer(
+    let (trailer, deferred_encrypted_root) = recover_trailer(
         &table,
         &parser,
         recovered.catalog.map(|(id, _)| id),
         recovered.explicit_trailer,
         recovered.explicit_compressed_root_is_catalog,
+        recovered.deferred_encrypted_objstms,
         &mut budget,
     )?;
-    Ok((table, trailer))
+    Ok(OpenRecovery {
+        table,
+        trailer,
+        deferred_encrypted_root,
+    })
 }
 
 /// The object table of [`scan_all_objects`] alone, for resolving objects the
@@ -149,6 +180,9 @@ struct RecoveryPassResult {
     /// that winning member is a catalog — determined during the first `/ObjStm`
     /// decode so trailer validation never decodes or charges a container twice.
     explicit_compressed_root_is_catalog: Option<bool>,
+    /// True when `/ObjStm` decoding was deferred because the explicit trailer
+    /// carried `/Encrypt`.
+    deferred_encrypted_objstms: bool,
 }
 
 /// Single-pass header scan + bounded object inspection + `/ObjStm` indexing.
@@ -256,6 +290,7 @@ fn recover_objects(
     // Invalid containers remain optional; exhausting the aggregate object or
     // recovery byte budget is fatal just as it is during the direct-header scan.
     let search_compressed_catalog = need_catalog_and_trailer && direct_catalog.is_none();
+    let objstms_empty = objstms.is_empty();
     let (compressed_catalog, explicit_compressed_root_is_catalog) =
         if index_objstms && !is_encrypted {
             index_objstm_members(
@@ -280,6 +315,7 @@ fn recover_objects(
         catalog,
         explicit_trailer,
         explicit_compressed_root_is_catalog,
+        deferred_encrypted_objstms: index_objstms && is_encrypted && !objstms_empty,
     })
 }
 
@@ -407,8 +443,9 @@ fn recover_trailer(
     recovered_catalog: Option<ObjectId>,
     explicit_trailer: Option<PdfDict>,
     explicit_compressed_root_is_catalog: Option<bool>,
+    deferred_encrypted_objstms: bool,
     budget: &mut RecoveryBudget,
-) -> Result<PdfDict> {
+) -> Result<(PdfDict, Option<DeferredEncryptedRoot>)> {
     if let Some(mut d) = explicit_trailer {
         // Trust an explicit /Root only if it genuinely points at a catalog —
         // fuzzed files routinely carry a /Root aimed at a free/wrong object.
@@ -422,15 +459,22 @@ fn recover_trailer(
                     budget,
                 )?
             {
-                return Ok(d);
+                return Ok((d, None));
+            }
+            // When `/ObjStm` indexing was deferred for `/Encrypt` and `root`
+            // is not already a direct object in `table`, it may live inside an
+            // object stream. Preserve `root` until the authenticated pass
+            // indexes those containers and validates it.
+            if deferred_encrypted_objstms && table.get(root).is_none() {
+                return Ok((d, Some((root, recovered_catalog))));
             }
         }
         if let Some(root) = recovered_catalog {
             d.insert(PdfName::new("Root"), PdfObject::Ref(root));
-            return Ok(d);
+            return Ok((d, None));
         }
         if d.get_ref("Root").is_ok() {
-            return Ok(d); // best effort; document layer falls back to a page scan
+            return Ok((d, None)); // best effort; document layer falls back to a page scan
         }
     }
 
@@ -438,7 +482,7 @@ fn recover_trailer(
     if let Some(root) = recovered_catalog {
         trailer.insert(PdfName::new("Root"), PdfObject::Ref(root));
     }
-    Ok(trailer)
+    Ok((trailer, None))
 }
 
 /// True if `root` resolves (via the recovered table, direct or compressed) to a
@@ -529,7 +573,7 @@ fn find_trailer_dict(
 }
 
 /// The dictionary backing an object, whether a bare dict or a stream's dict.
-fn object_dict(obj: &PdfObject) -> Option<&PdfDict> {
+pub(crate) fn object_dict(obj: &PdfObject) -> Option<&PdfDict> {
     match obj {
         PdfObject::Dict(d) => Some(d),
         PdfObject::Stream(s) => Some(&s.dict),
@@ -541,7 +585,7 @@ fn object_dict(obj: &PdfObject) -> Option<&PdfDict> {
 /// catalog if `/Type` is `/Catalog`, or — when `/Type` is wrong/absent — it is
 /// "catalog-shaped": carries `/Pages` and is neither a page-tree node (`/Kids`)
 /// nor a page leaf (`/Parent`/`/Contents`/`/MediaBox`).
-fn dict_is_catalog(dict: Option<&PdfDict>) -> bool {
+pub(crate) fn dict_is_catalog(dict: Option<&PdfDict>) -> bool {
     let Some(d) = dict else { return false };
     if d.get_name("Type").ok() == Some("Catalog") {
         return true;

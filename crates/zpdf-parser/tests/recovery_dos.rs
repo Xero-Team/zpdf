@@ -804,7 +804,8 @@ fn objstm_size_limit_persists_on_repeat_and_allows_smaller_repaired_revision() {
         Err(Error::StreamSizeLimit(l)) if l == limit
     ));
 
-    // With a smaller replacement container at a newer offset, repair recovers it.
+    // With a smaller replacement container at a newer offset, both ordinary
+    // resolution and pre-resolution dictionary discovery recover it.
     let file_rep = PdfFile::parse_with_limits(
         build(true),
         ParseLimits {
@@ -815,6 +816,19 @@ fn objstm_size_limit_persists_on_repeat_and_allows_smaller_repaired_revision() {
     .unwrap();
     let obj = file_rep.resolve(ObjectId(10, 0)).unwrap();
     assert_eq!(obj.as_dict().unwrap().get_name("Type").unwrap(), "Page");
+
+    let file_scan_first = PdfFile::parse_with_limits(
+        build(true),
+        ParseLimits {
+            max_decoded_stream_bytes: limit,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pages = file_scan_first
+        .find_objects_matching_dict(10, |dict| dict.get_name("Type").ok() == Some("Page"))
+        .expect("dict scan must retry distinct repaired ObjStm revision");
+    assert_eq!(pages, vec![ObjectId(10, 0)]);
 }
 
 #[test]

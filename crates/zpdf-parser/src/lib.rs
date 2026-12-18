@@ -109,6 +109,10 @@ impl DictScanState {
     }
 }
 
+/// `(members, explicit_root_is_catalog)` returned by
+/// `PdfFile::encrypted_objstm_members`.
+type EncryptedObjStmMembers = (Vec<(ObjectId, u32, u32)>, Option<bool>);
+
 pub struct PdfFile {
     data: Arc<[u8]>,
     pub header: PdfHeader,
@@ -180,6 +184,7 @@ impl PdfFile {
         // it fails structurally OR yields a trailer whose /Root doesn't resolve.
         let normal = xref::parse_xref_and_trailer(&data, &limits);
         let mut recovered = false;
+        let mut deferred_encrypted_root: Option<(ObjectId, Option<ObjectId>)> = None;
         let (xref, trailer) = match normal {
             Ok((xref, trailer)) if root_resolves(&data, &xref, &trailer, &limits) => {
                 (xref, trailer)
@@ -193,10 +198,11 @@ impl PdfFile {
                         tracing::warn!("xref /Root did not resolve; attempting tail-scan recovery")
                     }
                 }
-                match recovery::scan_all_objects(&data, &limits) {
-                    Ok(result) => {
+                match recovery::scan_all_objects_for_open(&data, &limits) {
+                    Ok(outcome) => {
                         recovered = true;
-                        result
+                        deferred_encrypted_root = outcome.deferred_encrypted_root;
+                        (outcome.table, outcome.trailer)
                     }
                     // Resource-budget exhaustion during recovery must surface
                     // immediately rather than silently returning an unusable
@@ -240,8 +246,18 @@ impl PdfFile {
         file.decryptor = file.build_decryptor(password)?;
         if file.decryptor.is_some() {
             if recovered {
-                let members = file.encrypted_objstm_members(&file.xref)?;
+                let explicit_root = deferred_encrypted_root.map(|(root, _)| root);
+                let (members, explicit_root_is_catalog) =
+                    file.encrypted_objstm_members(&file.xref, explicit_root)?;
                 insert_compressed_members(&mut file.xref, members);
+                if let Some((_, fallback_catalog)) = deferred_encrypted_root {
+                    if explicit_root_is_catalog != Some(true) {
+                        if let Some(fallback) = fallback_catalog {
+                            file.trailer
+                                .insert(PdfName::new("Root"), PdfObject::Ref(fallback));
+                        }
+                    }
+                }
             }
             // Resolving a missing/stale /Encrypt reference can build the lazy
             // repair scan before authentication. Upgrade that existing table
@@ -250,7 +266,7 @@ impl PdfFile {
             if let Some(repair) = file.repair_table.take() {
                 let repair = match repair {
                     RepairTableState::Ready(mut table) => {
-                        let members = file.encrypted_objstm_members(&table)?;
+                        let (members, _) = file.encrypted_objstm_members(&table, None)?;
                         insert_compressed_members(&mut table, members);
                         file.objstm_failed.borrow_mut().clear();
                         RepairTableState::Ready(table)
@@ -267,15 +283,34 @@ impl PdfFile {
     /// encrypted file every compressed object (often the whole page tree) is
     /// missing from a rebuilt table. List the members of `table`'s object
     /// streams now that the containers decrypt, as `(member, container, index)`.
-    fn encrypted_objstm_members(&self, table: &XrefTable) -> Result<Vec<(ObjectId, u32, u32)>> {
-        // Keep only one candidate per object, bounded before insertion. The
-        // file offset, not HashMap order or object number, decides which
-        // compressed revision wins; scanned direct objects keep precedence.
+    ///
+    /// Processes containers newest-first by file offset. When `explicit_root`
+    /// is provided, validates whether that winning compressed member is a
+    /// catalog during this single decode so the caller never decodes or charges
+    /// the container twice.
+    fn encrypted_objstm_members(
+        &self,
+        table: &XrefTable,
+        explicit_root: Option<ObjectId>,
+    ) -> Result<EncryptedObjStmMembers> {
+        // Keep only one candidate per object, bounded before insertion. Process
+        // containers newest-first by file offset so the winning compressed
+        // revision is visited first; scanned direct objects keep precedence.
         let mut members: HashMap<ObjectId, (u64, u32, u32)> = HashMap::new();
+        let mut explicit_root_is_catalog: Option<bool> = None;
         let mut total = table.len();
         if total > self.limits.max_objects as usize {
             return Err(zpdf_core::Error::InvalidXref(0));
         }
+        let mut direct_containers: Vec<(ObjectId, u64)> = table
+            .object_ids()
+            .filter_map(|id| match (id.1, table.get(id)) {
+                (0, Some(XrefEntry::InUse { offset, .. })) => Some((id, *offset)),
+                _ => None,
+            })
+            .collect();
+        direct_containers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0 .0.cmp(&a.0 .0)));
+
         let budget = RefCell::new(recovery::RecoveryBudget::new(self.data.len(), &self.limits));
         let budget_err = Cell::new(None);
         let length_cache = RefCell::new(HashMap::new());
@@ -286,12 +321,8 @@ impl PdfFile {
             .with_length_resolver(&resolve_length)
             .with_endstream_index(&self.endstream_index);
 
-        for id in table.object_ids() {
-            // Object-stream containers are never generation > 0 (7.5.7).
-            let (0, Some(XrefEntry::InUse { offset, .. })) = (id.1, table.get(id)) else {
-                continue;
-            };
-            let Ok(file_offset) = usize::try_from(*offset) else {
+        for (id, offset) in direct_containers {
+            let Ok(file_offset) = usize::try_from(offset) else {
                 continue;
             };
             let remaining_raw = budget.borrow().remaining_raw();
@@ -346,7 +377,7 @@ impl PdfFile {
                 match table.get(member) {
                     Some(XrefEntry::Compressed { stream_obj, .. }) => {
                         if matches!(table.get(ObjectId(*stream_obj, 0)),
-                            Some(XrefEntry::InUse { offset: old, .. }) if old >= offset)
+                            Some(XrefEntry::InUse { offset: old, .. }) if *old >= offset)
                         {
                             continue;
                         }
@@ -355,7 +386,7 @@ impl PdfFile {
                     None => {}
                 }
                 if let Some((old, _, _)) = members.get(&member) {
-                    if old >= offset {
+                    if *old >= offset {
                         continue;
                     }
                 } else if table.get(member).is_none() {
@@ -364,27 +395,47 @@ impl PdfFile {
                     }
                     total += 1;
                 }
-                members.insert(member, (*offset, id.0, index as u32));
+                members.insert(member, (offset, id.0, index as u32));
+                if explicit_root == Some(member) && explicit_root_is_catalog.is_none() {
+                    let is_cat = decoded
+                        .entries
+                        .get(index)
+                        .and_then(|&(_, obj_off)| {
+                            let start = decoded.first.checked_add(obj_off)?;
+                            let end = match decoded.entries.get(index + 1) {
+                                Some(&(_, next)) => decoded.first.checked_add(next)?,
+                                None => decoded.data.len(),
+                            }
+                            .min(decoded.data.len());
+                            (start <= end).then(|| &decoded.data[start..end])
+                        })
+                        .and_then(|slice| Lexer::new(slice, 0, &self.limits).next_token().ok())
+                        .is_some_and(|obj| recovery::dict_is_catalog(recovery::object_dict(&obj)));
+                    explicit_root_is_catalog = Some(is_cat);
+                }
             }
         }
-        Ok(members
-            .into_iter()
-            .map(|(id, (_, stream, index))| (id, stream, index))
-            .collect())
+        Ok((
+            members
+                .into_iter()
+                .map(|(id, (_, stream, index))| (id, stream, index))
+                .collect(),
+            explicit_root_is_catalog,
+        ))
     }
 
     /// Build the full-file repair-scan table; in an encrypted file, skip
-    /// pre-decryption `/ObjStm` decoding and index decrypted object streams
-    /// once with the active decryptor.
+    /// pre-decryption `/ObjStm` decoding (even while `decryptor` is still `None`
+    /// during `build_decryptor`) and let the authenticated pass index them.
     fn build_repair_table(&self) -> RepairTableState {
-        let base = if self.decryptor.is_some() {
+        let base = if self.is_encrypted() {
             recovery::scan_direct_object_table(&self.data, &self.limits)
         } else {
             recovery::scan_object_table(&self.data, &self.limits)
         };
         let result = base.and_then(|mut table| {
             if self.decryptor.is_some() {
-                let members = self.encrypted_objstm_members(&table)?;
+                let (members, _) = self.encrypted_objstm_members(&table, None)?;
                 insert_compressed_members(&mut table, members);
             }
             Ok(table)
@@ -1180,13 +1231,14 @@ impl PdfFile {
         };
 
         // Parse the header: N pairs of (obj_num, offset_within_data). Capacity is
-        // bounded by the header length to avoid a huge allocation on a bogus /N.
+        // bounded by the header length to avoid a huge allocation on a bogus /N,
+        // and compacted before retention so an overstated /N that stops early
+        // cannot undercut `max_objstm_cache_bytes`.
         let header = &decoded[..first.min(decoded.len())];
         let mut header_lexer = Lexer::new(header, 0, &self.limits);
         // A malformed pair (or a /N larger than the pairs present, a common
         // writer off-by-one) ends the header; the members before it stay usable.
         let mut entries = Vec::with_capacity(n.min(header.len()));
-        let mut entry_index = HashMap::with_capacity(n.min(header.len()));
         for _ in 0..n {
             let pair = (header_lexer.next_token(), header_lexer.next_token());
             let (Ok(obj_num_tok), Ok(offset_tok)) = pair else {
@@ -1203,9 +1255,12 @@ impl PdfFile {
             let (Some(obj_num), Some(offset)) = (num, offset) else {
                 break;
             };
-            let idx = entries.len();
-            entry_index.entry(obj_num).or_insert(idx);
             entries.push((obj_num, offset));
+        }
+        entries.shrink_to_fit();
+        let mut entry_index = HashMap::with_capacity(entries.len());
+        for (idx, &(obj_num, _)) in entries.iter().enumerate() {
+            entry_index.entry(obj_num).or_insert(idx);
         }
         if entries.len() < n {
             tracing::warn!(
@@ -1535,23 +1590,52 @@ impl PdfFile {
             Some(XrefEntry::InUse { offset, .. }) => Some(*offset),
             _ => None,
         };
-        let mut decoded = match primary_offset {
-            Some(off) => self.decode_objstm_at_budgeted(stream_obj_num, off, state)?,
-            None => None,
+        let repaired_offset = self
+            .repair_table
+            .get()
+            .and_then(RepairTableState::as_ready)
+            .and_then(|table| match table.get(stream_id) {
+                Some(XrefEntry::InUse { offset, .. }) if Some(*offset) != primary_offset => {
+                    Some(*offset)
+                }
+                _ => None,
+            });
+        let primary_res = match primary_offset {
+            Some(off) => self.decode_objstm_at_budgeted(stream_obj_num, off, state),
+            None => Ok(None),
         };
-        if decoded.is_none() {
-            if let Some(table) = self.repair_table.get().and_then(RepairTableState::as_ready) {
-                if let Some(XrefEntry::InUse {
-                    offset: repaired, ..
-                }) = table.get(stream_id)
-                {
-                    if Some(*repaired) != primary_offset {
-                        decoded =
-                            self.decode_objstm_at_budgeted(stream_obj_num, *repaired, state)?;
+        let decoded = match primary_res {
+            Ok(Some(decoded)) => Some(decoded),
+            Ok(None) => match repaired_offset {
+                Some(repaired) => {
+                    self.decode_objstm_at_budgeted(stream_obj_num, repaired, state)?
+                }
+                None => None,
+            },
+            // If the live xref points at an older oversized container while
+            // repair already knows a distinct revision (and the scan still has
+            // remaining budget), let the replacement try before surfacing the
+            // size error.
+            Err(primary_err @ zpdf_core::Error::StreamSizeLimit(_)) => {
+                let can_retry = repaired_offset.is_some()
+                    && state.budget_err.get().is_none()
+                    && state.budget.borrow().remaining_raw() > 0
+                    && state.budget.borrow().remaining_decoded() > 0;
+                if can_retry {
+                    match self.decode_objstm_at_budgeted(
+                        stream_obj_num,
+                        repaired_offset.unwrap(),
+                        state,
+                    )? {
+                        Some(decoded) => Some(decoded),
+                        None => return Err(primary_err),
                     }
+                } else {
+                    return Err(primary_err);
                 }
             }
-        }
+            Err(e) => return Err(e),
+        };
         let Some(decoded) = decoded else {
             self.objstm_failed
                 .borrow_mut()
@@ -1625,6 +1709,7 @@ impl PdfFile {
                 Ok(Some(decoded))
             }
             Err(zpdf_core::Error::StreamSizeLimit(_)) => {
+                state.budget.borrow_mut().charge_decoded(decode_charged)?;
                 Err(zpdf_core::Error::StreamSizeLimit(decoded_limit))
             }
             Err(_) => {
@@ -1710,8 +1795,8 @@ fn estimate_objstm_bytes(stream: &DecodedObjStm) -> u64 {
     ENTRY_OVERHEAD
         .saturating_add(std::mem::size_of::<DecodedObjStm>() as u64)
         .saturating_add(stream.data.len() as u64)
-        .saturating_add((stream.entries.len() * std::mem::size_of::<(u32, usize)>()) as u64)
-        .saturating_add((stream.entry_index.len() * INDEX_SLOT_BYTES) as u64)
+        .saturating_add((stream.entries.capacity() * std::mem::size_of::<(u32, usize)>()) as u64)
+        .saturating_add((stream.entry_index.capacity() * INDEX_SLOT_BYTES) as u64)
 }
 
 /// Add `(member, container, index)` object-stream entries to `table`. Direct
