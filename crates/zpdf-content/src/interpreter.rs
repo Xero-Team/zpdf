@@ -156,6 +156,9 @@ pub struct ContentInterpreter<'a> {
     /// that reselects one pattern per path reuses one evaluated shading (and
     /// one mesh tessellation) rather than rebuilding and storing it per fill.
     shading_pattern_cache: HashMap<ShadingPatternKey, Option<ShadingPatternPaint>>,
+    /// Type 1 definitions still selected by graphics states, including ones
+    /// too large for the content cache. Weak entries do not pin sample data.
+    live_function_patterns: HashMap<ShadingPatternKey, LiveFunctionPattern>,
     /// Bytes held by the form, tiling pattern and both shading caches.
     content_cache_bytes: usize,
     /// Soft masks built outside tiling patterns (which reuse masks across
@@ -645,7 +648,7 @@ enum ResourceScopeId {
 
 /// Named colour spaces can be inherited from any enclosing form or pattern.
 /// Compiling a referenced ICC profile also depends on the rendering intent.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ColorContext {
     resource_scopes: Vec<ResourceScopeId>,
     intent: zpdf_color::RenderIntent,
@@ -1565,6 +1568,7 @@ impl<'a> ContentInterpreter<'a> {
             nesting_limit_hit: false,
             max_depth_reached: 0,
             shading_pattern_cache: HashMap::new(),
+            live_function_patterns: HashMap::new(),
             content_cache_bytes: 0,
             soft_mask_cache: HashMap::new(),
             form_font_overrides: Vec::new(),
@@ -2848,7 +2852,8 @@ impl<'a> ContentInterpreter<'a> {
             "sc" | "scn" => {
                 if let ActiveColorSpace::Pattern { base } = self.current.fill_cs.clone() {
                     let name = self.pop_name();
-                    let (pattern, mut approx) = self.resolve_pattern(&name);
+                    let previous = self.current.fill_pattern.take();
+                    let (pattern, mut approx) = self.resolve_pattern(&name, previous);
                     // Uncolored tiling pattern: the operands before the name
                     // are the cell color in the pattern's base space.
                     if let Some(c) = self.uncolored_pattern_color(&pattern, base.as_deref()) {
@@ -2868,7 +2873,8 @@ impl<'a> ContentInterpreter<'a> {
             "SC" | "SCN" => {
                 if let ActiveColorSpace::Pattern { base } = self.current.stroke_cs.clone() {
                     let name = self.pop_name();
-                    let (pattern, mut approx) = self.resolve_pattern(&name);
+                    let previous = self.current.stroke_pattern.take();
+                    let (pattern, mut approx) = self.resolve_pattern(&name, previous);
                     if let Some(c) = self.uncolored_pattern_color(&pattern, base.as_deref()) {
                         approx = c;
                     }
@@ -3920,7 +3926,11 @@ impl<'a> ContentInterpreter<'a> {
     /// Resolve a pattern name selected via `scn`/`SCN`. Returns the pattern
     /// paint (if usable) plus a solid approximation color for paths that
     /// cannot take the real paint (e.g. shading-pattern strokes).
-    fn resolve_pattern(&mut self, name: &str) -> (Option<PatternPaint>, Color) {
+    fn resolve_pattern(
+        &mut self,
+        name: &str,
+        previous: Option<PatternPaint>,
+    ) -> (Option<PatternPaint>, Color) {
         let Some(file) = self.file else {
             return (None, Color::gray(0.5));
         };
@@ -3941,8 +3951,16 @@ impl<'a> ContentInterpreter<'a> {
             );
         }
         let shading_key = (pat_id, matrix_bits(&scope_base_ctm), self.color_context());
-        if let Some(built) = self.shading_pattern_cache.get(&shading_key) {
-            return shading_pattern_paint(built.as_ref());
+        if let Some(live) = self.live_function_patterns.get(&shading_key) {
+            if let Some(def) = live.def.upgrade() {
+                return (Some(PatternPaint::Shading(def)), live.average);
+            }
+        }
+        // Keep the old paint alive for same-key reuse above, then release
+        // an unsaved paint before constructing and charging its replacement.
+        drop(previous);
+        if let Some(built) = self.shading_pattern_cache.get(&shading_key).cloned() {
+            return self.activate_shading_pattern(shading_key, built, true);
         }
         let Ok(obj) = file.resolve(pat_id) else {
             return (None, Color::gray(0.5));
@@ -3976,11 +3994,12 @@ impl<'a> ContentInterpreter<'a> {
             let bytes = std::mem::size_of::<(ShadingPatternKey, Option<ShadingPatternPaint>)>()
                 + std::mem::size_of_val(self.form_resource_scopes.as_slice())
                 + built.as_ref().map_or(0, |(def, _)| def.heap_bytes());
-            if self.reserve_content_cache(bytes) {
+            let cached = self.reserve_content_cache(bytes);
+            if cached {
                 self.shading_pattern_cache
-                    .insert(shading_key, built.clone());
+                    .insert(shading_key.clone(), built.clone());
             }
-            return shading_pattern_paint(built.as_ref());
+            return self.activate_shading_pattern(shading_key, built, cached);
         }
 
         // Tiling pattern (PatternType 1): capture everything needed to replay
@@ -4019,6 +4038,45 @@ impl<'a> ContentInterpreter<'a> {
             return None;
         }
         Some(self.pop_color(&base))
+    }
+
+    /// Bound distinct Type 1 samplers across fill, stroke and saved states.
+    /// The page cache has a separate byte limit. Its own reference does not
+    /// keep a pattern active after the last graphics state releases it.
+    fn activate_shading_pattern(
+        &mut self,
+        key: ShadingPatternKey,
+        built: Option<ShadingPatternPaint>,
+        cached: bool,
+    ) -> (Option<PatternPaint>, Color) {
+        let Some((def, average)) = built else {
+            return (None, Color::gray(0.5));
+        };
+        if matches!(def.kind, crate::shading::ShadingKind::Function { .. }) {
+            let bytes = def.heap_bytes() as u64;
+            let mut total = bytes;
+            self.live_function_patterns.retain(|_, live| {
+                if live.def.strong_count() <= usize::from(live.cached) {
+                    return false;
+                }
+                total = total.saturating_add(live.bytes);
+                true
+            });
+            if total > self.parse_limits.max_decoded_stream_bytes {
+                self.stats.diagnostics.resource_limit_reached = true;
+                return (None, average);
+            }
+            self.live_function_patterns.insert(
+                key,
+                LiveFunctionPattern {
+                    def: std::sync::Arc::downgrade(&def),
+                    average,
+                    bytes,
+                    cached,
+                },
+            );
+        }
+        (Some(PatternPaint::Shading(def)), average)
     }
 
     /// Positional shading arrays cannot skip malformed elements or silently
@@ -12514,6 +12572,14 @@ type ShadingPatternKey = (ObjectId, [u64; 6], ColorContext);
 /// A built shading pattern and its average colour (the stroke fallback).
 type ShadingPatternPaint = (std::sync::Arc<crate::shading::ShadingDef>, Color);
 
+struct LiveFunctionPattern {
+    def: std::sync::Weak<crate::shading::ShadingDef>,
+    average: Color,
+    bytes: u64,
+    /// True when the page cache holds one strong reference to this definition.
+    cached: bool,
+}
+
 fn matrix_bits(m: &Matrix) -> [u64; 6] {
     let norm = |v: f64| {
         if v == 0.0 {
@@ -12523,14 +12589,6 @@ fn matrix_bits(m: &Matrix) -> [u64; 6] {
         }
     };
     [m.a, m.b, m.c, m.d, m.e, m.f].map(norm)
-}
-
-/// `resolve_pattern`'s result for a (possibly unusable) shading pattern.
-fn shading_pattern_paint(built: Option<&ShadingPatternPaint>) -> (Option<PatternPaint>, Color) {
-    match built {
-        Some((def, approx)) => (Some(PatternPaint::Shading(def.clone())), *approx),
-        None => (None, Color::gray(0.5)),
-    }
 }
 
 /// Parse the font dictionary `font_ref` into `fc` under `name`. Through `doc`'s
@@ -14355,7 +14413,8 @@ mod tests {
             interp.content_cache_bytes = MAX_CONTENT_CACHE_BYTES - room;
             let paint = |interp: &mut ContentInterpreter| {
                 interp.paint_shading_op("S");
-                let (Some(PatternPaint::Shading(def)), _) = interp.resolve_pattern("P") else {
+                let (Some(PatternPaint::Shading(def)), _) = interp.resolve_pattern("P", None)
+                else {
                     panic!("declining cache admission must still allow painting");
                 };
                 assert!(def.heap_bytes() >= 4096);
@@ -14374,6 +14433,88 @@ mod tests {
             paint(&mut interp);
             assert_eq!(interp.stats.shading_rasters, 2);
             assert_eq!(interp.content_cache_bytes, used, "only charge on admission");
+        }
+    }
+
+    #[test]
+    fn type1_saved_states_share_live_patterns_and_release_their_budget() {
+        use std::sync::Arc;
+        use zpdf_core::PdfName;
+
+        let file = object_file(&[
+            "<< /ShadingType 1 /ColorSpace /DeviceGray /Function 4 0 R >>",
+            "<< /PatternType 2 /Shading 1 0 R >>",
+            "<< /PatternType 2 /Shading 1 0 R /Matrix [2 0 0 2 0 0] >>",
+            &format!(
+                "<< /FunctionType 0 /Domain [0 1 0 1] /Range [0 1] /Size [64 64] \
+                 /BitsPerSample 8 /Length 4096 >>\nstream\n{}\nendstream",
+                "a".repeat(4096)
+            ),
+        ]);
+        let mut resources = ResourceDict::default();
+        resources.patterns.insert("P".into(), ObjectId(2, 0));
+        resources.patterns.insert("Other".into(), ObjectId(3, 0));
+        let limits = ParseLimits {
+            // Room for one sampled definition, but not two.
+            max_decoded_stream_bytes: 6144,
+            ..Default::default()
+        };
+        let select = |interp: &mut ContentInterpreter, name: &str, op: &str| {
+            interp.push_operand(PdfObject::Name(PdfName::new(name)));
+            interp.execute_operator(op);
+        };
+        fn shading(paint: &Option<PatternPaint>) -> &Arc<crate::shading::ShadingDef> {
+            let Some(PatternPaint::Shading(def)) = paint else {
+                panic!("expected a live shading");
+            };
+            def
+        }
+        // Exercise uncached, mixed and fully cached selections.
+        for cache_used in [MAX_CONTENT_CACHE_BYTES, MAX_CONTENT_CACHE_BYTES - 6144, 0] {
+            let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 1.0, 1.0))
+                .with_document(&file, &resources)
+                .with_limits(&limits);
+            interp.content_cache_bytes = cache_used;
+            select(&mut interp, "Pattern", "cs");
+            select(&mut interp, "Pattern", "CS");
+            interp.execute_operator("q");
+            select(&mut interp, "P", "scn");
+            let first = Arc::downgrade(shading(&interp.current.fill_pattern));
+            interp.execute_operator("q");
+            select(&mut interp, "P", "scn");
+            select(&mut interp, "P", "SCN");
+            assert!(Arc::ptr_eq(
+                &first.upgrade().unwrap(),
+                shading(&interp.current.fill_pattern)
+            ));
+            assert!(Arc::ptr_eq(
+                shading(&interp.current.fill_pattern),
+                shading(&interp.current.stroke_pattern)
+            ));
+            assert!(!interp.stats.diagnostics.resource_limit_reached);
+
+            // The saved fill alone keeps P live after both paints change.
+            select(&mut interp, "Pattern", "CS");
+            select(&mut interp, "Other", "scn");
+            assert!(interp.current.fill_pattern.is_none());
+            assert!((interp.current.fill_color.r - 97.0 / 255.0).abs() < 0.001);
+            assert!(interp.stats.diagnostics.resource_limit_reached);
+            interp.execute_operator("Q");
+            assert!(Arc::ptr_eq(
+                &first.upgrade().unwrap(),
+                shading(&interp.current.fill_pattern)
+            ));
+            interp.execute_operator("Q");
+            if cache_used == MAX_CONTENT_CACHE_BYTES {
+                assert!(first.upgrade().is_none(), "the live index must not own P");
+            }
+            select(&mut interp, "Other", "scn");
+            assert_eq!(shading(&interp.current.fill_pattern).to_page.a, 2.0);
+            assert_eq!(interp.live_function_patterns.len(), 1);
+            // Replacing an unsaved paint frees its slot even without a Q.
+            select(&mut interp, "P", "scn");
+            assert_eq!(shading(&interp.current.fill_pattern).to_page.a, 1.0);
+            assert_eq!(interp.live_function_patterns.len(), 1);
         }
     }
 
@@ -14410,7 +14551,7 @@ mod tests {
         resources.patterns.insert("P0".into(), ObjectId(1, 0));
         let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
             .with_document(&file, &resources);
-        let shading = |interp: &mut ContentInterpreter| match interp.resolve_pattern("P0") {
+        let shading = |interp: &mut ContentInterpreter| match interp.resolve_pattern("P0", None) {
             (Some(PatternPaint::Shading(def)), _) => def,
             _ => panic!("shading pattern"),
         };
