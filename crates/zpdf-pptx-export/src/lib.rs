@@ -49,6 +49,9 @@ pub enum SlideElement {
     },
     TextBox {
         text: String,
+        /// Fit editable text to the measured glyph ink rectangle using
+        /// DrawingML's rectangular text warp. Ordinary text uses auto-fit.
+        fit_to_ink: bool,
         x_emu: i64,
         y_emu: i64,
         width_emu: i64,
@@ -249,6 +252,7 @@ fn display_list_to_slide_internal<'a>(
         tiling_backdrop_cache: TilingBackdropCache::default(),
         image_counter: 0,
         clip_stack: Vec::new(),
+        clip_prefixes: Vec::new(),
         shared_clip_stack: None,
         backdrop_mgr: BackdropManager::new(render_budget),
         render_budget,
@@ -967,6 +971,9 @@ struct SlideConverter<'a> {
     tiling_backdrop_cache: TilingBackdropCache,
     image_counter: usize,
     clip_stack: Vec<&'a RenderCommand>,
+    /// Cumulative clip at each depth. Keep the original commands for raster
+    /// replay, but classify each rectangular clip only when pushing it.
+    clip_prefixes: Vec<ActiveClip>,
     shared_clip_stack: Option<std::rc::Rc<[&'a RenderCommand]>>,
     backdrop_mgr: BackdropManager<'a>,
     render_budget: Option<std::time::Duration>,
@@ -1224,18 +1231,16 @@ impl<'a> SlideConverter<'a> {
                                     } else {
                                         group_clip_len
                                     };
-                                    self.clip_stack.truncate(restored_clip_len);
-                                    self.shared_clip_stack = None;
+                                    self.truncate_clips(restored_clip_len);
                                 }
                                 let mut active_extra_len =
                                     self.clip_stack.len().saturating_sub(group_clip_len);
                                 for scope in &planned.scope_chain[common..] {
                                     let start_clip = active_extra_len.min(scope.extra_clips.len());
                                     for &clip_abs in &scope.extra_clips[start_clip..] {
-                                        self.clip_stack.push(&commands[clip_abs]);
+                                        self.track_clip(&commands[clip_abs]);
                                     }
                                     active_extra_len = scope.extra_clips.len();
-                                    self.shared_clip_stack = None;
                                     let clip_len_before = self.clip_stack.len();
                                     self.isolated_scope_stack.push(IsolatedScope {
                                         body_start_idx: scope.body_start,
@@ -1260,8 +1265,7 @@ impl<'a> SlideConverter<'a> {
                                 }
                             }
                             self.isolated_scope_stack.truncate(base_scope_depth);
-                            self.clip_stack.truncate(group_clip_len);
-                            self.shared_clip_stack = None;
+                            self.truncate_clips(group_clip_len);
                             if let Some(err) = emit_err {
                                 return Err(err);
                             }
@@ -1365,7 +1369,7 @@ impl<'a> SlideConverter<'a> {
             let in_artwork_range = cmd_idx < fallback_artwork_end
                 || display_list.is_in_type3_glyph_range(cmd_idx)
                 || display_list.is_in_pattern_range(cmd_idx);
-            self.convert_command(commands, cmd_idx, in_artwork_range)?;
+            self.convert_command(display_list, cmd_idx, in_artwork_range)?;
             cmd_idx += 1;
         }
         self.flush_pending_tiled_snapshots(commands)?;
@@ -1373,22 +1377,43 @@ impl<'a> SlideConverter<'a> {
         Ok(())
     }
 
+    fn active_clip(&self) -> ActiveClip {
+        debug_assert_eq!(self.clip_stack.len(), self.clip_prefixes.len());
+        self.clip_prefixes
+            .last()
+            .copied()
+            .unwrap_or(ActiveClip::None)
+    }
+
     fn clip_stack_constrains_rect(&self, bounds: Option<Rect>) -> bool {
-        clip_stack_constrains_rect_for(&self.clip_stack, bounds)
+        self.active_clip().constrains(bounds)
+    }
+
+    fn tighten_to_current_clips(&self, rect: Rect) -> Option<Rect> {
+        match self.active_clip() {
+            ActiveClip::None => Some(rect),
+            ActiveClip::Rect(None) => None,
+            ActiveClip::Rect(Some(clip)) => tighten_to_fill_clip(rect, clip),
+            ActiveClip::Complex => tighten_rect_to_clips(rect, &self.clip_stack),
+        }
+    }
+
+    fn visible_under_current_clips(&self, bounds: Option<Rect>) -> bool {
+        let Some(rect) = bounds else {
+            return !matches!(self.active_clip(), ActiveClip::Rect(None));
+        };
+        self.tighten_to_current_clips(rect)
+            .and_then(|r| intersect_rect(r, self.page_rect))
+            .is_some()
     }
 
     fn clipped_command_bounds(&self, cmd: &RenderCommand) -> CommandBounds {
         let raw = compute_commands_bounds(std::slice::from_ref(cmd), (0.0, 0.0), self.font_cache);
-        let CommandBounds::Known(mut r) = raw else {
+        let CommandBounds::Known(r) = raw else {
             return raw;
         };
-        for &clip in &self.clip_stack {
-            let Some(t) = tighten_rect_to_clip(r, clip) else {
-                return CommandBounds::Empty;
-            };
-            r = t;
-        }
-        CommandBounds::Known(r)
+        self.tighten_to_current_clips(r)
+            .map_or(CommandBounds::Empty, CommandBounds::Known)
     }
 
     fn type3_glyph_local_bounds(
@@ -1787,8 +1812,8 @@ impl<'a> SlideConverter<'a> {
                 "PPTX overprinting native-only text has non-finite bounds and cannot resolve backdrop color".into(),
             ));
         };
-        let Some(target_rect) = intersect_rect(bounds, self.page_rect)
-            .and_then(|r| tighten_rect_to_clips(r, &self.clip_stack))
+        let Some(target_rect) =
+            intersect_rect(bounds, self.page_rect).and_then(|r| self.tighten_to_current_clips(r))
         else {
             // Fully clipped or off-page (caller skips emitting invisible runs).
             return Ok(((0, 0, 0), 0.0));
@@ -2221,7 +2246,7 @@ impl<'a> SlideConverter<'a> {
             return Ok(());
         }
         let bounds = native_text_ink_bounds(glyph_run, self.font_cache);
-        if !is_rect_visible_under_clips(bounds, &self.clip_stack, self.page_rect) {
+        if !self.visible_under_current_clips(bounds) {
             return Ok(());
         }
         if self.clip_stack_constrains_rect(bounds) {
@@ -2708,7 +2733,7 @@ impl<'a> SlideConverter<'a> {
                             "PPTX glyph artwork contains nested text without font outlines and cannot be rasterized".into(),
                         ));
                     }
-                    if clip_stack_constrains_rect_for(&clips, bounds) {
+                    if active_clip_rect_for(&clips).constrains(bounds) {
                         return Err(zpdf_core::Error::StreamDecode(
                             "PPTX isolated group clips native-only text without font outlines and cannot be rendered faithfully".into(),
                         ));
@@ -2748,7 +2773,8 @@ impl<'a> SlideConverter<'a> {
                             },
                             CommandBounds::Unknown => None,
                         };
-                        let cover = opaque_normal_fill_cover_rect(other, &clips);
+                        let cover =
+                            opaque_normal_fill_cover_rect(other, || active_clip_rect_for(&clips));
                         let slice = std::slice::from_ref(other);
                         let preserves_black = group_preserves_opaque_black(slice, self.font_cache);
                         let preserves_white = group_preserves_opaque_white(slice, self.font_cache);
@@ -2796,15 +2822,22 @@ impl<'a> SlideConverter<'a> {
         }
     }
 
+    fn truncate_clips(&mut self, len: usize) {
+        self.clip_stack.truncate(len);
+        self.clip_prefixes.truncate(len);
+        self.shared_clip_stack = None;
+    }
+
     fn track_clip(&mut self, cmd: &'a RenderCommand) {
         match cmd {
             RenderCommand::PushClip { .. } | RenderCommand::PushClipStroke { .. } => {
+                let active = self.active_clip().with_clip(cmd);
                 self.clip_stack.push(cmd);
+                self.clip_prefixes.push(active);
                 self.shared_clip_stack = None;
             }
             RenderCommand::PopClip => {
-                self.clip_stack.pop();
-                self.shared_clip_stack = None;
+                self.truncate_clips(self.clip_stack.len().saturating_sub(1));
             }
             _ => {}
         }
@@ -3299,20 +3332,16 @@ impl<'a> SlideConverter<'a> {
 
         let fallback_bounds =
             intersect_rect(group_bounds, self.page_rect).unwrap_or(self.page_rect);
-        let mut raw_bounds = match self.compute_commands_bounds_cached(group_cmds)? {
+        let raw_bounds = match self.compute_commands_bounds_cached(group_cmds)? {
             CommandBounds::Empty => return Ok(()),
             CommandBounds::Known(r) => Rect::new(r.x0 - 1.0, r.y0 - 1.0, r.x1 + 1.0, r.y1 + 1.0),
             CommandBounds::Unknown => fallback_bounds,
         };
-        // Tighten to every active caller clip and any leading clip inside the
-        // group first so disjoint clipped artwork exits immediately and missing
-        // mask-font checks are restricted strictly to the clipped source area.
-        for &clip in &self.clip_stack {
-            let Some(tightened) = tighten_rect_to_clip(raw_bounds, clip) else {
-                return Ok(());
-            };
-            raw_bounds = tightened;
-        }
+        // Reject disjoint paint before mask checks or replay. Rectangular
+        // stacks already have a cumulative intersection at the current depth.
+        let Some(mut raw_bounds) = self.tighten_to_current_clips(raw_bounds) else {
+            return Ok(());
+        };
         if let Some(first) = group_cmds.first() {
             if matches!(
                 first,
@@ -3682,10 +3711,11 @@ impl<'a> SlideConverter<'a> {
 
     fn convert_command(
         &mut self,
-        all_commands: &[RenderCommand],
+        display_list: &DisplayList,
         cmd_idx: usize,
         in_artwork_range: bool,
     ) -> Result<()> {
+        let all_commands = display_list.commands.as_slice();
         let cmd = &all_commands[cmd_idx];
         match cmd {
             RenderCommand::DrawGlyphRun(glyph_run) => {
@@ -3704,7 +3734,20 @@ impl<'a> SlideConverter<'a> {
                     self.font_cache,
                     &mut self.tiling_backdrop_cache,
                 );
-                if has_outlines && (is_tiling || in_artwork_range || overprint_backdrop) {
+                let needs_raster = is_tiling
+                    || in_artwork_range
+                    || overprint_backdrop
+                    || self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
+                let scaled = has_scaled_glyphs(glyph_run);
+                if has_outlines
+                    && scaled
+                    && !needs_raster
+                    && !display_list.glyph_run_contributes_to_clip(cmd_idx)
+                    && self.try_fitted_text(cmd, glyph_run)?
+                {
+                    return Ok(());
+                }
+                if has_outlines && (needs_raster || scaled) {
                     let backdrop = (overprint_backdrop || tiling_backdrop).then_some((
                         all_commands,
                         cmd_idx,
@@ -3721,11 +3764,10 @@ impl<'a> SlideConverter<'a> {
                         // Nested outline-less text inside unmapped Type 3 or pattern
                         // artwork must never leak into editable slide text: skip if
                         // clipped/off-page, otherwise report the missing outlines.
-                        if !is_rect_visible_under_clips(
-                            native_text_ink_bounds(glyph_run, self.font_cache),
-                            &self.clip_stack,
-                            self.page_rect,
-                        ) {
+                        if !self.visible_under_current_clips(native_text_ink_bounds(
+                            glyph_run,
+                            self.font_cache,
+                        )) {
                             return Ok(());
                         }
                         return Err(zpdf_core::Error::StreamDecode(
@@ -3770,8 +3812,8 @@ impl<'a> SlideConverter<'a> {
                     self.font_cache,
                     &mut self.tiling_backdrop_cache,
                 );
-                let clipped_artwork = in_artwork_range
-                    && self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
+                let clipped_artwork =
+                    self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
                 let raster_artwork = is_tiling
                     || overprint_backdrop
                     || (in_artwork_range
@@ -3795,7 +3837,8 @@ impl<'a> SlideConverter<'a> {
                         match self.clipped_command_bounds(cmd) {
                             CommandBounds::Empty => {}
                             CommandBounds::Known(r) => {
-                                let cover = opaque_normal_fill_cover_rect(cmd, &self.clip_stack);
+                                let cover =
+                                    opaque_normal_fill_cover_rect(cmd, || self.active_clip());
                                 let is_black = effective_alpha >= 1.0 - 1e-3
                                     && matches!(
                                         paint,
@@ -3841,8 +3884,8 @@ impl<'a> SlideConverter<'a> {
                     &mut self.tiling_backdrop_cache,
                 );
                 let transformed_pen = style.linear_transform().is_some();
-                let clipped_artwork = (in_artwork_range || transformed_pen)
-                    && self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
+                let clipped_artwork =
+                    self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
                 let raster_artwork = is_tiling
                     || overprint_backdrop
                     || (transformed_pen && !matches!(paint, Paint::Solid(_)))
@@ -3885,8 +3928,7 @@ impl<'a> SlideConverter<'a> {
                         "non-finite PPTX image transform".into(),
                     ));
                 }
-                if (in_artwork_range
-                    && self.clip_stack_constrains_commands(std::slice::from_ref(cmd)))
+                if self.clip_stack_constrains_commands(std::slice::from_ref(cmd))
                     || matrix_has_shear(&image_draw.transform)
                 {
                     let image = self
@@ -3929,8 +3971,7 @@ impl<'a> SlideConverter<'a> {
                     image_draw.image.height,
                     &image_draw.image.data,
                 )?;
-                if (in_artwork_range
-                    && self.clip_stack_constrains_commands(std::slice::from_ref(cmd)))
+                if self.clip_stack_constrains_commands(std::slice::from_ref(cmd))
                     || matrix_has_shear(&image_draw.transform)
                 {
                     self.flatten_commands_group(
@@ -3960,11 +4001,59 @@ impl<'a> SlideConverter<'a> {
         Ok(())
     }
 
+    /// A single rectangular text warp can preserve an editable, uniformly
+    /// scaled line. Mixed scales or individually positioned glyphs need the
+    /// actual outlines, as do rotations and reflections of the ink rectangle.
+    fn try_fitted_text(
+        &mut self,
+        cmd: &RenderCommand,
+        run: &zpdf_display_list::GlyphRun,
+    ) -> Result<bool> {
+        let m = run.transform;
+        if m.a <= 0.0
+            || m.d <= 0.0
+            || m.b != 0.0
+            || m.c != 0.0
+            || run.h_scale <= 0.0
+            || run.font_size <= 0.0
+            || run.glyphs.windows(2).any(|pair| {
+                pair[0].effective_x_scale() != pair[1].effective_x_scale()
+                    || pair[0].y != pair[1].y
+                    || pair[0].x + pair[0].advance != pair[1].x
+            })
+        {
+            return Ok(false);
+        }
+        let CommandBounds::Known(ink) = compute_bounds(
+            std::slice::from_ref(cmd),
+            (0.0, 0.0),
+            self.font_cache,
+            GlyphBounds::Tight,
+        ) else {
+            return Ok(false);
+        };
+        if ink.width() <= 0.0 || ink.height() <= 0.0 {
+            return Ok(false);
+        }
+        let Some(element) = self.prepare_glyph_run(run, false, None, Some(ink))? else {
+            return Ok(false);
+        };
+        self.note_paint_over_native_texts(
+            Some(ink),
+            None,
+            glyph_run_is_opaque_black(run),
+            glyph_run_is_opaque_white(run),
+        );
+        self.elements.push(element);
+        Ok(true)
+    }
+
     fn prepare_glyph_run(
         &self,
         glyph_run: &zpdf_display_list::GlyphRun,
         require_verified_all: bool,
         resolved_paint_override: Option<((u8, u8, u8), f32)>,
+        fitted_ink: Option<Rect>,
     ) -> Result<Option<SlideElement>> {
         use zpdf_display_list::Paint;
 
@@ -3977,6 +4066,9 @@ impl<'a> SlideConverter<'a> {
             .ok_or_else(|| zpdf_core::Error::StreamDecode("Font not found".into()))?;
 
         if glyph_run.glyphs.is_empty() {
+            return Ok(None);
+        }
+        if require_verified_all && has_scaled_glyphs(glyph_run) {
             return Ok(None);
         }
         let effective_alpha = resolved_paint_override
@@ -3996,7 +4088,7 @@ impl<'a> SlideConverter<'a> {
         let mut max_y = f32::NEG_INFINITY;
 
         for glyph in &glyph_run.glyphs {
-            if require_verified_all {
+            if require_verified_all || fitted_ink.is_some() {
                 // When deciding whether to replace expanded CharProc geometry
                 // with an editable TextBox, every glyph in the range must have
                 // an explicit Unicode mapping (`/ToUnicode` or a recognized
@@ -4061,7 +4153,17 @@ impl<'a> SlideConverter<'a> {
         let (center_x, center_y) = self.pdf_to_ppt_coords(center.x, center.y);
         let width = (max_x - min_x) as f64 * scale_x;
         let height = (max_y - min_y) as f64 * scale_y;
-        let (x_ppt, y_ppt) = (center_x - width / 2.0, center_y - height / 2.0);
+        let (x_ppt, y_ppt, width, height) = if let Some(ink) = fitted_ink {
+            let (x, y) = self.pdf_to_ppt_coords(ink.x0, ink.y1);
+            (x, y, ink.width(), ink.height())
+        } else {
+            (
+                center_x - width / 2.0,
+                center_y - height / 2.0,
+                width,
+                height,
+            )
+        };
 
         // Extract font family name from base_font
         let font_family = font
@@ -4077,6 +4179,7 @@ impl<'a> SlideConverter<'a> {
 
         let element = SlideElement::TextBox {
             text,
+            fit_to_ink: fitted_ink.is_some(),
             x_emu: pt_to_emu(x_ppt),
             y_emu: pt_to_emu(y_ppt),
             width_emu: pt_to_emu(width),
@@ -4107,8 +4210,12 @@ impl<'a> SlideConverter<'a> {
         require_verified_all: bool,
         resolved_paint_override: Option<((u8, u8, u8), f32)>,
     ) -> Result<bool> {
-        let Some(element) =
-            self.prepare_glyph_run(glyph_run, require_verified_all, resolved_paint_override)?
+        let Some(element) = self.prepare_glyph_run(
+            glyph_run,
+            require_verified_all,
+            resolved_paint_override,
+            None,
+        )?
         else {
             return Ok(false);
         };
@@ -4422,10 +4529,44 @@ enum CommandBounds {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum GlyphBounds {
+    ControlPoints,
+    Tight,
+}
+
+/// Only editable text needs the actual extrema. A control point outside the
+/// ink is safe for a conservative raster crop but would stretch the text warp.
+fn tight_outline_bounds(commands: &[zpdf_font::OutlineCommand]) -> Option<tiny_skia_path::Rect> {
+    use zpdf_font::OutlineCommand::*;
+    let mut path = tiny_skia_path::PathBuilder::new();
+    for &cmd in commands {
+        match cmd {
+            MoveTo(x, y) => path.move_to(x as f32, y as f32),
+            LineTo(x, y) => path.line_to(x as f32, y as f32),
+            QuadTo(x1, y1, x, y) => path.quad_to(x1 as f32, y1 as f32, x as f32, y as f32),
+            CurveTo(x1, y1, x2, y2, x, y) => path.cubic_to(
+                x1 as f32, y1 as f32, x2 as f32, y2 as f32, x as f32, y as f32,
+            ),
+            Close => path.close(),
+        }
+    }
+    path.finish()?.compute_tight_bounds()
+}
+
 fn compute_commands_bounds(
     commands: &[RenderCommand],
     offset: (f32, f32),
     font_cache: &FontCache,
+) -> CommandBounds {
+    compute_bounds(commands, offset, font_cache, GlyphBounds::ControlPoints)
+}
+
+fn compute_bounds(
+    commands: &[RenderCommand],
+    offset: (f32, f32),
+    font_cache: &FontCache,
+    glyph_bounds: GlyphBounds,
 ) -> CommandBounds {
     let dx = offset.0 as f64;
     let dy = offset.1 as f64;
@@ -4516,21 +4657,59 @@ fn compute_commands_bounds(
                 {
                     return CommandBounds::Unknown;
                 }
+                let mut blank_text = String::new();
                 for glyph in &run.glyphs {
                     let Some(outline) = font.glyph_outline(glyph.glyph_id) else {
+                        if glyph_bounds == GlyphBounds::ControlPoints {
+                            continue;
+                        }
+                        // A valid space advances the next glyph without adding
+                        // ink. Check the drawing face and the PDF's decoded
+                        // text separately: an empty glyph can also hide a letter.
+                        if !font.is_blank_glyph(glyph.glyph_id) {
+                            return CommandBounds::Unknown;
+                        }
+                        let Some(logical) = font_cache.logical_font(run.font_id) else {
+                            return CommandBounds::Unknown;
+                        };
+                        blank_text.clear();
+                        logical.append_decoded_source_code(
+                            glyph.code,
+                            glyph.code_len,
+                            &mut blank_text,
+                        );
+                        if blank_text.is_empty() || !blank_text.chars().all(char::is_whitespace) {
+                            return CommandBounds::Unknown;
+                        }
                         continue;
                     };
                     if outline.commands.is_empty() {
                         continue;
                     }
                     saw_paint = true;
+                    let glyph_h_scale = run.h_scale * glyph.effective_x_scale();
                     let mut include_outline = |gx: f64, gy: f64| -> bool {
-                        let tx = (gx as f32 / upem * run.font_size * run.h_scale + glyph.x) as f64;
+                        let tx =
+                            (gx as f32 / upem * run.font_size * glyph_h_scale + glyph.x) as f64;
                         let ty = (gy as f32 / upem * run.font_size + glyph.y) as f64;
                         let page_x = run.transform.a * tx + run.transform.c * ty + run.transform.e;
                         let page_y = run.transform.b * tx + run.transform.d * ty + run.transform.f;
                         include_pt(page_x, page_y)
                     };
+                    if glyph_bounds == GlyphBounds::Tight {
+                        // try_fitted_text only accepts axis-aligned transforms.
+                        // Opposite corners therefore suffice after solving the
+                        // quadratic and cubic extrema in font space.
+                        let Some(r) = tight_outline_bounds(&outline.commands) else {
+                            return CommandBounds::Unknown;
+                        };
+                        if !include_outline(r.left().into(), r.top().into())
+                            || !include_outline(r.right().into(), r.bottom().into())
+                        {
+                            return CommandBounds::Unknown;
+                        }
+                        continue;
+                    }
                     for oc in &outline.commands {
                         let ok = match *oc {
                             zpdf_font::OutlineCommand::MoveTo(x, y)
@@ -4584,20 +4763,21 @@ fn stroke_style_grow(style: &zpdf_display_list::StrokeStyle) -> Option<f64> {
     grow.is_finite().then_some(grow)
 }
 
+fn tighten_to_fill_clip(raw_bounds: Rect, clip: Rect) -> Option<Rect> {
+    let padded = Rect::new(clip.x0 - 1.0, clip.y0 - 1.0, clip.x1 + 1.0, clip.y1 + 1.0);
+    intersect_rect(raw_bounds, padded)
+}
+
 fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Rect> {
+    #[cfg(test)]
+    CLIP_BOUNDS_CHECKS.set(CLIP_BOUNDS_CHECKS.get() + 1);
     match clip_cmd {
         RenderCommand::PushClip { path, .. } => {
             if path.is_empty() {
                 return None;
             }
             if let Some(clip_rect) = path_control_bounds(path) {
-                let padded = Rect::new(
-                    clip_rect.x0 - 1.0,
-                    clip_rect.y0 - 1.0,
-                    clip_rect.x1 + 1.0,
-                    clip_rect.y1 + 1.0,
-                );
-                intersect_rect(raw_bounds, padded)
+                tighten_to_fill_clip(raw_bounds, clip_rect)
             } else {
                 Some(raw_bounds)
             }
@@ -4625,6 +4805,12 @@ fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Re
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLIP_BOUNDS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Returns `Some(rect)` iff `path` is a single simple non-degenerate
 /// axis-aligned rectangle (alternating horizontal and vertical edges across 4
 /// corners, no curves or multiple subpaths). Because such a polygon has no
@@ -4632,7 +4818,11 @@ fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Re
 fn exact_axis_aligned_rect(path: &zpdf_display_list::Path) -> Option<Rect> {
     use zpdf_display_list::PathElement;
 
-    let mut pts: Vec<zpdf_core::Point> = Vec::with_capacity(5);
+    #[cfg(test)]
+    RECT_CHECKS.set(RECT_CHECKS.get() + 1);
+    // Four corners plus an optional explicit line back to the first corner.
+    let mut pts = [zpdf_core::Point::zero(); 5];
+    let mut len = 0;
     let mut saw_move = false;
     let mut saw_close = false;
     for elem in path.iter() {
@@ -4642,13 +4832,19 @@ fn exact_axis_aligned_rect(path: &zpdf_display_list::Path) -> Option<Rect> {
                     return None;
                 }
                 saw_move = true;
-                pts.push(p);
+                pts[0] = p;
+                len = 1;
             }
             PathElement::LineTo(p) => {
-                if !saw_move || saw_close || !(p.x.is_finite() && p.y.is_finite()) {
+                if !saw_move
+                    || saw_close
+                    || len == pts.len()
+                    || !(p.x.is_finite() && p.y.is_finite())
+                {
                     return None;
                 }
-                pts.push(p);
+                pts[len] = p;
+                len += 1;
             }
             PathElement::Close => {
                 if !saw_move || saw_close {
@@ -4659,11 +4855,10 @@ fn exact_axis_aligned_rect(path: &zpdf_display_list::Path) -> Option<Rect> {
             PathElement::CurveTo(..) => return None,
         }
     }
-    if pts.len() == 5 && (pts[4].x - pts[0].x).abs() <= 1e-6 && (pts[4].y - pts[0].y).abs() <= 1e-6
-    {
-        pts.pop();
+    if len == 5 && (pts[4].x - pts[0].x).abs() <= 1e-6 && (pts[4].y - pts[0].y).abs() <= 1e-6 {
+        len -= 1;
     }
-    if pts.len() != 4 {
+    if len != 4 {
         return None;
     }
     let mut prev_horiz: Option<bool> = None;
@@ -6371,44 +6566,43 @@ fn dummy_slide_element() -> SlideElement {
     }
 }
 
-fn active_clip_rect_for(clip_stack: &[&RenderCommand]) -> ActiveClip {
-    if clip_stack.is_empty() {
-        return ActiveClip::None;
-    }
-    let mut combined: Option<Rect> = None;
-    for &clip in clip_stack {
+impl ActiveClip {
+    fn with_clip(self, clip: &RenderCommand) -> Self {
+        let previous = match self {
+            Self::None => None,
+            Self::Rect(Some(rect)) => Some(rect),
+            Self::Rect(None) | Self::Complex => return self,
+        };
         let RenderCommand::PushClip { path, .. } = clip else {
-            return ActiveClip::Complex;
+            return Self::Complex;
         };
         let Some(rect) = exact_axis_aligned_rect(path) else {
-            return ActiveClip::Complex;
+            return Self::Complex;
         };
-        combined = match combined {
+        Self::Rect(match previous {
             None => Some(rect),
-            Some(prev) => match intersect_rect(prev, rect) {
-                Some(inter) => Some(inter),
-                None => return ActiveClip::Rect(None),
-            },
-        };
+            Some(prev) => intersect_rect(prev, rect),
+        })
     }
-    ActiveClip::Rect(combined)
+
+    fn constrains(self, bounds: Option<Rect>) -> bool {
+        match self {
+            Self::None => false,
+            Self::Rect(Some(clip)) => bounds.is_none_or(|r| !rect_contains_with_eps(clip, r, 1e-3)),
+            Self::Rect(None) | Self::Complex => true,
+        }
+    }
 }
 
-fn clip_stack_constrains_rect_for(clip_stack: &[&RenderCommand], bounds: Option<Rect>) -> bool {
-    match active_clip_rect_for(clip_stack) {
-        ActiveClip::None => false,
-        ActiveClip::Rect(None) => true,
-        ActiveClip::Rect(Some(clip)) => match bounds {
-            Some(b) => {
-                !(b.x0 >= clip.x0 - 1e-3
-                    && b.y0 >= clip.y0 - 1e-3
-                    && b.x1 <= clip.x1 + 1e-3
-                    && b.y1 <= clip.y1 + 1e-3)
-            }
-            None => true,
-        },
-        ActiveClip::Complex => true,
+fn active_clip_rect_for(clip_stack: &[&RenderCommand]) -> ActiveClip {
+    let mut active = ActiveClip::None;
+    for &clip in clip_stack {
+        active = active.with_clip(clip);
+        if matches!(active, ActiveClip::Rect(None) | ActiveClip::Complex) {
+            break;
+        }
     }
+    active
 }
 
 fn tighten_rect_to_clips(mut rect: Rect, clips: &[&RenderCommand]) -> Option<Rect> {
@@ -6610,6 +6804,10 @@ fn has_stacked_translucent_rect_overlap(rects: &[(Rect, bool)], visits: &mut usi
     false
 }
 
+fn has_scaled_glyphs(run: &zpdf_display_list::GlyphRun) -> bool {
+    run.glyphs.iter().any(|g| g.effective_x_scale() != 1.0)
+}
+
 fn native_text_ink_bounds(
     run: &zpdf_display_list::GlyphRun,
     font_cache: &FontCache,
@@ -6672,14 +6870,52 @@ fn native_text_ink_bounds(
             max_y = max_y.max(gy1);
         }
     } else {
+        let upem = font.units_per_em as f32;
+        let has_valid_upem = upem.is_finite() && upem > 0.0;
         for g in &run.glyphs {
             if !g.advance.is_finite() || g.advance == 0.0 {
                 return None;
             }
-            let gx0 = g.x.min(g.x + g.advance);
-            let gx1 = g.x.max(g.x + g.advance);
-            let gy0 = g.y.min(g.y + run.font_size) - desc;
-            let gy1 = g.y.max(g.y + run.font_size);
+            let scale = g.effective_x_scale();
+            let mut gx0 = g.x.min(g.x + g.advance);
+            let mut gx1 = g.x.max(g.x + g.advance);
+            let mut gy0 = g.y.min(g.y + run.font_size) - desc;
+            let mut gy1 = g.y.max(g.y + run.font_size);
+            if (scale - 1.0).abs() >= 1e-3 && has_valid_upem {
+                if let Some(outline) = font.glyph_outline(g.glyph_id) {
+                    let glyph_h_scale = run.h_scale * scale;
+                    for oc in &outline.commands {
+                        let mut include = |ox: f64, oy: f64| {
+                            let tx = ox as f32 / upem * run.font_size * glyph_h_scale + g.x;
+                            let ty = oy as f32 / upem * run.font_size + g.y;
+                            if tx.is_finite() && ty.is_finite() {
+                                gx0 = gx0.min(tx);
+                                gx1 = gx1.max(tx);
+                                gy0 = gy0.min(ty);
+                                gy1 = gy1.max(ty);
+                            }
+                        };
+                        match *oc {
+                            zpdf_font::OutlineCommand::MoveTo(x, y)
+                            | zpdf_font::OutlineCommand::LineTo(x, y) => include(x, y),
+                            zpdf_font::OutlineCommand::QuadTo(x1, y1, x, y) => {
+                                include(x1, y1);
+                                include(x, y);
+                            }
+                            zpdf_font::OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
+                                include(x1, y1);
+                                include(x2, y2);
+                                include(x, y);
+                            }
+                            zpdf_font::OutlineCommand::Close => {}
+                        }
+                    }
+                } else if scale > 1.0 {
+                    let scaled_adv = g.advance * scale;
+                    gx0 = gx0.min(g.x + scaled_adv);
+                    gx1 = gx1.max(g.x + scaled_adv);
+                }
+            }
             min_x = min_x.min(gx0);
             max_x = max_x.max(gx1);
             min_y = min_y.min(gy0);
@@ -6779,7 +7015,7 @@ fn is_visible_paint_command(cmd: &RenderCommand, font_cache: &FontCache) -> bool
 
 fn opaque_normal_fill_cover_rect(
     cmd: &RenderCommand,
-    clip_stack: &[&RenderCommand],
+    active_clip: impl FnOnce() -> ActiveClip,
 ) -> Option<Rect> {
     let RenderCommand::FillPath {
         path,
@@ -6798,7 +7034,7 @@ fn opaque_normal_fill_cover_rect(
         return None;
     }
     let rect = exact_axis_aligned_rect(path)?;
-    match active_clip_rect_for(clip_stack) {
+    match active_clip() {
         ActiveClip::None => Some(rect),
         ActiveClip::Rect(Some(clip)) => intersect_rect(rect, clip),
         ActiveClip::Rect(None) | ActiveClip::Complex => None,
@@ -8023,6 +8259,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 6.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::black()),
                 alpha: 1.0,
@@ -8112,6 +8349,7 @@ mod export_tests {
                 x: 100.0,
                 y: 100.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -8184,6 +8422,7 @@ mod export_tests {
                     x: 100.0,
                     y: 100.0,
                     advance: 6.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 8,
@@ -8192,6 +8431,7 @@ mod export_tests {
                     x: 106.0,
                     y: 100.0,
                     advance: 6.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Solid(Color::black()),
@@ -8262,6 +8502,7 @@ mod export_tests {
                 x: 100.0,
                 y: 100.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -8311,6 +8552,7 @@ mod export_tests {
                 x: 100.0,
                 y: 100.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -9776,6 +10018,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 12.0,
+                        x_scale: 1.0,
                     },
                     PositionedGlyph {
                         glyph_id: 66,
@@ -9784,6 +10027,7 @@ mod export_tests {
                         x: 12.0,
                         y: 0.0,
                         advance: 12.0,
+                        x_scale: 1.0,
                     },
                 ],
                 paint: Paint::Solid(Color::black()),
@@ -10047,6 +10291,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 36.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::white()),
             alpha: 1.0,
@@ -10817,6 +11062,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 40.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::rgb(1.0, 0.0, 0.0)),
                 alpha: 1.0,
@@ -10945,6 +11191,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 40.0,
+                        x_scale: 1.0,
                     },
                     PositionedGlyph {
                         glyph_id: 66,
@@ -10953,6 +11200,7 @@ mod export_tests {
                         x: 60.0,
                         y: 0.0,
                         advance: 40.0,
+                        x_scale: 1.0,
                     },
                 ],
                 paint: Paint::Solid(Color::rgb(1.0, 0.0, 0.0)),
@@ -17482,6 +17730,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 16.0,
+                x_scale: 1.0,
             }],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::black()),
             alpha: 1.0,
@@ -17634,6 +17883,7 @@ mod export_tests {
                             x: 0.0,
                             y: 0.0,
                             advance: 10.0,
+                            x_scale: 1.0,
                         }],
                         paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::black()),
                         alpha: 1.0,
@@ -17727,6 +17977,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 1.0,
@@ -18015,6 +18266,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 30.0,
+                        x_scale: 1.0,
                     },
                     zpdf_display_list::PositionedGlyph {
                         glyph_id: 0,
@@ -18023,6 +18275,7 @@ mod export_tests {
                         x: 30.0,
                         y: 0.0,
                         advance: 30.0,
+                        x_scale: 1.0,
                     },
                 ],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
@@ -18447,6 +18700,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 10.0,
+                        x_scale: 1.0,
                     }],
                     paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                     alpha: 1.0,
@@ -18620,6 +18874,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 30.0,
+                        x_scale: 1.0,
                     },
                     zpdf_display_list::PositionedGlyph {
                         glyph_id: 0,
@@ -18628,6 +18883,7 @@ mod export_tests {
                         x: 30.0,
                         y: 0.0,
                         advance: 30.0,
+                        x_scale: 1.0,
                     },
                 ],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
@@ -18861,6 +19117,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 1.0,
@@ -18887,6 +19144,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::black()),
                 alpha: 1.0,
@@ -19277,6 +19535,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 30.0,
+                x_scale: 1.0,
             }],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::rgb(1.0, 0.0, 0.0)),
             alpha: 1.0,
@@ -19295,6 +19554,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 30.0,
+                x_scale: 1.0,
             }],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
             alpha: 1.0,
@@ -19343,6 +19603,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 },
                 zpdf_display_list::PositionedGlyph {
                     glyph_id: 0,
@@ -19351,6 +19612,7 @@ mod export_tests {
                     x: 30.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::rgb(1.0, 0.0, 0.0)),
@@ -19476,6 +19738,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: width as f32,
+                        x_scale: 1.0,
                     }],
                     paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                     alpha,
@@ -19882,6 +20145,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 200.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 1.0,
@@ -19912,6 +20176,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 40.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 1.0,
@@ -20109,6 +20374,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::white()),
                 alpha: 1.0,
@@ -20198,6 +20464,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 0.5,
@@ -20217,6 +20484,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 30.0,
+                x_scale: 1.0,
             }],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
             alpha: 1.0,
@@ -20265,6 +20533,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 0.5,
@@ -21544,6 +21813,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 24.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(tiling),
             alpha: 0.5,
@@ -21805,6 +22075,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: b'K' as u16,
@@ -21813,6 +22084,7 @@ mod export_tests {
                     x: 10.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Solid(Color::black()),
@@ -21832,6 +22104,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 24.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(tiling),
             alpha: 1.0,
@@ -22076,6 +22349,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 24.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(tiling),
             alpha: 1.0,
@@ -22158,6 +22432,7 @@ mod export_tests {
                 x: (i % 25) as f32 * 4.0,
                 y: (i / 25) as f32 * 4.0,
                 advance: 4.0,
+                x_scale: 1.0,
             })
             .collect();
         let run = GlyphRun {
@@ -22297,6 +22572,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 60.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: gid_b,
@@ -22305,6 +22581,7 @@ mod export_tests {
                     x: 60.0,
                     y: 0.0,
                     advance: 12.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Solid(Color::black()),
@@ -22646,6 +22923,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 8.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -22869,6 +23147,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(tiling),
             alpha: 1.0,
@@ -22916,6 +23195,452 @@ mod export_tests {
         assert!(
             px[0] < 15 && px[1] < 15 && px[2] > 240 && px[3] > 240,
             "flattened PPTX image at x=80% (glyph x=2000) must preserve extended blue, got {px:?}"
+        );
+    }
+
+    fn scaled_substitute_slide(content: &[u8]) -> PptxSlide {
+        scaled_substitute_slide_with_font(
+            content,
+            include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf"),
+        )
+    }
+
+    fn scaled_substitute_slide_with_font(content: &[u8], data: &[u8]) -> PptxSlide {
+        let (dl, fonts) = scaled_substitute_display_list(content, data);
+        display_list_to_slide(
+            &dl,
+            0,
+            &fonts,
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn scaled_substitute_display_list(content: &[u8], data: &[u8]) -> (DisplayList, FontCache) {
+        let mut widths = zpdf_font::CidWidths::new(1000.0);
+        widths.set(32, 700.0);
+        widths.set(65, 2000.0);
+        widths.set(66, 500.0);
+        let mut font = LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            data.into(),
+            0,
+            widths,
+        )
+        .unwrap();
+        font.encoding = Some(zpdf_font::encoding::Encoding::win_ansi());
+        let mut fonts = FontCache::new();
+        fonts.insert("F1".into(), font);
+        let dl =
+            zpdf_content::interpreter::ContentInterpreter::new(Rect::new(0.0, 0.0, 200.0, 100.0))
+                .with_fonts(&mut fonts)
+                .interpret(content);
+        (dl, fonts)
+    }
+
+    fn scaled_substitute_xml(slide: PptxSlide) -> String {
+        let presentation = PptxPresentation {
+            slides: vec![slide],
+            width_emu: pt_to_emu(200.0),
+            height_emu: pt_to_emu(100.0),
+        };
+        let bytes = PptxWriter::new(presentation).write_to_bytes().unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        String::from_utf8(zip_entry(&mut zip, "ppt/slides/slide1.xml")).unwrap()
+    }
+
+    #[test]
+    fn fitted_text_keeps_blank_spaces_and_their_advances() {
+        let slide = scaled_substitute_slide(b"BT /F1 40 Tf 20 40 Td (A A) Tj ET");
+        let [SlideElement::TextBox {
+            text,
+            width_emu,
+            fit_to_ink: true,
+            ..
+        }] = slide.elements.as_slice()
+        else {
+            panic!("a valid space must keep the whole line editable");
+        };
+        assert_eq!(text, "A A");
+        // The first A advances 80pt and the space 28pt. The second A adds
+        // 16pt of ink beyond its left bearing, shared with the first A.
+        assert!(width_emu.abs_diff(pt_to_emu(124.0)) <= 1);
+        assert!(scaled_substitute_xml(slide).contains("<a:t>A A</a:t>"));
+    }
+
+    #[test]
+    fn fitted_text_rejects_unreadable_spaces_and_blank_visible_glyphs() {
+        let (mut dl, fonts) = scaled_substitute_display_list(
+            b"BT /F1 40 Tf 20 40 Td (A A) Tj ET",
+            include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf"),
+        );
+        let [RenderCommand::DrawGlyphRun(run)] = dl.commands.as_slice() else {
+            panic!("expected a single run");
+        };
+        let space = run.glyphs[1].glyph_id;
+        assert!(fonts.get(run.font_id).unwrap().is_blank_glyph(space));
+        for (code, gid) in [(b' ', u16::MAX), (b'B', space)] {
+            let RenderCommand::DrawGlyphRun(run) = &mut dl.commands[0] else {
+                unreachable!();
+            };
+            run.glyphs[1].code = u32::from(code);
+            run.glyphs[1].glyph_id = gid;
+            let slide = display_list_to_slide(
+                &dl,
+                0,
+                &fonts,
+                &ImageCache::new(),
+                &ConversionOptions::default(),
+            )
+            .unwrap();
+            assert!(matches!(
+                slide.elements.as_slice(),
+                [SlideElement::Image { .. }]
+            ));
+        }
+    }
+
+    #[test]
+    fn quadratic_substitute_warp_uses_ink_not_the_control_point() {
+        // Replace the fixture's rectangular A with M 0 0 Q 1000 500 0 1000 Z.
+        let mut data =
+            include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf").to_vec();
+        let probe = LoadedFont::new_with_data(
+            zpdf_font::PdfFontType::TrueType,
+            "Probe".into(),
+            data.clone(),
+            zpdf_font::CidWidths::new(1000.0),
+        );
+        let gid = probe.unicode_glyph('A' as u32).unwrap().0 as usize;
+        let read_offset =
+            |bytes: &[u8]| u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let table = |tag: &[u8]| {
+            let entry = data[12..]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .find(|e| &e[..4] == tag)
+                .unwrap();
+            read_offset(&entry[8..])
+        };
+        let start = table(b"glyf") + read_offset(&data[table(b"loca") + 4 * gid..]);
+        let glyph = &mut data[start..];
+        glyph[2..10].copy_from_slice(&[0, 0, 0, 0, 3, 232, 3, 232]);
+        glyph[10..12].copy_from_slice(&2u16.to_be_bytes()); // last point index
+        glyph[14..17].copy_from_slice(&[1, 0, 1]); // on, off, on
+        for (chunk, delta) in glyph[17..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip([0i16, 1000, -1000, 0, 500, 500])
+        {
+            chunk.copy_from_slice(&delta.to_be_bytes());
+        }
+        let slide = scaled_substitute_slide_with_font(b"BT /F1 40 Tf 20 40 Td (A) Tj ET", &data);
+        let SlideElement::TextBox {
+            width_emu,
+            height_emu,
+            fit_to_ink: true,
+            ..
+        } = &slide.elements[0]
+        else {
+            panic!("expected editable fitted text");
+        };
+        // The curve reaches x=500 at t=0.5. At 40pt and 2x it spans 40pt.
+        assert_eq!(*width_emu, pt_to_emu(40.0));
+        assert_eq!(*height_emu, pt_to_emu(40.0));
+    }
+
+    #[test]
+    fn cubic_substitute_warp_finds_both_axis_extrema() {
+        use zpdf_font::OutlineCommand::*;
+        let ink = tight_outline_bounds(&[
+            MoveTo(0.0, 0.0),
+            CurveTo(1000.0, 0.0, 1000.0, 1000.0, 0.0, 1000.0),
+            CurveTo(0.0, -1000.0, -1000.0, -1000.0, -1000.0, 1000.0),
+            Close,
+        ])
+        .unwrap();
+        assert_eq!((ink.left(), ink.right()), (-1000.0, 750.0));
+        assert_eq!((ink.top(), ink.bottom()), (-500.0, 1000.0));
+        assert!(tight_outline_bounds(&[MoveTo(0.0, 0.0), LineTo(f64::NAN, 1.0)]).is_none());
+    }
+
+    #[test]
+    fn covering_clips_are_classified_once_per_push() {
+        const COUNT: usize = 10_000;
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut dl = DisplayList::new(page);
+        let rect = |bounds| {
+            let mut path = zpdf_display_list::Path::new();
+            path.rect(bounds);
+            path
+        };
+        let rule = zpdf_display_list::FillRule::NonZero;
+        let fill = || RenderCommand::FillPath {
+            path: rect(Rect::new(20.0, 20.0, 40.0, 40.0)),
+            rule,
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        };
+        for _ in 0..COUNT {
+            dl.push(RenderCommand::PushClip {
+                path: rect(page),
+                rule,
+            });
+        }
+        for _ in 0..COUNT {
+            dl.push(fill());
+        }
+        // A disjoint innermost clip must reject all these paints without
+        // walking the covering prefix again in the rasterization path.
+        dl.push(RenderCommand::PushClip {
+            path: rect(Rect::new(60.0, 60.0, 90.0, 90.0)),
+            rule,
+        });
+        for _ in 0..COUNT {
+            dl.push(fill());
+        }
+        dl.push(RenderCommand::PopClip);
+        // Leave one covering clip, then temporarily restrict it. This also
+        // checks restoration without rasterizing 10,000 layers of masks.
+        for _ in 1..COUNT {
+            dl.push(RenderCommand::PopClip);
+        }
+        dl.push(RenderCommand::PushClip {
+            path: rect(Rect::new(30.0, 0.0, 100.0, 100.0)),
+            rule,
+        });
+        dl.push(fill());
+        dl.push(RenderCommand::PopClip);
+        dl.push(fill());
+        dl.push(RenderCommand::PopClip);
+        RECT_CHECKS.set(0);
+        CLIP_BOUNDS_CHECKS.set(0);
+        let slide = display_list_to_slide(
+            &dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(slide.elements.len(), COUNT + 2);
+        assert!(matches!(slide.elements[COUNT], SlideElement::Image { .. }));
+        assert!(matches!(
+            slide.elements[COUNT + 1],
+            SlideElement::Rectangle { .. }
+        ));
+        assert_eq!(RECT_CHECKS.get(), COUNT + 2);
+        assert_eq!(CLIP_BOUNDS_CHECKS.get(), 0);
+    }
+
+    #[test]
+    fn uniform_substitute_warp_fits_ink_and_preserves_editable_slide_xml() {
+        let slide = scaled_substitute_slide(b"BT /F1 40 Tf 20 40 Td (A) Tj (C) Tj ET");
+        // The ink spans 200 units in a 1000-unit em, stretched by 2 at 40pt.
+        let SlideElement::TextBox {
+            x_emu,
+            width_emu,
+            fit_to_ink: true,
+            ..
+        } = &slide.elements[0]
+        else {
+            panic!("uniform stretch should keep editable text");
+        };
+        assert!(x_emu.abs_diff(pt_to_emu(23.2)) <= 1);
+        assert!(width_emu.abs_diff(pt_to_emu(16.0)) <= 1);
+        let xml = scaled_substitute_xml(slide);
+        let mut shapes = xml.split("<p:sp>").skip(1);
+        let scaled = shapes.next().unwrap();
+        assert!(scaled.contains(r#"<a:prstTxWarp prst="textPlain">"#));
+        assert!(scaled.contains("<a:noAutofit/>"));
+        assert!(scaled.contains("<a:t>A</a:t>"));
+        let native = shapes.next().unwrap();
+        assert!(native.contains("<a:spAutoFit/>"));
+        assert!(native.contains("<a:t>C</a:t>"));
+    }
+
+    #[test]
+    fn unrelated_later_clip_does_not_flatten_editable_scaled_text() {
+        let slide = scaled_substitute_slide(
+            b"BT /F1 40 Tf 20 40 Td (A) Tj ET q 140 0 10 10 re W n 135 0 20 20 re f Q",
+        );
+        assert!(matches!(
+            slide.elements.as_slice(),
+            [
+                SlideElement::TextBox {
+                    fit_to_ink: true,
+                    ..
+                },
+                SlideElement::Image { .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn solid_substitute_text_and_its_clip_preserve_each_glyph_width() {
+        for (mode, shows, fills) in [
+            (0, "(AB) Tj", 1),
+            (4, "(AB) Tj", 1),
+            (4, "(A) Tj (B) Tj", 2),
+        ] {
+            let tail = if mode == 4 {
+                "1 0 0 rg 0 0 200 100 re f"
+            } else {
+                ""
+            };
+            let content = format!("q BT /F1 40 Tf {mode} Tr 20 40 Td {shows} ET {tail} Q");
+            let slide = scaled_substitute_slide(content.as_bytes());
+            let clipped = usize::from(mode == 4);
+            assert_eq!(slide.elements.len(), fills + clipped);
+            let mut layers = [[(f64::INFINITY, f64::NEG_INFINITY); 2]; 2];
+            for (index, element) in slide.elements.iter().enumerate() {
+                let SlideElement::Image {
+                    x_emu,
+                    width_emu,
+                    image_data,
+                    ..
+                } = element
+                else {
+                    panic!("{mode} Tr must preserve the two scaled outlines, got {element:?}")
+                };
+                let img = image::load_from_memory(image_data).unwrap().to_rgba8();
+                let layer = usize::from(index >= fills);
+                for x in 0..img.width() {
+                    let pixel = img.get_pixel(x, img.height() / 2);
+                    if pixel[3] >= 128 {
+                        assert_eq!(pixel[0], if layer == 0 { 0 } else { 255 });
+                        let pt = (*x_emu as f64
+                            + (x as f64 + 0.5) * *width_emu as f64 / img.width() as f64)
+                            / pt_to_emu(1.0) as f64;
+                        let span = &mut layers[layer][usize::from(pt > 70.0)];
+                        span.0 = span.0.min(pt);
+                        span.1 = span.1.max(pt);
+                    }
+                }
+            }
+            // Fixture A and B are rectangles with x bounds 40..240 and
+            // 40..263 in a 1000-unit em, drawn at x=20 and x=100.
+            for spans in layers.into_iter().take(1 + clipped) {
+                for ((left, right), (x0, x1)) in
+                    spans.into_iter().zip([(23.2, 39.2), (100.8, 105.26)])
+                {
+                    assert!(
+                        (left - x0).abs() < 0.75 && (right - x1).abs() < 0.75,
+                        "{mode} Tr {shows}: {spans:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pptx_flattened_glyph_honours_per_glyph_x_scale_in_bounds_and_raster() {
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            std::sync::Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        let build_width_emu = |x_scale: f32, advance: f32| -> i64 {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 100.0));
+            // Wrap in a Multiply blend group so PPTX flattens the glyph through
+            // outline bounds + CpuRenderer rasterization.
+            dl.push(RenderCommand::PushBlendGroup {
+                blend_mode: zpdf_display_list::BlendMode::Multiply,
+                isolated: true,
+                knockout: false,
+                bounds: Rect::new(0.0, 0.0, 200.0, 100.0),
+                alpha: 1.0,
+                mask: None,
+            });
+            dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+                font_id,
+                font_size: 40.0,
+                glyphs: vec![PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 10.0,
+                    y: 20.0,
+                    advance,
+                    x_scale,
+                }],
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+                transform: Matrix::identity(),
+                h_scale: 1.0,
+            }));
+            dl.push(RenderCommand::PopBlendGroup);
+            let (slide, _) = display_list_to_slide_internal(
+                &dl,
+                0,
+                &fonts,
+                &ImageCache::new(),
+                &ConversionOptions::default(),
+                Some(zpdf_render_cpu::DEFAULT_RENDER_BUDGET),
+                None,
+            )
+            .expect("pptx slide");
+            slide
+                .elements
+                .iter()
+                .find_map(|e| match e.base() {
+                    SlideElement::Image { width_emu, .. } => Some(*width_emu),
+                    _ => None,
+                })
+                .expect("flattened image element")
+        };
+
+        let w_stretched = build_width_emu(2.0, 80.0) as f64;
+        let w_native = build_width_emu(1.0, 40.0) as f64;
+        assert!(
+            w_stretched > w_native * 1.6,
+            "2x stretched PPTX flattened glyph width ({w_stretched}) must reflect x_scale vs native ({w_native})"
+        );
+
+        // `native_text_ink_bounds` must expand to cover a stretched outline
+        // overhang beyond `g.advance`: with advance=10 and x_scale=3.0, the
+        // stretched outline extends well past both x+advance=20 and the
+        // unstretched x_scale=1.0 bounds.
+        let unstretched_run = GlyphRun {
+            font_id,
+            font_size: 40.0,
+            glyphs: vec![PositionedGlyph {
+                glyph_id: gid_a,
+                code_len: 1,
+                code: b'A' as u32,
+                x: 10.0,
+                y: 20.0,
+                advance: 10.0,
+                x_scale: 1.0,
+            }],
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+            transform: Matrix::identity(),
+            h_scale: 1.0,
+        };
+        let mut overhang_run = unstretched_run.clone();
+        overhang_run.glyphs[0].x_scale = 3.0;
+        let ink_base = native_text_ink_bounds(&unstretched_run, &fonts).expect("base ink bounds");
+        let ink_stretched =
+            native_text_ink_bounds(&overhang_run, &fonts).expect("stretched ink bounds");
+        assert!(
+            ink_stretched.x1 > ink_base.x1 + 10.0,
+            "native_text_ink_bounds must expand for stretched overhang ({ink_stretched:?} vs base {ink_base:?})"
         );
     }
 

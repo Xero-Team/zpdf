@@ -16,6 +16,10 @@ default = ["cpu-render"]
 cpu-render = ["dep:zpdf-render-cpu"]
 gpu-render = ["dep:zpdf-render-wgpu"]
 
+[[example]]
+name = "font_pack"
+required-features = ["cpu-render"]
+
 [dependencies]
 zpdf-core.workspace = true
 zpdf-parser.workspace = true
@@ -43,7 +47,3 @@ sha2 = { workspace = true, features = ["oid"] }
 rsa.workspace = true
 p256.workspace = true
 rand_chacha = "0.10"
-
-[[example]]
-name = "font_pack"
-required-features = ["cpu-render"]

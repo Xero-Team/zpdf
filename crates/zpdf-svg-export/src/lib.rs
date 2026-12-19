@@ -138,6 +138,50 @@ pub fn display_list_to_svg(
     svg
 }
 
+/// An already isolated group can carry its inherited clip and stroke mask
+/// once, after its children have been composited. Non-isolated groups leave
+/// them on each draw so blend modes still see the page backdrop.
+#[derive(Clone, Copy, Default)]
+struct GroupPlacement {
+    inherited: Option<(Option<u32>, Option<u32>)>,
+    soft_mask: Option<u32>,
+}
+
+impl GroupPlacement {
+    fn take(writer: &mut SvgWriter<'_>, isolated: bool, soft_mask: Option<u32>) -> Self {
+        Self {
+            inherited: isolated.then(|| (writer.clip.take(), writer.stroke_mask.take())),
+            soft_mask,
+        }
+    }
+
+    fn restore(self, writer: &mut SvgWriter<'_>) {
+        if let Some((clip, stroke)) = self.inherited {
+            writer.clip = clip;
+            writer.stroke_mask = stroke;
+        }
+    }
+
+    /// Finish an open group tag. SVG permits only one mask attribute per
+    /// element, so an extra group carries the stroke when both masks exist.
+    fn write_body(self, out: &mut String, body: &str) {
+        let (clip, stroke) = self.inherited.unwrap_or_default();
+        if let Some(id) = clip {
+            let _ = write!(out, " clip-path=\"url(#c{id})\"");
+        }
+        if let Some(id) = self.soft_mask.or(stroke) {
+            let _ = write!(out, " mask=\"url(#m{id})\"");
+        }
+        out.push_str(">\n");
+        if let (Some(_), Some(id)) = (self.soft_mask, stroke) {
+            let _ = writeln!(out, "<g mask=\"url(#m{id})\">{body}</g>");
+        } else {
+            out.push_str(body);
+        }
+        out.push_str("</g>\n");
+    }
+}
+
 /// A structural frame opened by a Push* command.
 ///
 /// Clips are NOT emitted as `<g clip-path>` wrappers: in CSS/SVG compositing a
@@ -146,7 +190,8 @@ pub fn display_list_to_svg(
 /// page — PDF clips don't isolate. Instead the active clip is tracked as a
 /// chain of `<clipPath>` defs (intersected via `clip-path` on the `clipPath`
 /// element itself) and referenced from every painted element, which keeps
-/// blend groups siblings of their true backdrop. Clip frames record the state
+/// blend groups siblings of their true backdrop. Already isolated groups take
+/// their inherited clip via [`GroupPlacement`]. Clip frames record the state
 /// to restore on the matching pop.
 enum Frame<'a> {
     Clip {
@@ -160,7 +205,7 @@ enum Frame<'a> {
         blend_mode: BlendMode,
         isolated: bool,
         alpha: f32,
-        mask_id: Option<u32>,
+        placement: GroupPlacement,
         prev_out: String,
         prev_pending: Option<PendingBackdrop>,
         prev_non_isolated_depth: usize,
@@ -928,7 +973,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode: BlendMode::Normal,
                             isolated: false,
                             alpha: 1.0,
-                            mask_id: None,
+                            placement: GroupPlacement::default(),
                             prev_out: String::new(),
                             prev_pending: None,
                             prev_non_isolated_depth: 0,
@@ -975,7 +1020,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode: *blend_mode,
                             isolated: *isolated,
                             alpha: eff_alpha,
-                            mask_id,
+                            placement: GroupPlacement::take(self, *isolated, mask_id),
                             prev_out,
                             prev_pending,
                             prev_non_isolated_depth,
@@ -1011,7 +1056,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode,
                             isolated,
                             alpha,
-                            mask_id,
+                            placement,
                             prev_out,
                             prev_pending,
                             prev_non_isolated_depth,
@@ -1028,7 +1073,7 @@ impl<'a> SvgWriter<'a> {
                                 blend_mode,
                                 isolated,
                                 alpha,
-                                mask_id,
+                                placement,
                                 prev_out,
                                 prev_pending,
                                 prev_non_isolated_depth,
@@ -1068,7 +1113,7 @@ impl<'a> SvgWriter<'a> {
                     blend_mode,
                     isolated,
                     alpha,
-                    mask_id,
+                    placement,
                     prev_out,
                     prev_pending,
                     prev_non_isolated_depth,
@@ -1084,7 +1129,7 @@ impl<'a> SvgWriter<'a> {
                         blend_mode,
                         isolated,
                         alpha,
-                        mask_id,
+                        placement,
                         prev_out,
                         prev_pending,
                         prev_non_isolated_depth,
@@ -1116,8 +1161,7 @@ impl<'a> SvgWriter<'a> {
     }
 
     /// `clip-path`/`mask` attributes referencing the active clip chain,
-    /// appended to every painted element (never to a wrapping `<g>`, which
-    /// would create an isolated compositing group — see [`Frame`]).
+    /// appended to each paint unless already applied to an isolated group.
     fn placement_attrs(&self) -> String {
         let mut s = String::new();
         if let Some(c) = self.clip {
@@ -4628,7 +4672,7 @@ impl<'a> SvgWriter<'a> {
         blend_mode: BlendMode,
         isolated: bool,
         alpha: f32,
-        mask_id: Option<u32>,
+        placement: GroupPlacement,
         inner_body: &str,
     ) {
         self.out.push_str("<g");
@@ -4648,12 +4692,7 @@ impl<'a> SvgWriter<'a> {
             }
             self.out.push('"');
         }
-        if let Some(id) = mask_id {
-            let _ = write!(self.out, " mask=\"url(#m{id})\"");
-        }
-        self.out.push_str(">\n");
-        self.out.push_str(inner_body);
-        self.out.push_str("</g>\n");
+        placement.write_body(&mut self.out, inner_body);
     }
 
     fn close_non_isolated_filter_group(
@@ -4707,7 +4746,7 @@ impl<'a> SvgWriter<'a> {
         blend_mode: BlendMode,
         isolated: bool,
         alpha: f32,
-        mask_id: Option<u32>,
+        placement: GroupPlacement,
         prev_out: String,
         prev_pending: Option<PendingBackdrop>,
         prev_non_isolated_depth: usize,
@@ -4724,6 +4763,7 @@ impl<'a> SvgWriter<'a> {
         self.flush_pending_backdrop();
         self.flush_disjoint_backdrop();
         let inner_body = std::mem::replace(&mut self.out, prev_out);
+        placement.restore(self);
         self.pending_backdrop = prev_pending;
         self.non_isolated_filter_depth = prev_non_isolated_depth;
         self.non_isolated_ga_depth = prev_non_isolated_ga_depth;
@@ -4750,12 +4790,7 @@ impl<'a> SvgWriter<'a> {
                 push_num(&mut self.defs, alpha as f64);
                 self.defs.push('"');
             }
-            if let Some(id) = mask_id {
-                let _ = write!(self.defs, " mask=\"url(#m{id})\"");
-            }
-            self.defs.push_str(">\n");
-            self.defs.push_str(&inner_body);
-            self.defs.push_str("</g>\n");
+            placement.write_body(&mut self.defs, &inner_body);
             let ov_prims = if self.non_isolated_ga_depth > 0 { 3 } else { 2 };
             if self.enqueue_backdrop_step(
                 BackdropStep::BlendOverlay { ov_id, blend_mode },
@@ -4767,7 +4802,7 @@ impl<'a> SvgWriter<'a> {
             }
             self.flush_pending_backdrop();
         }
-        self.write_blend_group_tag(blend_mode, isolated, alpha, mask_id, &inner_body);
+        self.write_blend_group_tag(blend_mode, isolated, alpha, placement, &inner_body);
     }
 
     /// Emit an ExtGState soft mask as an SVG `<mask>` def and return its id.
@@ -5015,10 +5050,10 @@ impl<'a> SvgWriter<'a> {
         let (x0, y1, scale) = (self.x0, self.y1, self.scale);
         let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
         let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        let mut record_bounds = |pts: &[(f64, f64)], off: (f32, f32)| {
+        let mut record_bounds = |pts: &[(f64, f64)], off: (f32, f32), glyph_h_scale: f64| {
             let tm = &run.transform;
             for &(gx, gy) in pts {
-                let tx = gx / upem * run.font_size as f64 * run.h_scale as f64 + off.0 as f64;
+                let tx = gx / upem * run.font_size as f64 * glyph_h_scale + off.0 as f64;
                 let ty = gy / upem * run.font_size as f64 + off.1 as f64;
                 let px = tm.a * tx + tm.c * ty + tm.e;
                 let py = tm.b * tx + tm.d * ty + tm.f;
@@ -5039,6 +5074,7 @@ impl<'a> SvgWriter<'a> {
                 continue;
             };
             let off = (glyph.x, glyph.y);
+            let glyph_h_scale = (run.h_scale * glyph.effective_x_scale()) as f64;
             let mut ok = true;
             let mut part = String::new();
             for cmd in &outline.commands {
@@ -5048,12 +5084,28 @@ impl<'a> SvgWriter<'a> {
                 }
                 match *cmd {
                     OutlineCommand::MoveTo(x, y) => {
-                        ok &= self.push_glyph_point(&mut part, 'M', &[(x, y)], upem, run, off);
-                        record_bounds(&[(x, y)], off);
+                        ok &= self.push_glyph_point(
+                            &mut part,
+                            'M',
+                            &[(x, y)],
+                            upem,
+                            run,
+                            off,
+                            glyph_h_scale,
+                        );
+                        record_bounds(&[(x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::LineTo(x, y) => {
-                        ok &= self.push_glyph_point(&mut part, 'L', &[(x, y)], upem, run, off);
-                        record_bounds(&[(x, y)], off);
+                        ok &= self.push_glyph_point(
+                            &mut part,
+                            'L',
+                            &[(x, y)],
+                            upem,
+                            run,
+                            off,
+                            glyph_h_scale,
+                        );
+                        record_bounds(&[(x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::QuadTo(x1, y1, x, y) => {
                         ok &= self.push_glyph_point(
@@ -5063,8 +5115,9 @@ impl<'a> SvgWriter<'a> {
                             upem,
                             run,
                             off,
+                            glyph_h_scale,
                         );
-                        record_bounds(&[(x1, y1), (x, y)], off);
+                        record_bounds(&[(x1, y1), (x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
                         ok &= self.push_glyph_point(
@@ -5074,8 +5127,9 @@ impl<'a> SvgWriter<'a> {
                             upem,
                             run,
                             off,
+                            glyph_h_scale,
                         );
-                        record_bounds(&[(x1, y1), (x2, y2), (x, y)], off);
+                        record_bounds(&[(x1, y1), (x2, y2), (x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::Close => part.push('Z'),
                 }
@@ -5391,7 +5445,7 @@ impl<'a> SvgWriter<'a> {
                 blend_mode: BlendMode,
                 isolated: bool,
                 alpha: f32,
-                mask_id: Option<u32>,
+                placement: GroupPlacement,
                 children: Vec<Type3TilingPart>,
                 bounds: Option<SvgRect>,
             },
@@ -5506,13 +5560,17 @@ impl<'a> SvgWriter<'a> {
             blend_mode: BlendMode,
             isolated: bool,
             alpha: f32,
-            mask_id: Option<u32>,
+            placement: GroupPlacement,
             children: Vec<Type3TilingPart>,
         ) {
             if children.is_empty() {
                 return;
             }
-            if blend_mode == BlendMode::Normal && !isolated && alpha >= 1.0 && mask_id.is_none() {
+            if blend_mode == BlendMode::Normal
+                && !isolated
+                && alpha >= 1.0
+                && placement.soft_mask.is_none()
+            {
                 parts.extend(children);
                 return;
             }
@@ -5521,7 +5579,7 @@ impl<'a> SvgWriter<'a> {
                 blend_mode,
                 isolated,
                 alpha,
-                mask_id,
+                placement,
                 children,
                 bounds,
             });
@@ -5557,7 +5615,7 @@ impl<'a> SvgWriter<'a> {
                         blend_mode,
                         isolated,
                         alpha,
-                        mask_id,
+                        placement,
                         children,
                         ..
                     } => {
@@ -5570,7 +5628,7 @@ impl<'a> SvgWriter<'a> {
                             *blend_mode,
                             *isolated,
                             *alpha,
-                            *mask_id,
+                            *placement,
                             &inner_body,
                         );
                     }
@@ -5647,7 +5705,7 @@ impl<'a> SvgWriter<'a> {
                 blend_mode: BlendMode,
                 isolated: bool,
                 alpha: f32,
-                mask_id: Option<u32>,
+                placement: GroupPlacement,
                 prev_parts: Vec<Type3TilingPart>,
             }
             let mut glyph_clips: Vec<(Option<u32>, Option<u32>, Option<SvgRect>)> = Vec::new();
@@ -5717,7 +5775,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode: *blend_mode,
                             isolated: *isolated,
                             alpha: eff_alpha,
-                            mask_id,
+                            placement: GroupPlacement::take(self, *isolated, mask_id),
                             prev_parts,
                         });
                     }
@@ -5733,13 +5791,14 @@ impl<'a> SvgWriter<'a> {
                                 &mut max_y,
                                 &mut cur_pad,
                             );
+                            frame.placement.restore(self);
                             let children = std::mem::replace(&mut parts, frame.prev_parts);
                             push_blend_group_part(
                                 &mut parts,
                                 frame.blend_mode,
                                 frame.isolated,
                                 frame.alpha,
-                                frame.mask_id,
+                                frame.placement,
                                 children,
                             );
                         }
@@ -6017,13 +6076,14 @@ impl<'a> SvgWriter<'a> {
                     &mut max_y,
                     &mut cur_pad,
                 );
+                frame.placement.restore(self);
                 let children = std::mem::replace(&mut parts, frame.prev_parts);
                 push_blend_group_part(
                     &mut parts,
                     frame.blend_mode,
                     frame.isolated,
                     frame.alpha,
-                    frame.mask_id,
+                    frame.placement,
                     children,
                 );
             }
@@ -6165,7 +6225,7 @@ impl<'a> SvgWriter<'a> {
                         blend_mode,
                         isolated,
                         alpha,
-                        mask_id,
+                        placement,
                         children,
                         ..
                     } => {
@@ -6199,7 +6259,7 @@ impl<'a> SvgWriter<'a> {
                                     *blend_mode,
                                     *isolated,
                                     *alpha,
-                                    *mask_id,
+                                    *placement,
                                     &inner_body,
                                 );
                             }
@@ -6473,6 +6533,7 @@ impl<'a> SvgWriter<'a> {
 
     /// Append one SVG path verb whose points run through the glyph transform.
     /// Returns false (caller drops the glyph) on non-finite/corrupt geometry.
+    #[allow(clippy::too_many_arguments)]
     fn push_glyph_point(
         &self,
         d: &mut String,
@@ -6481,15 +6542,16 @@ impl<'a> SvgWriter<'a> {
         upem: f64,
         run: &GlyphRun,
         off: (f32, f32),
+        glyph_h_scale: f64,
     ) -> bool {
         d.push(verb);
         for (i, &(gx, gy)) in points.iter().enumerate() {
             if i > 0 {
                 d.push(' ');
             }
-            // font units → text space; the shape x carries Th (Tz/100), the
-            // offset already includes it (accumulated advance).
-            let tx = gx / upem * run.font_size as f64 * run.h_scale as f64 + off.0 as f64;
+            // font units → text space; the shape x carries Th * glyph.x_scale,
+            // while the offset already includes Th (accumulated advance).
+            let tx = gx / upem * run.font_size as f64 * glyph_h_scale + off.0 as f64;
             let ty = gy / upem * run.font_size as f64 + off.1 as f64;
             let tm = &run.transform;
             let px = tm.a * tx + tm.c * ty + tm.e;
@@ -6649,7 +6711,7 @@ impl<'a> SvgWriter<'a> {
             let font_matrix = program.font_matrix;
             let glyph_to_page = Self::type3_glyph_to_page(run, glyph, &font_matrix);
             let mut glyph_clips: Vec<(Option<u32>, Option<u32>, Option<SvgRect>)> = Vec::new();
-            let mut glyph_blends: Vec<(BlendMode, bool, f32, Option<u32>, String)> = Vec::new();
+            let mut glyph_blends: Vec<(BlendMode, bool, f32, GroupPlacement, String)> = Vec::new();
 
             for cmd in &program.list.commands {
                 if self.check_over_budget() {
@@ -6701,18 +6763,20 @@ impl<'a> SvgWriter<'a> {
                             )
                         });
                         let prev_out = std::mem::take(&mut self.out);
-                        glyph_blends.push((*blend_mode, *isolated, eff_alpha, mask_id, prev_out));
+                        let placement = GroupPlacement::take(self, *isolated, mask_id);
+                        glyph_blends.push((*blend_mode, *isolated, eff_alpha, placement, prev_out));
                     }
                     RenderCommand::PopBlendGroup => {
-                        if let Some((blend_mode, isolated, group_alpha, mask_id, prev_out)) =
+                        if let Some((blend_mode, isolated, group_alpha, placement, prev_out)) =
                             glyph_blends.pop()
                         {
+                            placement.restore(self);
                             let inner_body = std::mem::replace(&mut self.out, prev_out);
                             self.write_blend_group_tag(
                                 blend_mode,
                                 isolated,
                                 group_alpha,
-                                mask_id,
+                                placement,
                                 &inner_body,
                             );
                         }
@@ -6837,11 +6901,18 @@ impl<'a> SvgWriter<'a> {
                     _ => {}
                 }
             }
-            while let Some((blend_mode, isolated, group_alpha, mask_id, prev_out)) =
+            while let Some((blend_mode, isolated, group_alpha, placement, prev_out)) =
                 glyph_blends.pop()
             {
+                placement.restore(self);
                 let inner_body = std::mem::replace(&mut self.out, prev_out);
-                self.write_blend_group_tag(blend_mode, isolated, group_alpha, mask_id, &inner_body);
+                self.write_blend_group_tag(
+                    blend_mode,
+                    isolated,
+                    group_alpha,
+                    placement,
+                    &inner_body,
+                );
             }
             while let Some((clip, stroke_mask, clip_bounds)) = glyph_clips.pop() {
                 self.clip = clip;
@@ -7587,6 +7658,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 1.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -8061,6 +8133,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -11459,6 +11532,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 16.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(dense_red),
             alpha: 1.0,
@@ -11858,6 +11932,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -11866,6 +11941,7 @@ mod tests {
                     x: 20.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 2,
@@ -11874,6 +11950,7 @@ mod tests {
                     x: 40.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -11978,6 +12055,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 40.0,
+                    x_scale: 1.0,
                 }],
                 paint,
                 alpha: 1.0,
@@ -12113,6 +12191,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12121,6 +12200,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12241,6 +12321,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12249,6 +12330,7 @@ mod tests {
                     x: 20.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12340,6 +12422,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint,
                 alpha: 1.0,
@@ -12439,6 +12522,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12447,6 +12531,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12572,6 +12657,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 8.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Tiling(std::sync::Arc::clone(&tiling)),
                 alpha: 1.0,
@@ -12765,6 +12851,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 20.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -12867,6 +12954,7 @@ mod tests {
             x,
             y: 0.0,
             advance: 20.0,
+            x_scale: 1.0,
         };
         dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
             font_id,
@@ -13089,6 +13177,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Tiling(Arc::clone(&tiling)),
                 alpha: 1.0,
@@ -13193,6 +13282,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 80.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -13313,6 +13403,7 @@ mod tests {
                 x: (i * 20) as f32,
                 y: 0.0,
                 advance: 20.0,
+                x_scale: 1.0,
             })
             .collect();
         let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 20.0));
@@ -13471,6 +13562,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 80.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::black()),
                 alpha: 1.0,
@@ -13630,6 +13722,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Tiling(Arc::clone(&tiling)),
                 alpha: 1.0,
@@ -13886,6 +13979,7 @@ mod tests {
                 x: 50.0,
                 y: 0.0,
                 advance: 60.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14195,6 +14289,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 100.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::black()),
                 alpha: 1.0,
@@ -14575,6 +14670,7 @@ mod tests {
                 x: 10.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14597,6 +14693,7 @@ mod tests {
                 x: 70.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14641,6 +14738,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 0.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14658,6 +14756,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14817,6 +14916,7 @@ mod tests {
                 x: 10.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14839,6 +14939,7 @@ mod tests {
                 x: 70.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -15057,6 +15158,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -15080,6 +15182,7 @@ mod tests {
                 x: 0.0,
                 y: 20.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -15147,6 +15250,104 @@ mod tests {
         assert!(
             p2_surviving_blue.blue() > 240 && p2_surviving_blue.red() < 15,
             "placement 2 surviving blue bitmap must stay blue (not reuse red slot 0 PNG), got {p2_surviving_blue:?}"
+        );
+    }
+
+    #[test]
+    fn svg_honours_per_glyph_x_scale_matching_cpu_oracle() {
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            std::sync::Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 240.0, 200.0));
+        dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+            font_id,
+            font_size: 100.0,
+            glyphs: vec![
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 10.0,
+                    y: 110.0,
+                    advance: 200.0,
+                    x_scale: 2.0,
+                },
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 10.0,
+                    y: 10.0,
+                    advance: 50.0,
+                    x_scale: 0.5,
+                },
+            ],
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+            transform: Matrix::identity(),
+            h_scale: 1.0,
+        }));
+
+        let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid SVG");
+        let mut svg_pix = resvg::tiny_skia::Pixmap::new(240, 200).expect("pixmap");
+        svg_pix.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                240.0 / tree.size().width(),
+                200.0 / tree.size().height(),
+            ),
+            &mut svg_pix.as_mut(),
+        );
+
+        let mut cpu = zpdf_render_cpu::CpuRenderer::new().with_fonts(&fonts);
+        let cpu_page = cpu.render_display_list(&dl, 1.0).expect("cpu render");
+
+        let x_span = |data: &[u8], y0: u32, y1: u32| -> (u32, u32) {
+            let (mut lo, mut hi) = (u32::MAX, 0u32);
+            for y in y0..y1 {
+                for x in 0..240u32 {
+                    let i = ((y * 240 + x) * 4) as usize;
+                    if data[i] < 200 {
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                    }
+                }
+            }
+            (lo, hi)
+        };
+
+        let (svg_wide_0, svg_wide_1) = x_span(svg_pix.data(), 10, 95);
+        let (svg_narrow_0, svg_narrow_1) = x_span(svg_pix.data(), 105, 195);
+        let (cpu_wide_0, cpu_wide_1) = x_span(&cpu_page.data, 10, 95);
+        let (cpu_narrow_0, cpu_narrow_1) = x_span(&cpu_page.data, 105, 195);
+
+        assert!(
+            svg_wide_0.abs_diff(cpu_wide_0) <= 1 && svg_wide_1.abs_diff(cpu_wide_1) <= 1,
+            "SVG 2x stretched glyph ({svg_wide_0}..={svg_wide_1}) must match CPU ({cpu_wide_0}..={cpu_wide_1})"
+        );
+        assert!(
+            svg_narrow_0.abs_diff(cpu_narrow_0) <= 1 && svg_narrow_1.abs_diff(cpu_narrow_1) <= 1,
+            "SVG 0.5x condensed glyph ({svg_narrow_0}..={svg_narrow_1}) must match CPU ({cpu_narrow_0}..={cpu_narrow_1})"
+        );
+        let wide_w = (svg_wide_1 - svg_wide_0 + 1) as f32;
+        let narrow_w = (svg_narrow_1 - svg_narrow_0 + 1) as f32;
+        assert!(
+            (wide_w / narrow_w - 4.0).abs() < 0.3,
+            "2x vs 0.5x stretched glyphs must have ~4:1 width ratio ({wide_w} vs {narrow_w})"
         );
     }
 
