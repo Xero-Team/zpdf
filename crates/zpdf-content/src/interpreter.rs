@@ -5242,7 +5242,9 @@ impl<'a> ContentInterpreter<'a> {
             self.type3_oc_suppressed_mark = true;
             return;
         }
-        if self.current.blend_mode != BlendMode::Normal || self.current.soft_mask.is_some() {
+        let grouped =
+            self.current.blend_mode != BlendMode::Normal || self.current.soft_mask.is_some();
+        if grouped {
             // A backdrop-dependent tiling pattern painted under an outer blend
             // mode and/or soft mask must evaluate its cell against the live page
             // backdrop BEFORE the outer blend mode and soft mask are applied
@@ -5275,10 +5277,15 @@ impl<'a> ContentInterpreter<'a> {
                 alpha: 1.0,
                 mask: self.current.soft_mask.clone(),
             });
-            self.display_list.push(cmd);
+        }
+        match cmd {
+            RenderCommand::DrawGlyphRun(run) if matches!(self.current.render_mode, 4..=6) => {
+                self.display_list.push_text_clip_glyph_run(run);
+            }
+            other => self.display_list.push(other),
+        }
+        if grouped {
             self.display_list.push(RenderCommand::PopBlendGroup);
-        } else {
-            self.display_list.push(cmd);
         }
     }
 

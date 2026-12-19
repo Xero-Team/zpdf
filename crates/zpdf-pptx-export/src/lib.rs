@@ -997,11 +997,6 @@ enum ActiveClip {
 impl<'a> SlideConverter<'a> {
     fn convert_display_list(&mut self, display_list: &'a DisplayList) -> Result<()> {
         let commands = &display_list.commands;
-        // ET emits a single clip for all the contributing shows. Until the
-        // last possible text clip, keep scaled fills on the same outlines.
-        let last_clip = commands
-            .iter()
-            .rposition(|cmd| matches!(cmd, RenderCommand::PushClip { .. }));
         let expanded = display_list.expanded_glyph_runs();
         self.native_only_texts.enabled = commands.iter().any(|c| {
             matches!(
@@ -1373,12 +1368,7 @@ impl<'a> SlideConverter<'a> {
             let in_artwork_range = cmd_idx < fallback_artwork_end
                 || display_list.is_in_type3_glyph_range(cmd_idx)
                 || display_list.is_in_pattern_range(cmd_idx);
-            self.convert_command(
-                commands,
-                cmd_idx,
-                in_artwork_range,
-                last_clip.is_some_and(|i| cmd_idx < i),
-            )?;
+            self.convert_command(display_list, cmd_idx, in_artwork_range)?;
             cmd_idx += 1;
         }
         self.flush_pending_tiled_snapshots(commands)?;
@@ -3699,11 +3689,11 @@ impl<'a> SlideConverter<'a> {
 
     fn convert_command(
         &mut self,
-        all_commands: &[RenderCommand],
+        display_list: &DisplayList,
         cmd_idx: usize,
         in_artwork_range: bool,
-        may_contribute_to_clip: bool,
     ) -> Result<()> {
+        let all_commands = display_list.commands.as_slice();
         let cmd = &all_commands[cmd_idx];
         match cmd {
             RenderCommand::DrawGlyphRun(glyph_run) => {
@@ -3730,7 +3720,7 @@ impl<'a> SlideConverter<'a> {
                 if has_outlines
                     && scaled
                     && !needs_raster
-                    && !may_contribute_to_clip
+                    && !display_list.glyph_run_contributes_to_clip(cmd_idx)
                     && self.try_fitted_text(cmd, glyph_run)?
                 {
                     return Ok(());
@@ -23105,6 +23095,23 @@ mod export_tests {
         let native = shapes.next().unwrap();
         assert!(native.contains("<a:spAutoFit/>"));
         assert!(native.contains("<a:t>C</a:t>"));
+    }
+
+    #[test]
+    fn unrelated_later_clip_does_not_flatten_editable_scaled_text() {
+        let slide = scaled_substitute_slide(
+            b"BT /F1 40 Tf 20 40 Td (A) Tj ET q 140 0 10 10 re W n 135 0 20 20 re f Q",
+        );
+        assert!(matches!(
+            slide.elements.as_slice(),
+            [
+                SlideElement::TextBox {
+                    fit_to_ink: true,
+                    ..
+                },
+                SlideElement::Image { .. }
+            ]
+        ));
     }
 
     #[test]
