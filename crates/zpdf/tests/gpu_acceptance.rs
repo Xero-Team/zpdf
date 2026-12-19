@@ -3,10 +3,10 @@
 //! runs each through the full pipeline with both backends, and asserts the GPU
 //! matches the tiny-skia CPU oracle within <1% differing pixels.
 //!
-//! Gated on `gpu-render`; run with `cargo test -p zpdf --features gpu-render`.
+//! Requires both renderers. Run with `cargo test -p zpdf --features gpu-render`.
 //! Skips gracefully when no GPU adapter is available (headless CI without a
 //! software rasterizer).
-#![cfg(feature = "gpu-render")]
+#![cfg(all(feature = "cpu-render", feature = "gpu-render"))]
 
 use zpdf::{ContentInterpreter, ImageCache, PdfDocument, RenderBackend};
 

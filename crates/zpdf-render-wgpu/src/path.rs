@@ -54,6 +54,16 @@ pub fn stroke_mesh(
     color: [f32; 4],
     map: &PageMap,
 ) -> Option<Mesh> {
+    if style.linear_transform().is_some() {
+        return stroke_mesh_transformed_with_min_width(
+            path,
+            style,
+            color,
+            &zpdf_core::Matrix::identity(),
+            map,
+            1.0,
+        );
+    }
     let width = (style.width * map.scale).max(1.0);
     let mut lyon_path = build_lyon_path(path, map)?;
     if let Some(dash) = &style.dash {
@@ -113,6 +123,30 @@ pub(crate) fn stroke_mesh_transformed_with_min_width(
     map: &PageMap,
     min_width: f32,
 ) -> Option<Mesh> {
+    if let Some(([a, b, c, d], local_style)) = style.normalized_pen() {
+        let det = a * d - b * c;
+        let first = path.points().first()?;
+        let (ox, oy) = (first.x, first.y);
+        if !det.is_finite() || det.abs() <= 1e-18 || !ox.is_finite() || !oy.is_finite() {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let (ia, ib, ic, id) = (d * inv_det, -b * inv_det, -c * inv_det, a * inv_det);
+        let local_path = path.map_points(|p| {
+            let dx = p.x - ox;
+            let dy = p.y - oy;
+            zpdf_core::Point::new(ia * dx + ic * dy, ib * dx + id * dy)
+        });
+        let eff_ctm = ctm.concat(&zpdf_core::Matrix::new(a, b, c, d, ox, oy));
+        return stroke_mesh_transformed_with_min_width(
+            &local_path,
+            &local_style,
+            color,
+            &eff_ctm,
+            map,
+            min_width,
+        );
+    }
     if *ctm == zpdf_core::Matrix::identity() && min_width == 1.0 {
         return stroke_mesh(path, style, color, map);
     }
