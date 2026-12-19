@@ -2,10 +2,10 @@
   "schema_version": 1,
   "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
   "wasm_bindgen": "wasm-bindgen 0.2.130",
-  "source_sha256": "fe69ef7fcf830f7128430f749bbc2904b47e726fa0f2ed22e9967febc683da4d",
+  "source_sha256": "9917ce907810f2456e1bd47e05c001c962948613bc7c99009ddd90c4d3e5dc2f",
   "source_files": 153,
   "artifacts": {
     "zpdf_wasm.js": "4a6741df7a9b6959bd38d25e9fe3723f536b73b5c6fa8c3976f119f6cd18ccfd",
-    "zpdf_wasm_bg.wasm": "b315839c99c74ab1a78f5e875317087a3ba79cd3fad8148788414f2450ca5320"
+    "zpdf_wasm_bg.wasm": "86286348626717ada749c7a69f5336a6d76a86ac7d3f286b3e4445b4abbf282f"
   }
 }

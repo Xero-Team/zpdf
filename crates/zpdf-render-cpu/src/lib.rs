@@ -49,6 +49,10 @@ pub struct CpuRenderer<'a> {
     /// surface inside the clip that constrains it, without having to inspect the
     /// mask's pixels. `None` while no clip is active.
     clip_bounds: Option<PaintedBounds>,
+    /// Intersection of clips parked by isolated groups in this device space.
+    /// Used only to reject invisible draws. A partially visible draw can still
+    /// write outside these bounds, so its full dirty extent must be recycled.
+    deferred_clip_bounds: Option<PaintedBounds>,
     /// Cumulative full-raster clip-mask work (Σ width·height over built clip
     /// masks). Bounds the O(clips × raster) cost of the raster-mask clip model:
     /// pathological pages (100k+ tiny W clips on a large raster) would otherwise
@@ -583,6 +587,7 @@ fn fit_raster_to_pixel_limit(
 struct OuterClip {
     mask: tiny_skia::Mask,
     bounds: Option<PaintedBounds>,
+    prev_deferred_bounds: Option<PaintedBounds>,
     stack: Vec<ClipFrame>,
 }
 
@@ -662,6 +667,7 @@ impl<'a> CpuRenderer<'a> {
             clip_stack: Vec::new(),
             current_clip: None,
             clip_bounds: None,
+            deferred_clip_bounds: None,
             clip_pixel_spent: 0,
             clip_mask_bytes: 0,
             mask_pool: Vec::new(),
@@ -1075,6 +1081,13 @@ impl<'a> CpuRenderer<'a> {
         });
     }
 
+    fn cull_bounds(&self) -> Option<PaintedBounds> {
+        match (self.clip_bounds, self.deferred_clip_bounds) {
+            (Some(local), Some(outer)) => Some(local.intersect(outer)),
+            (local, outer) => local.or(outer),
+        }
+    }
+
     /// Whether a draw with this geometry can change any pixel of the target:
     /// false when its extent ([`Self::drawn_extent`]) lies entirely off the
     /// surface or outside the active clip, whose mask is zero there.
@@ -1083,7 +1096,7 @@ impl<'a> CpuRenderer<'a> {
             return false;
         };
         let mut region = Self::drawn_extent(bounds, grow, width, height);
-        if let Some(clip) = self.clip_bounds {
+        if let Some(clip) = self.cull_bounds() {
             region = region.intersect(clip);
         }
         !region.is_empty()
@@ -1437,6 +1450,7 @@ impl<'a> CpuRenderer<'a> {
                 clip_stack: Vec::new(),
                 current_clip: None,
                 clip_bounds: None,
+                deferred_clip_bounds: None,
                 clip_pixel_spent: 0,
                 clip_mask_bytes: 0,
                 mask_pool: Vec::new(),
@@ -1740,6 +1754,7 @@ impl<'a> CpuRenderer<'a> {
             clip_stack: Vec::new(),
             current_clip: None,
             clip_bounds: None,
+            deferred_clip_bounds: None,
             clip_pixel_spent: 0,
             clip_mask_bytes: 0,
             mask_pool: Vec::new(),
@@ -2198,6 +2213,7 @@ impl<'a> CpuRenderer<'a> {
         let backdrop_dirty = self.dirty.take();
         let saved_clip = self.current_clip.take();
         let saved_clip_bounds = self.clip_bounds.take();
+        let saved_deferred_bounds = self.deferred_clip_bounds.take();
         let saved_clip_stack = std::mem::take(&mut self.clip_stack);
         let saved_mask_pool = std::mem::take(&mut self.mask_pool);
         let saved_soft_masks = std::mem::take(&mut self.soft_mask_planes);
@@ -2434,6 +2450,7 @@ impl<'a> CpuRenderer<'a> {
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
         self.clip_bounds = saved_clip_bounds;
+        self.deferred_clip_bounds = saved_deferred_bounds;
         self.soft_mask_planes = saved_soft_masks;
         self.soft_mask_accounting = saved_soft_mask_accounting;
         self.soft_mask_cache_bytes = saved_soft_mask_bytes;
@@ -4315,10 +4332,15 @@ impl<'a> CpuRenderer<'a> {
         // Applying fractional coverage to each layer would leave some of the
         // background showing through even a fully opaque foreground layer.
         let outer_clip = if isolated && !knockout {
-            self.current_clip.take().map(|mask| OuterClip {
-                mask,
-                bounds: self.clip_bounds.take(),
-                stack: std::mem::take(&mut self.clip_stack),
+            self.current_clip.take().map(|mask| {
+                let prev_deferred_bounds = self.deferred_clip_bounds;
+                self.deferred_clip_bounds = self.cull_bounds();
+                OuterClip {
+                    mask,
+                    bounds: self.clip_bounds.take(),
+                    prev_deferred_bounds,
+                    stack: std::mem::take(&mut self.clip_stack),
+                }
             })
         } else {
             None
@@ -4826,6 +4848,7 @@ impl<'a> CpuRenderer<'a> {
         let saved_oy = self.dev_origin_y;
         let saved_clip = self.current_clip.take();
         let saved_clip_bounds = self.clip_bounds.take();
+        let saved_deferred_bounds = self.deferred_clip_bounds.take();
         let saved_clip_stack = std::mem::take(&mut self.clip_stack);
         let saved_mask_pool = std::mem::take(&mut self.mask_pool);
         let saved_soft_masks = std::mem::take(&mut self.soft_mask_planes);
@@ -5177,6 +5200,7 @@ impl<'a> CpuRenderer<'a> {
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
         self.clip_bounds = saved_clip_bounds;
+        self.deferred_clip_bounds = saved_deferred_bounds;
         self.soft_mask_planes = saved_soft_masks;
         self.soft_mask_accounting = saved_soft_mask_accounting;
         self.soft_mask_cache_bytes = saved_soft_mask_bytes;
@@ -5209,6 +5233,7 @@ impl<'a> CpuRenderer<'a> {
             }
             self.current_clip = Some(outer.mask);
             self.clip_bounds = outer.bounds;
+            self.deferred_clip_bounds = outer.prev_deferred_bounds;
             self.clip_stack = outer.stack;
         }
 
@@ -5285,12 +5310,16 @@ impl<'a> CpuRenderer<'a> {
             return;
         }
 
+        // A knockout parent needs the child's coverage before either the
+        // group opacity or the soft mask attenuates the premultiplied source.
+        let knockout_parent = self.in_knockout();
+        let fold_mask = entry.mask.as_deref().filter(|_| !knockout_parent);
         // Fold the soft mask into the group: premultiplied RGBA scales
         // uniformly by the per-pixel mask coverage. Confined to the composite
         // region — outside it the group is transparent, and a transparent pixel
         // stays transparent under any fold, so the composite (confined to the
         // same region) cannot observe the difference.
-        if let (Some(plane), Some(region)) = (&entry.mask, region) {
+        if let (Some(plane), Some(region)) = (fold_mask, region) {
             let t_fold = self.tick();
             let stride = group_pixmap.width() as usize;
             debug_assert_eq!(
@@ -5346,13 +5375,24 @@ impl<'a> CpuRenderer<'a> {
         }
 
         let t_composite = self.tick();
-        if let Some(rect) = region.and_then(PaintedBounds::to_rect) {
+        if let Some(region) = region {
             let clip = if clipped {
                 self.current_clip.as_ref()
             } else {
                 None
             };
-            composite_group_region(&mut base, &group_pixmap, &paint, rect, clip);
+            if knockout_parent {
+                composite_knockout_group(
+                    &mut base,
+                    &group_pixmap,
+                    region,
+                    clip,
+                    entry.mask.as_deref(),
+                    paint.opacity,
+                );
+            } else if let Some(rect) = region.to_rect() {
+                composite_group_region(&mut base, &group_pixmap, &paint, rect, clip);
+            }
         }
         self.tock(t_composite, |s| &mut s.mask_composite_ns);
 
@@ -5739,6 +5779,7 @@ impl<'a> CpuRenderer<'a> {
             clip_stack: Vec::new(),
             current_clip: None,
             clip_bounds: None,
+            deferred_clip_bounds: None,
             clip_pixel_spent: 0,
             clip_mask_bytes: 0,
             mask_pool: Vec::new(),
@@ -8946,6 +8987,39 @@ fn for_region_rows(region: PaintedBounds, width: u32, mut f: impl FnMut(std::ops
     }
 }
 
+/// Merge an isolated child into a knockout parent with a transparent initial
+/// backdrop. The child already contains premultiplied coverage. For a shading
+/// pattern the opaque background fills the shape, and the inherited clip
+/// supplies its antialiased outline. Only the source receives group opacity.
+fn composite_knockout_group(
+    parent: &mut tiny_skia::Pixmap,
+    child: &tiny_skia::Pixmap,
+    region: PaintedBounds,
+    clip: Option<&tiny_skia::Mask>,
+    mask: Option<&[u8]>,
+    alpha: f32,
+) {
+    let alpha = (alpha * 255.0).round() as u8;
+    let clip = clip.map(tiny_skia::Mask::data);
+    for_region_rows(region, parent.width(), |range| {
+        let start = range.start / 4;
+        let src = child.data()[range.clone()].as_chunks::<4>().0;
+        let dst = parent.data_mut()[range].as_chunks_mut::<4>().0;
+        for (i, (s, d)) in src.iter().zip(dst).enumerate() {
+            let coverage = clip.map_or(255, |c| c[start + i]);
+            let shape = mul255(s[3], coverage);
+            if shape == 0 {
+                continue;
+            }
+            let opacity = mask.map_or(alpha, |m| mul255(alpha, m[start + i]));
+            let weight = mul255(coverage, opacity);
+            for k in 0..4 {
+                d[k] = mul255(d[k], 255 - shape).saturating_add(mul255(s[k], weight));
+            }
+        }
+    });
+}
+
 /// Knockout merge: `group = lerp(group, elem OVER b0, shape)`, in place,
 /// premultiplied RGBA8. `shape` carries the element's geometric coverage in its
 /// alpha channel (a full-opacity render of the same element), while `elem`
@@ -9131,6 +9205,7 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         self.clip_stack.clear();
         self.current_clip = None;
         self.clip_bounds = None;
+        self.deferred_clip_bounds = None;
         self.blend_stack.clear();
         self.recording_non_isolated = None;
         self.non_isolated_depth = 0;
@@ -9336,6 +9411,7 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         self.clip_stack.clear();
         self.current_clip = None;
         self.clip_bounds = None;
+        self.deferred_clip_bounds = None;
         self.clip_mask_bytes = 0;
         self.mask_pool.clear();
         self.clear_soft_mask_cache();
@@ -11698,6 +11774,38 @@ mod tests {
         // Inside the last clip: PDF (605, 705).
         let (x, y) = (605.0 * 300.0 / 72.0, (792.0 - 705.0) * 300.0 / 72.0);
         assert_eq!(pixel(&page, x as u32, y as u32), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn isolated_groups_cull_draws_outside_the_inherited_clip() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 10.0, 100.0),
+            rule: FillRule::NonZero,
+        });
+        for _ in 0..8 {
+            dl.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+            dl.push(solid_rect(Color::black(), 50.0, 0.0, 100.0, 100.0));
+            dl.push(RenderCommand::PushClip {
+                path: rect_path(20.0, 0.0, 100.0, 100.0),
+                rule: FillRule::NonZero,
+            });
+            dl.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            dl.push(solid_rect(Color::black(), 50.0, 0.0, 100.0, 100.0));
+            dl.push(RenderCommand::PopBlendGroup);
+            dl.push(RenderCommand::PopClip);
+            dl.push(RenderCommand::PopBlendGroup);
+        }
+        dl.push(RenderCommand::PopClip);
+        dl.push(solid_rect(Color::black(), 80.0, 20.0, 90.0, 40.0));
+        let (page, stats) = render_backend(&dl, 1.0, None, None, true);
+        let stats = stats.expect("timing");
+        assert_eq!(
+            stats.fills, 1,
+            "only the final visible fill reaches the rasterizer"
+        );
+        assert_eq!(stats.mask_composite_region_px, 0);
+        assert_eq!(px(&page, 85, 70), [0, 0, 0, 255]);
     }
 
     #[test]

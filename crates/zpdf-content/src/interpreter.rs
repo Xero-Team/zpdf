@@ -4908,13 +4908,17 @@ impl<'a> ContentInterpreter<'a> {
             alpha,
             mask: mask.clone(),
         });
-        // Cover fractional pixels at the shape bounds completely. The outer
-        // clip or stencil supplies the silhouette.
+        // Cover fractional shape edges with both layers. Convert one page
+        // point to local units along each raster axis, as a single tiling-cell
+        // unit can span thousands of points. Bound the margin for tiny glyphs.
+        let m = self.shading_space_to_page;
+        let dx = m.a.hypot(m.b).recip().min(region.width());
+        let dy = m.c.hypot(m.d).recip().min(region.height());
         let region = Rect::new(
-            region.x0.floor() - 1.0,
-            region.y0.floor() - 1.0,
-            region.x1.ceil() + 1.0,
-            region.y1.ceil() + 1.0,
+            region.x0 - dx,
+            region.y0 - dy,
+            region.x1 + dx,
+            region.y1 + dy,
         );
         let mut path = Path::new();
         path.rect(region);

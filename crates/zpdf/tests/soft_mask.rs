@@ -194,6 +194,35 @@ fn knockout_group_elements_do_not_accumulate() {
     assert_near(px(&page, 185.0, 185.0), [255, 255, 255], 6, "background");
 }
 
+#[test]
+fn shading_background_is_one_element_in_a_knockout_group() {
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+            /Resources << /XObject << /Fm 5 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", b"/Fm Do"),
+        stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 200] \
+             /Group << /S /Transparency /CS /DeviceRGB /I true /K true >> \
+             /Resources << /ExtGState << /Half << /ca 0.5 >> >> /Pattern << /P 6 0 R >> >>",
+            b"/Half gs 0 g 20 20 100 100 re f /Pattern cs /P scn 60.25 60 100 100 re f",
+        ),
+        b"<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB \
+            /Coords [0 0 200 0] /Extend [true true] /Background [0 1 0] \
+            /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [0 0 0] /N 1 >> >> >>"
+            .to_vec(),
+    ]);
+    let page = render(pdf);
+    for x in [40.0, 80.0, 60.0, 140.0] {
+        // At x=60 the shape covers half a pixel. Both marks are 50% black,
+        // so replacing any fraction of the earlier mark leaves the same grey.
+        assert_near(px(&page, x, 80.0), [127; 3], 2, "knockout coverage");
+    }
+    assert_near(px(&page, 60.0, 140.0), [191; 3], 2, "fractional edge");
+}
+
 /// Non-isolated group (/I false): a Multiply fill inside the group sees the
 /// page backdrop through the group, so gray × red = dark red. An isolated group
 /// would multiply against transparent and show plain gray instead.

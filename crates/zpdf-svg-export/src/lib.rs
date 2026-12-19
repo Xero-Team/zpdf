@@ -138,6 +138,50 @@ pub fn display_list_to_svg(
     svg
 }
 
+/// An already isolated group can carry its inherited clip and stroke mask
+/// once, after its children have been composited. Non-isolated groups leave
+/// them on each draw so blend modes still see the page backdrop.
+#[derive(Clone, Copy, Default)]
+struct GroupPlacement {
+    inherited: Option<(Option<u32>, Option<u32>)>,
+    soft_mask: Option<u32>,
+}
+
+impl GroupPlacement {
+    fn take(writer: &mut SvgWriter<'_>, isolated: bool, soft_mask: Option<u32>) -> Self {
+        Self {
+            inherited: isolated.then(|| (writer.clip.take(), writer.stroke_mask.take())),
+            soft_mask,
+        }
+    }
+
+    fn restore(self, writer: &mut SvgWriter<'_>) {
+        if let Some((clip, stroke)) = self.inherited {
+            writer.clip = clip;
+            writer.stroke_mask = stroke;
+        }
+    }
+
+    /// Finish an open group tag. SVG permits only one mask attribute per
+    /// element, so an extra group carries the stroke when both masks exist.
+    fn write_body(self, out: &mut String, body: &str) {
+        let (clip, stroke) = self.inherited.unwrap_or_default();
+        if let Some(id) = clip {
+            let _ = write!(out, " clip-path=\"url(#c{id})\"");
+        }
+        if let Some(id) = self.soft_mask.or(stroke) {
+            let _ = write!(out, " mask=\"url(#m{id})\"");
+        }
+        out.push_str(">\n");
+        if let (Some(_), Some(id)) = (self.soft_mask, stroke) {
+            let _ = writeln!(out, "<g mask=\"url(#m{id})\">{body}</g>");
+        } else {
+            out.push_str(body);
+        }
+        out.push_str("</g>\n");
+    }
+}
+
 /// A structural frame opened by a Push* command.
 ///
 /// Clips are NOT emitted as `<g clip-path>` wrappers: in CSS/SVG compositing a
@@ -146,7 +190,8 @@ pub fn display_list_to_svg(
 /// page — PDF clips don't isolate. Instead the active clip is tracked as a
 /// chain of `<clipPath>` defs (intersected via `clip-path` on the `clipPath`
 /// element itself) and referenced from every painted element, which keeps
-/// blend groups siblings of their true backdrop. Clip frames record the state
+/// blend groups siblings of their true backdrop. Already isolated groups take
+/// their inherited clip via [`GroupPlacement`]. Clip frames record the state
 /// to restore on the matching pop.
 enum Frame<'a> {
     Clip {
@@ -160,7 +205,7 @@ enum Frame<'a> {
         blend_mode: BlendMode,
         isolated: bool,
         alpha: f32,
-        mask_id: Option<u32>,
+        placement: GroupPlacement,
         prev_out: String,
         prev_pending: Option<PendingBackdrop>,
         prev_non_isolated_depth: usize,
@@ -928,7 +973,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode: BlendMode::Normal,
                             isolated: false,
                             alpha: 1.0,
-                            mask_id: None,
+                            placement: GroupPlacement::default(),
                             prev_out: String::new(),
                             prev_pending: None,
                             prev_non_isolated_depth: 0,
@@ -975,7 +1020,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode: *blend_mode,
                             isolated: *isolated,
                             alpha: eff_alpha,
-                            mask_id,
+                            placement: GroupPlacement::take(self, *isolated, mask_id),
                             prev_out,
                             prev_pending,
                             prev_non_isolated_depth,
@@ -1011,7 +1056,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode,
                             isolated,
                             alpha,
-                            mask_id,
+                            placement,
                             prev_out,
                             prev_pending,
                             prev_non_isolated_depth,
@@ -1028,7 +1073,7 @@ impl<'a> SvgWriter<'a> {
                                 blend_mode,
                                 isolated,
                                 alpha,
-                                mask_id,
+                                placement,
                                 prev_out,
                                 prev_pending,
                                 prev_non_isolated_depth,
@@ -1068,7 +1113,7 @@ impl<'a> SvgWriter<'a> {
                     blend_mode,
                     isolated,
                     alpha,
-                    mask_id,
+                    placement,
                     prev_out,
                     prev_pending,
                     prev_non_isolated_depth,
@@ -1084,7 +1129,7 @@ impl<'a> SvgWriter<'a> {
                         blend_mode,
                         isolated,
                         alpha,
-                        mask_id,
+                        placement,
                         prev_out,
                         prev_pending,
                         prev_non_isolated_depth,
@@ -1116,8 +1161,7 @@ impl<'a> SvgWriter<'a> {
     }
 
     /// `clip-path`/`mask` attributes referencing the active clip chain,
-    /// appended to every painted element (never to a wrapping `<g>`, which
-    /// would create an isolated compositing group — see [`Frame`]).
+    /// appended to each paint unless already applied to an isolated group.
     fn placement_attrs(&self) -> String {
         let mut s = String::new();
         if let Some(c) = self.clip {
@@ -4536,7 +4580,7 @@ impl<'a> SvgWriter<'a> {
         blend_mode: BlendMode,
         isolated: bool,
         alpha: f32,
-        mask_id: Option<u32>,
+        placement: GroupPlacement,
         inner_body: &str,
     ) {
         self.out.push_str("<g");
@@ -4556,12 +4600,7 @@ impl<'a> SvgWriter<'a> {
             }
             self.out.push('"');
         }
-        if let Some(id) = mask_id {
-            let _ = write!(self.out, " mask=\"url(#m{id})\"");
-        }
-        self.out.push_str(">\n");
-        self.out.push_str(inner_body);
-        self.out.push_str("</g>\n");
+        placement.write_body(&mut self.out, inner_body);
     }
 
     fn close_non_isolated_filter_group(
@@ -4615,7 +4654,7 @@ impl<'a> SvgWriter<'a> {
         blend_mode: BlendMode,
         isolated: bool,
         alpha: f32,
-        mask_id: Option<u32>,
+        placement: GroupPlacement,
         prev_out: String,
         prev_pending: Option<PendingBackdrop>,
         prev_non_isolated_depth: usize,
@@ -4632,6 +4671,7 @@ impl<'a> SvgWriter<'a> {
         self.flush_pending_backdrop();
         self.flush_disjoint_backdrop();
         let inner_body = std::mem::replace(&mut self.out, prev_out);
+        placement.restore(self);
         self.pending_backdrop = prev_pending;
         self.non_isolated_filter_depth = prev_non_isolated_depth;
         self.non_isolated_ga_depth = prev_non_isolated_ga_depth;
@@ -4658,12 +4698,7 @@ impl<'a> SvgWriter<'a> {
                 push_num(&mut self.defs, alpha as f64);
                 self.defs.push('"');
             }
-            if let Some(id) = mask_id {
-                let _ = write!(self.defs, " mask=\"url(#m{id})\"");
-            }
-            self.defs.push_str(">\n");
-            self.defs.push_str(&inner_body);
-            self.defs.push_str("</g>\n");
+            placement.write_body(&mut self.defs, &inner_body);
             let ov_prims = if self.non_isolated_ga_depth > 0 { 3 } else { 2 };
             if self.enqueue_backdrop_step(
                 BackdropStep::BlendOverlay { ov_id, blend_mode },
@@ -4675,7 +4710,7 @@ impl<'a> SvgWriter<'a> {
             }
             self.flush_pending_backdrop();
         }
-        self.write_blend_group_tag(blend_mode, isolated, alpha, mask_id, &inner_body);
+        self.write_blend_group_tag(blend_mode, isolated, alpha, placement, &inner_body);
     }
 
     /// Emit an ExtGState soft mask as an SVG `<mask>` def and return its id.
@@ -5284,7 +5319,7 @@ impl<'a> SvgWriter<'a> {
                 blend_mode: BlendMode,
                 isolated: bool,
                 alpha: f32,
-                mask_id: Option<u32>,
+                placement: GroupPlacement,
                 children: Vec<Type3TilingPart>,
                 bounds: Option<SvgRect>,
             },
@@ -5399,13 +5434,17 @@ impl<'a> SvgWriter<'a> {
             blend_mode: BlendMode,
             isolated: bool,
             alpha: f32,
-            mask_id: Option<u32>,
+            placement: GroupPlacement,
             children: Vec<Type3TilingPart>,
         ) {
             if children.is_empty() {
                 return;
             }
-            if blend_mode == BlendMode::Normal && !isolated && alpha >= 1.0 && mask_id.is_none() {
+            if blend_mode == BlendMode::Normal
+                && !isolated
+                && alpha >= 1.0
+                && placement.soft_mask.is_none()
+            {
                 parts.extend(children);
                 return;
             }
@@ -5414,7 +5453,7 @@ impl<'a> SvgWriter<'a> {
                 blend_mode,
                 isolated,
                 alpha,
-                mask_id,
+                placement,
                 children,
                 bounds,
             });
@@ -5450,7 +5489,7 @@ impl<'a> SvgWriter<'a> {
                         blend_mode,
                         isolated,
                         alpha,
-                        mask_id,
+                        placement,
                         children,
                         ..
                     } => {
@@ -5463,7 +5502,7 @@ impl<'a> SvgWriter<'a> {
                             *blend_mode,
                             *isolated,
                             *alpha,
-                            *mask_id,
+                            *placement,
                             &inner_body,
                         );
                     }
@@ -5540,7 +5579,7 @@ impl<'a> SvgWriter<'a> {
                 blend_mode: BlendMode,
                 isolated: bool,
                 alpha: f32,
-                mask_id: Option<u32>,
+                placement: GroupPlacement,
                 prev_parts: Vec<Type3TilingPart>,
             }
             let mut glyph_clips: Vec<(Option<u32>, Option<u32>, Option<SvgRect>)> = Vec::new();
@@ -5610,7 +5649,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode: *blend_mode,
                             isolated: *isolated,
                             alpha: eff_alpha,
-                            mask_id,
+                            placement: GroupPlacement::take(self, *isolated, mask_id),
                             prev_parts,
                         });
                     }
@@ -5626,13 +5665,14 @@ impl<'a> SvgWriter<'a> {
                                 &mut max_y,
                                 &mut cur_pad,
                             );
+                            frame.placement.restore(self);
                             let children = std::mem::replace(&mut parts, frame.prev_parts);
                             push_blend_group_part(
                                 &mut parts,
                                 frame.blend_mode,
                                 frame.isolated,
                                 frame.alpha,
-                                frame.mask_id,
+                                frame.placement,
                                 children,
                             );
                         }
@@ -5911,13 +5951,14 @@ impl<'a> SvgWriter<'a> {
                     &mut max_y,
                     &mut cur_pad,
                 );
+                frame.placement.restore(self);
                 let children = std::mem::replace(&mut parts, frame.prev_parts);
                 push_blend_group_part(
                     &mut parts,
                     frame.blend_mode,
                     frame.isolated,
                     frame.alpha,
-                    frame.mask_id,
+                    frame.placement,
                     children,
                 );
             }
@@ -6059,7 +6100,7 @@ impl<'a> SvgWriter<'a> {
                         blend_mode,
                         isolated,
                         alpha,
-                        mask_id,
+                        placement,
                         children,
                         ..
                     } => {
@@ -6093,7 +6134,7 @@ impl<'a> SvgWriter<'a> {
                                     *blend_mode,
                                     *isolated,
                                     *alpha,
-                                    *mask_id,
+                                    *placement,
                                     &inner_body,
                                 );
                             }
@@ -6543,7 +6584,7 @@ impl<'a> SvgWriter<'a> {
             let font_matrix = program.font_matrix;
             let glyph_to_page = Self::type3_glyph_to_page(run, glyph, &font_matrix);
             let mut glyph_clips: Vec<(Option<u32>, Option<u32>, Option<SvgRect>)> = Vec::new();
-            let mut glyph_blends: Vec<(BlendMode, bool, f32, Option<u32>, String)> = Vec::new();
+            let mut glyph_blends: Vec<(BlendMode, bool, f32, GroupPlacement, String)> = Vec::new();
 
             for cmd in &program.list.commands {
                 if self.check_over_budget() {
@@ -6595,18 +6636,20 @@ impl<'a> SvgWriter<'a> {
                             )
                         });
                         let prev_out = std::mem::take(&mut self.out);
-                        glyph_blends.push((*blend_mode, *isolated, eff_alpha, mask_id, prev_out));
+                        let placement = GroupPlacement::take(self, *isolated, mask_id);
+                        glyph_blends.push((*blend_mode, *isolated, eff_alpha, placement, prev_out));
                     }
                     RenderCommand::PopBlendGroup => {
-                        if let Some((blend_mode, isolated, group_alpha, mask_id, prev_out)) =
+                        if let Some((blend_mode, isolated, group_alpha, placement, prev_out)) =
                             glyph_blends.pop()
                         {
+                            placement.restore(self);
                             let inner_body = std::mem::replace(&mut self.out, prev_out);
                             self.write_blend_group_tag(
                                 blend_mode,
                                 isolated,
                                 group_alpha,
-                                mask_id,
+                                placement,
                                 &inner_body,
                             );
                         }
@@ -6731,11 +6774,18 @@ impl<'a> SvgWriter<'a> {
                     _ => {}
                 }
             }
-            while let Some((blend_mode, isolated, group_alpha, mask_id, prev_out)) =
+            while let Some((blend_mode, isolated, group_alpha, placement, prev_out)) =
                 glyph_blends.pop()
             {
+                placement.restore(self);
                 let inner_body = std::mem::replace(&mut self.out, prev_out);
-                self.write_blend_group_tag(blend_mode, isolated, group_alpha, mask_id, &inner_body);
+                self.write_blend_group_tag(
+                    blend_mode,
+                    isolated,
+                    group_alpha,
+                    placement,
+                    &inner_body,
+                );
             }
             while let Some((clip, stroke_mask, clip_bounds)) = glyph_clips.pop() {
                 self.clip = clip;
