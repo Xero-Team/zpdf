@@ -68,6 +68,7 @@ pub struct IccTransform {
     /// values, not 0..=1 fractions.
     lab: bool,
     executor: Arc<Transform8BitExecutor>,
+    profile_bytes: usize,
 }
 
 impl fmt::Debug for IccTransform {
@@ -140,7 +141,18 @@ impl IccTransform {
             ncomp,
             lab: profile.color_space == DataColorSpace::Lab,
             executor,
+            profile_bytes: data.len(),
         })
+    }
+
+    /// Approximate heap cost of retaining this transform. The CMS exposes the
+    /// executor but hides its allocations. Charge the profile size expanded
+    /// from byte samples to floats as a proxy for the compiled tables.
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(self.executor.as_ref()).saturating_add(
+            self.profile_bytes
+                .saturating_mul(std::mem::size_of::<f32>()),
+        )
     }
 
     /// Input components per colour (1, 3, or 4).

@@ -11,9 +11,9 @@
 //! - **Type 7** — tensor-product patch mesh: 16 control points (12 boundary + 4
 //!   interior); a bicubic tensor Bézier surface.
 //!
-//! [`decode_mesh`] returns triangles in **shading space** with per-vertex RGB
-//! already resolved (via the caller's `resolve` closure, which applies any
-//! `/Function` then the colour space). The interpreter transforms the vertices
+//! [`decode_mesh`] returns triangles in **shading space**. The caller's
+//! `resolve` closure supplies RGB or preserves the scalar `/Function` input
+//! at full precision for interpolation. The interpreter transforms the vertices
 //! to page space and wraps them in a [`crate::shading::ShadingDef`]; both
 //! backends then consume the rasterized image identically.
 //!
@@ -23,13 +23,15 @@
 //! `pdf.js`/`pdfium` skip some of these and only stay correct on byte-multiple
 //! field widths.
 
-/// Shading-space mesh vertex: `(x, y, rgb)` with `rgb` already device-resolved.
-type Sv = (f64, f64, [f32; 3]);
+use crate::shading::MeshColor;
+
+/// Shading-space vertex with RGB or a scalar parameter.
+type Sv = (f64, f64, MeshColor);
 /// A shading-space triangle.
 type STri = [Sv; 3];
 /// A patch's 12 boundary control points + 4 corner colours, retained so the
 /// next edge-shared patch can inherit its first edge.
-type PatchState = ([(f64, f64); 12], [[f32; 3]; 4]);
+type PatchState = ([(f64, f64); 12], [MeshColor; 4]);
 
 /// Global ceiling on emitted triangles — a runaway/adversarial mesh truncates to
 /// a partial render rather than exhausting memory (consistent with the
@@ -122,7 +124,7 @@ fn dec(raw: u32, bits: u32, lo: f64, hi: f64) -> f64 {
 struct MeshReader<'a, 'r> {
     r: BitReader<'a>,
     p: &'a MeshParams,
-    resolve: &'r mut dyn FnMut(&[f64]) -> [f32; 3],
+    resolve: &'r mut dyn FnMut(&[f64]) -> MeshColor,
 }
 
 impl MeshReader<'_, '_> {
@@ -140,7 +142,7 @@ impl MeshReader<'_, '_> {
         ))
     }
 
-    fn color(&mut self) -> Option<[f32; 3]> {
+    fn color(&mut self) -> Option<MeshColor> {
         let n = self.p.n_color.min(32);
         let mut comps = [0f64; 32];
         for (i, slot) in comps.iter_mut().enumerate().take(n) {
@@ -171,7 +173,7 @@ pub(crate) fn decode_mesh(
     shading_type: i64,
     data: &[u8],
     p: &MeshParams,
-    resolve: &mut dyn FnMut(&[f64]) -> [f32; 3],
+    resolve: &mut dyn FnMut(&[f64]) -> MeshColor,
 ) -> Vec<STri> {
     let Some(required_decode) = p.n_color.checked_mul(2).and_then(|n| n.checked_add(4)) else {
         return Vec::new();
@@ -308,7 +310,7 @@ fn decode_patches(mr: &mut MeshReader, tensor: bool) -> Vec<STri> {
             break;
         }
         let mut bp = [(0.0, 0.0); 12];
-        let mut cols = [[0.0f32; 3]; 4];
+        let mut cols = [MeshColor::Rgb([0.0; 3]); 4];
         let mut interior = [(0.0, 0.0); 4];
 
         let start = if flag == 0 {
@@ -453,19 +455,24 @@ fn tensor_surface(bp: &[(f64, f64); 12], ip: &[(f64, f64); 4], u: f64, v: f64) -
 
 /// Bilinear blend of the four corner colours over `(u,v)`.
 #[inline]
-fn bilin(c: &[[f32; 3]; 4], u: f64, v: f64) -> [f32; 3] {
-    let (u, v) = (u as f32, v as f32);
-    let w = [
-        (1.0 - u) * (1.0 - v), // c1 @ (0,0)
-        (1.0 - u) * v,         // c2 @ (0,1)
-        u * v,                 // c3 @ (1,1)
-        u * (1.0 - v),         // c4 @ (1,0)
-    ];
-    let mut out = [0.0f32; 3];
-    for k in 0..3 {
-        out[k] = w[0] * c[0][k] + w[1] * c[1][k] + w[2] * c[2][k] + w[3] * c[3][k];
+fn bilin(c: &[MeshColor; 4], u: f64, v: f64) -> MeshColor {
+    use MeshColor::{Parameter, Rgb};
+    match *c {
+        [Parameter(a), Parameter(b), Parameter(c), Parameter(d)] => {
+            // Interpolate differences so a constant at a hard stop stays exact.
+            let bottom = a + (d - a) * u;
+            let top = b + (c - b) * u;
+            Parameter(bottom + (top - bottom) * v)
+        }
+        [Rgb(a), Rgb(b), Rgb(c), Rgb(d)] => {
+            let (u, v) = (u as f32, v as f32);
+            let w = [(1.0 - u) * (1.0 - v), (1.0 - u) * v, u * v, u * (1.0 - v)];
+            Rgb(std::array::from_fn(|k| {
+                w[0] * a[k] + w[1] * b[k] + w[2] * c[k] + w[3] * d[k]
+            }))
+        }
+        _ => unreachable!("one resolver supplies all corners of a patch"),
     }
-    out
 }
 
 /// Tessellate one patch into `PATCH_SUBDIV²·2` triangles.
@@ -473,7 +480,7 @@ fn tessellate(
     out: &mut Vec<STri>,
     bp: &[(f64, f64); 12],
     interior: Option<&[(f64, f64); 4]>,
-    cols: &[[f32; 3]; 4],
+    cols: &[MeshColor; 4],
 ) {
     let n = PATCH_SUBDIV;
     let eval = |u: f64, v: f64| match interior {
@@ -511,13 +518,13 @@ mod tests {
     use super::*;
 
     /// Treat decoded components as straight RGB (DeviceRGB) or replicated gray.
-    fn rgb_resolver() -> impl FnMut(&[f64]) -> [f32; 3] {
+    fn rgb_resolver() -> impl FnMut(&[f64]) -> MeshColor {
         |c: &[f64]| {
-            if c.len() >= 3 {
+            MeshColor::Rgb(if c.len() >= 3 {
                 [c[0] as f32, c[1] as f32, c[2] as f32]
             } else {
                 [c[0] as f32; 3]
-            }
+            })
         }
     }
 
@@ -535,7 +542,8 @@ mod tests {
     fn approx(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
     }
-    fn approx3(a: [f32; 3], b: [f32; 3]) -> bool {
+    fn approx3(a: MeshColor, b: [f32; 3]) -> bool {
+        let MeshColor::Rgb(a) = a else { return false };
         (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4)
     }
 
@@ -634,7 +642,7 @@ mod tests {
             [0.0, 0.0, 1.0],
             [1.0, 1.0, 1.0],
         ];
-        let mc = bilin(&cc, 0.5, 0.5);
+        let mc = bilin(&cc.map(MeshColor::Rgb), 0.5, 0.5);
         assert!(approx3(mc, [0.5, 0.5, 0.5]), "center color {mc:?}");
     }
 
