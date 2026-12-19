@@ -247,16 +247,21 @@ impl PixelLimits {
     }
 
     /// Account for a dictionary's list of shared bitmaps: one pointer slot per
-    /// entry, plus each bitmap's storage the first time it is retained. (A
-    /// failure aborts the whole decode, so marking before the check is fine.)
+    /// entry, plus each bitmap's storage the first time it is retained.
+    /// A rejected dictionary drops its bitmaps, so commit addresses only
+    /// after the entire export list fits.
     fn retain_shared(&mut self, bitmaps: &[Rc<Bitmap>], what: &str) -> Result<()> {
         let mut bytes = std::mem::size_of_val(bitmaps) as u64;
+        let mut pending = HashSet::new();
         for bm in bitmaps {
-            if self.charged.insert(Rc::as_ptr(bm) as usize) {
+            let addr = Rc::as_ptr(bm) as usize;
+            if !self.charged.contains(&addr) && pending.insert(addr) {
                 bytes = bytes.saturating_add(Bitmap::retention_bytes(bm.width, bm.height));
             }
         }
-        self.retain(bytes, what)
+        self.retain(bytes, what)?;
+        self.charged.extend(pending);
+        Ok(())
     }
 
     /// Account for `pixels` about to be composited. Once the budget is spent
@@ -2483,9 +2488,6 @@ impl<'a> Decoder<'a> {
                         None
                     }
                 };
-                if let Some(d) = &dict {
-                    self.pixels.retain_shared(d, "symbol dictionary")?;
-                }
                 self.symbol_dicts.insert(h.number, dict);
             }
             // Text region: intermediate (4) is stored; immediate (6/7) composes.
@@ -2548,10 +2550,6 @@ impl<'a> Decoder<'a> {
                         None
                     }
                 };
-                if let Some(d) = &pd {
-                    self.pixels
-                        .retain_shared(&d.patterns, "pattern dictionary")?;
-                }
                 self.pattern_dicts.insert(h.number, pd);
             }
             // Halftone region: intermediate (20) stored; immediate (22/23) composes.
@@ -2928,7 +2926,7 @@ impl<'a> Decoder<'a> {
         }
 
         // Decode the new symbols, then the export flags, off one live stream.
-        let new_syms = if sd_huff {
+        let exported = if sd_huff {
             self.decode_symbol_dict_huff(
                 r.rest(),
                 num_new,
@@ -2952,7 +2950,9 @@ impl<'a> Decoder<'a> {
                 sym_code_len,
             )?
         };
-        Ok(new_syms)
+        // Export flags determine the actual slots, including re-exports.
+        self.pixels.retain_shared(&exported, "symbol dictionary")?;
+        Ok(exported)
     }
 
     /// Arithmetic symbol-dictionary body: decode the new symbols (with optional
@@ -3691,7 +3691,9 @@ impl<'a> Decoder<'a> {
         }
         // The patterns are retained; the collective bitmap they are sliced
         // from is alive alongside them until this returns.
-        let slices = Bitmap::retention_bytes(hdpw, hdph).saturating_mul(n_patterns as u64);
+        let slices = Bitmap::retention_bytes(hdpw, hdph)
+            .saturating_add(std::mem::size_of::<Rc<Bitmap>>() as u64)
+            .saturating_mul(n_patterns as u64);
         let collective_bytes = Bitmap::retention_bytes(collective_w, hdph);
         self.pixels.reserve(
             slices.saturating_add(collective_bytes),
@@ -3751,6 +3753,7 @@ impl<'a> Decoder<'a> {
             }
             patterns.push(Rc::new(p));
         }
+        self.pixels.retain_shared(&patterns, "pattern dictionary")?;
         Ok(PatternDict { patterns })
     }
 
@@ -7005,11 +7008,15 @@ mod tests {
             let stream = segment(1, 0, &[], 1, &payload);
             let mut budget = crate::filters::DecodeBudget::new(u64::MAX);
             let mut dec = Decoder::new(&mut budget, 256);
-            // An over-budget dictionary is rejected during decoding, before export.
-            dec.pixels.retained_limit = cost - 1;
-            dec.process_segments(&stream).unwrap();
-            assert!(dec.symbol_dicts[&1].is_none());
-            assert_eq!(dec.pixels.retained, 0);
+            // Refuse the dictionary locally if either the bitmaps or the
+            // exported pointer slots do not fit. A retry must pay in full.
+            for limit in [cost - 1, cost, cost + slots - 1] {
+                dec.pixels.retained_limit = limit;
+                dec.process_segments(&stream).unwrap();
+                assert!(dec.symbol_dicts[&1].is_none());
+                assert_eq!(dec.pixels.retained, 0);
+                assert!(dec.pixels.charged.is_empty());
+            }
 
             dec.pixels.retained_limit = cost + slots;
             dec.process_segments(&stream).unwrap();
@@ -7025,17 +7032,33 @@ mod tests {
         let mut dec = Decoder::new(&mut budget, 256);
         // Both 1-pixel slices and the 2-pixel collective use one word per row.
         let cost = 128 * 8 + RETAINED_BITMAP_OVERHEAD;
-        dec.pixels.retained_limit = 3 * cost - 1;
+        let slots = 2 * std::mem::size_of::<Rc<Bitmap>>() as u64;
+        dec.pixels.retained_limit = 3 * cost + slots - 1;
         dec.process_segments(&stream).unwrap();
         assert!(dec.pattern_dicts[&1].is_none());
         assert_eq!(dec.pixels.retained, 0);
 
-        dec.pixels.retained_limit = 3 * cost;
+        dec.pixels.retained_limit = 3 * cost + slots;
         dec.process_segments(&stream).unwrap();
-        assert_eq!(
-            dec.pixels.retained,
-            2 * (cost + std::mem::size_of::<Rc<Bitmap>>() as u64)
-        );
+        assert_eq!(dec.pixels.retained, 2 * cost + slots);
+    }
+
+    #[test]
+    fn pattern_slots_over_budget_do_not_abort_the_page() {
+        let pat = checker_bitmap(1, 1);
+        let art = ["#.##...."];
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 1, 0));
+        stream.extend(segment(1, 16, &[], 1, &pattern_dict_payload(&[&pat; 64])));
+        let valid = generic_region_payload(&bitmap_from(&art), 0, false);
+        stream.extend(segment(2, 38, &[], 1, &valid));
+        let mut budget = DecodeBudget::new(u64::MAX);
+        let mut dec = Decoder::new(&mut budget, 256);
+        dec.pixels.retained_limit = 4800;
+        dec.process_segments(&stream).unwrap();
+        assert!(dec.pattern_dicts[&1].is_none());
+        assert_eq!(dec.pixels.retained, 0);
+        assert!(dec.pixels.charged.is_empty());
+        assert_eq!(dec.into_packed_output().unwrap(), packed_from(&art));
     }
 
     /// Arithmetic symbol dictionary that imports `n` symbols and re-exports
@@ -7084,6 +7107,18 @@ mod tests {
         assert!(Rc::ptr_eq(&imported[0], &first));
         assert!(Rc::ptr_eq(&imported[1], &second));
         assert!(Rc::ptr_eq(&imported[2], &first));
+    }
+
+    #[test]
+    fn shared_bitmap_slots_are_charged_per_occurrence() {
+        let bm = Rc::new(checker_bitmap(1, 1));
+        let entries = [Rc::clone(&bm), bm];
+        let slots = std::mem::size_of_val(&entries) as u64;
+        let mut limits = PixelLimits::new(1);
+        limits.retained_limit = 8 + RETAINED_BITMAP_OVERHEAD + slots;
+        limits.retain_shared(&entries, "symbol dictionary").unwrap();
+        assert_eq!(limits.retained, limits.retained_limit);
+        assert_eq!(limits.charged.len(), 1);
     }
 
     /// A symbol re-exported by a second dictionary shares the first one's
