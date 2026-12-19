@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Writer (`zpdf-writer`)
+
+- Add `/Info` document metadata support to `DocumentBuilder` via the new
+  `DocumentMetadata` struct (`title`, `author`, `subject`, `keywords`,
+  `creator`, `producer`, `creation_date`, `mod_date`), `set_metadata` /
+  `metadata` / `metadata_mut`, and per-field convenience setters (`set_title`,
+  `set_author`, `set_subject`, `set_keywords`, `set_creator`, `set_producer`,
+  `set_creation_date`, `set_mod_date`). (#202)
+  - Text fields reuse `encode_text_string` (PDFDocEncoding / UTF-16BE + BOM,
+    ISO 32000-1 §7.9.2.2) so ASCII, Latin-1, CJK, and supplementary Unicode
+    strings round-trip through `PdfDocument::info()`.
+  - `/CreationDate` and `/ModDate` are validated against ISO 32000-1 §7.9.4 and
+    are only emitted when explicitly supplied so `DocumentBuilder::build()`
+    stays deterministic.
+  - When no metadata fields are set, no `/Info` object or trailer entry is
+    written, keeping existing builder output byte-for-byte unchanged.
+
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)
 
 Released 2026-12-18.
