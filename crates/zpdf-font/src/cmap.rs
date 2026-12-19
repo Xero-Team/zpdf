@@ -439,16 +439,23 @@ impl LegacyEncoding {
         (b <= 0x7F).then_some(b as u32)
     }
 
-    /// Decode a 2-byte code to a Unicode scalar via the baked table.
+    /// Decode a 2-byte code to a Unicode scalar via the pinned Adobe CMap
+    /// resource (`adobe_cmaps`), avoiding duplicate static legacy tables in
+    /// binaries that do not import `gb2312`/`gbk`/`big5`/`sjis`/`eucjp`/`ksc`
+    /// directly.
     fn decode_double(self, code: u16) -> Option<char> {
-        match self {
-            LegacyEncoding::EucCn => crate::gb2312::gb2312_to_unicode(code),
-            LegacyEncoding::Gbk => crate::gbk::gbk_to_unicode(code),
-            LegacyEncoding::Big5 => crate::big5::big5_to_unicode(code),
-            LegacyEncoding::ShiftJis => crate::sjis::sjis_to_unicode(code),
-            LegacyEncoding::EucJp => crate::eucjp::eucjp_to_unicode(code),
-            LegacyEncoding::EucKr => crate::ksc::ksc_to_unicode(code),
-        }
+        let map_name = match self {
+            LegacyEncoding::EucCn => "GBpc-EUC-H",
+            LegacyEncoding::Gbk => "GBK-EUC-H",
+            LegacyEncoding::Big5 => "HKscs-B5-H",
+            LegacyEncoding::ShiftJis => "90ms-RKSJ-H",
+            LegacyEncoding::EucJp => "EUC-H",
+            LegacyEncoding::EucKr => "KSCms-UHC-H",
+        };
+        let scalar = crate::adobe_cmaps::predefined(map_name)?
+            .lookup(u32::from(code), 2)?
+            .scalar()?;
+        char::from_u32(scalar)
     }
 }
 
@@ -1702,6 +1709,24 @@ mod tests {
         // mis-routed to the EUC-KR/cp949 table — degrade to Identity instead.
         assert!(CidCMap::predefined("KSC-Johab-H").is_none());
         assert!(CidCMap::predefined("KSC-Johab-V").is_none());
+
+        // Manually configured legacy-only CidCMap (without `predefined` or
+        // `collection`) still decodes representative 2-byte codes through
+        // `adobe_cmaps` without linking the duplicate standalone tables.
+        for (enc, code, want) in [
+            (EucCn, 0xCFC2u32, 0x4E0Bu32), // 下
+            (Gbk, 0xD2BB, 0x4E00),         // 一
+            (Big5, 0xA440, 0x4E00),        // 一
+            (ShiftJis, 0x82A0, 0x3042),    // あ
+            (EucJp, 0xA4A2, 0x3042),       // あ
+            (EucKr, 0xB0A1, 0xAC00),       // 가
+        ] {
+            let cm = CidCMap {
+                legacy: Some(enc),
+                ..Default::default()
+            };
+            assert_eq!(cm.decode_to_unicode(code, 2), Some(want), "{enc:?}");
+        }
     }
 
     #[test]

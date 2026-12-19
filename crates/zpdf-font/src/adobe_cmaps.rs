@@ -1,8 +1,26 @@
 //! Shared static mappings generated from pinned, licensed Adobe resources.
-//! All reads are bounds checked; no I/O, decompression or per-map allocation.
+//!
+//! `data/adobe-cmaps/maps.bin` is compressed with pure-Rust zlib at build time
+//! (`build.rs`) and lazily inflated once on first CMap/collection lookup so
+//! binaries (especially `zpdf-wasm`) save ~1.5 MB of static data and non-CJK
+//! workloads pay zero decompression cost.
 
-const DATA: &[u8] = include_bytes!("../data/adobe-cmaps/maps.bin");
+use std::io::Read;
+use std::sync::OnceLock;
+
+const COMPRESSED_DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/maps.bin.zlib"));
 const TEXT: &[u8] = include_bytes!("../data/adobe-cmaps/text.bin");
+
+fn data() -> &'static [u8] {
+    static DATA: OnceLock<Box<[u8]>> = OnceLock::new();
+    DATA.get_or_init(|| {
+        let mut out = Vec::new();
+        flate2::read::ZlibDecoder::new(COMPRESSED_DATA)
+            .read_to_end(&mut out)
+            .expect("built-in adobe-cmaps maps.bin.zlib must inflate");
+        out.into_boxed_slice()
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharacterCollection {
@@ -99,12 +117,12 @@ pub(crate) fn predefined(name: &str) -> Option<&'static PredefinedMap> {
 
 fn read_u32(offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
-        DATA.get(offset..offset + 4)?.try_into().ok()?,
+        data().get(offset..offset + 4)?.try_into().ok()?,
     ))
 }
 fn read_u16(offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
-        DATA.get(offset..offset + 2)?.try_into().ok()?,
+        data().get(offset..offset + 2)?.try_into().ok()?,
     ))
 }
 
@@ -206,16 +224,17 @@ impl PredefinedMap {
         let position = if descriptor & 0x80000000 != 0 {
             let count = read_u16(page)? as usize;
             let stride = if implicit { 3 } else { 7 };
+            let data = data();
             let (mut low, mut high) = (0, count);
             while low < high {
                 let mid = low + (high - low) / 2;
-                if (*DATA.get(page + 2 + mid * stride)? as usize) < last {
+                if (*data.get(page + 2 + mid * stride)? as usize) < last {
                     low = mid + 1;
                 } else {
                     high = mid;
                 }
             }
-            if low == count || *DATA.get(page + 2 + low * stride)? as usize != last {
+            if low == count || *data.get(page + 2 + low * stride)? as usize != last {
                 return None;
             }
             page + 3 + low * stride
