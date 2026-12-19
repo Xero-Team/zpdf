@@ -61,9 +61,10 @@
   - Resync Group 3 (`K >= 0`) decoding at the next EOL after damaged rows or
     trailing overrun bits, stopping cleanly at 6×EOL RTC (1-D) and
     `6 × (EOL + 1)` RTC (2-D) as well as Group 4 (`K < 0`) 2×EOL EOFB.
-  - Fix `/EncodedByteAlign true` with EOLs by treating pre-EOL alignment zeros
-    as T.4 fill bits rather than byte-aligning before EOL detection (which
-    previously skipped leading EOL zeros when an EOL ended on a byte boundary).
+  - Preserve byte-aligned Group 3 rows when padding and the next run resemble
+    an optional EOL. Check for a complete row and a complete RTC before
+    discarding data. Count empty tagged lines as damaged and keep completed
+    black runs when a horizontal pair is truncated.
 
 ### Writer (`zpdf-writer`)
 
