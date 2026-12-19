@@ -88,6 +88,17 @@
   fallback for clipped or composited artwork) backends expand strokes and dashes in
   pre-transform user space before mapping to device space. (#165)
 
+### Parser and filters (`zpdf-parser`, `zpdf-benches`)
+
+- Accelerate JBIG2 generic-region decoding with bit-packed MSB-first `u64`
+  `Bitmap` rows, batched MQ renormalization, incremental sliding-window
+  context updates for nominal templates 0–3, and 64-pixel word-level plus
+  8-pixel byte-level MPS fast-run decoding (modeled after `hayro-jbig2`'s
+  `bitmap.rs` and `decode/generic.rs`) while keeping all existing pixel/memory
+  budgets and byte-identical output (3.25× faster on dense 512×512 regions and
+  204× faster on sparse 2550×3300 pages in the new `jbig2_generic` Criterion
+  benchmark in `zpdf-benches`). (#172)
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new

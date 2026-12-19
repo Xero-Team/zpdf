@@ -98,3 +98,7 @@ required-features = ["bench-long"]
 [[bench]]
 name = "tiling_pattern"
 harness = false
+
+[[bench]]
+name = "jbig2_generic"
+harness = false
