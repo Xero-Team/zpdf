@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Performance (`zpdf-render-cpu`)
+
+- Elide associative `Normal` transparency groups and bound retained offscreen
+  blend surfaces to their device-space content extent in `CpuRenderer`
+  (`render_display_list`, soft-mask rasterization, and tiling cell rendering).
+  (#204)
+  - Full-opacity (`alpha >= 1.0`) isolated `Normal` groups without knockout,
+    soft masks, overprint, backdrop-dependent tiling, or nested non-Normal /
+    non-isolated / knockout children now execute directly on the active target
+    without allocating or compositing an offscreen surface.
+  - Zero-draw and single non-overlapping solid/image/single-glyph `Normal`
+    semi-transparent groups fold their group alpha into the element and elide
+    the group wrapper, while strictly preserving multi-element overlaps,
+    non-`Normal` blend modes, knockout groups, soft masks, and overprint
+    (ISO 32000-1 §11.4.3 / §11.4.5 / §11.4.6).
+  - Retained transparency groups with balanced clips now size their offscreen
+    surfaces (and any nested clip/knockout/overprint buffers) to the
+    clip-intersected device bounding box of their inner commands rather than
+    full-page dimensions, and completely clipped-out groups skip allocation
+    entirely.
+  - `surface_pool` uses FIFO eviction at `MAX_POOLED_SURFACES` so stale
+    full-page surfaces do not block reuse of smaller bounded buffers or linger
+    in memory.
+
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)
 
 Released 2026-12-18.
