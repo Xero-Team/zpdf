@@ -143,7 +143,8 @@ fn render_glyph_run_colored(
     // runs always take the vector-fill path below, unchanged). `None` means
     // "run not atlas-eligible"; a `Some` glyph can still individually fall
     // back (degenerate outline, atlas full) via `get_or_rasterize` -> `None`.
-    let atlas_key_size = if glyph_atlas_enabled() && is_axis_aligned(tm, run.h_scale) {
+    let atlas_enabled = glyph_atlas_enabled();
+    let run_atlas_key_size = if atlas_enabled && is_axis_aligned(tm, run.h_scale) {
         axis_aligned_px_per_em(tm, run.h_scale, run.font_size, map.scale)
     } else {
         None
@@ -164,14 +165,27 @@ fn render_glyph_run_colored(
         if !rec.can_record() {
             return None;
         }
-        let atlas_key = atlas_key_size.map(|(x_millipx_per_em, y_millipx_per_em)| GlyphKey {
+        let x_scale = g.effective_x_scale();
+        let glyph_h_scale = run.h_scale * x_scale;
+        let gx = GlyphXform {
+            h_scale: glyph_h_scale,
+            ..x
+        };
+        let glyph_atlas_key_size = if x_scale == 1.0 {
+            run_atlas_key_size
+        } else if atlas_enabled && is_axis_aligned(tm, glyph_h_scale) {
+            axis_aligned_px_per_em(tm, glyph_h_scale, run.font_size, map.scale)
+        } else {
+            None
+        };
+        let atlas_key = glyph_atlas_key_size.map(|(x_millipx_per_em, y_millipx_per_em)| GlyphKey {
             font_id: run.font_id,
             glyph_id: g.glyph_id,
             x_millipx_per_em,
             y_millipx_per_em,
         });
         if let Some(entry) = atlas_key.and_then(|key| rec.glyph_atlas.lookup(key)) {
-            let origin = outline_to_pixel(0.0, 0.0, (g.x, g.y), tm, &x);
+            let origin = outline_to_pixel(0.0, 0.0, (g.x, g.y), tm, &gx);
             let quad =
                 glyph_atlas::glyph_quad(entry, rec.glyph_atlas.size(), (origin.x, origin.y), color);
             touch_px(quad[0].pos[0], quad[0].pos[1]);
@@ -184,8 +198,8 @@ fn render_glyph_run_colored(
         };
 
         if let Some(key) = atlas_key {
-            if let Some(entry) = rec.glyph_atlas.get_or_rasterize(key, &outline, x.upem) {
-                let origin = outline_to_pixel(0.0, 0.0, (g.x, g.y), tm, &x);
+            if let Some(entry) = rec.glyph_atlas.get_or_rasterize(key, &outline, gx.upem) {
+                let origin = outline_to_pixel(0.0, 0.0, (g.x, g.y), tm, &gx);
                 let quad = glyph_atlas::glyph_quad(
                     entry,
                     rec.glyph_atlas.size(),
@@ -199,7 +213,7 @@ fn render_glyph_run_colored(
             }
         }
 
-        if let Some(path) = build_outline_path(&outline, (g.x, g.y), tm, &x) {
+        if let Some(path) = build_outline_path(&outline, (g.x, g.y), tm, &gx) {
             if let Some(mesh) = fill_lyon_path(&path, FillRule::NonZero, color) {
                 if track_bounds {
                     for v in &mesh.vertices {
@@ -1264,6 +1278,7 @@ mod tests {
                     x: i as f32 * 2.0,
                     y: 0.0,
                     advance: 2.0,
+                    x_scale: 1.0,
                 })
                 .collect(),
             paint: Paint::Solid(Color::black()),
@@ -1525,6 +1540,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 20.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 0.5,

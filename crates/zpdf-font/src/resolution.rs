@@ -1752,28 +1752,27 @@ fn build_descriptor_substitute(
             Some(p) => p.find_font(lookup_name, spec.hints, None),
             None => crate::system::find_system_font(lookup_name, spec.hints, None),
         }?;
-        let mut cid_widths = primary.cid_widths.clone();
-        if cid_widths.is_empty() && !cid_widths.has_authoritative_default() {
-            if let Some(metrics) = crate::standard_fonts::lookup(lookup_name) {
-                for (code, &w) in metrics.widths.iter().enumerate() {
-                    if w > 0 {
-                        cid_widths.set(code as u16, w as f64);
-                    }
-                }
-            }
-        }
         let mut sub = LoadedFont::new_substitute(
             primary.font_type.clone(),
             primary.base_font.clone(),
             matched.data,
             matched.face_index,
-            cid_widths,
+            primary.cid_widths.clone(),
         )?;
         sub.encoding = primary.encoding.clone();
         sub.to_unicode = primary.to_unicode.clone();
         sub.symbolic = primary.symbolic;
         sub.variations = primary.variations.clone();
         sub.inherit_type1_encoding_from(primary);
+        if sub.cid_widths.is_empty() && !sub.cid_widths.has_authoritative_default() {
+            if let Some(widths) = crate::standard_fonts::encoded_widths(
+                lookup_name,
+                sub.encoding.as_ref(),
+                sub.cid_widths.default_width(),
+            ) {
+                sub.cid_widths = widths;
+            }
+        }
         Some(sub)
     }
 }
@@ -1789,6 +1788,38 @@ mod tests {
             include_bytes!("../tests/fixtures/coverage-primary.ttf").to_vec(),
             CidWidths::new(1000.0),
         ))
+    }
+
+    #[test]
+    fn descriptor_substitute_respects_effective_names_and_explicit_widths() {
+        let provider = FontProvider::memory_only();
+        provider
+            .register_with_aliases(
+                include_bytes!("../tests/fixtures/coverage-primary.ttf").as_slice(),
+                0,
+                &["Helvetica"],
+            )
+            .unwrap();
+        let mut primary = Arc::into_inner(check_font()).unwrap();
+        let mut encoding = crate::encoding::Encoding::standard();
+        encoding.apply_difference(105, "W");
+        primary.encoding = Some(encoding);
+        let spec = crate::DescriptorSubstituteSpec {
+            lookup_name: Some("Helvetica".into()),
+            hints: Default::default(),
+            ordering: None,
+            font_file_id: None,
+        };
+        let load = |primary: &LoadedFont| {
+            build_descriptor_substitute(primary, &spec, Some(&provider)).unwrap()
+        };
+        let synthetic = load(&primary);
+        assert_eq!(synthetic.cid_widths.get_opt(105), Some(944.0));
+        assert_eq!(synthetic.cid_widths.get_opt(174), Some(500.0));
+        primary.cid_widths.set(105, 375.0);
+        let explicit = load(&primary);
+        assert_eq!(explicit.cid_widths.get_opt(105), Some(375.0));
+        assert_eq!(explicit.cid_widths.get_opt(174), None);
     }
 
     #[test]
