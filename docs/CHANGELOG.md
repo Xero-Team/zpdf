@@ -9,11 +9,12 @@
   patterns, and images. (#167)
   - Supports `/Identity`, `/Default` (on `/TR2`, which takes precedence over
     `/TR` when both are present), single 1-in functions, and 4-element
-    per-channel function arrays, pre-sampled into 256-entry RGB lookup tables
-    with zero overhead when identity.
+    per-channel function arrays. Repeated indirect graphics states reuse
+    256-entry RGB lookup tables within the page content cache budget.
   - Preserves premultiplied alpha invariants on transparent pixels, keeps
-    overprint colorants and output intents unchanged, and isolates transferred
-    images from un-transferred cache entries.
+    overprint colorants and output intents unchanged, and reuses image sources
+    and Type 3 bitmaps only with matching transfers. Type 3 text replacement
+    checks the final painted color.
 
 ### Writer (`zpdf-writer`)
 

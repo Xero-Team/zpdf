@@ -4,7 +4,10 @@
 #![cfg(feature = "cpu-render")]
 
 use zpdf::cpu::CpuRenderer;
-use zpdf::{PageInterpretOptions, PdfDocument, RenderBackend};
+use zpdf::display_list::{Paint, RenderCommand};
+use zpdf::{
+    ContentInterpreter, DisplayList, ImageCache, PageInterpretOptions, PdfDocument, RenderBackend,
+};
 
 fn assemble(objs: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
@@ -177,4 +180,100 @@ fn tr2_precedence_default_reset_and_four_channel_array() {
         [0, 0, 0, 255],
         "/TR /Identity must reset transfer"
     );
+}
+
+fn type3_transfer(
+    glyph: &[u8],
+    content: &[u8],
+    external_cache: bool,
+    budget: u64,
+) -> (DisplayList, ImageCache) {
+    let doc = PdfDocument::open(assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 50] /Contents 4 0 R \
+          /Resources << /Font << /F 5 0 R >> /ExtGState << /Inv 6 0 R /Reset << /TR /Identity >> >> >> >>".to_vec(),
+        stream_obj("", content),
+        b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+          /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /A 7 0 R >> \
+          /Encoding << /Type /Encoding /Differences [65 /A] >> /ToUnicode 8 0 R \
+          /FirstChar 65 /LastChar 65 /Widths [1000] /Resources << /XObject << /Img 9 0 R >> >> >>".to_vec(),
+        b"<< /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >>".to_vec(),
+        stream_obj("", glyph),
+        stream_obj("", b"begincmap 1 begincodespacerange <00> <FF> endcodespacerange \
+                         1 beginbfchar <41> <0041> endbfchar endcmap"),
+        stream_obj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", &[255, 0, 0]),
+    ])).unwrap();
+    let page = doc.page(0).unwrap();
+    let mut fonts = doc.load_page_fonts(&page);
+    let mut images = ImageCache::new();
+    let mut interp = ContentInterpreter::new(page.media_box)
+        .with_fonts(&mut fonts)
+        .with_document(doc.file(), &page.resources)
+        .with_image_cache_limit(budget);
+    if external_cache {
+        interp = interp.with_images(&mut images);
+    }
+    let (dl, stats) = interp.interpret_with_stats(&doc.page_content_bytes(&page).unwrap());
+    assert!(!stats.diagnostics.resource_limit_reached);
+    (dl, images)
+}
+
+#[test]
+fn type3_transferred_bitmaps_reuse_one_pixel_per_transfer() {
+    for glyph in [
+        &b"1000 0 d0 1000 0 0 1000 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID \xff\0\0 EI"[..],
+        b"1000 0 d0 1000 0 0 1000 0 0 cm /Img Do",
+    ] {
+        for external in [true, false] {
+            let content = b"/Inv gs BT /F 40 Tf (AA) Tj ET";
+            let (dl, _) = type3_transfer(glyph, content, external, 4);
+            assert_eq!(dl.commands.len(), 2);
+
+            let mixed = b"/Inv gs BT /F 40 Tf (AA) Tj /Reset gs (A) Tj /Inv gs (A) Tj ET";
+            let (dl, images) = type3_transfer(glyph, mixed, external, 8);
+            let pixels: Vec<_> = dl
+                .commands
+                .iter()
+                .map(|cmd| match cmd {
+                    RenderCommand::DrawImage(d) if external => {
+                        &images.get(d.image_id).unwrap().data
+                    }
+                    RenderCommand::DrawInlineImage(d) if !external => &d.image.data,
+                    _ => panic!("unexpected image command {cmd:?}"),
+                })
+                .collect();
+            let cyan = &[0, 255, 255, 255];
+            let red = &[255, 0, 0, 255];
+            assert_eq!(pixels, [cyan, cyan, red, cyan]);
+            assert!(std::ptr::eq(pixels[0], pixels[1]));
+            assert!(std::ptr::eq(pixels[0], pixels[3]));
+        }
+    }
+}
+
+#[test]
+fn type3_transfer_verifies_paths_and_stencils_against_the_effective_caller() {
+    let content = b"0 g /Inv gs BT /F 40 Tf (A) Tj ET";
+    for external in [true, false] {
+        for (glyph, matches) in [
+            (&b"1000 0 d0 1 g 0 0 800 800 re f"[..], false),
+            (b"1000 0 d0 0 0 800 800 re f", true),
+            (
+                b"1000 0 d0 /Reset gs BI /W 1 /H 1 /IM true /BPC 1 ID \0 EI",
+                false,
+            ),
+            (b"1000 0 d0 BI /W 1 /H 1 /IM true /BPC 1 ID \0 EI", true),
+        ] {
+            let (dl, _) = type3_transfer(glyph, content, external, 4);
+            assert_eq!(dl.commands.len(), 1);
+            let runs = dl.expanded_glyph_runs();
+            assert_eq!(runs.len(), usize::from(matches), "{glyph:?}");
+            if matches {
+                assert!(
+                    matches!(runs[0].run.paint, Paint::Solid(c) if [c.r, c.g, c.b, c.a] == [1.0; 4])
+                );
+            }
+        }
+    }
 }
