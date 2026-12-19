@@ -214,6 +214,26 @@
   204× faster on sparse 2550×3300 pages in the new `jbig2_generic` Criterion
   benchmark in `zpdf-benches`). (#172)
 
+### Parser (`zpdf-parser`)
+
+- Close four JBIG2 conformance gaps in the pure-Rust `JBIG2Decode` decoder
+  (ITU-T T.88 / ISO/IEC 14492): (#171)
+  - Support unknown-length (`0xFFFFFFFF`) immediate generic region segments
+    (types 38/39) by scanning for the `0xFF 0xAC` (arithmetic) or `0x00 0x00`
+    (MMR) terminator and applying the trailing 4-byte actual row count (T.88
+    §7.2.7, §7.4.6.4).
+  - Support generic-region `EXTTEMPLATE` (flags bit 4 with `GBTEMPLATE = 0`),
+    parsing 12 causal adaptive template pixels and building the extended 16-bit
+    context (T.88 §6.2.5.4, §7.4.6.2–§7.4.6.3).
+  - Support symbol-dictionary `SDCTXUSED` (bit 8) and `SDCTXRETAINED` (bit 9)
+    coding-context retention and reuse across referred symbol dictionaries with
+    template validation and memory-budget accounting (T.88 §7.4.2.1.1, §7.4.2.2).
+    Huffman dictionaries carry the arithmetic refinement state through both
+    single-symbol refinements and multi-symbol aggregates.
+  - Skip only the offending instance when a text region decodes an out-of-range
+    symbol ID (keeping arithmetic `IARI` / Huffman refinement bits synchronized)
+    and report the skipped count once per region.
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new
