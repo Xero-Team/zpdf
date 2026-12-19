@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Compatibility
+
+- **Breaking (`zpdf-display-list`, pre-1.0):** `StrokeStyle` adds a public
+  `transform: Option<[f32; 4]>` field (defaulting to `None` in
+  `StrokeStyle::default()`) to carry the normalized 2×2 linear part of a
+  non-uniform stroking CTM (`StrokeStyle::from_ctm_linear`,
+  `StrokeStyle::linear_transform`, `StrokeStyle::page_space_width_bound`,
+  `StrokeStyle::transformed`). Exhaustive struct literals must add
+  `transform: None` or `..Default::default()`. (#165)
+
+### Rendering and content (`zpdf-display-list`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
+
+- Preserve directional stroke widths, caps, joins, and dash lengths under
+  non-uniform (anisotropic or sheared) CTMs per ISO 32000-1 §8.4.3.2 /
+  §8.4.3.6 / §8.5.3.2 instead of collapsing the CTM to an averaged scalar.
+  `ContentInterpreter::stroke_style` attaches the normalized 2×2 linear CTM on
+  `StrokeStyle::transform` for non-uniform transforms (leaving uniform
+  similarity CTMs as `None`), and CPU, wgpu, SVG (matrix-transformed stroke
+  with `vector-effect` off and page-space clips/tiling masks preserved), and
+  PPTX (raster-flattened) backends all expand strokes and dashes in
+  pre-transform user space before mapping to device space. (#165)
+
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)
 
 Released 2026-12-18.

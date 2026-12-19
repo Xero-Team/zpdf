@@ -2297,7 +2297,7 @@ impl<'a> SvgWriter<'a> {
     }
 
     fn stroke_svg_pad(&self, style: &StrokeStyle) -> f64 {
-        let width = (style.width as f64 * self.scale).max(0.05);
+        let width = (style.page_space_width_bound() as f64 * self.scale).max(0.05);
         let half = width * 0.5;
         let max_pad = self.page_width.max(self.page_height);
         let miter = match style.join {
@@ -4248,6 +4248,90 @@ impl<'a> SvgWriter<'a> {
         }
     }
 
+    /// Format a non-uniformly transformed positive-width stroke as an anchored
+    /// local-space `<path d="..." transform="matrix(...)" .../>` (with
+    /// `vector-effect` left off, so SVG expands widths, caps, joins, and dashes
+    /// in user space and maps the stroked outline by the CTM linear part).
+    /// Any `placement` (`clip-path`/`mask`) is placed on a wrapping `<g>` so
+    /// page-space clips and masks are never warped by the stroke's `transform`.
+    fn format_nonuniform_stroke_element(
+        &mut self,
+        path: &Path,
+        style: &StrokeStyle,
+        stroke_attr: &str,
+        stroke_opacity: f32,
+        placement: &str,
+    ) -> Option<String> {
+        let [a, b, c, d] = style.linear_transform()?;
+        if !style.width.is_finite() || style.width <= 0.0 {
+            return None;
+        }
+        let det = a * d - b * c;
+        let first = path.points().first()?;
+        let (ox, oy) = (first.x, first.y);
+        if !det.is_finite() || det.abs() <= 1e-18 || !ox.is_finite() || !oy.is_finite() {
+            return None;
+        }
+        let sx = self.scale;
+        let (m_a, m_b, m_c, m_d) = (a * sx, -b * sx, c * sx, -d * sx);
+        let tx = (ox - self.x0) * sx;
+        let ty = (self.y1 - oy) * sx;
+        let norm = Self::max_linear_scale_2x2(m_a, m_b, m_c, m_d);
+        if !norm.is_finite()
+            || norm <= 1e-9
+            || ![m_a, m_b, m_c, m_d, tx, ty].iter().all(|v| coord_ok(*v))
+        {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let (ia, ib, ic, id) = (d * inv_det, -b * inv_det, -c * inv_det, a * inv_det);
+        let norm_d = self.path_data_with(path, |px, py| {
+            let dx = px - ox;
+            let dy = py - oy;
+            let ux = (ia * dx + ic * dy) * norm;
+            let uy = (ib * dx + id * dy) * norm;
+            (coord_ok(ux) && coord_ok(uy)).then_some((ux, uy))
+        })?;
+        let eff_style = StrokeStyle {
+            width: style.width.max((0.05 / norm) as f32),
+            cap: style.cap,
+            join: style.join,
+            miter_limit: style.miter_limit,
+            dash: style.dash.clone(),
+            transform: None,
+        };
+        let linear = [m_a / norm, m_b / norm, m_c / norm, m_d / norm];
+        let mut elem = String::with_capacity(norm_d.len() + placement.len() + 160);
+        let wrapped = !placement.is_empty();
+        if wrapped {
+            let _ = write!(elem, "<g{placement}>");
+        }
+        elem.push_str("<path d=\"");
+        elem.push_str(&norm_d);
+        elem.push_str("\" transform=\"matrix(");
+        for (i, &v) in linear.iter().enumerate() {
+            if i > 0 {
+                elem.push(' ');
+            }
+            push_matrix_num(&mut elem, v);
+        }
+        elem.push(' ');
+        push_num(&mut elem, tx);
+        elem.push(' ');
+        push_num(&mut elem, ty);
+        elem.push_str(")\" fill=\"none\" stroke=\"");
+        elem.push_str(stroke_attr);
+        elem.push('"');
+        push_opacity(&mut elem, "stroke-opacity", stroke_opacity);
+        push_stroke_attrs(&mut elem, &eff_style, norm);
+        elem.push_str("/>");
+        if wrapped {
+            elem.push_str("</g>");
+        }
+        elem.push('\n');
+        Some(elem)
+    }
+
     fn emit_stroke(
         &mut self,
         path: &Path,
@@ -4262,17 +4346,24 @@ impl<'a> SvgWriter<'a> {
                 if opacity <= 0.0 {
                     return;
                 }
+                let placement = self.placement_attrs();
+                let color_hex = hex_color(color);
+                if let Some(elem) = self
+                    .format_nonuniform_stroke_element(path, style, &color_hex, opacity, &placement)
+                {
+                    self.out.push_str(&elem);
+                    return;
+                }
                 let Some(d) = self.path_data(path) else {
                     return;
                 };
                 self.out.push_str("<path d=\"");
                 self.out.push_str(&d);
                 self.out.push_str("\" fill=\"none\" stroke=\"");
-                self.out.push_str(&hex_color(color));
+                self.out.push_str(&color_hex);
                 self.out.push('"');
                 push_opacity(&mut self.out, "stroke-opacity", opacity);
                 push_stroke_attrs(&mut self.out, style, self.scale);
-                let placement = self.placement_attrs();
                 self.out.push_str(&placement);
                 self.out.push_str("/>\n");
             }
@@ -4285,6 +4376,9 @@ impl<'a> SvgWriter<'a> {
                 if opacity <= 0.0 {
                     return;
                 }
+                let has_nonuniform = style.linear_transform().is_some()
+                    && style.width.is_finite()
+                    && style.width > 0.0;
                 let Some(d) = self.path_data(path) else {
                     return;
                 };
@@ -4298,14 +4392,20 @@ impl<'a> SvgWriter<'a> {
                         if depth.is_top_level() {
                             let shape_id = self.fresh_id();
                             let placement = self.placement_attrs();
-                            let _ = write!(
-                                self.defs,
-                                "<g id=\"s{shape_id}\"><path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
-                            );
-                            push_opacity(&mut self.defs, "stroke-opacity", opacity);
-                            push_stroke_attrs(&mut self.defs, style, self.scale);
-                            self.defs.push_str(&placement);
-                            self.defs.push_str("/></g>\n");
+                            if let Some(elem) = self.format_nonuniform_stroke_element(
+                                path, style, "#ffffff", opacity, &placement,
+                            ) {
+                                let _ = writeln!(self.defs, "<g id=\"s{shape_id}\">{elem}</g>");
+                            } else {
+                                let _ = write!(
+                                    self.defs,
+                                    "<g id=\"s{shape_id}\"><path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
+                                );
+                                push_opacity(&mut self.defs, "stroke-opacity", opacity);
+                                push_stroke_attrs(&mut self.defs, style, self.scale);
+                                self.defs.push_str(&placement);
+                                self.defs.push_str("/></g>\n");
+                            }
                             let affine_prims = if self.non_isolated_ga_depth > 0 {
                                 18
                             } else {
@@ -4331,6 +4431,39 @@ impl<'a> SvgWriter<'a> {
                             }
                             self.flush_pending_backdrop();
                         }
+                        if has_nonuniform {
+                            // Keep the tiling pattern in SVG page space by masking
+                            // it with the transformed white stroke.
+                            let clip_attr = self
+                                .clip
+                                .map(|c| format!(" clip-path=\"url(#c{c})\""))
+                                .unwrap_or_default();
+                            if let Some(elem) = self.format_nonuniform_stroke_element(
+                                path, style, "#ffffff", 1.0, &clip_attr,
+                            ) {
+                                let mask_id = self.fresh_id();
+                                let _ = write!(
+                                    self.defs,
+                                    "<mask id=\"m{mask_id}\" maskUnits=\"userSpaceOnUse\">"
+                                );
+                                if let Some(outer) = self.stroke_mask {
+                                    let _ = write!(self.defs, "<g mask=\"url(#m{outer})\">");
+                                }
+                                self.defs.push_str(&elem);
+                                if self.stroke_mask.is_some() {
+                                    self.defs.push_str("</g>");
+                                }
+                                self.defs.push_str("</mask>\n");
+                                self.out.push_str("<rect x=\"0\" y=\"0\" width=\"");
+                                push_num(&mut self.out, self.page_width);
+                                self.out.push_str("\" height=\"");
+                                push_num(&mut self.out, self.page_height);
+                                let _ = write!(self.out, "\" fill=\"url(#p{t_id})\"");
+                                push_opacity(&mut self.out, "fill-opacity", opacity);
+                                let _ = writeln!(self.out, " mask=\"url(#m{mask_id})\"/>");
+                                return;
+                            }
+                        }
                         let placement = self.placement_attrs();
                         let _ = write!(
                             self.out,
@@ -4346,7 +4479,7 @@ impl<'a> SvgWriter<'a> {
                             return;
                         }
                         let single_pattern = match ops.as_slice() {
-                            [TilingPlanOp::Pattern { pat_id, blend_mode }] => {
+                            [TilingPlanOp::Pattern { pat_id, blend_mode }] if !has_nonuniform => {
                                 Some((*pat_id, *blend_mode))
                             }
                             _ => None,
@@ -4354,16 +4487,24 @@ impl<'a> SvgWriter<'a> {
                         if single_pattern.is_none() {
                             if depth.is_top_level() {
                                 let placement = self.placement_attrs();
-                                let mut shape_body =
-                                    String::with_capacity(d.len() + placement.len() + 96);
-                                let _ = write!(
-                                    shape_body,
-                                    "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
-                                );
-                                push_opacity(&mut shape_body, "stroke-opacity", opacity);
-                                push_stroke_attrs(&mut shape_body, style, self.scale);
-                                shape_body.push_str(&placement);
-                                shape_body.push_str("/>");
+                                let shape_body = if let Some(elem) = self
+                                    .format_nonuniform_stroke_element(
+                                        path, style, "#ffffff", opacity, &placement,
+                                    ) {
+                                    elem
+                                } else {
+                                    let mut body =
+                                        String::with_capacity(d.len() + placement.len() + 96);
+                                    let _ = write!(
+                                        body,
+                                        "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
+                                    );
+                                    push_opacity(&mut body, "stroke-opacity", opacity);
+                                    push_stroke_attrs(&mut body, style, self.scale);
+                                    body.push_str(&placement);
+                                    body.push_str("/>");
+                                    body
+                                };
                                 if self.emit_tiling_multi_pass_backdrop(
                                     &ops,
                                     &shape_body,
@@ -4384,6 +4525,10 @@ impl<'a> SvgWriter<'a> {
                                 self.flush_pending_backdrop();
                             }
                             let mask_id = self.fresh_id();
+                            let clip_attr = self
+                                .clip
+                                .map(|c| format!(" clip-path=\"url(#c{c})\""))
+                                .unwrap_or_default();
                             let _ = write!(
                                 self.defs,
                                 "<mask id=\"m{mask_id}\" maskUnits=\"userSpaceOnUse\">"
@@ -4391,15 +4536,19 @@ impl<'a> SvgWriter<'a> {
                             if let Some(outer) = self.stroke_mask {
                                 let _ = write!(self.defs, "<g mask=\"url(#m{outer})\">");
                             }
-                            let _ = write!(
-                                self.defs,
-                                "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
-                            );
-                            push_stroke_attrs(&mut self.defs, style, self.scale);
-                            if let Some(c) = self.clip {
-                                let _ = write!(self.defs, " clip-path=\"url(#c{c})\"");
+                            if let Some(elem) = self.format_nonuniform_stroke_element(
+                                path, style, "#ffffff", 1.0, &clip_attr,
+                            ) {
+                                self.defs.push_str(&elem);
+                            } else {
+                                let _ = write!(
+                                    self.defs,
+                                    "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
+                                );
+                                push_stroke_attrs(&mut self.defs, style, self.scale);
+                                self.defs.push_str(&clip_attr);
+                                self.defs.push_str("/>");
                             }
-                            self.defs.push_str("/>");
                             if self.stroke_mask.is_some() {
                                 self.defs.push_str("</g>");
                             }
@@ -4497,8 +4646,19 @@ impl<'a> SvgWriter<'a> {
     /// a white stroke is exactly the coverage the CPU backend rasterizes. The
     /// def bakes in the enclosing clip and mask so intersection nests.
     fn push_clip_stroke(&mut self, path: &Path, style: &StrokeStyle) {
-        let Some(d) = self.path_data(path) else {
-            return;
+        let clip_attr = self
+            .clip
+            .map(|c| format!(" clip-path=\"url(#c{c})\""))
+            .unwrap_or_default();
+        let transformed_elem =
+            self.format_nonuniform_stroke_element(path, style, "#ffffff", 1.0, &clip_attr);
+        let d = if transformed_elem.is_none() {
+            match self.path_data(path) {
+                Some(d) => Some(d),
+                None => return,
+            }
+        } else {
+            None
         };
         let pad = self.stroke_svg_pad(style);
         let next_bounds = self.path_svg_bounds(path, pad);
@@ -4510,15 +4670,17 @@ impl<'a> SvgWriter<'a> {
         if let Some(outer) = self.stroke_mask {
             let _ = write!(self.defs, "<g mask=\"url(#m{outer})\">");
         }
-        let _ = write!(
-            self.defs,
-            "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
-        );
-        push_stroke_attrs(&mut self.defs, style, self.scale);
-        if let Some(c) = self.clip {
-            let _ = write!(self.defs, " clip-path=\"url(#c{c})\"");
+        if let Some(elem) = transformed_elem {
+            self.defs.push_str(&elem);
+        } else if let Some(d) = d {
+            let _ = write!(
+                self.defs,
+                "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
+            );
+            push_stroke_attrs(&mut self.defs, style, self.scale);
+            self.defs.push_str(&clip_attr);
+            self.defs.push_str("/>");
         }
-        self.defs.push_str("/>");
         if self.stroke_mask.is_some() {
             self.defs.push_str("</g>");
         }
@@ -5133,6 +5295,7 @@ impl<'a> SvgWriter<'a> {
                 join: style.join,
                 miter_limit: style.miter_limit,
                 dash: style.dash.clone(),
+                transform: None,
             };
             let linear = [
                 svg_m[0] / norm,
@@ -5245,6 +5408,7 @@ impl<'a> SvgWriter<'a> {
                 array: d.array.iter().map(|v| v * s).collect(),
                 phase: d.phase * s,
             }),
+            transform: style.transform,
         }
     }
 
@@ -7637,6 +7801,7 @@ mod tests {
                     array: vec![3.0],
                     phase: 1.5,
                 }),
+                transform: None,
             },
             paint: Paint::Solid(Color::rgb(0.0, 0.0, 1.0)),
             alpha: 1.0,
@@ -15047,6 +15212,109 @@ mod tests {
         assert!(
             p2_surviving_blue.blue() > 240 && p2_surviving_blue.red() < 15,
             "placement 2 surviving blue bitmap must stay blue (not reuse red slot 0 PNG), got {p2_surviving_blue:?}"
+        );
+    }
+
+    #[test]
+    fn svg_non_uniform_ctm_ellipse_stroke_preserves_directional_widths_and_clip() {
+        // Page-space ellipse centered at (200, 50) with rx = 100, ry = 25,
+        // representing a radius-50 circle stroked with width 10 under
+        // CTM [2, 0, 0, 0.5] (normalized width = 20, transform = [1, 0, 0, 0.25]).
+        let cx = 200.0;
+        let cy = 50.0;
+        let rx = 100.0;
+        let ry = 25.0;
+        let kx = rx * 0.552_284_749_8;
+        let ky = ry * 0.552_284_749_8;
+        let mut ellipse = Path::new();
+        ellipse.move_to(Point::new(cx + rx, cy));
+        ellipse.curve_to(
+            Point::new(cx + rx, cy + ky),
+            Point::new(cx + kx, cy + ry),
+            Point::new(cx, cy + ry),
+        );
+        ellipse.curve_to(
+            Point::new(cx - kx, cy + ry),
+            Point::new(cx - rx, cy + ky),
+            Point::new(cx - rx, cy),
+        );
+        ellipse.curve_to(
+            Point::new(cx - rx, cy - ky),
+            Point::new(cx - kx, cy - ry),
+            Point::new(cx, cy - ry),
+        );
+        ellipse.curve_to(
+            Point::new(cx + kx, cy - ry),
+            Point::new(cx + rx, cy - ky),
+            Point::new(cx + rx, cy),
+        );
+        ellipse.close();
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 400.0, 120.0));
+        // Clip to the left half + top/bottom poles (x = 0..250) so we also
+        // verify page-space clip-path is NOT distorted by the stroke transform.
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 250.0, 120.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::StrokePath {
+            path: ellipse,
+            style: StrokeStyle {
+                width: 20.0,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                ..StrokeStyle::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        dl.push(RenderCommand::PopClip);
+
+        let svg = to_svg(&dl);
+        assert!(
+            !svg.contains("vector-effect"),
+            "SVG non-uniform stroke must keep vector-effect off: {svg}"
+        );
+        assert!(
+            svg.contains("transform=\"matrix("),
+            "SVG non-uniform stroke must emit matrix transform: {svg}"
+        );
+
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid SVG");
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(400, 120).expect("pixmap");
+        pixmap.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                400.0 / tree.size().width(),
+                120.0 / tree.size().height(),
+            ),
+            &mut pixmap.as_mut(),
+        );
+
+        let is_dark = |x: u32, y: u32| -> bool {
+            let p = pixmap.pixel(x, y).expect("pixel");
+            p.red() < 128 && p.green() < 128 && p.blue() < 128
+        };
+        // Left pole at y = 120 - 50 = 70, x around 100 -> ~20px thick.
+        let left_thickness = (70..130).filter(|&x| is_dark(x, 70)).count();
+        // Top pole at x = 200, y around 120 - 75 = 45 -> ~5px thick.
+        let top_thickness = (25..65).filter(|&y| is_dark(200, y)).count();
+        // Right pole at x = 300 is outside clip x = 0..250 -> must stay white.
+        let right_clipped = (270..330).filter(|&x| is_dark(x, 70)).count();
+
+        assert!(
+            (18..=22).contains(&left_thickness),
+            "SVG horizontal pole thickness must be ~20px, got {left_thickness}"
+        );
+        assert!(
+            (4..=6).contains(&top_thickness),
+            "SVG vertical pole thickness must be ~5px, got {top_thickness}"
+        );
+        assert_eq!(
+            right_clipped, 0,
+            "page-space clip at x=0..250 must clip right pole cleanly"
         );
     }
 }

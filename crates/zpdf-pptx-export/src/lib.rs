@@ -1447,11 +1447,7 @@ impl<'a> SlideConverter<'a> {
         }
 
         let local_stroke_overshoot = |style: &zpdf_display_list::StrokeStyle| -> f64 {
-            let width = if style.width.is_finite() {
-                style.width.max(0.0) as f64
-            } else {
-                0.0
-            };
+            let width = style.page_space_width_bound() as f64;
             let reach = match style.join {
                 zpdf_display_list::LineJoin::Miter => style.miter_limit.clamp(1.0, 100.0) as f64,
                 _ => std::f64::consts::SQRT_2,
@@ -3848,6 +3844,7 @@ impl<'a> SlideConverter<'a> {
                     && self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
                 let raster_artwork = is_tiling
                     || overprint_backdrop
+                    || style.linear_transform().is_some()
                     || (in_artwork_range
                         && (effective_alpha < 1.0 - 1e-3
                             || artwork_stroke_needs_raster(path, style, paint)));
@@ -4529,7 +4526,7 @@ fn compute_commands_bounds(
 }
 
 fn stroke_style_grow(style: &zpdf_display_list::StrokeStyle) -> Option<f64> {
-    let half = (style.width.max(0.0) as f64 * 0.5).max(0.5);
+    let half = (style.page_space_width_bound() as f64 * 0.5).max(0.5);
     let join_grow = match style.join {
         zpdf_display_list::LineJoin::Miter => half * style.miter_limit.max(1.0) as f64,
         _ => half,
@@ -11081,6 +11078,7 @@ mod export_tests {
                 join: zpdf_display_list::LineJoin::Bevel,
                 miter_limit: 10.0,
                 dash: None,
+                transform: None,
             },
             paint: Paint::Solid(Color::rgb(0.0, 0.0, 1.0)),
             alpha: 1.0,
@@ -11374,6 +11372,7 @@ mod export_tests {
                 array: vec![64.0, 64.0],
                 phase: 0.0,
             }),
+            transform: None,
         };
 
         for is_clip_stroke in [false, true] {
@@ -12055,6 +12054,7 @@ mod export_tests {
                 join: zpdf_display_list::LineJoin::Miter,
                 miter_limit: 10.0,
                 dash: None,
+                transform: None,
             },
             paint: Paint::Solid(Color::rgb(0.0, 0.0, 1.0)),
             alpha: 0.5,
@@ -12168,6 +12168,7 @@ mod export_tests {
             join: zpdf_display_list::LineJoin::Miter,
             miter_limit: 10.0,
             dash: None,
+            transform: None,
         };
 
         // 1. Vertical zero-width StrokePath and PushClipStroke must cover 1 full device pixel on X.
@@ -12269,6 +12270,7 @@ mod export_tests {
                 array: vec![64.0, 64.0],
                 phase: 0.0,
             }),
+            transform: None,
         };
         let mut dl = DisplayList::new(page_rect);
         dl.push(RenderCommand::PushBlendGroup {
@@ -22865,6 +22867,86 @@ mod export_tests {
         assert!(
             px[0] < 15 && px[1] < 15 && px[2] > 240 && px[3] > 240,
             "flattened PPTX image at x=80% (glyph x=2000) must preserve extended blue, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn pptx_non_uniform_ctm_ellipse_stroke_flattens_with_directional_widths() {
+        let cx = 200.0;
+        let cy = 50.0;
+        let rx = 100.0;
+        let ry = 25.0;
+        let kx = rx * 0.552_284_749_8;
+        let ky = ry * 0.552_284_749_8;
+        let mut ellipse = zpdf_display_list::Path::new();
+        ellipse.move_to(zpdf_core::Point::new(cx + rx, cy));
+        ellipse.curve_to(
+            zpdf_core::Point::new(cx + rx, cy + ky),
+            zpdf_core::Point::new(cx + kx, cy + ry),
+            zpdf_core::Point::new(cx, cy + ry),
+        );
+        ellipse.curve_to(
+            zpdf_core::Point::new(cx - kx, cy + ry),
+            zpdf_core::Point::new(cx - rx, cy + ky),
+            zpdf_core::Point::new(cx - rx, cy),
+        );
+        ellipse.curve_to(
+            zpdf_core::Point::new(cx - rx, cy - ky),
+            zpdf_core::Point::new(cx - kx, cy - ry),
+            zpdf_core::Point::new(cx, cy - ry),
+        );
+        ellipse.curve_to(
+            zpdf_core::Point::new(cx + kx, cy - ry),
+            zpdf_core::Point::new(cx + rx, cy - ky),
+            zpdf_core::Point::new(cx + rx, cy),
+        );
+        ellipse.close();
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 400.0, 120.0));
+        dl.push(RenderCommand::StrokePath {
+            path: ellipse,
+            style: zpdf_display_list::StrokeStyle {
+                width: 20.0,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                ..zpdf_display_list::StrokeStyle::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+
+        let (slide, _) = display_list_to_slide_internal(
+            &dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+            Some(zpdf_render_cpu::DEFAULT_RENDER_BUDGET),
+            None,
+        )
+        .expect("pptx slide");
+
+        let image_data = slide
+            .elements
+            .iter()
+            .find_map(|e| match e.base() {
+                SlideElement::Image { image_data, .. } => Some(image_data.as_slice()),
+                _ => None,
+            })
+            .expect("non-uniform stroke must raster-flatten to SlideElement::Image");
+        let img = image::load_from_memory(image_data)
+            .expect("valid PNG")
+            .to_rgba8();
+        let (w, h) = img.dimensions();
+        let is_ink = |x: u32, y: u32| -> bool {
+            let p = img.get_pixel(x, y);
+            p[3] > 128 && p[0] < 128
+        };
+        let horiz_span = (0..w / 2).filter(|&x| is_ink(x, h / 2)).count();
+        let vert_span = (0..h / 2).filter(|&y| is_ink(w / 2, y)).count();
+        assert!(
+            vert_span > 0 && horiz_span as f64 / vert_span as f64 > 3.2,
+            "PPTX flattened ellipse stroke horizontal thickness ({horiz_span}) must be ~4x vertical ({vert_span})"
         );
     }
 }
