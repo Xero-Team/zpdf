@@ -22945,6 +22945,49 @@ mod export_tests {
     }
 
     #[test]
+    fn pptx_narrow_pen_keeps_editable_width_and_dashes() {
+        use zpdf_display_list::{DashPattern, Path, StrokeStyle};
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut path = Path::new();
+        path.move_to(zpdf_core::Point::new(10.0, 50.0));
+        path.line_to(zpdf_core::Point::new(90.0, 50.0));
+        dl.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 20_000_000.0,
+                transform: Some([5e-7, 0.0, 0.0, 2.5e-7]),
+                dash: Some(DashPattern {
+                    array: vec![20_000_000.0, 20_000_000.0],
+                    phase: 0.0,
+                }),
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let slide = display_list_to_slide(
+            &dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap();
+        let [SlideElement::FreeformPath {
+            path_data,
+            fill_rgb: Some(_),
+            ..
+        }] = slide.elements.as_slice()
+        else {
+            panic!("expected one editable outline");
+        };
+        assert_eq!(path_data.matches("M ").count(), 4);
+        assert!(path_data.contains("20.00 47.50"), "{path_data}");
+        assert!(path_data.contains("20.00 52.50"), "{path_data}");
+    }
+
+    #[test]
     fn pptx_non_uniform_hairline_keeps_editable_directional_dashes() {
         use zpdf_display_list::{DashPattern, Path, StrokeStyle};
         let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 40.0, 40.0));

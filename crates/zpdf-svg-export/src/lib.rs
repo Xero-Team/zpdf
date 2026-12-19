@@ -7179,20 +7179,13 @@ fn push_num(out: &mut String, v: f64) {
     }
 }
 
-/// Format a normalized linear matrix entry (magnitude <= 1) with up to 6 decimals.
+/// Round-trip the linear coefficients. A narrow axis can multiply a local
+/// centerline millions of units long, amplifying fixed-decimal rounding.
 fn push_matrix_num(out: &mut String, v: f64) {
-    let r = (v * 1_000_000.0).round() / 1_000_000.0;
-    if r == r.trunc() && r.abs() < 1e15 {
-        let _ = write!(out, "{}", r as i64);
+    if v == 0.0 {
+        out.push('0');
     } else {
-        let mut s = format!("{r:.6}");
-        while s.ends_with('0') {
-            s.pop();
-        }
-        if s.ends_with('.') {
-            s.pop();
-        }
-        out.push_str(&s);
+        let _ = write!(out, "{v}");
     }
 }
 
@@ -15342,6 +15335,28 @@ mod tests {
                 .count();
             assert!((4..=6).contains(&height), "height={height}: {svg}");
         }
+    }
+
+    #[test]
+    fn svg_narrow_pen_preserves_the_full_centerline() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 40.0, 520.0));
+        let mut path = Path::new();
+        path.move_to(Point::new(20.0, 10.0));
+        path.line_to(Point::new(20.0, 510.0));
+        dl.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 10.0,
+                transform: Some([1.0, 0.0, 0.0, 0.0000104]),
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let pixmap = render_svg_resvg(&dl, &SvgOptions::default(), 40, 520);
+        assert!(pixmap.pixel(20, 11).unwrap().red() < 16, "{}", to_svg(&dl));
+        assert!(pixmap.pixel(20, 8).unwrap().red() > 240);
     }
 
     #[test]

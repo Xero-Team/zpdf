@@ -3715,14 +3715,15 @@ impl<'a> CpuRenderer<'a> {
         min_width: f32,
         resolution_scale: f32,
     ) -> Option<Path> {
-        if let Some([a, b, c, d]) = style.linear_transform() {
-            let (local, ox, oy) = Self::build_prestroke_skia_path(path, [a, b, c, d])?;
-            let max_s = StrokeStyle::max_linear_scale(a, b, c, d) as f32;
-            if !max_s.is_finite() || max_s <= 1e-6 {
-                return None;
-            }
-            let res = (resolution_scale * max_s).clamp(0.25, 1024.0);
-            let skia_stroke = Self::skia_stroke(style, 1.0, (min_width / max_s).max(0.0));
+        if let Some(linear @ [a, b, c, d]) = style.linear_transform() {
+            // The pen has already passed the relative conditioning check.
+            // Move its absolute scale into the stroke lengths before inversion.
+            let scale = StrokeStyle::max_linear_scale(a, b, c, d);
+            let normalized = linear.map(|v| v / scale);
+            let (local, ox, oy) = Self::build_prestroke_skia_path(path, normalized)?;
+            let [a, b, c, d] = normalized;
+            let res = resolution_scale.clamp(0.25, 1024.0);
+            let skia_stroke = Self::skia_stroke(style, scale as f32, min_width.max(0.0));
             let dashed_path;
             let path_to_stroke = if let Some(ref dash) = skia_stroke.dash {
                 dashed_path = local.dash(dash, res)?;
