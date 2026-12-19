@@ -3,11 +3,18 @@
 //! masks and JPX keep their existing paths, including all CMS/mask ordering.
 use super::*;
 
-/// A minified scan and its original sample dimensions, for image-cache keys.
+/// Pixels for a draw and their native source dimensions, for image-cache keys.
 pub struct FootprintScan {
     pub image: DecodedImage,
     pub source_width: u32,
     pub source_height: u32,
+}
+
+impl FootprintScan {
+    /// Whether decoding actually returned fewer samples than the source.
+    pub fn is_reduced(&self) -> bool {
+        self.image.width < self.source_width || self.image.height < self.source_height
+    }
 }
 
 /// Attempt row-wise conversion at the CPU's exact box-filter footprint.

@@ -1611,8 +1611,9 @@ fn transformed_stroke_bounds(
     } else {
         path::max_linear_scale(ctm, 1.0)
     };
-    let scaled_width = if style.width.is_finite() && style.width > 0.0 && ctm_scale.is_finite() {
-        (style.width * ctm_scale).max(1.0)
+    let bound_width = style.page_space_width_bound();
+    let scaled_width = if bound_width > 0.0 && ctm_scale.is_finite() {
+        (bound_width * ctm_scale).max(1.0)
     } else {
         1.0
     };
