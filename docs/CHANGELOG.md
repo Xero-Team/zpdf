@@ -70,16 +70,13 @@
 
 ### Fonts and WASM (`zpdf-font`, `zpdf-wasm`)
 
-- Shrink CJK CMap data linked into `zpdf-wasm` and native binaries: (#181)
-  - Compress `crates/zpdf-font/data/adobe-cmaps/maps.bin` at build time via
-    pure-Rust `flate2` (`crates/zpdf-font/build.rs`) and lazily inflate it once
-    via `OnceLock` on first CMap/collection lookup (saving ~1.5 MB while
-    keeping `maps.bin` unchanged for `generate_adobe_cmaps.py --check`).
-  - Route `LegacyEncoding::decode_double` through `adobe_cmaps` instead of the
-    six duplicate static legacy tables (`gb2312`, `gbk`, `big5`, `sjis`,
-    `eucjp`, `ksc`), allowing linkers to dead-code-eliminate ~300 KB of
-    unreachable tables from `zpdf_wasm_bg.wasm` and `zpdf-cli` without breaking
-    the public module API.
+- Shrink CJK CMap data linked into `zpdf-wasm` and native binaries. (#181)
+  - Compress Adobe mapping pages and multi-character text separately at
+    build time with `flate2` and inflate each on first use.
+  - Preserve all six codecs' double-byte results for manually configured
+    `CidCMap::legacy` with compact exceptions to the shared Adobe data.
+    Named CMaps keep Adobe mappings. The original public codec tables remain
+    available to direct callers without adding their full size to WASM.
 
 ### Writer (`zpdf-writer`)
 

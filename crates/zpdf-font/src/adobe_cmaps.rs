@@ -1,25 +1,25 @@
 //! Shared static mappings generated from pinned, licensed Adobe resources.
 //!
-//! `data/adobe-cmaps/maps.bin` is compressed with pure-Rust zlib at build time
-//! (`build.rs`) and lazily inflated once on first CMap/collection lookup so
-//! binaries (especially `zpdf-wasm`) save ~1.5 MB of static data and non-CJK
-//! workloads pay zero decompression cost.
+//! Build-time zlib compression keeps the CMap pages and multi-scalar text
+//! pool small. Each is inflated once, only when needed.
 
 use std::io::Read;
 use std::sync::OnceLock;
 
 const COMPRESSED_DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/maps.bin.zlib"));
-const TEXT: &[u8] = include_bytes!("../data/adobe-cmaps/text.bin");
+const COMPRESSED_TEXT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/text.bin.zlib"));
+
+fn inflate(compressed: &[u8]) -> Box<[u8]> {
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed)
+        .read_to_end(&mut out)
+        .expect("built-in Adobe CMap resource must inflate");
+    out.into_boxed_slice()
+}
 
 fn data() -> &'static [u8] {
     static DATA: OnceLock<Box<[u8]>> = OnceLock::new();
-    DATA.get_or_init(|| {
-        let mut out = Vec::new();
-        flate2::read::ZlibDecoder::new(COMPRESSED_DATA)
-            .read_to_end(&mut out)
-            .expect("built-in adobe-cmaps maps.bin.zlib must inflate");
-        out.into_boxed_slice()
-    })
+    DATA.get_or_init(|| inflate(COMPRESSED_DATA))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,9 +133,11 @@ fn decode_unicode(value: u32) -> Option<CMapUnicode> {
     if value & 0x80000000 == 0 {
         return char::from_u32(value).map(CMapUnicode::Scalar);
     }
+    static TEXT: OnceLock<Box<[u8]>> = OnceLock::new();
+    let text = TEXT.get_or_init(|| inflate(COMPRESSED_TEXT));
     let offset = (value & 0x7FFFFFFF) as usize;
-    let length = u16::from_le_bytes(TEXT.get(offset..offset + 2)?.try_into().ok()?) as usize;
-    std::str::from_utf8(TEXT.get(offset + 2..offset + 2 + length)?)
+    let length = u16::from_le_bytes(text.get(offset..offset + 2)?.try_into().ok()?) as usize;
+    std::str::from_utf8(text.get(offset + 2..offset + 2 + length)?)
         .ok()
         .map(CMapUnicode::Sequence)
 }
