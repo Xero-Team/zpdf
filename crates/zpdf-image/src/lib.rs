@@ -538,6 +538,20 @@ pub fn decode_image_xobject_resolved_with_limits(
 /// folds in, because both backends (tiny-skia `PixmapRef::from_bytes` and the
 /// wgpu `Rgba8Unorm` upload) treat the bytes as premultiplied RGBA.
 pub fn apply_smask_image(image: &mut DecodedImage, mask: &DecodedImage) {
+    apply_smask_image_with_max_size(image, mask, None);
+}
+
+/// Like [`apply_smask_image`], capping any finer-mask upsampling of `image` at
+/// `max_size` (typically the draw's device-pixel footprint). When `max_size` is
+/// `Some((mw, mh))` with non-zero dimensions and the mask is finer than `image`
+/// on both axes, `image` is upsampled at most to `(aw.min(mw).max(image.width),
+/// ah.min(mh).max(image.height))` and the mask plane is area-averaged (box
+/// downscaled) when reduced by 2× or more on either axis.
+pub fn apply_smask_image_with_max_size(
+    image: &mut DecodedImage,
+    mask: &DecodedImage,
+    max_size: Option<(u32, u32)>,
+) {
     if (mask.width, mask.height) == (image.width, image.height)
         && image.width != 0
         && image.height != 0
@@ -563,7 +577,7 @@ pub fn apply_smask_image(image: &mut DecodedImage, mask: &DecodedImage) {
         .iter()
         .map(|px| px[0])
         .collect();
-    fold_alpha_plane(image, &alpha, mask.width, mask.height);
+    fold_alpha_plane_with_max_size(image, &alpha, mask.width, mask.height, max_size);
 }
 
 /// The `/Matte` array of a soft-mask stream dictionary: the colour (in the
@@ -596,8 +610,20 @@ pub fn apply_smask_image_with_matte(
     matte: Option<&[f64]>,
     colorspace: Option<&ResolvedColorSpace>,
 ) {
+    apply_smask_image_with_matte_and_max_size(image, mask, matte, colorspace, None);
+}
+
+/// Like [`apply_smask_image_with_matte`], capping finer-mask upsampling at
+/// `max_size` when no `/Matte` applies (see [`apply_smask_image_with_max_size`]).
+pub fn apply_smask_image_with_matte_and_max_size(
+    image: &mut DecodedImage,
+    mask: &DecodedImage,
+    matte: Option<&[f64]>,
+    colorspace: Option<&ResolvedColorSpace>,
+    max_size: Option<(u32, u32)>,
+) {
     let Some(matte) = matte.and_then(|matte| matte_to_rgb(matte, colorspace)) else {
-        apply_smask_image(image, mask);
+        apply_smask_image_with_max_size(image, mask, max_size);
         return;
     };
     if image.width == 0 || image.height == 0 || mask.width == 0 || mask.height == 0 {
@@ -699,6 +725,28 @@ pub fn apply_stencil_mask_with_limits(
     invert: bool,
     limits: &ParseLimits,
 ) {
+    apply_stencil_mask_with_limits_and_max_size(
+        image,
+        mask_data,
+        mask_width,
+        mask_height,
+        invert,
+        limits,
+        None,
+    );
+}
+
+/// Like [`apply_stencil_mask_with_limits`], capping any finer-mask upsampling
+/// of `image` at `max_size` (typically the draw's device-pixel footprint).
+pub fn apply_stencil_mask_with_limits_and_max_size(
+    image: &mut DecodedImage,
+    mask_data: &[u8],
+    mask_width: u32,
+    mask_height: u32,
+    invert: bool,
+    limits: &ParseLimits,
+    max_size: Option<(u32, u32)>,
+) {
     if (mask_width as u64).saturating_mul(mask_height as u64) > limits.max_image_pixels {
         tracing::warn!(
             "/Mask stencil {mask_width}x{mask_height} exceeds the {}-pixel limit, ignored",
@@ -706,11 +754,28 @@ pub fn apply_stencil_mask_with_limits(
         );
         return;
     }
-    let row_bytes = (mask_width as usize).div_ceil(8);
-    if (mask_width, mask_height) == (image.width, image.height)
-        && mask_width != 0
-        && mask_height != 0
+    if image.width == 0 || image.height == 0 || mask_width == 0 || mask_height == 0 {
+        return;
+    }
+    // Upsample the colour layer when the stencil mask is finer on both axes,
+    // capped at `max_size` when supplied.
+    if mask_width >= image.width
+        && mask_height >= image.height
+        && (mask_width, mask_height) != (image.width, image.height)
     {
+        let (tw, th) = capped_mask_upsample_target(
+            image.width,
+            image.height,
+            mask_width,
+            mask_height,
+            max_size,
+        );
+        if (tw, th) != (image.width, image.height) {
+            upsample_rgba(image, tw, th);
+        }
+    }
+    let row_bytes = (mask_width as usize).div_ceil(8);
+    if (mask_width, mask_height) == (image.width, image.height) {
         for (index, px) in image.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let row = index / mask_width as usize;
             if row >= mask_height as usize {
@@ -724,6 +789,29 @@ pub fn apply_stencil_mask_with_limits(
             let sample = (byte >> (7 - (col % 8))) & 1;
             let masked = (sample == 1) != invert;
             multiply_pixel_alpha(px, if masked { 0 } else { 255 });
+        }
+        image.has_alpha = true;
+        image.premultiplied = true;
+        return;
+    }
+    // When downscaling a high-resolution 1-bpc stencil by 2× or more on either
+    // axis, box-average packed bits directly without allocating a full-size
+    // unpacked alpha plane.
+    if image.width <= mask_width
+        && image.height <= mask_height
+        && (u64::from(image.width) * 2 <= u64::from(mask_width)
+            || u64::from(image.height) * 2 <= u64::from(mask_height))
+    {
+        let plane = box_downscale_stencil_bits(
+            mask_data,
+            mask_width,
+            mask_height,
+            image.width,
+            image.height,
+            invert,
+        );
+        for (px, &a) in image.data.as_chunks_mut::<4>().0.iter_mut().zip(&plane) {
+            multiply_pixel_alpha(px, a);
         }
         image.has_alpha = true;
         image.premultiplied = true;
@@ -746,7 +834,7 @@ pub fn apply_stencil_mask_with_limits(
             alpha.push(if masked { 0 } else { 255 });
         }
     }
-    fold_alpha_plane(image, &alpha, mask_width, mask_height);
+    fold_alpha_plane_with_max_size(image, &alpha, mask_width, mask_height, max_size);
 }
 
 /// An ImageMask's (or `/Mask` stencil's) `/Decode [1 0]` inverts which sample
@@ -2320,11 +2408,40 @@ fn cmyk_to_rgb(comps: &[u8; 4]) -> [u8; 3] {
     ]
 }
 
+/// Target dimensions when upsampling a colour layer (`iw × ih`) toward a
+/// finer mask (`aw × ah`), capped by an optional device-pixel footprint
+/// `max_size` (`min(mask_size, device_size)` per axis, never below the colour
+/// layer's native size).
+#[inline]
+fn capped_mask_upsample_target(
+    iw: u32,
+    ih: u32,
+    aw: u32,
+    ah: u32,
+    max_size: Option<(u32, u32)>,
+) -> (u32, u32) {
+    match max_size.filter(|&(mw, mh)| mw > 0 && mh > 0) {
+        Some((mw, mh)) => (aw.min(mw).max(iw), ah.min(mh).max(ih)),
+        None => (aw, ah),
+    }
+}
+
 /// Fold an 8-bit alpha plane into `image`, bilinearly resampling when the
 /// dimensions differ. Multiplies into any existing alpha and scales RGB by the
 /// same factor, keeping the buffer premultiplied (what both render backends
 /// expect of the bytes).
+#[cfg(test)]
 fn fold_alpha_plane(image: &mut DecodedImage, alpha: &[u8], aw: u32, ah: u32) {
+    fold_alpha_plane_with_max_size(image, alpha, aw, ah, None);
+}
+
+fn fold_alpha_plane_with_max_size(
+    image: &mut DecodedImage,
+    alpha: &[u8],
+    aw: u32,
+    ah: u32,
+    max_size: Option<(u32, u32)>,
+) {
     if image.width == 0 || image.height == 0 || aw == 0 || ah == 0 {
         return;
     }
@@ -2334,15 +2451,26 @@ fn fold_alpha_plane(image: &mut DecodedImage, alpha: &[u8], aw: u32, ah: u32) {
         return;
     }
     // A mask finer than its image on both axes (MRC scans: a low-res colour
-    // layer under a high-res text mask) keeps its own resolution; shrinking
-    // it to the image's would erase the text shapes. The upsampled image has
-    // the mask's dimensions, which already passed the decode pixel limit.
+    // layer under a high-res text mask) keeps its own resolution up to
+    // `max_size`; shrinking below the colour layer would erase the text shapes.
+    // The upsampled image never exceeds the mask's dimensions, which already
+    // passed the decode pixel limit.
     if aw >= image.width && ah >= image.height && (aw, ah) != (image.width, image.height) {
-        upsample_rgba(image, aw, ah);
+        let (tw, th) = capped_mask_upsample_target(image.width, image.height, aw, ah, max_size);
+        if (tw, th) != (image.width, image.height) {
+            upsample_rgba(image, tw, th);
+        }
     }
     let resampled;
     let plane: &[u8] = if (aw, ah) == (image.width, image.height) {
         alpha
+    } else if image.width <= aw
+        && image.height <= ah
+        && (u64::from(image.width) * 2 <= u64::from(aw)
+            || u64::from(image.height) * 2 <= u64::from(ah))
+    {
+        resampled = box_downscale_alpha(alpha, aw, ah, image.width, image.height);
+        &resampled
     } else {
         resampled = resample_bilinear(alpha, aw, ah, image.width, image.height);
         &resampled
@@ -2352,6 +2480,78 @@ fn fold_alpha_plane(image: &mut DecodedImage, alpha: &[u8], aw: u32, ah: u32) {
     }
     image.has_alpha = true;
     image.premultiplied = true;
+}
+
+/// Box-filter (area-average) downscale of an 8-bit alpha plane from `sw × sh`
+/// to `tw × th` (`1 <= tw <= sw`, `1 <= th <= sh`), matching `box_downscale_rgba`
+/// so thin strokes in high-resolution MRC masks preserve area coverage.
+fn box_downscale_alpha(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> {
+    debug_assert!(tw >= 1 && th >= 1 && tw <= sw && th <= sh);
+    let Some(len) = (tw as usize).checked_mul(th as usize) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(len);
+    let (sw64, sh64, tw64, th64) = (sw as u64, sh as u64, tw as u64, th as u64);
+    for ty in 0..th64 {
+        let y0 = (ty * sh64 / th64) as usize;
+        let y1 = (((ty + 1) * sh64).div_ceil(th64) as usize).clamp(y0 + 1, sh as usize);
+        for tx in 0..tw64 {
+            let x0 = (tx * sw64 / tw64) as usize;
+            let x1 = (((tx + 1) * sw64).div_ceil(tw64) as usize).clamp(x0 + 1, sw as usize);
+            let mut acc = 0u64;
+            for sy in y0..y1 {
+                let row = sy * sw as usize;
+                for &v in &src[row + x0..row + x1] {
+                    acc += v as u64;
+                }
+            }
+            let n = ((x1 - x0) as u64) * ((y1 - y0) as u64);
+            out.push(((acc + n / 2) / n) as u8);
+        }
+    }
+    out
+}
+
+/// Box-filter (area-average) a packed 1-bpc `/Mask` stencil stream from
+/// `sw × sh` directly into an 8-bit `tw × th` alpha plane.
+fn box_downscale_stencil_bits(
+    mask_data: &[u8],
+    sw: u32,
+    sh: u32,
+    tw: u32,
+    th: u32,
+    invert: bool,
+) -> Vec<u8> {
+    debug_assert!(tw >= 1 && th >= 1 && tw <= sw && th <= sh);
+    let Some(len) = (tw as usize).checked_mul(th as usize) else {
+        return Vec::new();
+    };
+    let row_bytes = (sw as usize).div_ceil(8);
+    let mut out = Vec::with_capacity(len);
+    let (sw64, sh64, tw64, th64) = (sw as u64, sh as u64, tw as u64, th as u64);
+    for ty in 0..th64 {
+        let y0 = (ty * sh64 / th64) as usize;
+        let y1 = (((ty + 1) * sh64).div_ceil(th64) as usize).clamp(y0 + 1, sh as usize);
+        for tx in 0..tw64 {
+            let x0 = (tx * sw64 / tw64) as usize;
+            let x1 = (((tx + 1) * sw64).div_ceil(tw64) as usize).clamp(x0 + 1, sw as usize);
+            let mut painted = 0u64;
+            for sy in y0..y1 {
+                let row_off = sy * row_bytes;
+                for sx in x0..x1 {
+                    let byte = mask_data.get(row_off + sx / 8).copied().unwrap_or(0xFF);
+                    let sample = (byte >> (7 - (sx % 8))) & 1;
+                    let masked = (sample == 1) != invert;
+                    if !masked {
+                        painted += 1;
+                    }
+                }
+            }
+            let n = ((x1 - x0) as u64) * ((y1 - y0) as u64);
+            out.push(((painted * 255 + n / 2) / n) as u8);
+        }
+    }
+    out
 }
 
 /// Bilinearly upsample `image` (RGBA, not yet premultiplied by a mask) to
@@ -3085,6 +3285,65 @@ mod tests {
             };
             assert_eq!(pixel(&img, i), want, "pixel {i}");
         }
+    }
+
+    #[test]
+    fn finer_smask_upsample_is_capped_by_device_size_and_area_averaged() {
+        // 2×2 solid red under a 16×16 mask where only the top-left 4×4 block
+        // has a 2-pixel-wide horizontal stroke (8 of 16 pixels opaque → 50% alpha).
+        let dict = image_dict(2, 2, 8, Some("DeviceRGB"));
+        let mask_dict = image_dict(16, 16, 8, Some("DeviceGray"));
+        let mut alpha = vec![0u8; 16 * 16];
+        for y in 0..2 {
+            for x in 0..4 {
+                alpha[y * 16 + x] = 255;
+            }
+        }
+        let mask = decode_image_xobject(&alpha, &mask_dict).unwrap();
+
+        // Device size 4×4 caps upsampling at 4×4 (between colour 2×2 and mask 16×16).
+        let mut capped = decode_image_xobject(&[255, 0, 0].repeat(4), &dict).unwrap();
+        apply_smask_image_with_max_size(&mut capped, &mask, Some((4, 4)));
+        assert_eq!((capped.width, capped.height), (4, 4));
+        // Top-left cell averages 8 opaque + 8 transparent mask pixels -> ~128 alpha.
+        assert!((pixel(&capped, 0)[3] as i32 - 128).abs() <= 1);
+        assert_eq!(pixel(&capped, 1)[3], 0);
+
+        // Device size smaller than colour layer never shrinks below colour size (2×2).
+        let mut tiny_cap = decode_image_xobject(&[255, 0, 0].repeat(4), &dict).unwrap();
+        apply_smask_image_with_max_size(&mut tiny_cap, &mask, Some((1, 1)));
+        assert_eq!((tiny_cap.width, tiny_cap.height), (2, 2));
+        assert!(pixel(&tiny_cap, 0)[3] > 0);
+
+        // Device size >= mask size preserves full 16×16 mask resolution.
+        let mut high_dpi = decode_image_xobject(&[255, 0, 0].repeat(4), &dict).unwrap();
+        apply_smask_image_with_max_size(&mut high_dpi, &mask, Some((32, 32)));
+        assert_eq!((high_dpi.width, high_dpi.height), (16, 16));
+    }
+
+    #[test]
+    fn finer_stencil_mask_upsample_cap_preserves_thin_strokes() {
+        // 2×2 solid red under a 16×16 1-bpc stencil mask (/Decode [0 1]: 0 paints,
+        // 1 masks out) with a single 1-px vertical stroke at x=0 across rows 0..4.
+        let dict = image_dict(2, 2, 8, Some("DeviceRGB"));
+        let mut stencil = vec![0xFFu8; 16 * 2]; // 2 bytes per row, all masked out
+        for y in 0..4 {
+            stencil[y * 2] = 0b0111_1111; // bit 0 = 0 (painted) at x=0
+        }
+        let mut capped = decode_image_xobject(&[255, 0, 0].repeat(4), &dict).unwrap();
+        apply_stencil_mask_with_limits_and_max_size(
+            &mut capped,
+            &stencil,
+            16,
+            16,
+            false,
+            &ParseLimits::default(),
+            Some((4, 4)),
+        );
+        assert_eq!((capped.width, capped.height), (4, 4));
+        // 4 of 16 pixels painted in top-left 4×4 block -> 25% alpha (64).
+        assert!((pixel(&capped, 0)[3] as i32 - 64).abs() <= 1);
+        assert_eq!(pixel(&capped, 1)[3], 0);
     }
 
     #[test]

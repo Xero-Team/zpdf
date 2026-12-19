@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Images & Masks (`zpdf-image`, `zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
+
+- Cap finer `/SMask` and `/Mask` colour-layer upsampling at the draw's
+  device-pixel size (`min(mask_size, device_size)`, never below the colour
+  layer's native dimensions) via new additive APIs
+  `apply_smask_image_with_max_size`, `apply_smask_image_with_matte_and_max_size`,
+  `apply_stencil_mask_with_limits_and_max_size`,
+  `ContentInterpreter::with_mask_upsample_scale`, and
+  `PageInterpretOptions::mask_upsample_scale` (preserving the existing public
+  `apply_smask_image` and `apply_stencil_mask` signatures). (#170)
+  - Uses integer area-averaging (`box_downscale_alpha` /
+    `box_downscale_stencil_bits`) when reducing high-resolution MRC masks by 2×
+    or more on either axis so thin strokes keep their coverage without
+    allocating or upsampling full-resolution RGBA buffers at low DPI.
+  - Wired through `zpdf-cli`, `zpdf-wasm`, and `zpdf-benches::pipeline`; output
+    at high DPI (device size >= mask size) is unchanged.
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new

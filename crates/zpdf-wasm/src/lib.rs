@@ -179,6 +179,7 @@ impl Pdf {
             .raster_scale(page.effective_box_points(), scale);
         options.image_downscale = raster_scale;
         options.clip_elision_scale = raster_scale;
+        options.mask_upsample_scale = raster_scale;
         let zpdf::InterpretedPage {
             stats,
             display_list: dl,
