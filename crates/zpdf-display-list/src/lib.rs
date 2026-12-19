@@ -19,6 +19,9 @@ pub struct DisplayList {
     expanded_glyph_runs: Vec<ExpandedGlyphRun>,
     pattern_ranges: Vec<(usize, usize)>,
     type3_glyph_ranges: Vec<(usize, usize)>,
+    // Only the dedicated mask list created by SoftMask::from_stencil carries
+    // shape. A PDF /SMask may itself draw an image mask as ordinary content.
+    stencil_coverage: bool,
 }
 
 impl DisplayList {
@@ -29,6 +32,7 @@ impl DisplayList {
             expanded_glyph_runs: Vec::new(),
             pattern_ranges: Vec::new(),
             type3_glyph_ranges: Vec::new(),
+            stencil_coverage: false,
         }
     }
 
@@ -504,6 +508,26 @@ pub enum TransformedStroke {
 }
 
 impl SoftMask {
+    /// Use a patterned image stencil's coverage as the shape of a group.
+    /// It rasterizes as alpha, but holes leave earlier knockout marks intact.
+    pub fn from_stencil(page_rect: Rect, draw: RenderCommand) -> Self {
+        let mut commands = DisplayList::new(page_rect);
+        commands.stencil_coverage = true;
+        commands.push(draw);
+        Self {
+            kind: SoftMaskKind::Alpha,
+            commands: std::sync::Arc::new(commands),
+            offset: (0.0, 0.0),
+            backdrop_luma: 0.0,
+            transfer: None,
+        }
+    }
+
+    /// Whether the mask supplies geometric coverage for a patterned stencil.
+    pub fn is_stencil(&self) -> bool {
+        self.commands.stencil_coverage
+    }
+
     /// Map a soft mask's commands, bounds, and offset by `matrix` (e.g. from
     /// Type 3 glyph coordinates into page space), embedding any referenced
     /// `ImageId` via `resolve_image` and mapping stroked paths / stroke clips
@@ -615,6 +639,7 @@ impl SoftMask {
         }
 
         let mut dl = DisplayList::new(transform_rect(self.commands.page_rect, matrix));
+        dl.stencil_coverage = self.commands.stencil_coverage;
         if depth < 8 {
             let mut clip_stack: Vec<Option<Rect>> = Vec::new();
             let mut cur_clip: Option<Rect> = None;
@@ -3290,6 +3315,34 @@ mod tiling_backdrop_tests {
             segs[0].intersects_period(&pat, -1, 0),
             "copy reaching miter tip must intersect period"
         );
+    }
+
+    #[test]
+    fn stencil_shape_survives_mask_transform() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let stencil = SoftMask::from_stencil(
+            rect,
+            RenderCommand::FillPath {
+                path: rect_path(0.0, 0.0, 10.0, 10.0),
+                rule: FillRule::NonZero,
+                paint: Paint::Solid(Color::white()),
+                alpha: 1.0,
+                overprint: None,
+            },
+        );
+        let mapped = stencil.transform_with_images(
+            &Matrix::translate(10.0, 10.0),
+            &|_| None,
+            &|_, _, _, _| unreachable!(),
+        );
+        assert!(mapped.is_stencil());
+        let mut ordinary = DisplayList::new(rect);
+        ordinary.commands.clone_from(&mapped.commands.commands);
+        let opacity = SoftMask {
+            commands: Arc::new(ordinary),
+            ..mapped
+        };
+        assert!(!opacity.is_stencil());
     }
 
     #[test]
