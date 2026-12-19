@@ -52,6 +52,19 @@
     with a rectangular text warp where possible and rasterizes mixed scales
     and clipped artwork using the scaled outlines.
 
+### Parser (`zpdf-parser`)
+
+- Improve `CCITTFaxDecode` Group 3 and Group 4 conformance (ITU-T T.4/T.6,
+  ISO 32000-1 §7.4.6 Table 11): (#174)
+  - Parse and honour `/EndOfLine`, `/EndOfBlock` (default `true`), and
+    `/DamagedRowsBeforeError` in `CcittParams`.
+  - Resync Group 3 (`K >= 0`) decoding at the next EOL after damaged rows or
+    trailing overrun bits, stopping cleanly at 6×EOL RTC (1-D) and
+    `6 × (EOL + 1)` RTC (2-D) as well as Group 4 (`K < 0`) 2×EOL EOFB.
+  - Fix `/EncodedByteAlign true` with EOLs by treating pre-EOL alignment zeros
+    as T.4 fill bits rather than byte-aligning before EOL detection (which
+    previously skipped leading EOL zeros when an EOL ended on a byte boundary).
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new

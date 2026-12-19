@@ -13,33 +13,62 @@ use zpdf_core::{Error, PdfDict, Result};
 
 use crate::filters::DecodeBudget;
 
-/// Parsed `/DecodeParms` for a CCITTFaxDecode filter.
+/// Parsed `/DecodeParms` for a CCITTFaxDecode filter (ISO 32000-1 Table 11).
+#[derive(Clone, Copy, Debug)]
 pub struct CcittParams {
     pub k: i64,
     pub columns: usize,
-    pub rows: usize, // 0 = unknown → decode until input is exhausted
+    pub rows: usize, // 0 = unknown → decode until RTC/EOFB or input exhaustion
     pub black_is_1: bool,
     pub byte_align: bool,
+    pub end_of_line: bool,
+    pub end_of_block: bool,
+    /// Optional explicit `/DamagedRowsBeforeError` cap (ISO 32000-1 Table 11).
+    /// Applies only when `end_of_line` is `true` and `k >= 0`. When `None`
+    /// (absent from `/DecodeParms`), damaged Group 3 rows resync leniently at
+    /// the next EOL.
+    pub damaged_rows_before_error: Option<usize>,
+}
+
+impl Default for CcittParams {
+    fn default() -> Self {
+        Self {
+            k: 0,
+            columns: 1728,
+            rows: 0,
+            black_is_1: false,
+            byte_align: false,
+            end_of_line: false,
+            end_of_block: true,
+            damaged_rows_before_error: None,
+        }
+    }
 }
 
 impl CcittParams {
     pub fn from_dict(params: Option<&PdfDict>) -> Self {
         let g =
             |key: &str, default: i64| params.and_then(|p| p.get_i64(key).ok()).unwrap_or(default);
-        let b = |key: &str| {
+        let b = |key: &str, default: bool| {
             params
                 .and_then(|p| match p.get(key) {
                     Some(zpdf_core::PdfObject::Bool(v)) => Some(*v),
                     _ => None,
                 })
-                .unwrap_or(false)
+                .unwrap_or(default)
         };
+        let damaged_rows_before_error = params
+            .and_then(|p| p.get_i64("DamagedRowsBeforeError").ok())
+            .map(|v| v.max(0) as usize);
         CcittParams {
             k: g("K", 0),
             columns: g("Columns", 1728).max(1) as usize,
             rows: g("Rows", 0).max(0) as usize,
-            black_is_1: b("BlackIs1"),
-            byte_align: b("EncodedByteAlign"),
+            black_is_1: b("BlackIs1", false),
+            byte_align: b("EncodedByteAlign", false),
+            end_of_line: b("EndOfLine", false),
+            end_of_block: b("EndOfBlock", true),
+            damaged_rows_before_error,
         }
     }
 }
@@ -73,63 +102,242 @@ pub fn decode(data: &[u8], params: &CcittParams, budget: &mut DecodeBudget) -> R
     // elements, so both b1/b2 lookups fall through to `columns`.
     let mut reference: Vec<usize> = vec![columns, columns];
 
-    let two_d = params.k < 0;
+    if params.k < 0 {
+        decode_group4(
+            &mut reader,
+            params,
+            columns,
+            row_bytes,
+            max_rows,
+            &mut reference,
+            &mut out,
+            budget,
+        )?;
+    } else {
+        decode_group3(
+            &mut reader,
+            params,
+            columns,
+            row_bytes,
+            max_rows,
+            &mut reference,
+            &mut out,
+            budget,
+        )?;
+    }
 
-    let mut row_index = 0;
+    Ok(out)
+}
+
+/// Pad a partially decoded damaged row so all remaining pixels to the right
+/// render white (matching `hayro-ccitt` recovery).
+fn pad_partial_row_white(mut changes: Vec<usize>, columns: usize) -> Vec<usize> {
+    if !changes.len().is_multiple_of(2) {
+        let pos = changes.last().copied().unwrap_or(0).min(columns);
+        changes.push(pos);
+    }
+    changes
+}
+
+/// Group 4 (T.6, `/K < 0`) decoder with explicit EOFB (2×EOL) and optional EOL
+/// tolerance (ISO 32000-1 §7.4.6). Reference: `hayro-ccitt` `src/group4.rs`.
+#[allow(clippy::too_many_arguments)]
+fn decode_group4(
+    reader: &mut BitReader,
+    params: &CcittParams,
+    columns: usize,
+    row_bytes: usize,
+    max_rows: usize,
+    reference: &mut Vec<usize>,
+    out: &mut Vec<u8>,
+    budget: &mut DecodeBudget,
+) -> Result<()> {
+    let mut row_index = 0usize;
     while row_index < max_rows {
-        if reader.is_exhausted() {
+        // Group 4 does not require EOLs, but PDF allows them and signals EOFB
+        // with two consecutive EOLs (T.6 §2.4.1.1). Cap at 2 when EndOfBlock is
+        // true so trailing bytes after EOFB are not over-consumed.
+        let eol_count = if params.end_of_block {
+            reader.read_eols(2)
+        } else {
+            reader.read_eol_if_available()
+        };
+        if params.end_of_block && eol_count >= 2 {
+            break;
+        }
+        if reader.is_exhausted() || reader.zero_run().1.is_none() {
             break;
         }
 
-        // Group 3 framing: tolerate an EOL, and (for K>0) read the 1-D/2-D tag.
-        let mut line_is_2d = two_d;
-        if params.k >= 0 {
-            reader.skip_eol();
-            if reader.is_exhausted() {
-                break;
-            }
-            if params.k > 0 {
-                // 1 → 1-D line, 0 → 2-D line.
-                match reader.read_bit() {
-                    Some(0) => line_is_2d = true,
-                    Some(_) => line_is_2d = false,
-                    None => break,
-                }
-            }
-        }
-
-        let changes = if line_is_2d {
-            decode_row_2d(&mut reader, &reference, columns)
-        } else {
-            decode_row_1d(&mut reader, columns)
+        let Ok(changes) = decode_row_2d(reader, reference, columns) else {
+            break;
         };
 
-        let changes = match changes {
-            Some(c) => c,
-            None => break, // ran out of bits mid-row
-        };
-
-        // M1 Fix: Reserve budget for this row before allocating
         budget.reserve(row_bytes as u64)?;
-
-        // Pack the row: starts white, flips colour at each changing element.
         let mut row = vec![0u8; row_bytes];
         emit_row(&changes, columns, params.black_is_1, &mut row);
         out.extend_from_slice(&row);
 
-        // This line becomes the reference for the next.
-        reference = changes;
+        *reference = changes;
         reference.push(columns);
         reference.push(columns);
-
         row_index += 1;
 
         if params.byte_align {
             reader.align_to_byte();
         }
     }
+    Ok(())
+}
 
-    Ok(out)
+/// Read consecutive Group 3 EOLs, skipping the `1` tag bits inside a 2-D RTC
+/// (`6 × (EOL + 1)`, T.4 §4.2.4). Reference: `hayro-ccitt` `src/group3.rs`.
+fn read_group3_eols(reader: &mut BitReader, is_2d: bool) -> usize {
+    let mut eol_count = reader.read_eol_if_available();
+    if !is_2d {
+        return eol_count;
+    }
+
+    while eol_count > 0 {
+        let mut next = *reader;
+        if next.read_bit() != Some(1) {
+            break;
+        }
+        match next.read_eol_if_available() {
+            0 => {
+                // Only consume the trailing `1` tag bit if we already completed
+                // an RTC (6+ EOLs); otherwise it belongs to the next 1-D row.
+                if eol_count >= 6 {
+                    *reader = next;
+                }
+                break;
+            }
+            count => {
+                *reader = next;
+                eol_count += count;
+            }
+        }
+    }
+    eol_count
+}
+
+/// Group 3 (T.4, `/K >= 0`) 1-D and mixed 1-D/2-D decoder with damaged-row
+/// EOL resync, RTC (6×EOL) handling, `/DamagedRowsBeforeError`, and
+/// `/EncodedByteAlign` + EOL compatibility. Reference: `hayro-ccitt` `src/group3.rs`.
+#[allow(clippy::too_many_arguments)]
+fn decode_group3(
+    reader: &mut BitReader,
+    params: &CcittParams,
+    columns: usize,
+    row_bytes: usize,
+    max_rows: usize,
+    reference: &mut Vec<usize>,
+    out: &mut Vec<u8>,
+    budget: &mut DecodeBudget,
+) -> Result<()> {
+    let is_2d_stream = params.k > 0;
+    // PDF producers frequently omit `/EndOfLine true` even when EOLs are
+    // present; probe for a leading EOL before row 0.
+    let leading_eols = read_group3_eols(reader, is_2d_stream);
+    let mut has_eols = leading_eols > 0 || params.end_of_line;
+    if params.end_of_block && leading_eols >= 6 {
+        return Ok(());
+    }
+
+    let mut row_index = 0usize;
+    let mut damaged_rows = 0usize;
+
+    while row_index < max_rows {
+        if reader.is_exhausted() || reader.zero_run().1.is_none() {
+            break;
+        }
+
+        let line_start = *reader;
+        let row_result = if is_2d_stream {
+            match reader.read_bit() {
+                Some(0) => decode_row_2d(reader, reference, columns),
+                Some(_) => decode_row_1d(reader, columns),
+                None => Err(Vec::new()),
+            }
+        } else {
+            decode_row_1d(reader, columns)
+        };
+
+        let changes = match row_result {
+            Ok(c) => c,
+            Err(partial) => {
+                if !has_eols {
+                    break;
+                }
+                // Rewind to line start because a failing run/mode lookup may
+                // have partially consumed the EOL terminating this damaged row.
+                *reader = line_start;
+                if !reader.skip_to_eol() {
+                    // No terminating EOL remains in the stream; stop cleanly
+                    // unless an explicit DamagedRowsBeforeError cap is violated
+                    // while more rows were expected.
+                    if params.end_of_line && params.damaged_rows_before_error == Some(0) {
+                        return Err(Error::StreamDecode(
+                            "CCITTFaxDecode: damaged row exceeded /DamagedRowsBeforeError (0)"
+                                .into(),
+                        ));
+                    }
+                    break;
+                }
+                damaged_rows += 1;
+                if params.end_of_line {
+                    if let Some(limit) = params.damaged_rows_before_error {
+                        if damaged_rows > limit {
+                            return Err(Error::StreamDecode(format!(
+                                "CCITTFaxDecode: {damaged_rows} damaged rows exceeded /DamagedRowsBeforeError ({limit})"
+                            )));
+                        }
+                    }
+                }
+                pad_partial_row_white(partial, columns)
+            }
+        };
+
+        budget.reserve(row_bytes as u64)?;
+        let mut row = vec![0u8; row_bytes];
+        emit_row(&changes, columns, params.black_is_1, &mut row);
+        out.extend_from_slice(&row);
+
+        *reference = changes;
+        reference.push(columns);
+        reference.push(columns);
+        row_index += 1;
+
+        // With EOLs present, any byte-alignment padding zeros preceding an EOL
+        // act as T.4 fill bits whether the encoder aligned the start or the end
+        // of the EOL; aligning *before* reading the EOL would skip leading EOL
+        // zeros and truncate the image. Only byte-align explicitly when there
+        // are no EOLs.
+        if params.byte_align && !has_eols {
+            reader.align_to_byte();
+        }
+
+        let mut eol_count = read_group3_eols(reader, is_2d_stream);
+        let rows_done = params.rows > 0 && row_index >= params.rows;
+
+        // If the stream uses EOLs but none followed this row immediately, the
+        // line contained trailing extra bits: resync at the next EOL.
+        if eol_count == 0 && has_eols && !rows_done && !reader.is_exhausted() {
+            if reader.skip_to_eol() {
+                eol_count = read_group3_eols(reader, is_2d_stream);
+            } else {
+                has_eols = false;
+            }
+        }
+
+        // T.4 §4.1.4 / §4.2.4: Return to Control (RTC) is six consecutive EOLs
+        // (be lenient and stop on >= 6).
+        if params.end_of_block && eol_count >= 6 {
+            break;
+        }
+    }
+
+    Ok(())
 }
 
 /// Pack a run-length row (transition positions) into MSB-first 1-bpp samples.
@@ -165,12 +373,19 @@ fn emit_row(changes: &[usize], columns: usize, black_is_1: bool, row: &mut [u8])
 }
 
 /// Decode one 1-D (Modified Huffman) coded row → transition columns.
-fn decode_row_1d(reader: &mut BitReader, columns: usize) -> Option<Vec<usize>> {
+/// On an invalid code, premature EOL, or EOF, returns `Err(partial_changes)`
+/// containing transitions decoded before the failure.
+fn decode_row_1d(
+    reader: &mut BitReader,
+    columns: usize,
+) -> std::result::Result<Vec<usize>, Vec<usize>> {
     let mut changes = Vec::new();
     let mut a0 = 0usize;
     let mut white = true;
     while a0 < columns {
-        let run = read_run(reader, white)?;
+        let Some(run) = read_run(reader, white) else {
+            return Err(changes);
+        };
         a0 = (a0 + run).min(columns);
         changes.push(a0);
         white = !white;
@@ -178,18 +393,20 @@ fn decode_row_1d(reader: &mut BitReader, columns: usize) -> Option<Vec<usize>> {
         // same way the 2-D decoder does so a tiny input cannot allocate
         // millions of transitions.
         if changes.len() > columns + 2 {
-            return None;
+            return Err(changes);
         }
     }
-    Some(changes)
+    Ok(changes)
 }
 
 /// Decode one 2-D (READ) coded row against the reference line → transition cols.
+/// On an invalid mode/run code, premature EOL, or EOF, returns
+/// `Err(partial_changes)`.
 fn decode_row_2d(
     reader: &mut BitReader,
     reference: &[usize],
     columns: usize,
-) -> Option<Vec<usize>> {
+) -> std::result::Result<Vec<usize>, Vec<usize>> {
     let mut changes = Vec::new();
     let mut a0: i64 = -1;
     let mut color_white = true; // current coding colour
@@ -198,15 +415,22 @@ fn decode_row_2d(
     while a0 < columns as i64 {
         let (b1, b2) = find_b1_b2(&reference, a0, color_white, columns);
 
-        match read_mode(reader)? {
+        let Some(mode) = read_mode(reader) else {
+            return Err(changes);
+        };
+        match mode {
             Mode::Pass => {
                 // Run from a0 to b2 stays the current colour; no transition.
                 a0 = b2 as i64;
             }
             Mode::Horizontal => {
                 let start = if a0 < 0 { 0 } else { a0 as usize };
-                let run1 = read_run(reader, color_white)?;
-                let run2 = read_run(reader, !color_white)?;
+                let Some(run1) = read_run(reader, color_white) else {
+                    return Err(changes);
+                };
+                let Some(run2) = read_run(reader, !color_white) else {
+                    return Err(changes);
+                };
                 let a1 = (start + run1).min(columns);
                 let a2 = (a1 + run2).min(columns);
                 changes.push(a1);
@@ -224,10 +448,10 @@ fn decode_row_2d(
 
         if changes.len() > columns + 2 {
             // Malformed: more transitions than pixels.
-            break;
+            return Err(changes);
         }
     }
-    Some(changes)
+    Ok(changes)
 }
 
 /// A reference line prepared for b1 lookups.
@@ -412,6 +636,7 @@ fn match_code(reader: &mut BitReader, lut: &[u16]) -> Option<u16> {
 }
 
 /// MSB-first bit reader over a byte slice.
+#[derive(Clone, Copy)]
 struct BitReader<'a> {
     data: &'a [u8],
     bit: usize,
@@ -443,34 +668,71 @@ impl<'a> BitReader<'a> {
         self.bit / 8 >= self.data.len()
     }
 
-    /// Skip a single EOL code (000000000001) if present at the cursor, without
-    /// consuming anything otherwise.
-    fn skip_eol(&mut self) {
-        let save = self.bit;
-        // Up to a fill of zero bits then 000000000001.
-        let mut zeros = 0;
-        loop {
-            match self.read_bit() {
-                Some(0) => {
-                    zeros += 1;
-                    if zeros > 64 {
-                        self.bit = save;
-                        return;
-                    }
+    /// Count consecutive `0` bits from `self.bit`. Returns `(zeros, Some(after))`
+    /// where `after` is the reader positioned immediately past the terminating
+    /// `1` bit, or `(zeros, None)` if the rest of the stream is all zeros.
+    fn zero_run(&self) -> (usize, Option<Self>) {
+        let mut cursor = *self;
+        let mut zeros = 0usize;
+        // Fast byte skip once byte-aligned.
+        while !cursor.is_exhausted() {
+            if cursor.bit.is_multiple_of(8) {
+                let byte_idx = cursor.bit / 8;
+                let b = cursor.data[byte_idx];
+                if b == 0 {
+                    zeros += 8;
+                    cursor.bit += 8;
+                    continue;
                 }
-                Some(_) => {
-                    if zeros >= 11 {
-                        return; // consumed the EOL (11+ zeros then a 1)
-                    }
-                    self.bit = save;
-                    return;
-                }
-                None => {
-                    self.bit = save;
-                    return;
-                }
+                let lz = b.leading_zeros() as usize;
+                zeros += lz;
+                cursor.bit += lz + 1;
+                return (zeros, Some(cursor));
+            }
+            match cursor.read_bit() {
+                Some(0) => zeros += 1,
+                Some(_) => return (zeros, Some(cursor)),
+                None => return (zeros, None),
             }
         }
+        (zeros, None)
+    }
+
+    /// Consume up to `max` consecutive EOL codes (each `>= 11` zero bits
+    /// including optional fill, followed by a `1` bit). Returns the count.
+    fn read_eols(&mut self, max: usize) -> usize {
+        let mut count = 0usize;
+        while count < max {
+            let (zeros, Some(after)) = self.zero_run() else {
+                break;
+            };
+            if zeros < 11 {
+                break;
+            }
+            *self = after;
+            count += 1;
+        }
+        count
+    }
+
+    /// Consume all consecutive EOL codes at the cursor.
+    fn read_eol_if_available(&mut self) -> usize {
+        self.read_eols(usize::MAX)
+    }
+
+    /// Advance to the start of the next EOL (including any fill zeros before
+    /// it) without consuming it. Returns `false` (leaving cursor unchanged) if
+    /// no EOL exists in the remaining stream.
+    fn skip_to_eol(&mut self) -> bool {
+        let mut cursor = *self;
+        while let (zeros, Some(after)) = cursor.zero_run() {
+            if zeros >= 11 {
+                *self = cursor;
+                return true;
+            }
+            cursor = after;
+        }
+        false
     }
 }
 
@@ -561,6 +823,7 @@ mod tests {
             rows: 1,
             black_is_1: false,
             byte_align: false,
+            ..Default::default()
         };
         let out = decode_test(&data, &p).unwrap();
         // 8 white pixels, BlackIs1 false → white = sample 1 → 0xFF
@@ -579,6 +842,7 @@ mod tests {
             rows: 1,
             black_is_1: false,
             byte_align: false,
+            ..Default::default()
         };
         let out = decode_test(&data, &p).unwrap();
         // pixels WWWBBWWW, white=1 black=0 → 1110 0111 = 0xE7
@@ -596,6 +860,7 @@ mod tests {
             rows: 1,
             black_is_1: true,
             byte_align: false,
+            ..Default::default()
         };
         let out = decode_test(&data, &p).unwrap();
         // WWWBBWWW, white=0 black=1 → 0001 1000 = 0x18
@@ -613,7 +878,7 @@ mod tests {
         }
         let data = bits_to_bytes(&bits);
         let mut reader = BitReader::new(&data);
-        assert!(decode_row_1d(&mut reader, 1000).is_none());
+        assert!(decode_row_1d(&mut reader, 1000).is_err());
         // Running out of input also yields None: the cap must stop the row
         // after ~1000 transitions, long before the 8000 coded runs end.
         assert!(
@@ -637,6 +902,7 @@ mod tests {
             rows: 1_000_000_000,
             black_is_1: false,
             byte_align: false,
+            ..Default::default()
         };
         let out = decode_test(&data, &p).unwrap();
         assert!(
@@ -664,6 +930,7 @@ mod tests {
             rows: 6,
             black_is_1: false,
             byte_align: false,
+            ..Default::default()
         };
         let out = decode_test(&bits_to_bytes(bits), &p).unwrap();
         assert_eq!(out, vec![0xE7, 0xE7, 0xFF, 0xC3, 0xE0, 0xC0]);
@@ -773,6 +1040,7 @@ mod tests {
             rows: 4,
             black_is_1: false,
             byte_align: false,
+            ..Default::default()
         };
         let start = std::time::Instant::now();
         let out = decode_test(&bits.out, &p).unwrap();
@@ -825,5 +1093,308 @@ mod tests {
             out.push(cur << (8 - n));
         }
         out
+    }
+
+    const EOL: &str = "000000000001";
+
+    #[test]
+    fn group3_1d_damaged_row_resyncs_at_next_eol_and_stops_at_rtc() {
+        // Issue #174: Group 3 1-D stream with 3 rows where row 1 is corrupted
+        // mid-row and followed by a valid EOL, then row 2, then 6xEOL RTC +
+        // trailing junk that must not produce extra rows.
+        let mut bits = Bits::default();
+        bits.push(EOL);
+        // Row 0: W3 (1000) B2 (11) W3 (1000) -> WWWBBWWW = 0xE7
+        bits.push("1000111000");
+        bits.push(EOL);
+        // Row 1 (damaged): W3 (1000) B2 (11) then invalid premature EOL/corrupt bits
+        bits.push("100011");
+        bits.push("00000000"); // 8 zeros + EOL -> invalid white code mid-row
+        bits.push(EOL);
+        // Row 2: W2 (0111) B4 (011) W2 (0111) -> WWBBBBWW = 0xC3
+        bits.push("01110110111");
+        // RTC: 6 consecutive EOLs
+        for _ in 0..6 {
+            bits.push(EOL);
+        }
+        // Trailing data after RTC must be ignored when EndOfBlock=true
+        bits.push("100110000110111");
+
+        let p = CcittParams {
+            k: 0,
+            columns: 8,
+            rows: 0,
+            end_of_line: true,
+            end_of_block: true,
+            ..Default::default()
+        };
+        let out = decode_test(&bits.out, &p).unwrap();
+        // Row 0 = 0xE7, Row 1 = partial W3 B2 padded white -> 0xE7, Row 2 = 0xC3
+        assert_eq!(out, vec![0xE7, 0xE7, 0xC3]);
+    }
+
+    #[test]
+    fn group3_2d_damaged_row_resyncs_and_stops_at_rtc() {
+        // Group 3 mixed 1-D/2-D (K = 2) with a corrupted 2-D row followed by
+        // EOL + 1-D row + 2-D RTC (6 × (EOL + 1)) + trailing junk.
+        let mut bits = Bits::default();
+        bits.push(EOL);
+        // Row 0 (tag 1 = 1-D): W3 B2 W3 -> 0xE7
+        bits.push("1");
+        bits.push("1000111000");
+        bits.push(EOL);
+        // Row 1 (tag 0 = 2-D): corrupted code (tag 0 + 6 zeros + 1 = 7 zeros < 11, not an EOL, invalid 2-D mode)
+        bits.push("0");
+        bits.push("0000001");
+        bits.push(EOL);
+        // Row 2 (tag 1 = 1-D): W2 B4 W2 -> 0xC3
+        bits.push("1");
+        bits.push("01110110111");
+        // 2-D RTC: 6 × (EOL + 1)
+        for _ in 0..6 {
+            bits.push(EOL);
+            bits.push("1");
+        }
+        // Trailing row after RTC must not be decoded
+        bits.push("100110000110111");
+
+        let p = CcittParams {
+            k: 2,
+            columns: 8,
+            rows: 0,
+            end_of_line: true,
+            end_of_block: true,
+            ..Default::default()
+        };
+        let out = decode_test(&bits.out, &p).unwrap();
+        assert_eq!(out, vec![0xE7, 0xFF, 0xC3]);
+    }
+
+    #[test]
+    fn group3_encoded_byte_align_with_eols_handles_both_eol_alignments() {
+        // Issue #174: EncodedByteAlign=true with EOLs must not align before
+        // looking for the EOL (which used to eat leading EOL zeros and truncate).
+        //
+        // Case A: fill zeros before EOL so the EOL *ends* on a byte boundary.
+        // Row 0: W2(0111) B2(11) W4(1011) = 10 bits -> 2 fill zeros + 12-bit EOL = 24 bits!
+        // Notice: aligning at bit 10 would jump to bit 16, leaving only 8 bits of EOL!
+        let mut bits_end_aligned = Bits::default();
+        bits_end_aligned.push("0000"); // leading fill so initial EOL ends on byte boundary (16 bits)
+        bits_end_aligned.push(EOL);
+        bits_end_aligned.push("0111111011"); // 10 bits: WWBBWWWW = 0xCF
+        bits_end_aligned.push("00"); // 2 fill bits so EOL ends at bit 24 (byte-aligned)
+        bits_end_aligned.push(EOL);
+        bits_end_aligned.push("1000111000"); // 10 bits: WWWBBWWW = 0xE7
+        bits_end_aligned.push("00");
+        bits_end_aligned.push(EOL);
+        bits_end_aligned.push("01110110111"); // 11 bits: WWBBBBWW = 0xC3
+        bits_end_aligned.push("0"); // 1 fill bit so EOL ends at bit 24
+        bits_end_aligned.push(EOL);
+
+        let p = CcittParams {
+            k: 0,
+            columns: 8,
+            rows: 3,
+            byte_align: true,
+            end_of_line: true,
+            end_of_block: true,
+            ..Default::default()
+        };
+        let out_a = decode_test(&bits_end_aligned.out, &p).unwrap();
+        assert_eq!(out_a, vec![0xCF, 0xE7, 0xC3]);
+
+        // Case B: fill zeros before EOL so the EOL *starts* on a byte boundary.
+        let mut bits_start_aligned = Bits::default();
+        bits_start_aligned.push(EOL); // byte 0..1.5
+        bits_start_aligned.push("0111111011"); // 10 bits -> bit 22
+        bits_start_aligned.push("00"); // 2 fill zeros to bit 24 (byte boundary)
+        bits_start_aligned.push(EOL); // byte 3..4.5
+        bits_start_aligned.push("1000111000"); // 10 bits -> bit 46
+        bits_start_aligned.push("00"); // 2 fill zeros to bit 48
+        bits_start_aligned.push(EOL);
+        bits_start_aligned.push("01110110111"); // 11 bits
+        bits_start_aligned.push("0");
+        bits_start_aligned.push(EOL);
+
+        let out_b = decode_test(&bits_start_aligned.out, &p).unwrap();
+        assert_eq!(out_b, vec![0xCF, 0xE7, 0xC3]);
+
+        // Case C: EncodedByteAlign=true WITHOUT EOLs still byte-aligns every row.
+        let mut bits_no_eol = Bits::default();
+        bits_no_eol.push("0111111011"); // 10 bits
+        bits_no_eol.push("000000"); // pad to 16 bits
+        bits_no_eol.push("1000111000"); // 10 bits
+        bits_no_eol.push("000000"); // pad to 16 bits
+        bits_no_eol.push("01110110111"); // 11 bits
+        bits_no_eol.push("00000"); // pad to 16 bits
+
+        let p_no_eol = CcittParams {
+            k: 0,
+            columns: 8,
+            rows: 3,
+            byte_align: true,
+            end_of_line: false,
+            end_of_block: false,
+            ..Default::default()
+        };
+        let out_c = decode_test(&bits_no_eol.out, &p_no_eol).unwrap();
+        assert_eq!(out_c, vec![0xCF, 0xE7, 0xC3]);
+    }
+
+    #[test]
+    fn damaged_rows_before_error_is_honoured_when_end_of_line_true() {
+        // Two damaged rows separated by valid rows (`000000001` is invalid in
+        // WHITE_CODES and has 8 < 11 zeros so it is not an EOL).
+        let mut bits = Bits::default();
+        bits.push(EOL);
+        bits.push("000000001"); // damaged row 0
+        bits.push(EOL);
+        bits.push("1000111000"); // valid row 1: 0xE7
+        bits.push(EOL);
+        bits.push("000000001"); // damaged row 2
+        bits.push(EOL);
+        bits.push("01110110111"); // valid row 3: 0xC3
+        bits.push(EOL);
+
+        let base = CcittParams {
+            k: 0,
+            columns: 8,
+            rows: 4,
+            end_of_line: true,
+            ..Default::default()
+        };
+        // Limit 2 tolerates both damaged rows.
+        let ok = decode_test(
+            &bits.out,
+            &CcittParams {
+                damaged_rows_before_error: Some(2),
+                ..base
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, vec![0xFF, 0xE7, 0xFF, 0xC3]);
+
+        // Limit 1 rejects on the second damaged row.
+        assert!(decode_test(
+            &bits.out,
+            &CcittParams {
+                damaged_rows_before_error: Some(1),
+                ..base
+            },
+        )
+        .is_err());
+
+        // Limit 0 rejects on the first damaged row.
+        assert!(decode_test(
+            &bits.out,
+            &CcittParams {
+                damaged_rows_before_error: Some(0),
+                ..base
+            },
+        )
+        .is_err());
+
+        // ISO 32000-1 Table 11: DamagedRowsBeforeError is ignored when EndOfLine is false.
+        let ignored = decode_test(
+            &bits.out,
+            &CcittParams {
+                end_of_line: false,
+                damaged_rows_before_error: Some(0),
+                ..base
+            },
+        )
+        .unwrap();
+        assert_eq!(ignored, vec![0xFF, 0xE7, 0xFF, 0xC3]);
+    }
+
+    #[test]
+    fn group4_end_of_block_stops_at_eofb_and_honours_false() {
+        let mut bits = Bits::default();
+        // Row 0: H(W3, B2), V0 -> 0xE7
+        bits.push("0011000111");
+        // Row 1: V0, V0, V0 -> 0xE7
+        bits.push("111");
+        // EOFB: 2 consecutive EOLs
+        bits.push(EOL);
+        bits.push(EOL);
+        // Trailing row bits after EOFB: P, V0 -> 0xFF
+        bits.push("00011");
+
+        let p_eob = CcittParams {
+            k: -1,
+            columns: 8,
+            rows: 0,
+            end_of_block: true,
+            ..Default::default()
+        };
+        let out_eob = decode_test(&bits.out, &p_eob).unwrap();
+        assert_eq!(out_eob, vec![0xE7, 0xE7]);
+
+        let p_no_eob = CcittParams {
+            k: -1,
+            columns: 8,
+            rows: 3,
+            end_of_block: false,
+            ..Default::default()
+        };
+        let out_no_eob = decode_test(&bits.out, &p_no_eob).unwrap();
+        assert_eq!(out_no_eob, vec![0xE7, 0xE7, 0xFF]);
+    }
+
+    #[test]
+    fn from_dict_parses_all_ccitt_decode_parms() {
+        let defaults = CcittParams::from_dict(None);
+        assert_eq!(defaults.k, 0);
+        assert_eq!(defaults.columns, 1728);
+        assert_eq!(defaults.rows, 0);
+        assert!(!defaults.black_is_1);
+        assert!(!defaults.byte_align);
+        assert!(!defaults.end_of_line);
+        assert!(defaults.end_of_block);
+        assert_eq!(defaults.damaged_rows_before_error, None);
+
+        let mut dict = PdfDict::new();
+        dict.insert(
+            zpdf_core::PdfName::new("K"),
+            zpdf_core::PdfObject::Integer(4),
+        );
+        dict.insert(
+            zpdf_core::PdfName::new("Columns"),
+            zpdf_core::PdfObject::Integer(640),
+        );
+        dict.insert(
+            zpdf_core::PdfName::new("Rows"),
+            zpdf_core::PdfObject::Integer(480),
+        );
+        dict.insert(
+            zpdf_core::PdfName::new("BlackIs1"),
+            zpdf_core::PdfObject::Bool(true),
+        );
+        dict.insert(
+            zpdf_core::PdfName::new("EncodedByteAlign"),
+            zpdf_core::PdfObject::Bool(true),
+        );
+        dict.insert(
+            zpdf_core::PdfName::new("EndOfLine"),
+            zpdf_core::PdfObject::Bool(true),
+        );
+        dict.insert(
+            zpdf_core::PdfName::new("EndOfBlock"),
+            zpdf_core::PdfObject::Bool(false),
+        );
+        dict.insert(
+            zpdf_core::PdfName::new("DamagedRowsBeforeError"),
+            zpdf_core::PdfObject::Integer(3),
+        );
+
+        let parsed = CcittParams::from_dict(Some(&dict));
+        assert_eq!(parsed.k, 4);
+        assert_eq!(parsed.columns, 640);
+        assert_eq!(parsed.rows, 480);
+        assert!(parsed.black_is_1);
+        assert!(parsed.byte_align);
+        assert!(parsed.end_of_line);
+        assert!(!parsed.end_of_block);
+        assert_eq!(parsed.damaged_rows_before_error, Some(3));
     }
 }
