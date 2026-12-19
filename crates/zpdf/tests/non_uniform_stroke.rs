@@ -1,6 +1,9 @@
 //! Regression tests for Issue #165: stroke widths and dashes under a
 //! non-uniform CTM (ISO 32000-1 §8.4.3.2, §8.4.3.6, §8.5.3.2).
 
+#![cfg(any(feature = "cpu-render", feature = "gpu-render"))]
+
+#[cfg(feature = "cpu-render")]
 use zpdf::cpu::CpuRenderer;
 use zpdf::display_list::{DisplayList, Path, RenderCommand, StrokeStyle};
 use zpdf::{ContentInterpreter, Rect, RenderBackend};
@@ -89,6 +92,7 @@ fn interpret_page(pdf_bytes: &[u8]) -> DisplayList {
     interp.interpret(&content)
 }
 
+#[cfg(feature = "cpu-render")]
 #[test]
 fn non_uniform_ctm_ellipse_stroke_thickness_differs_along_both_axes_cpu() {
     // Issue #165 minimal reproduction:
@@ -172,6 +176,7 @@ fn direct_ellipse_stroke_display_list() -> DisplayList {
     dl
 }
 
+#[cfg(feature = "cpu-render")]
 #[test]
 fn direct_stroke_style_transform_ellipse_differs_along_both_axes_cpu() {
     let dl = direct_ellipse_stroke_display_list();
@@ -193,6 +198,7 @@ fn direct_stroke_style_transform_ellipse_differs_along_both_axes_cpu() {
     );
 }
 
+#[cfg(feature = "cpu-render")]
 #[test]
 fn non_uniform_ctm_dashed_hairline_scales_dashes_directionally_cpu() {
     // Zero-width dashed hairline (`0 w [10 10] 0 d`) under `2 0 0 0.5 0 0 cm`:
@@ -240,8 +246,10 @@ fn non_uniform_ctm_dashed_hairline_scales_dashes_directionally_cpu() {
         !is_dark(90, 70),
         "second horizontal hairline gap [80..100] must be white"
     );
+    assert!(is_dark(20, 107) && !is_dark(20, 102) && is_dark(20, 97));
 }
 
+#[cfg(feature = "cpu-render")]
 #[test]
 fn non_uniform_ctm_dashes_scale_directionally_cpu() {
     // Under `2 0 0 0.5 0 0 cm`, a user-space `[10 10] 0 d` dash pattern produces:
@@ -305,8 +313,12 @@ fn non_uniform_ctm_dashes_scale_directionally_cpu() {
 fn non_uniform_ctm_ellipse_and_dashes_match_on_gpu() {
     use zpdf::gpu::{GpuContext, WgpuRenderer};
 
-    let Ok(ctx) = GpuContext::new_headless() else {
-        return;
+    let ctx = match GpuContext::new_headless() {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            eprintln!("skipping GPU non-uniform stroke regression (no adapter?): {error}");
+            return;
+        }
     };
     let content = format!(
         "0 0 0 RG 2 0 0 0.5 0 0 cm 10 w {} S",
@@ -342,8 +354,25 @@ fn non_uniform_ctm_ellipse_and_dashes_match_on_gpu() {
         (18..=22).contains(&d_left) && (4..=6).contains(&d_top),
         "GPU direct StrokeStyle::transform pole thicknesses must be ~20px / ~5px, got left={d_left}, top={d_top}"
     );
+
+    // Align the hairline with pixel centers. Along Y each 10-unit
+    // user-space dash/gap spans 5 pixels, even though X scales by 2.
+    let dashed = interpret_page(&minimal_pdf(
+        100.0,
+        100.0,
+        "2 0 0 .5 .5 0 cm 0 w [10 10] 0 d 10 20 m 10 180 l S",
+    ));
+    let img = gpu
+        .render_display_list(&dashed, 1.0)
+        .expect("gpu dashed hairline");
+    let dark = |y: u32| img.data[((y * img.width + 20) * 4) as usize] < 128;
+    assert!(
+        dark(87) && !dark(82) && dark(77),
+        "expected 5px vertical dashes"
+    );
 }
 
+#[cfg(feature = "cpu-render")]
 #[test]
 fn non_uniform_stroke_clip_respects_directional_width() {
     // PushClipStroke on a horizontal line with `2 0 0 0.5` transform and user
