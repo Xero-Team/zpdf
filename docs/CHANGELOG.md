@@ -234,6 +234,14 @@
     symbol ID (keeping arithmetic `IARI` / Huffman refinement bits synchronized)
     and report the skipped count once per region.
 
+### Content (`zpdf-content`)
+
+- Parse integers and reals directly from bytes in
+  `ContentTokenizer::read_number` without UTF-8 conversion or `str::parse`
+  (accumulating `i64` directly with `f64` overflow fallback, using an exact
+  0-ULP IEEE-754 `f64` fast path for up to 15 significant digits and 22
+  fractional digits, and preserving lenient mid-number minus handling). (#176)
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new
