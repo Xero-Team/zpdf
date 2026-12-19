@@ -2512,6 +2512,7 @@ impl<'a> CpuRenderer<'a> {
             keep
         });
         self.pooled_surface_bytes = kept_bytes;
+        self.trim_band_masks(w, h);
 
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
@@ -4053,6 +4054,31 @@ impl<'a> CpuRenderer<'a> {
             None => data.fill(0),
         }
         self.mask_pool.push(mask);
+    }
+
+    /// Keep page and reusable crop masks evictable during replay. Afterwards
+    /// keep at most one band's worth of incompatible sizes, newest first.
+    fn trim_band_masks(&mut self, width: u32, height: u32) {
+        let mut spare = (u64::from(width) * u64::from(height)).min(MAX_COVERAGE_BAND_BYTES / 8);
+        self.mask_pool.reverse();
+        self.mask_pool.retain(|mask| {
+            // A nested band can be smaller than its enclosing page or crop.
+            if mask.width() >= width && mask.height() >= height {
+                return true;
+            }
+            let bounds = PaintedBounds::whole(mask.width(), mask.height());
+            if bounds.expand_for_clip_reuse(width, height) == bounds {
+                return true;
+            }
+            let bytes = mask.data().len() as u64;
+            if bytes > spare {
+                self.clip_mask_bytes -= bytes;
+                return false;
+            }
+            spare -= bytes;
+            true
+        });
+        self.mask_pool.reverse();
     }
 
     /// A fully transparent `width`×`height` surface: a pooled one, or a new
@@ -6202,6 +6228,7 @@ impl<'a> CpuRenderer<'a> {
             keep
         });
         self.pooled_surface_bytes = kept_bytes;
+        self.trim_band_masks(w, h);
 
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
@@ -6639,12 +6666,13 @@ impl<'a> CpuRenderer<'a> {
     }
 
     /// Maximum number of simultaneously open groups inside a mask, including
-    /// groups in its child masks. Memoize only complete answers: a list may
-    /// be reached from siblings with different remaining depth.
+    /// groups in child masks and independent tiles. Only memoize complete
+    /// answers as siblings can reach a list with different remaining depths.
     fn mask_group_depth(
         &mut self,
         list: &DisplayList,
         remaining: usize,
+        tile_depth: usize,
         memo: &mut HashMap<*const DisplayList, usize>,
     ) -> Option<usize> {
         let id = std::ptr::from_ref(list);
@@ -6657,37 +6685,51 @@ impl<'a> CpuRenderer<'a> {
             if idx & 63 == 0 && self.check_deadline() {
                 return None;
             }
-            match cmd {
+            let paint = match cmd {
                 RenderCommand::PushBlendGroup { mask, .. } => {
                     open += 1;
                     let available = remaining.checked_sub(open)?;
                     let nested = match mask {
-                        Some(child) => self.mask_group_depth(&child.commands, available, memo)?,
+                        Some(child) => {
+                            self.mask_group_depth(&child.commands, available, tile_depth, memo)?
+                        }
                         None => 0,
                     };
                     required = required.max(open + nested);
+                    continue;
                 }
-                RenderCommand::PopBlendGroup => open = open.checked_sub(1)?,
-                // Tile and Type 3 programs can open additional groups outside
-                // this command list. Keep the exact limit for those masks.
-                RenderCommand::FillPath {
-                    paint: Paint::Tiling(_),
-                    ..
+                RenderCommand::PopBlendGroup => {
+                    open = open.checked_sub(1)?;
+                    continue;
                 }
-                | RenderCommand::StrokePath {
-                    paint: Paint::Tiling(_),
-                    ..
-                } => return None,
-                RenderCommand::DrawGlyphRun(run)
-                    if matches!(run.paint, Paint::Tiling(_))
-                        || self
-                            .font_cache
-                            .and_then(|fc| fc.get(run.font_id))
-                            .is_some_and(|font| font.is_type3()) =>
-                {
-                    return None
+                RenderCommand::FillPath { paint, .. } | RenderCommand::StrokePath { paint, .. } => {
+                    paint
                 }
-                _ => {}
+                RenderCommand::DrawGlyphRun(run) => {
+                    if self
+                        .font_cache
+                        .and_then(|fc| fc.get(run.font_id))
+                        .is_some_and(|font| font.is_type3())
+                    {
+                        return None;
+                    }
+                    &run.paint
+                }
+                _ => continue,
+            };
+            if let Paint::Tiling(tile) = paint {
+                // Independent cells inherit the current group depth without
+                // opening a group. Backdrop replay can add synthetic groups.
+                if tile_depth >= MAX_TILING_DEPTH || self.tiling_is_backdrop_dependent(tile) {
+                    return None;
+                }
+                let nested = self.mask_group_depth(
+                    &tile.commands,
+                    remaining.checked_sub(open)?,
+                    tile_depth + 1,
+                    memo,
+                )?;
+                required = required.max(open + nested);
             }
         }
         if open != 0 {
@@ -6781,6 +6823,7 @@ impl<'a> CpuRenderer<'a> {
                 let (key, required_depth) = match self.mask_group_depth(
                     &mask.commands,
                     remaining.min(64),
+                    0,
                     &mut HashMap::new(),
                 ) {
                     Some(depth) => (shared, depth),
@@ -13260,6 +13303,50 @@ mod tests {
     }
 
     #[test]
+    fn banded_replay_bounds_idle_masks_across_varying_widths() {
+        let mut r = CpuRenderer::new().with_render_budget(None);
+        r.begin_page(&PageRenderInfo {
+            page_rect: Rect::new(0.0, 0.0, 128.0, 128.0),
+            scale: 1.0,
+            background: Color::white(),
+        })
+        .unwrap();
+        let clip = RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 64.0, 128.0),
+            rule: FillRule::NonZero,
+        };
+        r.execute_commands(&[clip.clone(), RenderCommand::PopClip])
+            .unwrap();
+        let crop = r.take_mask(64, 128).unwrap();
+        r.recycle_mask(crop, None);
+        for width in 111..=126 {
+            r.execute_commands(&[
+                group_cmd(BlendMode::Multiply, false, 1.0, None),
+                clip.clone(),
+                solid_rect(Color::rgb(1.0, 0.0, 0.0), 0.0, 0.0, f64::from(width), 128.0),
+                RenderCommand::PopClip,
+                RenderCommand::PopBlendGroup,
+            ])
+            .unwrap();
+        }
+        let pooled: u64 = r.mask_pool.iter().map(|m| m.data().len() as u64).sum();
+        assert_eq!(r.clip_mask_bytes, pooled);
+        assert!(
+            pooled <= 2 * 128 * 128 + 64 * 128,
+            "retained {pooled} mask bytes"
+        );
+        let spent = r.clip_pixel_spent;
+        for width in [128, 64, 127] {
+            let mask = r.take_mask(width, 128).unwrap();
+            r.recycle_mask(mask, None);
+        }
+        assert_eq!(r.clip_pixel_spent, spent);
+        let page = r.end_page().unwrap();
+        assert_eq!(px(&page, 63, 64), [255, 0, 0, 255]);
+        assert_eq!(px(&page, 64, 64), [255; 4]);
+    }
+
+    #[test]
     fn banded_non_isolated_screen_group_matches_single_pass() {
         // Verify multi-band slicing in `finish_recorded_non_isolated_group_budgeted`
         // (including active clip mask and soft mask) matches a single full pass
@@ -16402,9 +16489,12 @@ mod tests {
         assert!(!bounds.is_empty() && bounds.area() < 100 * 100);
         assert_eq!(cache.len(), 5);
         let mut depths = HashMap::new();
-        assert_eq!(r.mask_group_depth(&mask.commands, 5, &mut depths), Some(5));
+        assert_eq!(
+            r.mask_group_depth(&mask.commands, 5, 0, &mut depths),
+            Some(5)
+        );
         assert_eq!(depths.len(), 5);
-        assert_eq!(r.mask_group_depth(&mask.commands, 4, &mut depths), None);
+        assert_eq!(r.mask_group_depth(&mask.commands, 4, 0, &mut depths), None);
         // At a different depth the same list reaches the scan limit.
         assert!(r.soft_mask_needs_parent_bounds(&mask, 4, &mut cache));
         assert!(!r.soft_mask_needs_parent_bounds(&mask, 0, &mut cache));
@@ -16432,7 +16522,7 @@ mod tests {
         let mut r = CpuRenderer::new();
         r.deadline = Some(zpdf_core::time::Instant::now());
         let mut depths = HashMap::new();
-        assert_eq!(r.mask_group_depth(&mask.commands, 5, &mut depths), None);
+        assert_eq!(r.mask_group_depth(&mask.commands, 5, 0, &mut depths), None);
         assert!(r.over_budget);
         assert!(depths.is_empty());
     }
@@ -16611,9 +16701,76 @@ mod tests {
 
     #[test]
     fn shared_mask_planes_ignore_unused_depth_headroom() {
+        assert_shared_mask_planes(Paint::Solid(Color::white()));
+    }
+
+    #[test]
+    fn shared_mask_planes_reuse_simple_tiles_at_different_depths() {
+        let bbox = Rect::new(0.0, 0.0, 16.0, 16.0);
+        let mut cell = DisplayList::new(bbox);
+        cell.push(solid_rect(Color::rgb(0.2, 0.4, 0.8), 0.0, 0.0, 16.0, 16.0));
+        assert_shared_mask_planes(mask_tile(cell));
+    }
+
+    fn mask_tile(cell: DisplayList) -> Paint {
+        Paint::Tiling(Arc::new(TilingPattern {
+            bbox: cell.page_rect,
+            commands: Arc::new(cell),
+            x_step: 16.0,
+            y_step: 16.0,
+            matrix: zpdf_core::Matrix::identity(),
+            tiling_type: 1,
+        }))
+    }
+
+    #[test]
+    fn mask_depth_counts_tile_groups_and_restricts_backdrop_replay() {
+        let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+        let tiled = |mode| {
+            let mut cell = DisplayList::new(rect);
+            cell.push(group_cmd(mode, true, 0.5, None));
+            cell.push(solid_rect(Color::white(), 0.0, 0.0, 16.0, 16.0));
+            cell.push(RenderCommand::PopBlendGroup);
+            let mut mask = DisplayList::new(rect);
+            mask.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            mask.push(RenderCommand::FillPath {
+                path: rect_path(0.0, 0.0, 16.0, 16.0),
+                rule: FillRule::NonZero,
+                paint: mask_tile(cell),
+                alpha: 1.0,
+                overprint: None,
+            });
+            mask.push(RenderCommand::PopBlendGroup);
+            mask
+        };
+        let mut r = CpuRenderer::new();
+        let normal = tiled(BlendMode::Normal);
+        assert_eq!(r.mask_group_depth(&normal, 1, 0, &mut HashMap::new()), None);
+        assert_eq!(
+            r.mask_group_depth(&normal, 2, 0, &mut HashMap::new()),
+            Some(2)
+        );
+        assert_eq!(
+            r.mask_group_depth(&normal, 2, MAX_TILING_DEPTH, &mut HashMap::new()),
+            None
+        );
+        let multiply = tiled(BlendMode::Multiply);
+        assert_eq!(
+            r.mask_group_depth(&multiply, 2, 0, &mut HashMap::new()),
+            None
+        );
+    }
+
+    fn assert_shared_mask_planes(leaf: Paint) {
         let rect = Rect::new(0.0, 0.0, 32.0, 32.0);
         let mut list = DisplayList::new(rect);
-        list.push(solid_rect(Color::white(), 0.0, 0.0, 16.0, 32.0));
+        list.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 16.0, 32.0),
+            rule: FillRule::NonZero,
+            paint: leaf,
+            alpha: 1.0,
+            overprint: None,
+        });
         for level in 1..=5 {
             let mask = SoftMask {
                 kind: SoftMaskKind::Alpha,

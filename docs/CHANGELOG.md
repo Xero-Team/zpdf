@@ -53,8 +53,9 @@
     scratch budgets allow. Keep parent dimensions for Type 3 glyph programs
     with unknown clip requirements. Keep a common parent window for repeated
     soft masks and share coverage when the remaining nesting limit can fit
-    the entire mask. Round crops containing clips up to reusable sizes and
-    let banded rendering reuse or evict idle masks within the page budget.
+    the entire mask, including backdrop-independent tiling cells. Round
+    clipped crops up to reusable sizes. Banded rendering can reuse or evict
+    idle masks and keeps at most one band of incompatible mask sizes.
   - Evict incompatible idle surfaces in FIFO order before a new blend-group
     allocation so slightly different near-page-sized crops cannot accumulate.
 
