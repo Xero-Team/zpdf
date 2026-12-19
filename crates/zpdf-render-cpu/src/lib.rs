@@ -605,6 +605,8 @@ struct BlendEntry {
     /// Rasterized soft-mask coverage (one byte per pixel), multiplied into the
     /// group before compositing.
     mask: Option<Arc<[u8]>>,
+    /// A patterned image stencil defines shape even inside a knockout group.
+    mask_is_stencil: bool,
     outer_clip: Option<OuterClip>,
     /// Knockout group: each element composites against the group's initial
     /// backdrop rather than the accumulation of preceding elements.
@@ -4251,6 +4253,7 @@ impl<'a> CpuRenderer<'a> {
                     blend_mode,
                     alpha,
                     mask: None,
+                    mask_is_stencil: false,
                     outer_clip: None,
                     knockout: false,
                     backdrop: None,
@@ -4301,6 +4304,7 @@ impl<'a> CpuRenderer<'a> {
                     blend_mode,
                     alpha,
                     mask: None,
+                    mask_is_stencil: false,
                     outer_clip: None,
                     knockout: false,
                     backdrop: None,
@@ -4351,6 +4355,7 @@ impl<'a> CpuRenderer<'a> {
             blend_mode,
             alpha,
             mask: mask_plane,
+            mask_is_stencil: mask.is_some_and(SoftMask::is_stencil),
             outer_clip,
             knockout,
             backdrop,
@@ -4524,6 +4529,7 @@ impl<'a> CpuRenderer<'a> {
                     blend_mode: rec.blend_mode,
                     alpha: rec.alpha,
                     mask: None,
+                    mask_is_stencil: false,
                     outer_clip: None,
                     knockout: false,
                     backdrop: None,
@@ -5310,10 +5316,14 @@ impl<'a> CpuRenderer<'a> {
             return;
         }
 
-        // A knockout parent needs the child's coverage before either the
-        // group opacity or the soft mask attenuates the premultiplied source.
+        // Fold stencil coverage before deriving knockout shape from the
+        // child's alpha. An ordinary /SMask attenuates only the source.
         let knockout_parent = self.in_knockout();
-        let fold_mask = entry.mask.as_deref().filter(|_| !knockout_parent);
+        let (fold_mask, opacity_mask) = if knockout_parent && !entry.mask_is_stencil {
+            (None, entry.mask.as_deref())
+        } else {
+            (entry.mask.as_deref(), None)
+        };
         // Fold the soft mask into the group: premultiplied RGBA scales
         // uniformly by the per-pixel mask coverage. Confined to the composite
         // region — outside it the group is transparent, and a transparent pixel
@@ -5387,7 +5397,7 @@ impl<'a> CpuRenderer<'a> {
                     &group_pixmap,
                     region,
                     clip,
-                    entry.mask.as_deref(),
+                    opacity_mask,
                     paint.opacity,
                 );
             } else if let Some(rect) = region.to_rect() {

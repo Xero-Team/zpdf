@@ -62,6 +62,10 @@ fn render_pdf_at_scale(pdf_bytes: &[u8], scale: f32) -> zpdf::cpu::RenderedPage 
 }
 
 fn pattern_page(shading: &[u8], content: &str) -> Vec<u8> {
+    pattern_page_with_matrix(shading, content, "1 0 0.5 1 0 0")
+}
+
+fn pattern_page_with_matrix(shading: &[u8], content: &str, matrix: &str) -> Vec<u8> {
     assemble_pdf(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -76,7 +80,8 @@ fn pattern_page(shading: &[u8], content: &str) -> Vec<u8> {
         )
         .into_bytes(),
         shading.to_vec(),
-        b"<< /Type /Pattern /PatternType 2 /Matrix [1 0 0.5 1 0 0] /Shading 5 0 R >>".to_vec(),
+        format!("<< /Type /Pattern /PatternType 2 /Matrix [{matrix}] /Shading 5 0 R >>")
+            .into_bytes(),
     ])
 }
 
@@ -147,6 +152,77 @@ fn expensive_lattice_is_resized_before_rasterization() {
         "no gaps on the shared edge"
     );
     assert!(img.data[0] < 5 && img.data[img.data.len() - 4] > 250);
+}
+
+#[test]
+fn resized_dense_patches_scan_only_candidate_centers() {
+    // 32 × 32 adjacent 6-point patches, each subdivided into 288 triangles.
+    // Only 63² samples fit the calculator budget. Most triangles are smaller
+    // than a pixel and should cost no bounding-box scans.
+    let mut data = Vec::new();
+    for row in 0..32u8 {
+        for col in 0..32u8 {
+            data.push(0);
+            for (x, y) in [
+                (0, 0),
+                (0, 2),
+                (0, 4),
+                (0, 6),
+                (2, 6),
+                (4, 6),
+                (6, 6),
+                (6, 4),
+                (6, 2),
+                (6, 0),
+                (4, 0),
+                (2, 0),
+            ] {
+                data.extend_from_slice(&[col * 6 + x, row * 6 + y]);
+            }
+            data.extend_from_slice(&[255; 4]);
+        }
+    }
+    let calc = format!("{{ {}dup dup }}", "dup pop ".repeat(1999));
+    let function = format!(
+        "<< /FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1] \
+         /Length {} >>\nstream\n{calc}\nendstream",
+        calc.len()
+    );
+    let pdf = function_mesh(
+        192,
+        "/ShadingType 6 /BitsPerFlag 8 /Decode [0 255 0 255 0 1]",
+        &data,
+        function.into_bytes(),
+    );
+    let (_, images) = interpret_pdf(&pdf);
+    let img = images
+        .get(0)
+        .expect("nonoverlapping subpixel patches must paint");
+    assert_eq!((img.width, img.height), (63, 63));
+    assert!(img.data.iter().all(|&c| c == 255), "every sample covered");
+}
+
+#[cfg(feature = "cpu-render")]
+#[test]
+fn thin_pattern_fill_keeps_its_original_shading_sample() {
+    let shading = b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 0 10.25 0] \
+        /Background [0 1 0] /Function << /FunctionType 2 /Domain [0 1] \
+        /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >>";
+    let pdf = pattern_page_with_matrix(
+        shading,
+        "/Pattern cs /P scn 10 0 0.25 100 re f",
+        "1 0 0 1 0 0",
+    );
+    let page = render_pdf_at_scale(&pdf, 8.0);
+    for x in [80, 81] {
+        assert_eq!(
+            pixel(&page, x, 400),
+            [255, 0, 0, 255],
+            "lost red ramp at x={x}"
+        );
+    }
+    assert_eq!(pixel(&page, 79, 400), [255; 4]);
+    assert_eq!(pixel(&page, 82, 400), [255; 4]);
 }
 
 #[test]

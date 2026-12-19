@@ -1054,6 +1054,42 @@ enum PatternPaint {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadingPlacement {
+    Fixed,
+    /// The raster depends on a Type 3 glyph's destination bounds.
+    DestinationBounds,
+    /// The outer pattern clip supplies coverage over a separate background.
+    OverBackground,
+}
+
+/// Extend the outermost texels by one sample on each side, preserving both
+/// the sampling grid and the number of function evaluations. The pattern's
+/// vector clip supplies edge coverage even for a fill only one texel wide.
+fn pad_shading_edges(image: &mut zpdf_image::DecodedImage, region: Rect) -> Rect {
+    let (w, h) = (image.width, image.height);
+    let dx = region.width() / f64::from(w);
+    let dy = region.height() / f64::from(h);
+    let stride = w as usize * 4;
+    let mut padded = Vec::with_capacity((stride + 8) * (h as usize + 2));
+    for y in 0..h + 2 {
+        let start = y.saturating_sub(1).min(h - 1) as usize * stride;
+        let row = &image.data[start..start + stride];
+        padded.extend_from_slice(&row[..4]);
+        padded.extend_from_slice(row);
+        padded.extend_from_slice(&row[stride - 4..]);
+    }
+    image.width += 2;
+    image.height += 2;
+    image.data = padded;
+    Rect::new(
+        region.x0 - dx,
+        region.y0 - dy,
+        region.x1 + dx,
+        region.y1 + dy,
+    )
+}
+
 /// A tiling pattern (PatternType 1), resolved at `scn` time and replicated
 /// cell-by-cell at fill time.
 #[derive(Debug)]
@@ -4755,7 +4791,7 @@ impl<'a> ContentInterpreter<'a> {
                     .saturating_add(1);
                 return;
             };
-            let mut used_dest_bounds = false;
+            let mut placement = ShadingPlacement::Fixed;
             let mut region = if self.current.clip_bounds.is_some() {
                 self.shading_region()
             } else if let Some(sb) = def.bbox {
@@ -4772,14 +4808,14 @@ impl<'a> ContentInterpreter<'a> {
                 self.shading_region()
             } else if let Some(dest) = self.type3_fallback_bounds {
                 self.stats.type3_used_dest_bounds = true;
-                used_dest_bounds = true;
+                placement = ShadingPlacement::DestinationBounds;
                 dest
             } else {
                 // Unresolved shading extent (unknown `/FontBBox` with no finite
                 // geometry, `/BBox`, or invertible destination bounds): keep
                 // this provisional program out of placement-independent caches.
                 self.stats.type3_used_dest_bounds = true;
-                used_dest_bounds = true;
+                placement = ShadingPlacement::DestinationBounds;
                 let base = self.display_list.page_rect.normalize();
                 match def.coords_bounds() {
                     Some(cb) => Rect::new(
@@ -4807,7 +4843,7 @@ impl<'a> ContentInterpreter<'a> {
             if region.width() <= 0.0 || region.height() <= 0.0 {
                 return;
             }
-            self.emit_shading_image_with_placement(&def, region, used_dest_bounds);
+            self.emit_shading_image_with_placement(&def, region, placement);
             return;
         }
         let (sh_obj, cache_id) = match self.lookup_res(|r| {
@@ -4871,7 +4907,7 @@ impl<'a> ContentInterpreter<'a> {
     /// detail while placing the image in cell coordinates. Returns `true` when
     /// an image command was emitted.
     fn emit_shading_image(&mut self, def: &crate::shading::ShadingDef, region: Rect) -> bool {
-        self.emit_shading_image_with_placement(def, region, false)
+        self.emit_shading_image_with_placement(def, region, ShadingPlacement::Fixed)
     }
 
     /// The pattern's existing path/stroke/glyph clip covers both paints. Only
@@ -4908,20 +4944,20 @@ impl<'a> ContentInterpreter<'a> {
             alpha,
             mask: mask.clone(),
         });
-        // Cover fractional shape edges with both layers. Convert one page
+        // Cover fractional shape edges with the solid fill. Convert one page
         // point to local units along each raster axis, as a single tiling-cell
         // unit can span thousands of points. Bound the margin for tiny glyphs.
         let m = self.shading_space_to_page;
         let dx = m.a.hypot(m.b).recip().min(region.width());
         let dy = m.c.hypot(m.d).recip().min(region.height());
-        let region = Rect::new(
+        let background_region = Rect::new(
             region.x0 - dx,
             region.y0 - dy,
             region.x1 + dx,
             region.y1 + dy,
         );
         let mut path = Path::new();
-        path.rect(region);
+        path.rect(background_region);
         self.emit_painted(RenderCommand::FillPath {
             path,
             rule: FillRule::NonZero,
@@ -4929,8 +4965,14 @@ impl<'a> ContentInterpreter<'a> {
             alpha: 1.0,
             overprint: None,
         });
-        // A collapsed shading still leaves the pattern background visible.
-        let painted = def.to_page.inverse().is_none() || self.emit_shading_image(def, region);
+        // Sample the original bounds. Padding before rasterization can move
+        // every sample outside an unextended gradient in a narrow fill.
+        let painted = def.to_page.inverse().is_none()
+            || self.emit_shading_image_with_placement(
+                def,
+                region,
+                ShadingPlacement::OverBackground,
+            );
         self.current.fill_alpha = saved_fill_alpha;
         self.current.blend_mode = blend_mode;
         self.current.soft_mask = mask;
@@ -4947,7 +4989,7 @@ impl<'a> ContentInterpreter<'a> {
         &mut self,
         def: &crate::shading::ShadingDef,
         region: Rect,
-        placement_dependent: bool,
+        placement: ShadingPlacement,
     ) -> bool {
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
@@ -5011,7 +5053,7 @@ impl<'a> ContentInterpreter<'a> {
             return false;
         };
         self.stats.shading_rasters += 1;
-        let image = zpdf_image::DecodedImage {
+        let mut image = zpdf_image::DecodedImage {
             width: w,
             height: h,
             data: buf,
@@ -5019,6 +5061,9 @@ impl<'a> ContentInterpreter<'a> {
             is_image_mask: false,
             premultiplied: true,
         };
+        if placement == ShadingPlacement::OverBackground {
+            region = pad_shading_edges(&mut image, region);
+        }
         // Unit-square image -> page-space region.
         let transform = Matrix::new(
             region.width(),
@@ -5048,7 +5093,7 @@ impl<'a> ContentInterpreter<'a> {
         let Some(image_id) = self.admit_image(image) else {
             return false;
         };
-        if placement_dependent {
+        if placement == ShadingPlacement::DestinationBounds {
             if let Some(cache) = self.image_cache.as_deref_mut() {
                 cache.mark_placement_dependent(image_id);
             }
@@ -6531,15 +6576,7 @@ impl<'a> ContentInterpreter<'a> {
             return false;
         }
         let bounds = Rect::new(x0, y0, x1, y1);
-        let mut mask_dl = DisplayList::new(self.display_list.page_rect);
-        mask_dl.push(mask_cmd);
-        let stencil_mask = SoftMask {
-            kind: SoftMaskKind::Alpha,
-            commands: std::sync::Arc::new(mask_dl),
-            offset: (0.0, 0.0),
-            backdrop_luma: 0.0,
-            transfer: None,
-        };
+        let stencil_mask = SoftMask::from_stencil(self.display_list.page_rect, mask_cmd);
 
         let mut tiling_paint: Option<std::sync::Arc<TilingPattern>> = None;
         let non_isolated = match pat {
@@ -6559,6 +6596,13 @@ impl<'a> ContentInterpreter<'a> {
         let cmd_mark = self.display_list.commands.len();
         let has_outer_group =
             self.current.blend_mode != BlendMode::Normal || self.current.soft_mask.is_some();
+        // An isolated outer group needs the full stencil shape when it
+        // knocks out earlier marks. Keep /ca separate until that composite.
+        let (outer_alpha, stencil_alpha) = if has_outer_group && !non_isolated {
+            (self.current.fill_alpha, 1.0)
+        } else {
+            (1.0, self.current.fill_alpha)
+        };
         if has_outer_group {
             self.display_list.push(RenderCommand::PushBlendGroup {
                 blend_mode: self.current.blend_mode,
@@ -6568,7 +6612,7 @@ impl<'a> ContentInterpreter<'a> {
                 isolated: !non_isolated,
                 knockout: false,
                 bounds: self.display_list.page_rect,
-                alpha: 1.0,
+                alpha: outer_alpha,
                 mask: self.current.soft_mask.clone(),
             });
         }
@@ -6581,7 +6625,7 @@ impl<'a> ContentInterpreter<'a> {
             isolated: !non_isolated,
             knockout: false,
             bounds: self.display_list.page_rect,
-            alpha: self.current.fill_alpha,
+            alpha: stencil_alpha,
             mask: Some(stencil_mask),
         });
 

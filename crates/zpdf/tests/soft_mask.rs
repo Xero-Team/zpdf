@@ -195,6 +195,58 @@ fn knockout_group_elements_do_not_accumulate() {
 }
 
 #[test]
+fn patterned_stencil_holes_preserve_earlier_knockout_marks() {
+    // A zero /SMask still knocks out the blue under the painted portion.
+    // The holes in the stencil itself must leave it untouched in every case.
+    for (state, white) in [
+        ("", 0),
+        ("/Half gs", 127),
+        ("/Multiply gs", 127),
+        ("/Hidden gs", 255),
+    ] {
+        let content = format!(
+            "0 0 1 rg 0 0 200 200 re f {state} /Pattern cs /P scn \
+             100 0 0 100 50 50 cm /Stencil Do"
+        );
+        let pdf = assemble(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+               /Resources << /XObject << /Fm 5 0 R >> >> >>".to_vec(),
+            stream_obj("", b"/Fm Do"),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 200] \
+                 /Group << /S /Transparency /CS /DeviceRGB /I true /K true >> \
+                 /Resources << /ExtGState << /Half << /ca 0.5 >> /Multiply << /ca 0.5 /BM /Multiply >> \
+                 /Hidden << /SMask << /S /Alpha /G 8 0 R >> >> >> \
+                 /Pattern << /P 6 0 R >> /XObject << /Stencil 7 0 R >> >>",
+                content.as_bytes(),
+            ),
+            b"<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB \
+               /Coords [0 0 200 0] /Extend [true true] /Background [0 1 0] \
+               /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >> >>".to_vec(),
+            stream_obj(
+                "/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 1 /ImageMask true",
+                &[0, 0, 0, 0, 255, 255, 255, 255],
+            ),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency >>",
+                b"1 g 0 0 10 10 re f",
+            ),
+        ]);
+        let page = render(pdf);
+        assert_near(
+            px(&page, 100.0, 130.0),
+            [255, white, white],
+            2,
+            "painted stencil",
+        );
+        assert_near(px(&page, 100.0, 70.0), [0, 0, 255], 2, "stencil hole");
+        assert_near(px(&page, 20.0, 70.0), [0, 0, 255], 2, "outside stencil");
+    }
+}
+
+#[test]
 fn shading_background_is_one_element_in_a_knockout_group() {
     let pdf = assemble(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),

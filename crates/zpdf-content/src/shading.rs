@@ -552,46 +552,32 @@ fn raster_triangle(
         }
         _ => return Some(0), // Inconsistent vertex data in a caller-built mesh.
     };
-    let minx = p
-        .iter()
-        .map(|q| q.0)
-        .fold(f64::INFINITY, f64::min)
-        .floor()
-        .max(0.0) as i32;
-    let maxx = p
-        .iter()
-        .map(|q| q.0)
-        .fold(f64::NEG_INFINITY, f64::max)
-        .ceil()
-        .min(w as f64) as i32;
-    let miny = p
-        .iter()
-        .map(|q| q.1)
-        .fold(f64::INFINITY, f64::min)
-        .floor()
-        .max(0.0) as i32;
-    let maxy = p
-        .iter()
-        .map(|q| q.1)
-        .fold(f64::NEG_INFINITY, f64::max)
-        .ceil()
-        .min(h as f64) as i32;
+    // Scan only pixels whose centres lie in the closed bounding box.
+    // Rounding out to whole pixels charges every subpixel triangle at
+    // least once, even when a resized raster cannot sample it at all.
+    let candidates = |a: f64, b: f64, c: f64, limit: u32| {
+        let first = (a.min(b).min(c) - 0.5).ceil();
+        let end = (a.max(b).max(c) - 0.5).floor() + 1.0;
+        (first as u32).min(limit)..(end as u32).min(limit)
+    };
+    let xs = candidates(p[0].0, p[1].0, p[2].0, w);
+    let ys = candidates(p[0].1, p[1].1, p[2].1, h);
     let area = edge(p[0], p[1], p[2]);
-    if area.abs() < 1e-7 {
-        return Some(0); // degenerate
+    if xs.is_empty() || ys.is_empty() || !area.is_finite() || area.abs() < 1e-7 {
+        return Some(0);
     }
-    let scanned = (maxx - minx).max(0) as u64 * (maxy - miny).max(0) as u64;
+    let scanned = xs.len() as u64 * ys.len() as u64;
     let inv = 1.0 / area;
     // Account for opposite winding so only one triangle owns a shared edge.
     let tl = |a: (f64, f64), b: (f64, f64)| -> bool {
         (a.1 > b.1 || (a.1 == b.1 && a.0 < b.0)) == (area > 0.0)
     };
     let (tl0, tl1, tl2) = (tl(p[1], p[2]), tl(p[2], p[0]), tl(p[0], p[1]));
-    for y in miny..maxy {
+    for y in ys {
         // One-entry per-row cache avoids re-evaluating `/Function` on constant
         // parameter spans.
         let mut row_cache: Option<(u64, [f32; 3])> = None;
-        for x in minx..maxx {
+        for x in xs.clone() {
             let s = (x as f64 + 0.5, y as f64 + 0.5);
             let w0 = edge(p[1], p[2], s);
             let w1 = edge(p[2], p[0], s);
