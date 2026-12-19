@@ -68,6 +68,15 @@
     with a rectangular text warp where possible and rasterizes mixed scales
     and clipped artwork using the scaled outlines.
 
+### SVG export (`zpdf-svg-export`)
+
+- Deduplicate outline glyph geometry in `<defs>` as `<path id="g…"/>` in font
+  units and place repeated glyph instances with `<use href="#g…"/>` (hoisting
+  the shared run transform onto `<g>` when in-range so per-glyph placements
+  emit compact `x`/`y` attributes or per-glyph `scale(kx 1)` for stretched
+  substitute glyphs), while keeping active clips/masks in page space outside
+  transformed elements. (#179)
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new
