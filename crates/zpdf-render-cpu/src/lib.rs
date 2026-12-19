@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zpdf_core::{ParseLimits, Point, Rect};
@@ -31,6 +31,10 @@ pub struct CpuRenderer<'a> {
     /// sub-region or horizontal/vertical band in `with_backdrop_shape_coverage`).
     dev_origin_x: u32,
     dev_origin_y: u32,
+    /// Longest dimension of the root page raster (`begin_page`), used by
+    /// `check_path_limits` so sub-region offscreen surfaces never reject a path
+    /// that the full page would accept.
+    root_pixmap_span: f32,
     font_cache: Option<&'a FontCache>,
     image_cache: Option<&'a ImageCache>,
     /// Maximum pixels in one output raster. Oversized pages are uniformly
@@ -58,7 +62,7 @@ pub struct CpuRenderer<'a> {
     /// Bytes retained by clip masks: the active one, those saved on the clip
     /// stack and the zeroed ones in `mask_pool`.
     clip_mask_bytes: u64,
-    /// Zeroed page-sized clip masks left by popped clips. A popped mask is
+    /// Zeroed clip masks of each target size left by popped clips. A popped mask is
     /// cleared over its own `clip_bounds` — the only pixels it can be non-zero
     /// in — so the next clip reuses it instead of allocating and zeroing a full
     /// raster.
@@ -73,6 +77,14 @@ pub struct CpuRenderer<'a> {
     /// Number of enclosing recorded non-isolated non-`Normal` groups currently
     /// being replayed (counted against `max_blend_group_depth`).
     non_isolated_depth: usize,
+    /// Number of enclosing elided `Normal` blend-group wrappers currently
+    /// active in `execute_commands` (counted against `max_blend_group_depth`
+    /// so elision never changes depth-limit passthrough behavior).
+    elided_blend_depth: usize,
+    /// Replay groups exactly through the backend, including in nested masks
+    /// and tiling cells. A soft-mask transfer LUT can magnify a one-byte
+    /// difference in intermediate coverage into a full opacity change.
+    direct_blend_replay: bool,
     /// True while replaying Pass 2 of a recorded non-isolated non-`Normal`
     /// group over a transparent surface to compute accumulated group alpha
     /// `α_g`. In this mode, nested non-isolated non-`Normal` groups contribute
@@ -93,6 +105,9 @@ pub struct CpuRenderer<'a> {
     /// Bytes of `surface_pool`. They count against [`MAX_BLEND_SURFACE_BYTES`]
     /// beside `blend_surface_bytes`, and are released when room is needed.
     pooled_surface_bytes: u64,
+    /// Peak live + pooled blend-surface bytes reached during the current page
+    /// (diagnostic/test metric).
+    peak_blend_surface_bytes: u64,
     /// Blend pushes skipped after reaching a configured depth limit or the
     /// render deadline. Keeping a separate depth lets matching pops unwind
     /// without accidentally popping a real outer group.
@@ -190,10 +205,14 @@ struct SoftMaskPlaneKey {
     kind: SoftMaskKind,
     backdrop_luma_bits: u32,
     transfer: usize,
+    origin: (u32, u32),
+    size: (u32, u32),
+    /// Only restricted or unproven subtrees need a depth-specific key.
+    remaining_depth: Option<usize>,
 }
 
 impl SoftMaskPlaneKey {
-    fn new(mask: &SoftMask) -> Self {
+    fn new(mask: &SoftMask, renderer: &CpuRenderer<'_>, size: (u32, u32)) -> Self {
         Self {
             commands: std::sync::Arc::as_ptr(&mask.commands) as *const () as usize,
             kind: mask.kind,
@@ -203,13 +222,25 @@ impl SoftMaskPlaneKey {
                 .as_ref()
                 .map(|lut| std::sync::Arc::as_ptr(lut) as *const () as usize)
                 .unwrap_or(0),
+            origin: (renderer.dev_origin_x, renderer.dev_origin_y),
+            size,
+            remaining_depth: None,
         }
     }
 }
 
 /// Cached soft-mask coverage plane plus strong references to the `Arc`s whose
 /// addresses form [`SoftMaskPlaneKey`], preventing freed-address aliasing.
-type SoftMaskPlaneEntry = (Arc<DisplayList>, Option<Arc<[u8; 256]>>, Arc<[u8]>);
+struct SoftMaskPlaneEntry {
+    _commands: Arc<DisplayList>,
+    _transfer: Option<Arc<[u8; 256]>>,
+    plane: Arc<[u8]>,
+    required_depth: usize,
+}
+
+/// Whether a mask needs its parent window, keyed by list and scan depth.
+/// The borrowed command slice keeps every reachable list alive for this pass.
+type MaskBoundsCache = HashMap<(*const DisplayList, usize), bool>;
 
 /// Identity of a rasterized [`TilingPattern`] cell pixmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -414,6 +445,26 @@ impl PaintedBounds {
         self.x1.saturating_sub(self.x0) as u64 * self.y1.saturating_sub(self.y0) as u64
     }
 
+    /// Clip masks are reusable only at exactly matching dimensions. Choose
+    /// each axis from the parent size and its successive halves, so a run of
+    /// slightly different crops shares a mask and pays for zeroing it once.
+    fn expand_for_clip_reuse(self, width: u32, height: u32) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        fn axis(start: u32, end: u32, limit: u32) -> (u32, u32) {
+            let mut size = limit;
+            while size / 2 >= end - start {
+                size /= 2;
+            }
+            let start = start.min(limit - size);
+            (start, start + size)
+        }
+        let (x0, x1) = axis(self.x0, self.x1, width);
+        let (y0, y1) = axis(self.y0, self.y1, height);
+        Self { x0, y0, x1, y1 }
+    }
+
     /// The region as a device-space rectangle, or `None` when it is empty.
     ///
     /// Axes above the exact-integer range of `f32` can round here. Integer
@@ -607,6 +658,47 @@ struct BlendEntry {
     /// see the live backdrop, and `pop` applies `alpha * mask` once via
     /// `mix(backdrop, group, alpha * mask)` (ISO 32000-1 §11.4.5 / §11.6.7).
     non_isolated: bool,
+    /// Present when this group's offscreen surface is bounded to a strict
+    /// sub-rectangle of its parent surface rather than full parent dimensions.
+    subrect: Option<Box<SubrectBlendState>>,
+}
+
+/// Parent state parked while rendering a retained blend group into a
+/// region-bounded sub-rectangle offscreen surface.
+struct SubrectBlendState {
+    origin_x: u32,
+    origin_y: u32,
+    saved_dev_origin_x: u32,
+    saved_dev_origin_y: u32,
+    saved_clip: Option<tiny_skia::Mask>,
+    saved_clip_bounds: Option<PaintedBounds>,
+    saved_clip_stack: Vec<ClipFrame>,
+}
+
+/// Command-level plan for a single display-list pass: associative `Normal`
+/// blend groups to elide, per-command alpha multipliers folded from single-draw
+/// semi-transparent `Normal` groups, and matched spans for retained groups that
+/// can allocate region-bounded offscreen surfaces.
+struct BlendGroupPlan {
+    skip: Vec<bool>,
+    alpha_scale: HashMap<usize, f32>,
+    retained_groups: HashMap<usize, RetainedGroupSpan>,
+    mask_bounds: MaskBoundsCache,
+}
+
+#[derive(Clone, Copy)]
+struct RetainedGroupSpan {
+    pop_idx: usize,
+    clips_balanced: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PushBlendOutcome {
+    Pushed,
+    /// The group's bounded sub-rect was completely clipped out by the active
+    /// outer clip mask; nothing inside can paint, so the caller may skip
+    /// directly past the matching `PopBlendGroup`.
+    SkippedEmpty,
 }
 
 struct RecordedNonIsolatedGroup {
@@ -644,6 +736,7 @@ impl<'a> CpuRenderer<'a> {
             rect_y1: 0.0,
             dev_origin_x: 0,
             dev_origin_y: 0,
+            root_pixmap_span: 0.0,
             font_cache: None,
             image_cache: None,
             max_page_pixels: limits.max_page_pixels,
@@ -659,11 +752,14 @@ impl<'a> CpuRenderer<'a> {
             blend_stack: Vec::new(),
             recording_non_isolated: None,
             non_isolated_depth: 0,
+            elided_blend_depth: 0,
+            direct_blend_replay: false,
             alpha_only_pass: false,
             shape_only_pass: false,
             blend_surface_bytes: 0,
             surface_pool: Vec::new(),
             pooled_surface_bytes: 0,
+            peak_blend_surface_bytes: 0,
             skipped_blend_depth: 0,
             render_budget: Some(DEFAULT_RENDER_BUDGET),
             deadline: None,
@@ -934,13 +1030,17 @@ impl<'a> CpuRenderer<'a> {
             tracing::warn!("skipping non-finite path");
             return None;
         }
+        let ox = self.dev_origin_x as f32;
+        let oy = self.dev_origin_y as f32;
+        let root_vals = [b.left() + ox, b.top() + oy, b.right() + ox, b.bottom() + oy];
         let span = self
             .pixmap
             .as_ref()
             .map(|p| p.width().max(p.height()) as f32)
-            .unwrap_or(0.0);
+            .unwrap_or(0.0)
+            .max(self.root_pixmap_span);
         let limit = (span * 64.0).max(1_000_000.0);
-        if vals.iter().any(|v| v.abs() > limit) {
+        if root_vals.iter().any(|v| !v.is_finite() || v.abs() > limit) {
             tracing::warn!("skipping out-of-range path bounds={b:?}");
             return None;
         }
@@ -1163,16 +1263,21 @@ impl<'a> CpuRenderer<'a> {
         self.finish_within_limits(pb)
     }
 
-    fn color_to_paint(color: &Color, alpha: f32) -> tiny_skia::Paint<'static> {
-        let mut paint = tiny_skia::Paint::default();
-        paint.set_color_rgba8(
+    fn skia_color(color: &Color, alpha: f32) -> tiny_skia::Color {
+        tiny_skia::Color::from_rgba8(
             (color.r * 255.0).round() as u8,
             (color.g * 255.0).round() as u8,
             (color.b * 255.0).round() as u8,
             (color.a * alpha * 255.0).round() as u8,
-        );
-        paint.anti_alias = true;
-        paint
+        )
+    }
+
+    fn color_to_paint(color: &Color, alpha: f32) -> tiny_skia::Paint<'static> {
+        tiny_skia::Paint {
+            shader: tiny_skia::Shader::SolidColor(Self::skia_color(color, alpha)),
+            anti_alias: true,
+            ..Default::default()
+        }
     }
 
     fn fill_rule_to_skia(rule: &FillRule) -> tiny_skia::FillRule {
@@ -1360,10 +1465,7 @@ impl<'a> CpuRenderer<'a> {
         } else {
             BlendMode::Normal
         };
-        let blend_depth = self
-            .soft_mask_depth
-            .saturating_add(self.blend_stack.len())
-            .saturating_add(self.non_isolated_depth);
+        let blend_depth = self.logical_blend_depth();
         let key = TilingCacheKey::new(
             tiling,
             segment_index,
@@ -1419,6 +1521,7 @@ impl<'a> CpuRenderer<'a> {
                 rect_y1: (by0 + abs_y) as f32,
                 dev_origin_x: 0,
                 dev_origin_y: 0,
+                root_pixmap_span: 0.0,
                 font_cache: self.font_cache,
                 image_cache: self.image_cache,
                 max_page_pixels: self.max_page_pixels,
@@ -1434,6 +1537,8 @@ impl<'a> CpuRenderer<'a> {
                 blend_stack: Vec::new(),
                 recording_non_isolated: None,
                 non_isolated_depth: 0,
+                elided_blend_depth: 0,
+                direct_blend_replay: self.direct_blend_replay,
                 alpha_only_pass: false,
                 shape_only_pass: false,
                 blend_surface_bytes: self
@@ -1442,6 +1547,7 @@ impl<'a> CpuRenderer<'a> {
                     .saturating_add(tile_bytes),
                 surface_pool: Vec::new(),
                 pooled_surface_bytes: 0,
+                peak_blend_surface_bytes: 0,
                 skipped_blend_depth: 0,
                 render_budget: self.render_budget,
                 deadline: self.deadline,
@@ -1494,9 +1600,7 @@ impl<'a> CpuRenderer<'a> {
                         sub.push_blend_group(copy_blend_mode, true, false, 1.0, None);
                     }
                     let base_blends = sub.blend_stack.len();
-                    for cmd in &commands.commands {
-                        let _ = sub.execute(cmd);
-                    }
+                    let _ = sub.execute_commands(&commands.commands);
                     while !sub.clip_stack.is_empty() {
                         sub.pop_clip();
                     }
@@ -1652,10 +1756,7 @@ impl<'a> CpuRenderer<'a> {
             tiny_skia::FilterQuality::Bilinear
         };
 
-        let blend_depth = self
-            .soft_mask_depth
-            .saturating_add(self.blend_stack.len())
-            .saturating_add(self.non_isolated_depth);
+        let blend_depth = self.logical_blend_depth();
         let trans_key = TilingCacheKey::new(
             tiling,
             usize::MAX - 2,
@@ -1722,6 +1823,7 @@ impl<'a> CpuRenderer<'a> {
             rect_y1: (by0 + abs_y) as f32,
             dev_origin_x: 0,
             dev_origin_y: 0,
+            root_pixmap_span: 0.0,
             font_cache: self.font_cache,
             image_cache: self.image_cache,
             max_page_pixels: self.max_page_pixels,
@@ -1737,6 +1839,8 @@ impl<'a> CpuRenderer<'a> {
             blend_stack: Vec::new(),
             recording_non_isolated: None,
             non_isolated_depth: 0,
+            elided_blend_depth: 0,
+            direct_blend_replay: self.direct_blend_replay,
             alpha_only_pass: false,
             shape_only_pass: false,
             blend_surface_bytes: self
@@ -1745,6 +1849,7 @@ impl<'a> CpuRenderer<'a> {
                 .saturating_add(tile_bytes.saturating_mul(3)),
             surface_pool: Vec::new(),
             pooled_surface_bytes: 0,
+            peak_blend_surface_bytes: 0,
             skipped_blend_depth: 0,
             render_budget: self.render_budget,
             deadline: self.deadline,
@@ -1801,12 +1906,7 @@ impl<'a> CpuRenderer<'a> {
                         }
                         let base_blends = sub.blend_stack.len();
                         let base_clips = sub.clip_stack.len();
-                        for cmd in &seg.commands.commands {
-                            if sub.over_budget {
-                                break;
-                            }
-                            let _ = sub.execute(cmd);
-                        }
+                        let _ = sub.execute_commands(&seg.commands.commands);
                         while sub.clip_stack.len() > base_clips {
                             sub.pop_clip();
                         }
@@ -1846,9 +1946,7 @@ impl<'a> CpuRenderer<'a> {
                                 a,
                                 whole,
                                 |r, _| {
-                                    for cmd in &m_seg.commands.commands {
-                                        let _ = r.execute(cmd);
-                                    }
+                                    let _ = r.execute_commands(&m_seg.commands.commands);
                                 },
                                 |r, _| {
                                     exec_steps_on_tile(
@@ -2190,7 +2288,8 @@ impl<'a> CpuRenderer<'a> {
         let saved_clip = self.current_clip.take();
         let saved_clip_bounds = self.clip_bounds.take();
         let saved_clip_stack = std::mem::take(&mut self.clip_stack);
-        let saved_mask_pool = std::mem::take(&mut self.mask_pool);
+        // Cleared masks match by size. Leave them available for reuse or
+        // eviction when a band needs space alongside the live page clips.
         let saved_soft_masks = std::mem::take(&mut self.soft_mask_planes);
         let saved_soft_mask_accounting = std::mem::take(&mut self.soft_mask_accounting);
         let saved_soft_mask_bytes = std::mem::replace(&mut self.soft_mask_cache_bytes, 0);
@@ -2414,14 +2513,6 @@ impl<'a> CpuRenderer<'a> {
         });
         self.pooled_surface_bytes = kept_bytes;
 
-        // Drop any band-local clip masks and restore the caller's clip/origin state.
-        let band_mask_bytes: u64 = self
-            .mask_pool
-            .iter()
-            .map(|m| m.width() as u64 * m.height() as u64)
-            .sum();
-        self.clip_mask_bytes = self.clip_mask_bytes.saturating_sub(band_mask_bytes);
-        self.mask_pool = saved_mask_pool;
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
         self.clip_bounds = saved_clip_bounds;
@@ -3932,8 +4023,11 @@ impl<'a> CpuRenderer<'a> {
             return Some(self.mask_pool.swap_remove(at));
         }
         let bytes = width as u64 * height as u64;
-        if self.clip_mask_bytes.saturating_add(bytes) > MAX_CLIP_MASK_BYTES {
-            return None;
+        // A differently sized idle crop mask must never displace a clip
+        // that fits alongside the live masks.
+        while self.clip_mask_bytes.saturating_add(bytes) > MAX_CLIP_MASK_BYTES {
+            let idle = self.mask_pool.pop()?;
+            self.clip_mask_bytes -= u64::from(idle.width()) * u64::from(idle.height());
         }
         let mask = tiny_skia::Mask::new(width, height)?;
         self.clip_mask_bytes += bytes;
@@ -3969,7 +4063,7 @@ impl<'a> CpuRenderer<'a> {
             .iter()
             .rposition(|p| (p.width(), p.height()) == (width, height))
         {
-            let surface = self.surface_pool.swap_remove(at);
+            let surface = self.surface_pool.remove(at);
             self.pooled_surface_bytes = self
                 .pooled_surface_bytes
                 .saturating_sub(surface_bytes(&surface));
@@ -3978,38 +4072,36 @@ impl<'a> CpuRenderer<'a> {
         tiny_skia::Pixmap::new(width, height)
     }
 
-    /// Whether `bytes` more surface memory fit [`MAX_BLEND_SURFACE_BYTES`]
-    /// beside the live surfaces, releasing pooled ones to make room.
-    fn surface_room(&mut self, bytes: u64) -> bool {
-        while self
-            .blend_surface_bytes
-            .saturating_add(self.pooled_surface_bytes)
-            .saturating_add(bytes)
-            > MAX_BLEND_SURFACE_BYTES
-        {
-            let Some(surface) = self.surface_pool.pop() else {
-                return self.blend_surface_bytes.saturating_add(bytes) <= MAX_BLEND_SURFACE_BYTES;
-            };
+    /// Evict the oldest entries first, before allocating a new surface.
+    fn trim_surface_pool(&mut self, max_bytes: u64, max_count: usize) {
+        while self.pooled_surface_bytes > max_bytes || self.surface_pool.len() > max_count {
+            let surface = self.surface_pool.remove(0);
             self.pooled_surface_bytes = self
                 .pooled_surface_bytes
                 .saturating_sub(surface_bytes(&surface));
         }
-        true
+    }
+
+    /// Whether `bytes` more surface memory fit [`MAX_BLEND_SURFACE_BYTES`]
+    /// beside the live surfaces, releasing pooled ones to make room.
+    fn surface_room(&mut self, bytes: u64) -> bool {
+        let needed = self.blend_surface_bytes.saturating_add(bytes);
+        self.trim_surface_pool(
+            MAX_BLEND_SURFACE_BYTES.saturating_sub(needed),
+            MAX_POOLED_SURFACES,
+        );
+        needed <= MAX_BLEND_SURFACE_BYTES
     }
 
     /// Clear a retired surface over `painted`, which holds every pixel it
     /// painted (see [`PaintedBounds`]), and pool it when the budget has room.
     fn recycle_surface(&mut self, mut surface: tiny_skia::Pixmap, painted: Option<PaintedBounds>) {
         let bytes = surface_bytes(&surface);
-        if self.surface_pool.len() >= MAX_POOLED_SURFACES
-            || self
-                .blend_surface_bytes
-                .saturating_add(self.pooled_surface_bytes)
-                .saturating_add(bytes)
-                > MAX_BLEND_SURFACE_BYTES
-        {
+        let needed = self.blend_surface_bytes.saturating_add(bytes);
+        if needed > MAX_BLEND_SURFACE_BYTES {
             return;
         }
+        self.trim_surface_pool(MAX_BLEND_SURFACE_BYTES - needed, MAX_POOLED_SURFACES - 1);
         if let Some(region) = painted.filter(|r| !r.is_empty()) {
             let stride = surface.width() as usize * 4;
             let (x0, x1) = (region.x0 as usize * 4, region.x1 as usize * 4);
@@ -4022,6 +4114,7 @@ impl<'a> CpuRenderer<'a> {
         }
         self.pooled_surface_bytes += bytes;
         self.surface_pool.push(surface);
+        self.record_blend_surface_peak();
     }
 
     /// Intersect the clip with a stroked path's outline. tiny-skia masks cannot
@@ -4164,24 +4257,49 @@ impl<'a> CpuRenderer<'a> {
         alpha: f32,
         mask: Option<&SoftMask>,
     ) {
+        let _ = self.push_blend_group_scoped(blend_mode, isolated, knockout, alpha, mask, None);
+    }
+
+    fn record_blend_surface_peak(&mut self) {
+        let total = self
+            .blend_surface_bytes
+            .saturating_add(self.pooled_surface_bytes);
+        if total > self.peak_blend_surface_bytes {
+            self.peak_blend_surface_bytes = total;
+        }
+    }
+
+    fn logical_blend_depth(&self) -> usize {
+        self.soft_mask_depth
+            .saturating_add(self.blend_stack.len())
+            .saturating_add(self.non_isolated_depth)
+            .saturating_add(self.elided_blend_depth)
+    }
+
+    fn push_blend_group_scoped(
+        &mut self,
+        blend_mode: BlendMode,
+        isolated: bool,
+        knockout: bool,
+        alpha: f32,
+        mask: Option<&SoftMask>,
+        scoped_region: Option<PaintedBounds>,
+    ) -> PushBlendOutcome {
         // Once a group is skipped, all of its nested groups must also be
         // structural no-ops until the matching pops drain the skipped depth.
         // Otherwise a nested pop could accidentally close the real outer group.
         if self.skipped_blend_depth > 0 {
             self.skipped_blend_depth = self.skipped_blend_depth.saturating_add(1);
-            return;
+            return PushBlendOutcome::Pushed;
         }
-        let depth = self
-            .soft_mask_depth
-            .saturating_add(self.blend_stack.len())
-            .saturating_add(self.non_isolated_depth);
+        let depth = self.logical_blend_depth();
         if depth >= self.max_blend_group_depth {
             self.skipped_blend_depth = 1;
             tracing::warn!(
                 limit = self.max_blend_group_depth,
                 "blend-group nesting exceeds configured limit; using passthrough"
             );
-            return;
+            return PushBlendOutcome::Pushed;
         }
 
         // Rasterize the soft mask before parking the base pixmap (needs dims).
@@ -4229,9 +4347,10 @@ impl<'a> CpuRenderer<'a> {
                     backdrop: None,
                     passthrough: true,
                     non_isolated: false,
+                    subrect: None,
                 });
             }
-            return;
+            return PushBlendOutcome::Pushed;
         }
 
         // A non-isolated group with a non-Normal outer blend mode (e.g. a
@@ -4249,21 +4368,98 @@ impl<'a> CpuRenderer<'a> {
                 nesting: 0,
                 cmds: Vec::new(),
             });
-            return;
+            return PushBlendOutcome::Pushed;
         }
 
         let pixmap = match self.pixmap.take() {
             Some(p) => p,
-            None => return,
+            None => return PushBlendOutcome::Pushed,
         };
-        let w = pixmap.width();
-        let h = pixmap.height();
+        let parent_w = pixmap.width();
+        let parent_h = pixmap.height();
+
+        // When the caller proved a strict sub-rectangle of the parent surface
+        // covers every draw inside this group (with balanced clips), size the
+        // offscreen surface to that bounding box instead of the whole page.
+        let subrect_region = scoped_region.and_then(|r| {
+            let clamped = r.intersect(PaintedBounds::whole(parent_w, parent_h));
+            if clamped.is_empty() {
+                return None;
+            }
+            if clamped.x0 == 0
+                && clamped.y0 == 0
+                && clamped.x1 == parent_w
+                && clamped.y1 == parent_h
+            {
+                return None;
+            }
+            Some(clamped)
+        });
+
+        // If a sub-rect is requested while an outer clip mask is active, slice
+        // that mask into sub-rect coordinates. If the slice is completely zero,
+        // nothing inside the group can ever become visible.
+        let mut prepared_subrect: Option<(u32, u32, u32, u32, Option<tiny_skia::Mask>)> = None;
+        if let Some(region) = subrect_region {
+            let rw = region.x1 - region.x0;
+            let rh = region.y1 - region.y0;
+            let mask_ok = if let Some(ref cm) = self.current_clip {
+                let mask_bytes = rw as u64 * rh as u64;
+                if self.clip_mask_bytes.saturating_add(mask_bytes) <= MAX_CLIP_MASK_BYTES {
+                    if let Some(mut m) = tiny_skia::Mask::new(rw, rh) {
+                        let pw = parent_w as usize;
+                        let rw_usize = rw as usize;
+                        let src = cm.data();
+                        let dst = m.data_mut();
+                        let mut any_nonzero = false;
+                        for ly in 0..rh as usize {
+                            let s_off = (region.y0 as usize + ly) * pw + region.x0 as usize;
+                            let d_off = ly * rw_usize;
+                            let row_src = &src[s_off..s_off + rw_usize];
+                            dst[d_off..d_off + rw_usize].copy_from_slice(row_src);
+                            if !any_nonzero && row_src.iter().any(|&v| v != 0) {
+                                any_nonzero = true;
+                            }
+                        }
+                        if !any_nonzero {
+                            self.pixmap = Some(pixmap);
+                            return PushBlendOutcome::SkippedEmpty;
+                        }
+                        Some(Some(m))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                Some(None)
+            };
+            if let Some(sliced_clip) = mask_ok {
+                prepared_subrect = Some((region.x0, region.y0, rw, rh, sliced_clip));
+            }
+        }
+
+        let (w, h) = match &prepared_subrect {
+            Some((_, _, rw, rh, _)) => (*rw, *rh),
+            None => (parent_w, parent_h),
+        };
         let surface_bytes = w as u64 * h as u64 * 4;
 
         let pooled = self
             .surface_pool
             .iter()
             .any(|p| (p.width(), p.height()) == (w, h));
+        if !pooled {
+            // Slightly different large crops never hit the exact-size pool.
+            // Keep the new allocation plus any idle buffers within the cost
+            // of one parent-sized surface, even before the group is popped.
+            let parent_bytes = u64::from(parent_w) * u64::from(parent_h) * 4;
+            self.trim_surface_pool(
+                parent_bytes.saturating_sub(surface_bytes),
+                MAX_POOLED_SURFACES,
+            );
+        }
         if !pooled && !self.surface_room(surface_bytes) {
             self.pixmap = Some(pixmap);
             tracing::warn!("blend-group surfaces exceed memory budget; using passthrough");
@@ -4278,9 +4474,10 @@ impl<'a> CpuRenderer<'a> {
                     backdrop: None,
                     passthrough: true,
                     non_isolated: false,
+                    subrect: None,
                 });
             }
-            return;
+            return PushBlendOutcome::Pushed;
         }
 
         // Non-isolated Normal groups carrying constant alpha and/or a soft mask
@@ -4292,10 +4489,56 @@ impl<'a> CpuRenderer<'a> {
         let mut group = self.take_surface(w, h);
         if non_isolated {
             if let Some(ref mut g) = group {
-                g.data_mut().copy_from_slice(pixmap.data());
+                if let Some((ox, oy, rw, rh, _)) = &prepared_subrect {
+                    let parent_stride = parent_w as usize * 4;
+                    let row_bytes = *rw as usize * 4;
+                    let src = pixmap.data();
+                    let dst = g.data_mut();
+                    for ly in 0..*rh as usize {
+                        let s_off = (*oy as usize + ly) * parent_stride + *ox as usize * 4;
+                        let d_off = ly * row_bytes;
+                        dst[d_off..d_off + row_bytes]
+                            .copy_from_slice(&src[s_off..s_off + row_bytes]);
+                    }
+                } else {
+                    g.data_mut().copy_from_slice(pixmap.data());
+                }
             }
         }
         let backdrop = None;
+
+        let subrect = if group.is_some() {
+            prepared_subrect.map(|(ox, oy, rw, rh, sliced_clip)| {
+                let saved_dev_origin_x = self.dev_origin_x;
+                let saved_dev_origin_y = self.dev_origin_y;
+                let saved_clip = self.current_clip.take();
+                let saved_clip_bounds = self.clip_bounds.take();
+                let saved_clip_stack = std::mem::take(&mut self.clip_stack);
+
+                // Keep both budgeted caches across sibling crops. Cleared clip
+                // masks match by size and coverage planes by full device window.
+                self.dev_origin_x = saved_dev_origin_x.saturating_add(ox);
+                self.dev_origin_y = saved_dev_origin_y.saturating_add(oy);
+                if let Some(m) = sliced_clip {
+                    self.clip_mask_bytes =
+                        self.clip_mask_bytes.saturating_add(rw as u64 * rh as u64);
+                    self.current_clip = Some(m);
+                    self.clip_bounds = Some(PaintedBounds::whole(rw, rh));
+                }
+
+                Box::new(SubrectBlendState {
+                    origin_x: ox,
+                    origin_y: oy,
+                    saved_dev_origin_x,
+                    saved_dev_origin_y,
+                    saved_clip,
+                    saved_clip_bounds,
+                    saved_clip_stack,
+                })
+            })
+        } else {
+            None
+        };
 
         // The backdrop's painted region is parked with it; the group gets a
         // fresh surface of its own.
@@ -4311,12 +4554,880 @@ impl<'a> CpuRenderer<'a> {
             backdrop,
             passthrough: false,
             non_isolated,
+            subrect,
         });
 
         self.pixmap = group;
         if self.pixmap.is_some() {
             self.blend_surface_bytes += surface_bytes;
+            self.record_blend_surface_peak();
         }
+        PushBlendOutcome::Pushed
+    }
+
+    fn check_deadline(&mut self) -> bool {
+        if self.over_budget {
+            return true;
+        }
+        if let Some(deadline) = self.deadline {
+            if zpdf_core::time::Instant::now() >= deadline {
+                self.over_budget = true;
+                tracing::warn!("render exceeded time budget; truncating page");
+                return true;
+            }
+        }
+        false
+    }
+
+    /// At an integer translation tiny-skia samples existing bytes directly.
+    fn image_is_pixel_copy(&self, cmd: &RenderCommand) -> bool {
+        let (tm, width, height) = match cmd {
+            RenderCommand::DrawImage(draw) => {
+                let Some(img) = self.image_cache.and_then(|c| c.get(draw.image_id)) else {
+                    return false;
+                };
+                (&draw.transform, img.width, img.height)
+            }
+            RenderCommand::DrawInlineImage(draw) => {
+                (&draw.transform, draw.image.width, draw.image.height)
+            }
+            _ => return false,
+        };
+        let ts = self.image_device_transform(tm, width as f32, height as f32);
+        ts.is_identity() || (ts.is_translate() && ts.tx.fract() == 0.0 && ts.ty.fract() == 0.0)
+    }
+
+    /// Only bypass the surface when we can supply its exact premultiplied
+    /// bytes to the group compositor, with no fractional edge coverage.
+    fn alpha_fold_preserves_bytes(&self, cmd: &RenderCommand) -> bool {
+        match cmd {
+            RenderCommand::FillPath {
+                path,
+                paint: Paint::Solid(_),
+                ..
+            } => {
+                use PathElement::{Close, LineTo, MoveTo};
+                let [a, b, c, d] = path.points() else {
+                    return false;
+                };
+                path.iter()
+                    .eq([MoveTo(*a), LineTo(*b), LineTo(*c), LineTo(*d), Close])
+                    && a.y == b.y
+                    && b.x == c.x
+                    && c.y == d.y
+                    && d.x == a.x
+                    && [a, c].iter().all(|p| {
+                        self.to_pixel_x(p.x as f32).fract() == 0.0
+                            && self.flip_y(p.y as f32).fract() == 0.0
+                    })
+            }
+            RenderCommand::DrawImage(draw) => {
+                unit(draw.alpha) == 1.0 && self.image_is_pixel_copy(cmd)
+            }
+            RenderCommand::DrawInlineImage(draw) => {
+                unit(draw.alpha) == 1.0 && self.image_is_pixel_copy(cmd)
+            }
+            _ => false,
+        }
+    }
+
+    /// Analyze a command slice in one pass to identify:
+    /// 1. Full-opacity isolated/non-isolated `Normal` groups that are strictly
+    ///    associative with the backdrop (ISO 32000-1 §11.4.3 / §11.4.6) and can
+    ///    be elided without allocating an offscreen surface.
+    /// 2. Empty or single-paint isolated `Normal` groups whose opacity can be
+    ///    folded without losing intermediate byte rounding.
+    /// 3. Matched `(push_idx, pop_idx)` spans and clip-balance flags for
+    ///    retained groups so they can allocate region-bounded offscreen
+    ///    surfaces instead of full-page rasters.
+    fn plan_blend_groups(&mut self, cmds: &[RenderCommand]) -> Option<BlendGroupPlan> {
+        if self.direct_blend_replay || self.check_deadline() {
+            return None;
+        }
+        if !cmds
+            .iter()
+            .any(|c| matches!(c, RenderCommand::PushBlendGroup { .. }))
+        {
+            return None;
+        }
+
+        struct Frame {
+            push_idx: usize,
+            blend_mode: BlendMode,
+            isolated: bool,
+            knockout: bool,
+            alpha: f32,
+            has_mask: bool,
+            exceeds_depth_limit: bool,
+            needs_isolated_boundary: bool,
+            paint_count: u8,
+            single_foldable_paint: Option<usize>,
+            has_retained_child_group: bool,
+            clip_depth: i32,
+            clip_dipped_below_zero: bool,
+        }
+
+        if self.skipped_blend_depth > 0 {
+            return None;
+        }
+
+        let mut skip = vec![false; cmds.len()];
+        let mut alpha_scale: HashMap<usize, f32> = HashMap::new();
+        let mut retained_groups: HashMap<usize, RetainedGroupSpan> = HashMap::new();
+        let mut seen_masks = HashSet::new();
+        let mut mask_bounds = MaskBoundsCache::new();
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut enclosing_knockout: usize = 0;
+        let mut enclosing_non_isolated_non_normal: usize = 0;
+        let base_in_knockout = self.in_knockout();
+        let base_recording_non_isolated = self.recording_non_isolated.is_some();
+        let base_shape_only = self.shape_only_pass;
+        let base_depth = self.logical_blend_depth();
+        // A clip multiplies coverage by another byte before group opacity.
+        // Include clips from outside the group as well as local ones.
+        let mut active_clips = self
+            .clip_stack
+            .len()
+            .max(usize::from(self.current_clip.is_some()));
+
+        for (idx, cmd) in cmds.iter().enumerate() {
+            if idx & 63 == 0 && self.check_deadline() {
+                return None;
+            }
+            match cmd {
+                RenderCommand::PushBlendGroup {
+                    blend_mode,
+                    isolated,
+                    knockout,
+                    alpha,
+                    mask,
+                    ..
+                } => {
+                    let entry_depth = base_depth.saturating_add(stack.len());
+                    let exceeds_depth_limit = entry_depth >= self.max_blend_group_depth;
+                    if !exceeds_depth_limit {
+                        if let Some(mask) = mask {
+                            let list = Arc::as_ptr(&mask.commands);
+                            if !seen_masks.insert(list) {
+                                // Keep all enclosing groups at the same origin
+                                // and size before the first use. Otherwise each
+                                // distinct crop renders this entire mask graph
+                                // again in a fresh subrenderer. The masked group
+                                // itself can still crop after obtaining its plane.
+                                mask_bounds.insert((list, 0), true);
+                            }
+                        }
+                        if *knockout {
+                            enclosing_knockout += 1;
+                        }
+                        if !*isolated && !*knockout && *blend_mode != BlendMode::Normal {
+                            enclosing_non_isolated_non_normal += 1;
+                        }
+                    }
+                    stack.push(Frame {
+                        push_idx: idx,
+                        blend_mode: *blend_mode,
+                        isolated: *isolated,
+                        knockout: *knockout,
+                        alpha: *alpha,
+                        has_mask: mask.is_some(),
+                        exceeds_depth_limit,
+                        needs_isolated_boundary: false,
+                        paint_count: 0,
+                        single_foldable_paint: None,
+                        has_retained_child_group: false,
+                        clip_depth: 0,
+                        clip_dipped_below_zero: false,
+                    });
+                }
+                RenderCommand::PopBlendGroup => {
+                    let Some(frame) = stack.pop() else {
+                        continue;
+                    };
+                    if !frame.exceeds_depth_limit {
+                        if frame.knockout {
+                            enclosing_knockout = enclosing_knockout.saturating_sub(1);
+                        }
+                        if !frame.isolated
+                            && !frame.knockout
+                            && frame.blend_mode != BlendMode::Normal
+                        {
+                            enclosing_non_isolated_non_normal =
+                                enclosing_non_isolated_non_normal.saturating_sub(1);
+                        }
+                    }
+
+                    if frame.exceeds_depth_limit {
+                        // Direct execution treats this group as depth-limited
+                        // passthrough (no surface, opacity, mask, or blend mode).
+                        // Never elide, fold, or scope it, and prevent enclosing
+                        // semi-transparent groups from folding across it.
+                        if let Some(parent) = stack.last_mut() {
+                            if frame.clip_dipped_below_zero
+                                || parent.clip_depth + frame.clip_depth < 0
+                            {
+                                parent.clip_dipped_below_zero = true;
+                            }
+                            parent.clip_depth += frame.clip_depth;
+                            parent.has_retained_child_group = true;
+                            parent.paint_count =
+                                parent.paint_count.saturating_add(frame.paint_count).min(2);
+                            parent.single_foldable_paint = None;
+                            parent.needs_isolated_boundary |= frame.needs_isolated_boundary;
+                        }
+                        continue;
+                    }
+
+                    let clips_balanced = !frame.clip_dipped_below_zero && frame.clip_depth == 0;
+                    let can_consider_elide = frame.blend_mode == BlendMode::Normal
+                        && !frame.knockout
+                        && !frame.has_mask
+                        && enclosing_knockout == 0
+                        && !base_in_knockout
+                        && enclosing_non_isolated_non_normal == 0
+                        && !base_recording_non_isolated
+                        && !base_shape_only;
+
+                    let full_opaque = frame.alpha.is_finite() && frame.alpha >= 1.0;
+                    // Source-over is associative in real arithmetic. With an
+                    // 8-bit target, rounding against the backdrop after every
+                    // draw can accumulate large errors. Even opaque paints
+                    // can overlap at antialiased edges. A retained child
+                    // already provides its own premultiplied surface.
+                    let passthrough = full_opaque && !frame.isolated;
+                    let empty = frame.paint_count == 0 && !frame.has_retained_child_group;
+                    let single_composite =
+                        full_opaque && frame.has_retained_child_group && frame.paint_count == 1;
+                    // Non-isolated groups round the draw against the
+                    // backdrop before interpolating with it at pop.
+                    let single_paint = frame.isolated
+                        && !frame.has_retained_child_group
+                        && frame.paint_count == 1
+                        && frame
+                            .single_foldable_paint
+                            .is_some_and(|i| self.alpha_fold_preserves_bytes(&cmds[i]));
+
+                    if can_consider_elide
+                        && (passthrough
+                            || (!frame.needs_isolated_boundary
+                                && (empty || single_composite || single_paint)))
+                    {
+                        skip[frame.push_idx] = true;
+                        skip[idx] = true;
+                        if single_paint {
+                            if let Some(paint_idx) = frame.single_foldable_paint {
+                                alpha_scale.insert(paint_idx, unit(frame.alpha));
+                            }
+                        }
+                        if let Some(parent) = stack.last_mut() {
+                            if frame.clip_dipped_below_zero
+                                || parent.clip_depth + frame.clip_depth < 0
+                            {
+                                parent.clip_dipped_below_zero = true;
+                            }
+                            parent.clip_depth += frame.clip_depth;
+                            parent.needs_isolated_boundary |= frame.needs_isolated_boundary;
+                            parent.has_retained_child_group |= frame.has_retained_child_group;
+                            if frame.paint_count > 0 {
+                                let prev = parent.paint_count;
+                                parent.paint_count =
+                                    parent.paint_count.saturating_add(frame.paint_count).min(2);
+                                if prev == 0
+                                    && frame.paint_count == 1
+                                    && !parent.has_retained_child_group
+                                    // Preserve a separate rounding step for
+                                    // every additional group opacity.
+                                    && full_opaque
+                                {
+                                    parent.single_foldable_paint = frame.single_foldable_paint;
+                                } else {
+                                    parent.single_foldable_paint = None;
+                                }
+                            }
+                        }
+                    } else {
+                        retained_groups.insert(
+                            frame.push_idx,
+                            RetainedGroupSpan {
+                                pop_idx: idx,
+                                clips_balanced,
+                            },
+                        );
+                        if let Some(parent) = stack.last_mut() {
+                            if frame.clip_dipped_below_zero
+                                || parent.clip_depth + frame.clip_depth < 0
+                            {
+                                parent.clip_dipped_below_zero = true;
+                            }
+                            parent.clip_depth += frame.clip_depth;
+                            parent.has_retained_child_group = true;
+                            // A retained isolated Normal child contributes one
+                            // composite, even if it contains many paints.
+                            parent.paint_count = parent.paint_count.saturating_add(1).min(2);
+                            parent.single_foldable_paint = None;
+                            // Keep the parent if the child depends on its
+                            // backdrop or its opacity must round against
+                            // transparent pixels before the next composite.
+                            if !frame.isolated
+                                || frame.blend_mode != BlendMode::Normal
+                                || frame.knockout
+                                || !full_opaque
+                            {
+                                parent.needs_isolated_boundary = true;
+                            }
+                        }
+                    }
+                }
+                RenderCommand::PushClip { .. } | RenderCommand::PushClipStroke { .. } => {
+                    active_clips += 1;
+                    if let Some(frame) = stack.last_mut() {
+                        frame.clip_depth += 1;
+                    }
+                }
+                RenderCommand::PopClip => {
+                    active_clips = active_clips.saturating_sub(1);
+                    if let Some(frame) = stack.last_mut() {
+                        frame.clip_depth -= 1;
+                        if frame.clip_depth < 0 {
+                            frame.clip_dipped_below_zero = true;
+                        }
+                    }
+                }
+                RenderCommand::FillPath {
+                    paint, overprint, ..
+                }
+                | RenderCommand::StrokePath {
+                    paint, overprint, ..
+                } => {
+                    if stack.is_empty() {
+                        continue;
+                    }
+                    let backdrop_dep = overprint.is_some()
+                        || matches!(paint, Paint::Tiling(t) if self.tiling_is_backdrop_dependent(t));
+                    // tiny-skia blits a hairline one segment at a time. A
+                    // retraced pixel must receive the group's opacity once.
+                    // Positive anisotropic strokes use a filled outline.
+                    let hairline = matches!(cmd, RenderCommand::StrokePath { style, .. }
+                        if !style.width.is_finite() || style.width <= 0.0
+                            || (self.scale == self.scale_y && style.width * self.scale <= 1.0));
+                    let foldable = matches!(cmd, RenderCommand::FillPath { .. });
+                    if let Some(frame) = stack.last_mut() {
+                        if backdrop_dep || hairline {
+                            frame.needs_isolated_boundary = true;
+                        }
+                        let prev = frame.paint_count;
+                        frame.paint_count = frame.paint_count.saturating_add(1).min(2);
+                        if prev == 0
+                            && active_clips == 0
+                            && foldable
+                            && !frame.has_retained_child_group
+                        {
+                            frame.single_foldable_paint = Some(idx);
+                        } else {
+                            frame.single_foldable_paint = None;
+                        }
+                    }
+                }
+                RenderCommand::DrawGlyphRun(run) => {
+                    if stack.is_empty() {
+                        continue;
+                    }
+                    let font = self.font_cache.and_then(|fc| fc.get(run.font_id));
+                    let is_type3 = font.is_some_and(|f| f.is_type3());
+                    let backdrop_dep = run.overprint.is_some()
+                        || is_type3
+                        || matches!(&run.paint, Paint::Tiling(t) if self.tiling_is_backdrop_dependent(t));
+                    if let Some(frame) = stack.last_mut() {
+                        if backdrop_dep || run.glyphs.len() > 1 {
+                            frame.needs_isolated_boundary = true;
+                        }
+                        // Even a single outline may have fractional coverage.
+                        frame.paint_count = frame.paint_count.saturating_add(1).min(2);
+                        frame.single_foldable_paint = None;
+                    }
+                }
+                RenderCommand::DrawImage(_) | RenderCommand::DrawInlineImage(_) => {
+                    if let Some(frame) = stack.last_mut() {
+                        let prev = frame.paint_count;
+                        frame.paint_count = frame.paint_count.saturating_add(1).min(2);
+                        if prev == 0 && active_clips == 0 && !frame.has_retained_child_group {
+                            frame.single_foldable_paint = Some(idx);
+                        } else {
+                            frame.single_foldable_paint = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(BlendGroupPlan {
+            skip,
+            alpha_scale,
+            retained_groups,
+            mask_bounds,
+        })
+    }
+
+    /// Device-space affine transform mapping `[0, iw] × [0, ih]` image samples
+    /// to current target pixmap coordinates, matching `render_rgba_image`.
+    fn image_device_transform(
+        &self,
+        tm: &zpdf_core::Matrix,
+        iw: f32,
+        ih: f32,
+    ) -> tiny_skia::Transform {
+        let sx = self.scale;
+        let sy = self.scale_y;
+        let (a, b, c, d, e, f) = (
+            tm.a as f32,
+            tm.b as f32,
+            tm.c as f32,
+            tm.d as f32,
+            tm.e as f32,
+            tm.f as f32,
+        );
+        // tiny-skia `Transform::from_row(sx, ky, kx, sy, tx, ty)` maps
+        // (x,y) → (sx*x + kx*y + tx, ky*x + sy*y + ty).
+        tiny_skia::Transform::from_row(
+            a * sx / iw,                                            // sx: screen_x per ix
+            -b * sy / iw,                                           // ky: screen_y per ix
+            -c * sx / ih,                                           // kx: screen_x per iy
+            d * sy / ih,                                            // sy: screen_y per iy
+            (c + e - self.rect_x0) * sx - self.dev_origin_x as f32, // tx
+            (self.rect_y1 - d - f) * sy - self.dev_origin_y as f32, // ty
+        )
+    }
+
+    /// Conservative device-space footprint of an image drawn with `tm` using the
+    /// exact same `Transform::from_row` arithmetic as `render_rgba_image`.
+    fn image_device_bounds(&self, tm: &zpdf_core::Matrix, w: u32, h: u32) -> PaintedBounds {
+        let transform = self.image_device_transform(tm, 1.0, 1.0);
+        match tiny_skia::Rect::from_ltrb(0.0, 0.0, 1.0, 1.0).and_then(|u| u.transform(transform)) {
+            Some(footprint) => Self::drawn_extent(footprint, 1.0, w, h),
+            None => PaintedBounds::whole(w, h),
+        }
+    }
+
+    fn soft_mask_needs_parent_bounds(
+        &mut self,
+        mask: &SoftMask,
+        depth: usize,
+        cache: &mut MaskBoundsCache,
+    ) -> bool {
+        // Offsets belong to individual uses, even when their command lists
+        // are shared. Only the scan of the list itself can be reused.
+        if mask.offset != (0.0, 0.0) || depth >= 8 {
+            return true;
+        }
+        let key = (Arc::as_ptr(&mask.commands), depth);
+        if let Some(&needs_parent) = cache.get(&key) {
+            return needs_parent;
+        }
+        for (idx, cmd) in mask.commands.commands.iter().enumerate() {
+            if idx & 63 == 0 && self.check_deadline() {
+                return true;
+            }
+            if let RenderCommand::PushBlendGroup { mask: Some(m), .. } = cmd {
+                if self.soft_mask_needs_parent_bounds(m, depth + 1, cache) {
+                    if !self.over_budget {
+                        cache.insert(key, true);
+                    }
+                    return true;
+                }
+            }
+        }
+        cache.insert(key, false);
+        false
+    }
+
+    /// Clip-aware conservative device-space bounding box of `cmds` (in current
+    /// `self.pixmap` coordinates `0..w, 0..h`). Tracks balanced inner clips so a
+    /// full-page fill clipped to a small box produces a small bounded offscreen
+    /// surface. Returns `None` if clips inside `cmds` are unbalanced or if an
+    /// enclosing crop would change the device window of a shared or shifted mask.
+    fn scoped_commands_bounds(
+        &mut self,
+        cmds: &[RenderCommand],
+        w: u32,
+        h: u32,
+        mask_bounds: &mut MaskBoundsCache,
+    ) -> Option<PaintedBounds> {
+        let mut scope: Option<PaintedBounds> = None;
+        let mask_bytes = w as u64 * h as u64;
+        let mut preserve_image_origin = false;
+        let stroke_scratch_bytes = mask_bytes.saturating_mul(4);
+        // Simulate clip-mask budget conservatively at full parent dimensions so
+        // we only narrow `active_clip` for inner clips guaranteed not to be
+        // skipped by `MAX_CLIP_PIXEL_WORK` / `MAX_CLIP_MASK_BYTES` /
+        // `MAX_BLEND_SURFACE_BYTES`.
+        let mut sim_pixel_spent = self.clip_pixel_spent;
+        let mut sim_mask_bytes =
+            self.clip_mask_bytes
+                .saturating_add(if self.current_clip.is_some() {
+                    mask_bytes
+                } else {
+                    0
+                });
+        let mut sim_pooled_masks: usize = 0;
+        let mut max_inner_clips = 0;
+        // The group being scoped is not on the live stack yet. Budget its
+        // target and every nested target before trusting a stroke clip.
+        let mut group_surfaces = 1u64;
+        let mut enclosing_surfaces = Vec::new();
+        // Each stack entry stores `(previous_active_clip, mask_was_installed)`.
+        let mut clip_stack: Vec<(Option<PaintedBounds>, bool)> = Vec::new();
+        let mut active_clip = self.clip_bounds;
+        let mut extend = |b: PaintedBounds, clip: Option<PaintedBounds>| {
+            let clipped = match clip {
+                Some(c) => b.intersect(c),
+                None => b,
+            };
+            if !clipped.is_empty() {
+                scope = Some(match scope {
+                    Some(cur) => cur.union(clipped),
+                    None => clipped,
+                });
+            }
+        };
+        let intersect_clip = |cur: Option<PaintedBounds>, next: PaintedBounds| -> PaintedBounds {
+            match cur {
+                Some(c) => c.intersect(next),
+                None => next,
+            }
+        };
+
+        for (idx, cmd) in cmds.iter().enumerate() {
+            if idx & 63 == 0 && self.check_deadline() {
+                return None;
+            }
+            match cmd {
+                RenderCommand::PushClip { path, .. } => {
+                    let next_extent = if let Some(sp) = self.build_skia_path(path) {
+                        Some(Self::drawn_extent(sp.bounds(), 1.0, w, h))
+                    } else if path.is_empty() {
+                        Some(PaintedBounds {
+                            x0: 0,
+                            y0: 0,
+                            x1: 0,
+                            y1: 0,
+                        })
+                    } else {
+                        None
+                    };
+                    let mut installed = false;
+                    if let Some(b) = next_extent {
+                        if sim_pixel_spent < MAX_CLIP_PIXEL_WORK {
+                            if sim_pooled_masks > 0 {
+                                sim_pooled_masks -= 1;
+                                sim_pixel_spent = sim_pixel_spent.saturating_add(b.area());
+                                installed = true;
+                            } else if sim_mask_bytes.saturating_add(mask_bytes)
+                                <= MAX_CLIP_MASK_BYTES
+                            {
+                                sim_mask_bytes = sim_mask_bytes.saturating_add(mask_bytes);
+                                sim_pixel_spent = sim_pixel_spent
+                                    .saturating_add(mask_bytes)
+                                    .saturating_add(b.area());
+                                installed = true;
+                            }
+                        }
+                        clip_stack.push((active_clip, installed));
+                        if installed {
+                            active_clip = Some(intersect_clip(active_clip, b));
+                        }
+                    } else {
+                        clip_stack.push((active_clip, false));
+                    }
+                }
+                RenderCommand::PushClipStroke { path, style } => {
+                    let mut installed = false;
+                    if self.scale == self.scale_y {
+                        if let Some(sp) = self.build_skia_path(path) {
+                            let max_scale = self.scale.max(self.scale_y).max(1.0);
+                            let stroke = Self::skia_stroke(style, max_scale, 1.0);
+                            let grow = stroke_overshoot(stroke.width, stroke.miter_limit) + 2.0;
+                            let b = Self::drawn_extent(sp.bounds(), grow, w, h);
+                            let has_surface_room = self.blend_surface_bytes.saturating_add(
+                                stroke_scratch_bytes.saturating_mul(group_surfaces + 1),
+                            ) <= MAX_BLEND_SURFACE_BYTES;
+                            if sim_pixel_spent < MAX_CLIP_PIXEL_WORK && has_surface_room {
+                                if sim_pooled_masks > 0 {
+                                    sim_pooled_masks -= 1;
+                                    sim_pixel_spent = sim_pixel_spent.saturating_add(b.area());
+                                    installed = true;
+                                } else if sim_mask_bytes.saturating_add(mask_bytes)
+                                    <= MAX_CLIP_MASK_BYTES
+                                {
+                                    sim_mask_bytes = sim_mask_bytes.saturating_add(mask_bytes);
+                                    sim_pixel_spent = sim_pixel_spent
+                                        .saturating_add(mask_bytes)
+                                        .saturating_add(b.area());
+                                    installed = true;
+                                }
+                            }
+                            clip_stack.push((active_clip, installed));
+                            if installed {
+                                active_clip = Some(intersect_clip(active_clip, b));
+                            }
+                        } else {
+                            clip_stack.push((active_clip, false));
+                        }
+                    } else {
+                        clip_stack.push((active_clip, false));
+                    }
+                }
+                RenderCommand::PopClip => {
+                    let (prev_clip, was_installed) = clip_stack.pop()?;
+                    active_clip = prev_clip;
+                    if was_installed {
+                        sim_pooled_masks = sim_pooled_masks.saturating_add(1);
+                    }
+                }
+                RenderCommand::FillPath { path, .. } => {
+                    if let Some(sp) = self.build_skia_path(path) {
+                        extend(Self::drawn_extent(sp.bounds(), 1.0, w, h), active_clip);
+                    }
+                }
+                RenderCommand::StrokePath { path, style, .. } => {
+                    if self.scale != self.scale_y {
+                        extend(PaintedBounds::whole(w, h), active_clip);
+                    } else if let Some(sp) = self.build_skia_path(path) {
+                        let max_scale = self.scale.max(self.scale_y).max(1.0);
+                        let stroke = Self::skia_stroke(style, max_scale, 1.0);
+                        let grow = stroke_overshoot(stroke.width, stroke.miter_limit) + 2.0;
+                        extend(Self::drawn_extent(sp.bounds(), grow, w, h), active_clip);
+                    }
+                }
+                RenderCommand::DrawImage(draw) => {
+                    preserve_image_origin |= !self.image_is_pixel_copy(cmd);
+                    extend(self.image_device_bounds(&draw.transform, w, h), active_clip);
+                }
+                RenderCommand::DrawInlineImage(draw) => {
+                    preserve_image_origin |= !self.image_is_pixel_copy(cmd);
+                    extend(self.image_device_bounds(&draw.transform, w, h), active_clip);
+                }
+                RenderCommand::DrawGlyphRun(run) => {
+                    let Some(font) = self.font_cache.and_then(|fc| fc.get(run.font_id)) else {
+                        continue;
+                    };
+                    if font.is_type3() {
+                        // CharProcs can push clips that are invisible to this
+                        // scan. A slice could consume their mask budget.
+                        return None;
+                    }
+                    if !font.has_font_data() {
+                        continue;
+                    }
+                    let b = self.outline_glyph_run_scope(run, font);
+                    extend(b.unwrap_or_else(|| PaintedBounds::whole(w, h)), active_clip);
+                }
+                RenderCommand::PushBlendGroup {
+                    mask,
+                    isolated,
+                    knockout,
+                    blend_mode,
+                    ..
+                } => {
+                    enclosing_surfaces.push(group_surfaces);
+                    // Recorded non-isolated groups may hold color, alpha and
+                    // knockout shape buffers throughout a replay.
+                    group_surfaces += if !isolated && !knockout && *blend_mode != BlendMode::Normal
+                    {
+                        3
+                    } else {
+                        1
+                    };
+                    // A nested crop may need a different mask size.
+                    sim_pooled_masks = 0;
+                    if active_clip.is_some() {
+                        sim_mask_bytes = sim_mask_bytes.saturating_add(mask_bytes);
+                    }
+                    if let Some(m) = mask {
+                        if self.soft_mask_needs_parent_bounds(m, 0, mask_bounds) {
+                            return None;
+                        }
+                    }
+                }
+                RenderCommand::PopBlendGroup => {
+                    group_surfaces = enclosing_surfaces.pop()?;
+                    sim_pooled_masks = 0;
+                }
+            }
+            max_inner_clips = max_inner_clips.max(clip_stack.len());
+        }
+        if !clip_stack.is_empty() || !enclosing_surfaces.is_empty() {
+            return None;
+        }
+        let mut bounds = scope.unwrap_or(PaintedBounds::whole(0, 0));
+        if preserve_image_origin && !bounds.is_empty() {
+            // Changing the translation before tiny-skia inverts the image
+            // transform can round a bilinear sample to a different byte.
+            bounds.x0 = 0;
+            bounds.y0 = 0;
+        }
+        if max_inner_clips > 0 {
+            bounds = bounds.expand_for_clip_reuse(w, h);
+        }
+        // A crop parks the parent's active masks. Count even clips ignored
+        // by the conservative scan: they may still fit at parent dimensions.
+        // Keep those dimensions if a slice would displace an inner clip.
+        let masks = max_inner_clips as u64 + u64::from(self.current_clip.is_some());
+        if self
+            .clip_mask_bytes
+            .saturating_add(bounds.area().saturating_mul(masks))
+            > MAX_CLIP_MASK_BYTES
+        {
+            return None;
+        }
+        Some(bounds)
+    }
+
+    /// Composite the bytes of a single paint with the enclosing group's opacity.
+    fn execute_scaled_paint_cmd(&mut self, cmd: &RenderCommand, alpha_scale: f32) {
+        match cmd {
+            RenderCommand::FillPath {
+                path,
+                paint: Paint::Solid(c),
+                alpha,
+                ..
+            } => {
+                let t = self.tick();
+                let Some(rect) = self.build_skia_path(path).map(|p| p.bounds()) else {
+                    return self.tock(t, |s| &mut s.fill_ns);
+                };
+                // Every covered pixel in an aligned solid rectangle is the
+                // same. Extend one premultiplied pixel with SpreadMode::Pad.
+                // A solid shader with scaled alpha rounds differently from
+                // the pattern shader used when the group is popped.
+                let pixel = Self::skia_color(c, *alpha).premultiply().to_color_u8();
+                let rgba = [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()];
+                let src = tiny_skia::PixmapRef::from_bytes(&rgba, 1, 1).expect("one RGBA pixel");
+                let paint = tiny_skia::PixmapPaint {
+                    opacity: alpha_scale,
+                    ..Default::default()
+                };
+                if let Some(dst) = &mut self.pixmap {
+                    composite_group_region(dst, src, &paint, rect);
+                    self.mark_painted(rect, 1.0);
+                    self.count(1, |s| &mut s.fills);
+                }
+                self.tock(t, |s| &mut s.fill_ns);
+            }
+            RenderCommand::DrawImage(draw) => self.render_image_with_alpha(draw, alpha_scale),
+            RenderCommand::DrawInlineImage(draw) => {
+                self.render_inline_image_with_alpha(draw, alpha_scale)
+            }
+            _ => unreachable!("only byte-exact fills and image copies fold group opacity"),
+        }
+    }
+
+    /// Execute a complete slice of display-list commands, eliding associative
+    /// `Normal` blend groups and sizing retained offscreen group surfaces to
+    /// their bounded device-space regions.
+    fn execute_commands(&mut self, cmds: &[RenderCommand]) -> Result<(), CpuRenderError> {
+        if self.pixmap.is_none() {
+            return Err(CpuRenderError::NotInitialized);
+        }
+        let Some(mut plan) = self.plan_blend_groups(cmds) else {
+            for cmd in cmds {
+                self.execute(cmd)?;
+            }
+            return Ok(());
+        };
+
+        let saved_elided_depth = self.elided_blend_depth;
+        let mut idx = 0usize;
+        while idx < cmds.len() {
+            if plan.skip[idx] {
+                match &cmds[idx] {
+                    RenderCommand::PushBlendGroup { .. } => {
+                        self.elided_blend_depth = self.elided_blend_depth.saturating_add(1);
+                    }
+                    RenderCommand::PopBlendGroup => {
+                        self.elided_blend_depth = self.elided_blend_depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+                let _ = self.check_deadline();
+                idx += 1;
+                continue;
+            }
+            if let Some(&scale) = plan.alpha_scale.get(&idx) {
+                if self.pixmap.is_none() {
+                    self.elided_blend_depth = saved_elided_depth;
+                    return Err(CpuRenderError::NotInitialized);
+                }
+                if !self.check_deadline() {
+                    self.execute_scaled_paint_cmd(&cmds[idx], scale);
+                }
+                idx += 1;
+                continue;
+            }
+            if let Some(&span) = plan.retained_groups.get(&idx) {
+                if !self.over_budget
+                    && self.recording_non_isolated.is_none()
+                    && self.skipped_blend_depth == 0
+                    && span.clips_balanced
+                {
+                    if let RenderCommand::PushBlendGroup {
+                        blend_mode,
+                        isolated,
+                        knockout,
+                        alpha,
+                        mask,
+                        ..
+                    } = &cmds[idx]
+                    {
+                        let will_record_non_isolated =
+                            !*isolated && !*knockout && *blend_mode != BlendMode::Normal;
+                        if !will_record_non_isolated && !self.check_deadline() {
+                            if let Some((pw, ph)) =
+                                self.pixmap.as_ref().map(|p| (p.width(), p.height()))
+                            {
+                                let scoped = self.scoped_commands_bounds(
+                                    &cmds[idx + 1..span.pop_idx],
+                                    pw,
+                                    ph,
+                                    &mut plan.mask_bounds,
+                                );
+                                if !self.over_budget {
+                                    if let Some(region) = scoped {
+                                        if region.is_empty() {
+                                            idx = span.pop_idx + 1;
+                                            continue;
+                                        }
+                                    }
+                                    match self.push_blend_group_scoped(
+                                        *blend_mode,
+                                        *isolated,
+                                        *knockout,
+                                        *alpha,
+                                        mask.as_ref(),
+                                        scoped,
+                                    ) {
+                                        PushBlendOutcome::SkippedEmpty => {
+                                            idx = span.pop_idx + 1;
+                                            continue;
+                                        }
+                                        PushBlendOutcome::Pushed => {
+                                            idx += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Err(err) = self.execute(&cmds[idx]) {
+                self.elided_blend_depth = saved_elided_depth;
+                return Err(err);
+            }
+            idx += 1;
+        }
+        self.elided_blend_depth = saved_elided_depth;
+        Ok(())
     }
 
     /// Conservative device-space bounding box (in current `self.pixmap`
@@ -4349,60 +5460,10 @@ impl<'a> CpuRenderer<'a> {
                     }
                 }
                 RenderCommand::DrawImage(draw) => {
-                    let t = &draw.transform;
-                    let corners = [
-                        (t.e, t.f),
-                        (t.a + t.e, t.b + t.f),
-                        (t.c + t.e, t.d + t.f),
-                        (t.a + t.c + t.e, t.b + t.d + t.f),
-                    ];
-                    let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
-                    let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-                    for (px, py) in corners {
-                        let dx = self.to_pixel_x(px as f32);
-                        let dy = self.flip_y(py as f32);
-                        x0 = x0.min(dx);
-                        y0 = y0.min(dy);
-                        x1 = x1.max(dx);
-                        y1 = y1.max(dy);
-                    }
-                    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
-                        if let Some(rect) =
-                            tiny_skia::Rect::from_ltrb(x0, y0, x1.max(x0 + 1e-4), y1.max(y0 + 1e-4))
-                        {
-                            extend(Self::drawn_extent(rect, 1.0, w, h));
-                        }
-                    } else {
-                        extend(PaintedBounds::whole(w, h));
-                    }
+                    extend(self.image_device_bounds(&draw.transform, w, h));
                 }
                 RenderCommand::DrawInlineImage(draw) => {
-                    let t = &draw.transform;
-                    let corners = [
-                        (t.e, t.f),
-                        (t.a + t.e, t.b + t.f),
-                        (t.c + t.e, t.d + t.f),
-                        (t.a + t.c + t.e, t.b + t.d + t.f),
-                    ];
-                    let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
-                    let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-                    for (px, py) in corners {
-                        let dx = self.to_pixel_x(px as f32);
-                        let dy = self.flip_y(py as f32);
-                        x0 = x0.min(dx);
-                        y0 = y0.min(dy);
-                        x1 = x1.max(dx);
-                        y1 = y1.max(dy);
-                    }
-                    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
-                        if let Some(rect) =
-                            tiny_skia::Rect::from_ltrb(x0, y0, x1.max(x0 + 1e-4), y1.max(y0 + 1e-4))
-                        {
-                            extend(Self::drawn_extent(rect, 1.0, w, h));
-                        }
-                    } else {
-                        extend(PaintedBounds::whole(w, h));
-                    }
+                    extend(self.image_device_bounds(&draw.transform, w, h));
                 }
                 RenderCommand::DrawGlyphRun(run) => {
                     let font = self.font_cache.and_then(|fc| fc.get(run.font_id));
@@ -4483,6 +5544,7 @@ impl<'a> CpuRenderer<'a> {
                     backdrop: None,
                     passthrough: true,
                     non_isolated: false,
+                    subrect: None,
                 });
                 true
             } else {
@@ -4684,7 +5746,7 @@ impl<'a> CpuRenderer<'a> {
                                                 if let Some(rect) = region.to_rect() {
                                                     composite_group_region(
                                                         &mut x_pix,
-                                                        &group_color,
+                                                        group_color.as_ref(),
                                                         &paint,
                                                         rect,
                                                     );
@@ -4718,7 +5780,7 @@ impl<'a> CpuRenderer<'a> {
                                     if let Some(rect) = region.to_rect() {
                                         composite_group_region(
                                             &mut backdrop,
-                                            &group_color,
+                                            group_color.as_ref(),
                                             &paint,
                                             rect,
                                         );
@@ -4801,7 +5863,7 @@ impl<'a> CpuRenderer<'a> {
         let saved_clip = self.current_clip.take();
         let saved_clip_bounds = self.clip_bounds.take();
         let saved_clip_stack = std::mem::take(&mut self.clip_stack);
-        let saved_mask_pool = std::mem::take(&mut self.mask_pool);
+        // Keep idle page masks evictable by take_mask during band replay.
         let saved_soft_masks = std::mem::take(&mut self.soft_mask_planes);
         let saved_soft_mask_accounting = std::mem::take(&mut self.soft_mask_accounting);
         let saved_soft_mask_bytes = std::mem::replace(&mut self.soft_mask_cache_bytes, 0);
@@ -5141,13 +6203,6 @@ impl<'a> CpuRenderer<'a> {
         });
         self.pooled_surface_bytes = kept_bytes;
 
-        let band_mask_bytes: u64 = self
-            .mask_pool
-            .iter()
-            .map(|m| m.width() as u64 * m.height() as u64)
-            .sum();
-        self.clip_mask_bytes = self.clip_mask_bytes.saturating_sub(band_mask_bytes);
-        self.mask_pool = saved_mask_pool;
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
         self.clip_bounds = saved_clip_bounds;
@@ -5175,6 +6230,24 @@ impl<'a> CpuRenderer<'a> {
             return;
         }
 
+        // Restore any parked sub-rect clip/mask/origin state unconditionally
+        // (even if the group surface allocation had failed).
+        let (origin_x, origin_y) = if let Some(sub) = entry.subrect {
+            // Balanced inner clips have returned their masks to the shared
+            // pool. Only the temporary slice of the outer clip goes away.
+            if let Some(slice) = self.current_clip.take() {
+                self.clip_mask_bytes -= u64::from(slice.width()) * u64::from(slice.height());
+            }
+            self.current_clip = sub.saved_clip;
+            self.clip_bounds = sub.saved_clip_bounds;
+            self.clip_stack = sub.saved_clip_stack;
+            self.dev_origin_x = sub.saved_dev_origin_x;
+            self.dev_origin_y = sub.saved_dev_origin_y;
+            (sub.origin_x, sub.origin_y)
+        } else {
+            (0, 0)
+        };
+
         // Timed from here: folding the mask and compositing the group is the
         // actual blend-group cost, while the guards above do no work.
         let t = self.tick();
@@ -5191,39 +6264,53 @@ impl<'a> CpuRenderer<'a> {
             }
         };
 
-        // The group's painted region, claimed from the surface being retired.
-        // `None` (or an empty region) means it painted nothing, which makes the
-        // fold and the composite below no-ops: the backdrop is left untouched
-        // and cannot have been affected.
+        // The group's painted region, claimed from the surface being retired
+        // (in `group_pixmap` local coordinates). `None` (or an empty region)
+        // means it painted nothing, which makes the fold and the composite
+        // below no-ops: the backdrop is left untouched and cannot have been
+        // affected.
         let group_dirty = self.dirty.take();
         let region = group_dirty.filter(|r| !r.is_empty());
+        let parent_dirty = region.map(|r| PaintedBounds {
+            x0: origin_x + r.x0,
+            y0: origin_y + r.y0,
+            x1: origin_x + r.x1,
+            y1: origin_y + r.y1,
+        });
 
         if entry.non_isolated {
             let mut base = entry.pixmap;
             if let Some(region) = region {
                 let alpha = unit(entry.alpha);
-                let stride = base.width() as usize;
+                let base_stride = base.width() as usize;
+                let group_stride = group_pixmap.width() as usize;
                 let dst_data = base.data_mut();
                 let src_data = group_pixmap.data();
-                for y in region.y0 as usize..region.y1 as usize {
-                    let row = y * stride;
+                let ox = origin_x as usize;
+                let oy = origin_y as usize;
+                for ly in region.y0 as usize..region.y1 as usize {
+                    let base_row = (oy + ly) * base_stride;
+                    let group_row = ly * group_stride;
                     let m_row = entry.mask.as_ref().and_then(|plane| {
-                        plane.get(row + region.x0 as usize..row + region.x1 as usize)
+                        plane.get(
+                            base_row + ox + region.x0 as usize..base_row + ox + region.x1 as usize,
+                        )
                     });
-                    for (dx, x) in (region.x0 as usize..region.x1 as usize).enumerate() {
+                    for (dx, lx) in (region.x0 as usize..region.x1 as usize).enumerate() {
                         let m = m_row.map_or(1.0, |r| r[dx] as f32 / 255.0);
                         let w_eff = (alpha * m).clamp(0.0, 1.0);
                         if w_eff <= 0.0 {
                             continue;
                         }
-                        let p = (row + x) * 4;
+                        let dp = (base_row + ox + lx) * 4;
+                        let sp = (group_row + lx) * 4;
                         if w_eff >= 1.0 {
-                            dst_data[p..p + 4].copy_from_slice(&src_data[p..p + 4]);
+                            dst_data[dp..dp + 4].copy_from_slice(&src_data[sp..sp + 4]);
                         } else {
                             let inv = 1.0 - w_eff;
                             for ch in 0..4 {
-                                dst_data[p + ch] = (dst_data[p + ch] as f32 * inv
-                                    + src_data[p + ch] as f32 * w_eff)
+                                dst_data[dp + ch] = (dst_data[dp + ch] as f32 * inv
+                                    + src_data[sp + ch] as f32 * w_eff)
                                     .round()
                                     .clamp(0.0, 255.0)
                                     as u8;
@@ -5233,7 +6320,7 @@ impl<'a> CpuRenderer<'a> {
                 }
             }
             self.pixmap = Some(base);
-            self.dirty = match (entry.dirty, group_dirty) {
+            self.dirty = match (entry.dirty, parent_dirty) {
                 (Some(backdrop), Some(group)) => Some(backdrop.union(group)),
                 (backdrop, group) => backdrop.or(group),
             };
@@ -5248,6 +6335,8 @@ impl<'a> CpuRenderer<'a> {
             return;
         }
 
+        let mut base = entry.pixmap;
+
         // Fold the soft mask into the group: premultiplied RGBA scales
         // uniformly by the per-pixel mask coverage. Confined to the composite
         // region — outside it the group is transparent, and a transparent pixel
@@ -5255,20 +6344,24 @@ impl<'a> CpuRenderer<'a> {
         // same region) cannot observe the difference.
         if let (Some(plane), Some(region)) = (&entry.mask, region) {
             let t_fold = self.tick();
-            let stride = group_pixmap.width() as usize;
+            let base_stride = base.width() as usize;
+            let group_stride = group_pixmap.width() as usize;
             debug_assert_eq!(
                 plane.len(),
-                stride * group_pixmap.height() as usize,
-                "a mask plane is page-sized, like every surface it is folded into"
+                base_stride * base.height() as usize,
+                "a mask plane has parent surface dimensions"
             );
+            let ox = origin_x as usize;
+            let oy = origin_y as usize;
             let (x0, x1) = (region.x0 as usize, region.x1 as usize);
             let data = group_pixmap.data_mut();
-            for y in region.y0 as usize..region.y1 as usize {
-                let row = y * stride;
-                let Some(m_row) = plane.get(row + x0..row + x1) else {
+            for ly in region.y0 as usize..region.y1 as usize {
+                let mask_row = (oy + ly) * base_stride;
+                let Some(m_row) = plane.get(mask_row + ox + x0..mask_row + ox + x1) else {
                     continue;
                 };
-                let px_row = &mut data[(row + x0) * 4..(row + x1) * 4];
+                let group_row = ly * group_stride;
+                let px_row = &mut data[(group_row + x0) * 4..(group_row + x1) * 4];
                 for (px, &m) in px_row.as_chunks_mut::<4>().0.iter_mut().zip(m_row.iter()) {
                     if m == 255 {
                         continue;
@@ -5282,7 +6375,6 @@ impl<'a> CpuRenderer<'a> {
             self.tock(t_fold, |s| &mut s.mask_fold_ns);
         }
 
-        let mut base = entry.pixmap;
         let blend = Self::blend_mode_to_skia(entry.blend_mode);
 
         let paint = tiny_skia::PixmapPaint {
@@ -5309,15 +6401,15 @@ impl<'a> CpuRenderer<'a> {
         }
 
         let t_composite = self.tick();
-        if let Some(rect) = region.and_then(PaintedBounds::to_rect) {
-            composite_group_region(&mut base, &group_pixmap, &paint, rect);
+        if let Some(region) = region {
+            composite_group_region_at(&mut base, &group_pixmap, &paint, origin_x, origin_y, region);
         }
         self.tock(t_composite, |s| &mut s.mask_composite_ns);
 
         self.pixmap = Some(base);
         // The composite can only have touched the group's region, so the
         // backdrop's region is its own plus that.
-        self.dirty = match (entry.dirty, group_dirty) {
+        self.dirty = match (entry.dirty, parent_dirty) {
             (Some(backdrop), Some(group)) => Some(backdrop.union(group)),
             (backdrop, group) => backdrop.or(group),
         };
@@ -5546,6 +6638,65 @@ impl<'a> CpuRenderer<'a> {
         self.recycle_surface(elem, elem_dirty);
     }
 
+    /// Maximum number of simultaneously open groups inside a mask, including
+    /// groups in its child masks. Memoize only complete answers: a list may
+    /// be reached from siblings with different remaining depth.
+    fn mask_group_depth(
+        &mut self,
+        list: &DisplayList,
+        remaining: usize,
+        memo: &mut HashMap<*const DisplayList, usize>,
+    ) -> Option<usize> {
+        let id = std::ptr::from_ref(list);
+        if let Some(&depth) = memo.get(&id) {
+            return (depth <= remaining).then_some(depth);
+        }
+        let mut open = 0usize;
+        let mut required = 0;
+        for (idx, cmd) in list.commands.iter().enumerate() {
+            if idx & 63 == 0 && self.check_deadline() {
+                return None;
+            }
+            match cmd {
+                RenderCommand::PushBlendGroup { mask, .. } => {
+                    open += 1;
+                    let available = remaining.checked_sub(open)?;
+                    let nested = match mask {
+                        Some(child) => self.mask_group_depth(&child.commands, available, memo)?,
+                        None => 0,
+                    };
+                    required = required.max(open + nested);
+                }
+                RenderCommand::PopBlendGroup => open = open.checked_sub(1)?,
+                // Tile and Type 3 programs can open additional groups outside
+                // this command list. Keep the exact limit for those masks.
+                RenderCommand::FillPath {
+                    paint: Paint::Tiling(_),
+                    ..
+                }
+                | RenderCommand::StrokePath {
+                    paint: Paint::Tiling(_),
+                    ..
+                } => return None,
+                RenderCommand::DrawGlyphRun(run)
+                    if matches!(run.paint, Paint::Tiling(_))
+                        || self
+                            .font_cache
+                            .and_then(|fc| fc.get(run.font_id))
+                            .is_some_and(|font| font.is_type3()) =>
+                {
+                    return None
+                }
+                _ => {}
+            }
+        }
+        if open != 0 {
+            return None;
+        }
+        memo.insert(id, required);
+        Some(required)
+    }
+
     /// Coverage plane for `mask`, honoring its page-space offset. The base
     /// raster (at build position) is cached per mask identity; offset uses are
     /// derived by shifting it — exact wherever the base raster painted, and
@@ -5577,10 +6728,23 @@ impl<'a> CpuRenderer<'a> {
         let dx = (mask.offset.0 * self.scale).round() as i64;
         let dy = (-mask.offset.1 * self.scale_y).round() as i64;
 
-        let key = SoftMaskPlaneKey::new(mask);
-        if let Some((_, _, base)) = self.soft_mask_planes.get(&key) {
+        // Rasterization starts one level below the group being pushed.
+        let remaining = self
+            .max_blend_group_depth
+            .saturating_sub(self.logical_blend_depth().saturating_add(1));
+        let shared = SoftMaskPlaneKey::new(mask, self, (w, h));
+        let restricted = SoftMaskPlaneKey {
+            remaining_depth: Some(remaining),
+            ..shared
+        };
+        if let Some(entry) = self
+            .soft_mask_planes
+            .get(&shared)
+            .filter(|entry| entry.required_depth <= remaining)
+            .or_else(|| self.soft_mask_planes.get(&restricted))
+        {
             // Clone out of the map before any `&mut self` accounting call.
-            let base = Arc::clone(base);
+            let base = Arc::clone(&entry.plane);
             if dx == 0 && dy == 0 {
                 self.tock(t, |s| &mut s.soft_mask_ns);
                 return Some(base);
@@ -5612,13 +6776,24 @@ impl<'a> CpuRenderer<'a> {
                 entry_bytes = base_bytes.saturating_add(delta.added_bytes);
             }
             if entry_bytes <= self.max_soft_mask_cache_bytes {
+                // Bound the recursive proof even with a custom depth limit.
+                // An incomplete proof only permits same-depth reuse.
+                let (key, required_depth) = match self.mask_group_depth(
+                    &mask.commands,
+                    remaining.min(64),
+                    &mut HashMap::new(),
+                ) {
+                    Some(depth) => (shared, depth),
+                    None => (restricted, remaining),
+                };
                 self.soft_mask_planes.insert(
                     key,
-                    (
-                        Arc::clone(&mask.commands),
-                        mask.transfer.clone(),
-                        Arc::clone(&base),
-                    ),
+                    SoftMaskPlaneEntry {
+                        _commands: Arc::clone(&mask.commands),
+                        _transfer: mask.transfer.clone(),
+                        plane: Arc::clone(&base),
+                        required_depth,
+                    },
                 );
                 self.soft_mask_accounting.commit(delta);
                 self.soft_mask_cache_bytes = self.soft_mask_cache_bytes.saturating_add(entry_bytes);
@@ -5688,6 +6863,7 @@ impl<'a> CpuRenderer<'a> {
             rect_y1: self.rect_y1,
             dev_origin_x: self.dev_origin_x,
             dev_origin_y: self.dev_origin_y,
+            root_pixmap_span: self.root_pixmap_span,
             font_cache: self.font_cache,
             image_cache: self.image_cache,
             max_page_pixels: self.max_page_pixels,
@@ -5703,6 +6879,8 @@ impl<'a> CpuRenderer<'a> {
             blend_stack: Vec::new(),
             recording_non_isolated: None,
             non_isolated_depth: 0,
+            elided_blend_depth: 0,
+            direct_blend_replay: self.direct_blend_replay || mask.transfer.is_some(),
             alpha_only_pass: false,
             shape_only_pass: false,
             // Everything the page holds stays allocated while the mask group
@@ -5714,6 +6892,7 @@ impl<'a> CpuRenderer<'a> {
                 .saturating_add(w as u64 * h as u64 * 5),
             surface_pool: Vec::new(),
             pooled_surface_bytes: 0,
+            peak_blend_surface_bytes: 0,
             skipped_blend_depth: 0,
             // Share the parent page's deadline so a soft-mask group cannot hang
             // past the budget the top-level render already started counting.
@@ -5727,11 +6906,7 @@ impl<'a> CpuRenderer<'a> {
             // both enclosing mask depth and live page-group depth into the
             // sub-renderer. Nested groups inside the mask then share one exact
             // max_blend_group_depth budget with the outer page.
-            soft_mask_depth: self
-                .soft_mask_depth
-                .saturating_add(self.blend_stack.len())
-                .saturating_add(self.non_isolated_depth)
-                .saturating_add(1),
+            soft_mask_depth: self.logical_blend_depth().saturating_add(1),
             tiling_cache: HashMap::new(),
             tiling_cache_bytes: 0,
             tiling_backdrop_cache: HashMap::new(),
@@ -5748,9 +6923,7 @@ impl<'a> CpuRenderer<'a> {
             stage_stats: None,
             page_start: None,
         };
-        for cmd in &mask.commands.commands {
-            let _ = sub.execute(cmd);
-        }
+        let _ = sub.execute_commands(&mask.commands.commands);
         while !sub.blend_stack.is_empty() {
             sub.pop_blend_group();
         }
@@ -5983,14 +7156,6 @@ impl<'a> CpuRenderer<'a> {
         let tm = draw_transform;
         let sx = self.scale;
         let sy = self.scale_y;
-        let (a, b, c, d, e, f) = (
-            tm.a as f32,
-            tm.b as f32,
-            tm.c as f32,
-            tm.d as f32,
-            tm.e as f32,
-            tm.f as f32,
-        );
 
         // Below ~0.5x per axis, bilinear sampling starts skipping source pixels
         // entirely (thin strokes in downscaled scans break up). Pre-downscale
@@ -6037,16 +7202,7 @@ impl<'a> CpuRenderer<'a> {
         let iw = w as f32;
         let ih = h as f32;
 
-        // tiny-skia `Transform::from_row(sx, ky, kx, sy, tx, ty)` maps
-        // (x,y) → (sx*x + kx*y + tx, ky*x + sy*y + ty).
-        let transform = tiny_skia::Transform::from_row(
-            a * sx / iw,                                            // sx: screen_x per ix
-            -b * sy / iw,                                           // ky: screen_y per ix
-            -c * sx / ih,                                           // kx: screen_x per iy
-            d * sy / ih,                                            // sy: screen_y per iy
-            (c + e - self.rect_x0) * sx - self.dev_origin_x as f32, // tx
-            (self.rect_y1 - d - f) * sy - self.dev_origin_y as f32, // ty
-        );
+        let transform = self.image_device_transform(tm, iw, ih);
 
         let paint = tiny_skia::PixmapPaint {
             opacity: if alpha_override.is_finite() {
@@ -8857,7 +10013,49 @@ fn transform_display_list_for_cpu(
 /// Composite a finished blend group onto its backdrop, confined to `region`
 /// (device pixels, half-open) instead of the whole raster.
 ///
-/// Equivalent to `base.draw_pixmap(0, 0, group, paint, identity, None)` and
+/// Composite `group` (whose top-left corner sits at `(origin_x, origin_y)` on
+/// `base`) over `local_region` (in `group` coordinates). Equivalent to
+/// `composite_group_region` when `(origin_x, origin_y) == (0, 0)`.
+fn composite_group_region_at(
+    base: &mut tiny_skia::Pixmap,
+    group: &tiny_skia::Pixmap,
+    paint: &tiny_skia::PixmapPaint,
+    origin_x: u32,
+    origin_y: u32,
+    local_region: PaintedBounds,
+) {
+    let dst = PaintedBounds {
+        x0: origin_x + local_region.x0,
+        y0: origin_y + local_region.y0,
+        x1: origin_x + local_region.x1,
+        y1: origin_y + local_region.y1,
+    };
+    let Some(dst_rect) = dst.to_rect() else {
+        return;
+    };
+    let transform = if origin_x == 0 && origin_y == 0 {
+        tiny_skia::Transform::identity()
+    } else {
+        tiny_skia::Transform::from_translate(origin_x as f32, origin_y as f32)
+    };
+    let scoped = tiny_skia::Paint {
+        shader: tiny_skia::Pattern::new(
+            group.as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            paint.quality,
+            paint.opacity,
+            transform,
+        ),
+        blend_mode: paint.blend_mode,
+        anti_alias: false,
+        ..Default::default()
+    };
+    base.fill_rect(dst_rect, &scoped, tiny_skia::Transform::identity(), None);
+}
+
+/// A single solid pixel extends over the region via `SpreadMode::Pad`.
+/// For a full-sized group this is equivalent to
+/// `base.draw_pixmap(0, 0, group, paint, identity, None)` and
 /// pixel-identical to it inside the region: same pattern shader, same filter
 /// quality, same blend pipeline, same integer alignment. The only difference is
 /// that the blit stops at the region, which is exact wherever the group is
@@ -8867,13 +10065,13 @@ fn transform_display_list_for_cpu(
 /// every pixel the group painted (see [`PaintedBounds`]).
 fn composite_group_region(
     base: &mut tiny_skia::Pixmap,
-    group: &tiny_skia::Pixmap,
+    group: tiny_skia::PixmapRef<'_>,
     paint: &tiny_skia::PixmapPaint,
     region: tiny_skia::Rect,
 ) {
     let scoped = tiny_skia::Paint {
         shader: tiny_skia::Pattern::new(
-            group.as_ref(),
+            group,
             tiny_skia::SpreadMode::Pad,
             paint.quality,
             paint.opacity,
@@ -9083,6 +10281,7 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         self.rect_y1 = info.page_rect.y1 as f32;
         self.dev_origin_x = 0;
         self.dev_origin_y = 0;
+        self.root_pixmap_span = 0.0;
         // Fresh clip + blend state + budget for each page (a renderer may be
         // reused). An unbalanced group from a prior page must not leak through.
         self.clip_stack.clear();
@@ -9091,11 +10290,13 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         self.blend_stack.clear();
         self.recording_non_isolated = None;
         self.non_isolated_depth = 0;
+        self.elided_blend_depth = 0;
         self.alpha_only_pass = false;
         self.shape_only_pass = false;
         self.blend_surface_bytes = 0;
         self.surface_pool.clear();
         self.pooled_surface_bytes = 0;
+        self.peak_blend_surface_bytes = 0;
         self.skipped_blend_depth = 0;
         self.clip_pixel_spent = 0;
         self.clip_mask_bytes = 0;
@@ -9143,8 +10344,24 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         );
 
         self.pixmap = Some(pixmap);
+        self.root_pixmap_span = w.max(h) as f32;
         self.blend_surface_bytes = w as u64 * h as u64 * 4;
+        self.peak_blend_surface_bytes = self.blend_surface_bytes;
         Ok(())
+    }
+
+    fn render_display_list(
+        &mut self,
+        dl: &DisplayList,
+        scale: f32,
+    ) -> Result<Self::Target, Self::Error> {
+        self.begin_page(&PageRenderInfo {
+            page_rect: dl.page_rect,
+            scale,
+            background: Color::white(),
+        })?;
+        self.execute_commands(&dl.commands)?;
+        self.end_page()
     }
 
     fn execute(&mut self, cmd: &RenderCommand) -> Result<(), Self::Error> {
@@ -9281,6 +10498,7 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         // the real page target if the deadline fired inside an open blend group.
         self.recording_non_isolated = None;
         self.non_isolated_depth = 0;
+        self.elided_blend_depth = 0;
         self.alpha_only_pass = false;
         self.shape_only_pass = false;
         while !self.blend_stack.is_empty() {
@@ -11978,6 +13196,59 @@ mod tests {
     }
 
     #[test]
+    fn banded_replay_can_evict_idle_page_and_crop_masks() {
+        let rect = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let clip = |width| RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, width, 64.0),
+            rule: FillRule::NonZero,
+        };
+        let mut r = CpuRenderer::new().with_render_budget(None);
+        r.begin_page(&PageRenderInfo {
+            page_rect: rect,
+            scale: 1.0,
+            background: Color::white(),
+        })
+        .unwrap();
+        // Two full masks and a half-width mask fit, leaving less room than
+        // a single 64 x 8 band. All three masks are idle at the next group.
+        let reserved = MAX_CLIP_MASK_BYTES - 2 * 64 * 64 - 32 * 64 - 128;
+        r.clip_mask_bytes = reserved;
+        r.execute_commands(&[
+            clip(64.0),
+            clip(64.0),
+            RenderCommand::PopClip,
+            RenderCommand::PopClip,
+            group_cmd(BlendMode::Multiply, true, 1.0, None),
+            clip(64.0),
+            solid_rect(Color::white(), 0.0, 0.0, 31.0, 64.0),
+            RenderCommand::PopClip,
+            RenderCommand::PopBlendGroup,
+        ])
+        .unwrap();
+        assert_eq!(r.clip_mask_bytes, MAX_CLIP_MASK_BYTES - 128);
+        let rec = RecordedNonIsolatedGroup {
+            blend_mode: BlendMode::Multiply,
+            alpha: 1.0,
+            mask: None,
+            nesting: 0,
+            cmds: vec![
+                clip(8.0),
+                solid_rect(Color::rgb(1.0, 0.0, 0.0), 0.0, 0.0, 64.0, 64.0),
+                RenderCommand::PopClip,
+            ],
+        };
+        r.finish_recorded_non_isolated_group_budgeted(rec, 64 * 8 * 8);
+        let pooled: u64 = r.mask_pool.iter().map(|m| m.data().len() as u64).sum();
+        assert_eq!(r.clip_mask_bytes, reserved + pooled);
+        assert!(r.clip_mask_bytes <= MAX_CLIP_MASK_BYTES);
+        let page = r.end_page().unwrap();
+        for y in 0..64 {
+            assert_eq!(px(&page, 7, y), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 8, y), [255; 4]);
+        }
+    }
+
+    #[test]
     fn banded_non_isolated_screen_group_matches_single_pass() {
         // Verify multi-band slicing in `finish_recorded_non_isolated_group_budgeted`
         // (including active clip mask and soft mask) matches a single full pass
@@ -12801,8 +14072,8 @@ mod tests {
         };
         let extract_mask_inline_arcs = |renderer: &CpuRenderer<'_>| {
             let mut arcs: Vec<Arc<zpdf_display_list::InlineImage>> = Vec::new();
-            for (dl, _, _) in renderer.soft_mask_planes.values() {
-                for cmd in &dl.commands {
+            for entry in renderer.soft_mask_planes.values() {
+                for cmd in &entry._commands.commands {
                     if let RenderCommand::DrawInlineImage(draw) = cmd {
                         arcs.push(Arc::clone(&draw.image));
                     }
@@ -13264,9 +14535,9 @@ mod tests {
         // InlineImage pixel buffers reachable from `soft_mask_planes`.
         let mut seen_inlines = std::collections::HashSet::new();
         let mut actual_retained: u64 = 0;
-        for (dl_arc, _, plane) in renderer.soft_mask_planes.values() {
-            actual_retained += plane.len() as u64;
-            for cmd in &dl_arc.commands {
+        for entry in renderer.soft_mask_planes.values() {
+            actual_retained += entry.plane.len() as u64;
+            for cmd in &entry._commands.commands {
                 if let RenderCommand::DrawInlineImage(d) = cmd {
                     if seen_inlines.insert(Arc::as_ptr(&d.image) as usize) {
                         actual_retained += d.image.data.len() as u64;
@@ -13945,5 +15216,1858 @@ mod tests {
         );
         assert!(r_tight.soft_mask_cache_bytes <= first_bytes + 16);
         let _ = r_tight.end_page().expect("end_page");
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #204: associative isolated Normal blend-group elision & bounded
+    // offscreen surfaces
+    // -------------------------------------------------------------------------
+
+    /// Reference render bypassing `execute_commands` planning by feeding every
+    /// command directly into `RenderBackend::execute` (allocating full-page
+    /// surfaces for every non-passthrough blend group).
+    fn render_unoptimized_reference(
+        dl: &DisplayList,
+        scale: f32,
+        fonts: Option<&FontCache>,
+        images: Option<&ImageCache>,
+    ) -> (RenderedPage, u64) {
+        let mut r = CpuRenderer::new();
+        r.direct_blend_replay = true;
+        if let Some(fc) = fonts {
+            r = r.with_fonts(fc);
+        }
+        if let Some(ic) = images {
+            r = r.with_images(ic);
+        }
+        r.begin_page(&PageRenderInfo {
+            page_rect: dl.page_rect,
+            scale,
+            background: Color::white(),
+        })
+        .expect("begin_page");
+        for cmd in &dl.commands {
+            r.execute(cmd).expect("execute");
+        }
+        let peak = r.peak_blend_surface_bytes;
+        let page = r.end_page().expect("end_page");
+        (page, peak)
+    }
+
+    fn render_optimized_with_metrics(
+        dl: &DisplayList,
+        scale: f32,
+        fonts: Option<&FontCache>,
+        images: Option<&ImageCache>,
+    ) -> (RenderedPage, zpdf_render::StageStats, u64) {
+        let mut r = CpuRenderer::new().with_stage_timing(true);
+        if let Some(fc) = fonts {
+            r = r.with_fonts(fc);
+        }
+        if let Some(ic) = images {
+            r = r.with_images(ic);
+        }
+        let page = r.render_display_list(dl, scale).expect("render");
+        let stats = r.stage_stats().expect("stats");
+        let peak = r.peak_blend_surface_bytes;
+        (page, stats, peak)
+    }
+
+    fn max_channel_diff(a: &RenderedPage, b: &RenderedPage) -> u8 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.data
+            .iter()
+            .zip(b.data.iter())
+            .map(|(&x, &y)| x.abs_diff(y))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn overlapping_opaque_isolated_groups_keep_bounded_intermediates() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 200.0));
+        dl.push(solid_rect(
+            Color::rgb(0.9, 0.9, 0.95),
+            0.0,
+            0.0,
+            200.0,
+            200.0,
+        ));
+
+        // Nested and sequential isolated Normal alpha=1.0 groups with fills,
+        // semi-transparent overlapping fills, strokes, and clips.
+        for i in 0..8 {
+            let x = 10.0 + i as f64 * 20.0;
+            dl.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            dl.push(RenderCommand::PushClip {
+                path: rect_path(x, 10.0, x + 18.0, 180.0),
+                rule: FillRule::NonZero,
+            });
+            dl.push(solid_rect(
+                Color::rgba(0.8, 0.2, 0.1, 0.6),
+                x,
+                20.0,
+                x + 15.0,
+                100.0,
+            ));
+            // Nested isolated Normal group inside isolated Normal group.
+            dl.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            dl.push(solid_rect(
+                Color::rgba(0.1, 0.5, 0.9, 0.5),
+                x + 4.0,
+                60.0,
+                x + 18.0,
+                140.0,
+            ));
+            dl.push(stroke_cmd(
+                line_path(x, 15.0, x + 16.0, 175.0),
+                StrokeStyle {
+                    width: 2.0,
+                    ..Default::default()
+                },
+            ));
+            dl.push(RenderCommand::PopBlendGroup);
+            dl.push(RenderCommand::PopClip);
+            dl.push(RenderCommand::PopBlendGroup);
+        }
+
+        let (opt, stats, opt_peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (ref_page, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, None);
+        let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
+
+        // Keep both intermediate rounding steps and limit their memory to
+        // the narrow painted strips.
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert!(stats.mask_composite_region_px > 0);
+        assert!(opt_peak > page_bytes && opt_peak < 2 * page_bytes);
+        assert!(
+            ref_peak >= page_bytes * 3,
+            "reference path should have allocated nested offscreen surfaces"
+        );
+    }
+
+    #[test]
+    fn retraced_hairlines_keep_group_opacity() {
+        for (width, scale) in [(1.0, 1.0), (0.0, 1.0), (2.0, 0.5)] {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 40.0));
+            let mut path = line_path(10.0, 20.5, 90.0, 20.5);
+            path.line_to(Point::new(10.0, 20.5));
+            dl.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+            dl.push(stroke_cmd(
+                path,
+                StrokeStyle {
+                    width,
+                    ..Default::default()
+                },
+            ));
+            dl.push(RenderCommand::PopBlendGroup);
+
+            let (opt, _, peak) = render_optimized_with_metrics(&dl, scale, None, None);
+            let (reference, _) = render_unoptimized_reference(&dl, scale, None, None);
+            if scale == 1.0 {
+                assert!((127..=128).contains(&px(&reference, 50, 19)[0]));
+            }
+            assert_eq!(
+                max_channel_diff(&opt, &reference),
+                0,
+                "width={width}, scale={scale}"
+            );
+            assert!(peak > opt.data.len() as u64);
+        }
+    }
+
+    #[test]
+    fn repeated_low_alpha_paints_keep_isolated_group_rounding() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let gray = 100.0 / 255.0;
+        dl.push(solid_rect(
+            Color::rgb(gray, gray, gray),
+            0.0,
+            0.0,
+            100.0,
+            100.0,
+        ));
+        dl.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+        for _ in 0..100 {
+            dl.push(solid_rect(
+                Color::rgba(0.0, 0.0, 0.0, 1.0 / 255.0),
+                30.0,
+                30.0,
+                70.0,
+                70.0,
+            ));
+        }
+        dl.push(RenderCommand::PopBlendGroup);
+
+        let (opt, _, peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (reference, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert_eq!(px(&reference, 50, 50), [61, 61, 61, 255]);
+        assert_eq!(px(&opt, 50, 50), px(&reference, 50, 50));
+        assert_eq!(max_channel_diff(&opt, &reference), 0);
+        assert!(peak > opt.data.len() as u64 && peak < ref_peak);
+    }
+
+    #[test]
+    fn soft_mask_transfer_preserves_intermediate_rounding() {
+        let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut commands = DisplayList::new(rect);
+        commands.push(group_cmd(BlendMode::Normal, true, 0.7, None));
+        commands.push(solid_rect(
+            Color::rgba(1.0, 1.0, 1.0, 0.5),
+            10.0,
+            10.0,
+            90.0,
+            90.0,
+        ));
+        commands.push(RenderCommand::PopBlendGroup);
+        let mask = SoftMask {
+            kind: SoftMaskKind::Alpha,
+            commands: Arc::new(commands),
+            offset: (0.0, 0.0),
+            backdrop_luma: 0.0,
+            transfer: None,
+        };
+        let masked_page = |mask: SoftMask| {
+            let mut dl = DisplayList::new(rect);
+            dl.push(group_cmd(BlendMode::Normal, true, 1.0, Some(mask)));
+            dl.push(solid_rect(
+                Color::rgb(1.0, 0.0, 0.0),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+            ));
+            dl.push(RenderCommand::PopBlendGroup);
+            dl
+        };
+        // Direct replay rounds 255 * 0.5 to 128, then 128 * 0.7 to 90.
+        // A folded draw produces 89, on the opposite side of the LUT step.
+        let (raw, _) = render_unoptimized_reference(&masked_page(mask.clone()), 1.0, None, None);
+        assert_eq!(px(&raw, 50, 50), [255, 165, 165, 255]);
+        let mut lut = [0; 256];
+        lut[90..].fill(255);
+        for commands in [mask.commands.clone(), Arc::new(masked_page(mask.clone()))] {
+            let dl = masked_page(SoftMask {
+                commands,
+                transfer: Some(Arc::new(lut)),
+                ..mask.clone()
+            });
+            let (reference, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+            let opt = render(&dl, 1.0);
+            assert_eq!(px(&reference, 50, 50), [255, 0, 0, 255]);
+            assert_eq!(max_channel_diff(&opt, &reference), 0);
+        }
+    }
+
+    #[test]
+    fn single_and_overlapping_glyph_runs_keep_group_opacity() {
+        let (fonts, font_id) = var_fonts();
+
+        // Even a single glyph may have antialiased edges.
+        let mut single_dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        single_dl.push(solid_rect(
+            Color::rgb(0.9, 0.9, 1.0),
+            0.0,
+            0.0,
+            100.0,
+            100.0,
+        ));
+        single_dl.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+        single_dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+            font_id,
+            font_size: 40.0,
+            glyphs: vec![PositionedGlyph {
+                glyph_id: 1,
+                x: 20.0,
+                y: 20.0,
+                advance: 40.0,
+                ..PositionedGlyph::default()
+            }],
+            paint: Paint::Solid(Color::rgb(1.0, 0.0, 0.0)),
+            alpha: 1.0,
+            overprint: None,
+            transform: Matrix::identity(),
+            h_scale: 1.0,
+        }));
+        single_dl.push(RenderCommand::PopBlendGroup);
+
+        let (opt, stats, opt_peak) =
+            render_optimized_with_metrics(&single_dl, 1.0, Some(&fonts), None);
+        let (ref_page, _) = render_unoptimized_reference(&single_dl, 1.0, Some(&fonts), None);
+        let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert!(stats.mask_composite_region_px > 0);
+        assert!(page_bytes < opt_peak && opt_peak < 2 * page_bytes);
+
+        // Two overlapping glyphs in one DrawGlyphRun inside semi-transparent Normal
+        // group -> MUST NOT fold alpha (would double-blend the overlap), stays retained
+        // on a region-bounded sub-surface.
+        let mut multi_dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 200.0));
+        multi_dl.push(solid_rect(
+            Color::rgb(0.0, 0.0, 1.0),
+            0.0,
+            0.0,
+            200.0,
+            200.0,
+        ));
+        multi_dl.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+        multi_dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+            font_id,
+            font_size: 40.0,
+            glyphs: vec![
+                PositionedGlyph {
+                    glyph_id: 1,
+                    x: 20.0,
+                    y: 20.0,
+                    advance: 10.0,
+                    ..PositionedGlyph::default()
+                },
+                PositionedGlyph {
+                    glyph_id: 1,
+                    x: 25.0,
+                    y: 20.0,
+                    advance: 40.0,
+                    ..PositionedGlyph::default()
+                },
+            ],
+            paint: Paint::Solid(Color::rgb(1.0, 0.0, 0.0)),
+            alpha: 1.0,
+            overprint: None,
+            transform: Matrix::identity(),
+            h_scale: 1.0,
+        }));
+        multi_dl.push(RenderCommand::PopBlendGroup);
+
+        let (opt_m, stats_m, peak_m) =
+            render_optimized_with_metrics(&multi_dl, 1.0, Some(&fonts), None);
+        let (ref_m, ref_peak_m) = render_unoptimized_reference(&multi_dl, 1.0, Some(&fonts), None);
+        assert_eq!(max_channel_diff(&opt_m, &ref_m), 0);
+        assert!(stats_m.mask_composite_region_px > 0);
+        assert!(
+            peak_m < ref_peak_m,
+            "retained multi-glyph group should use bounded sub-surface ({peak_m} < {ref_peak_m})"
+        );
+    }
+
+    #[test]
+    fn single_paints_with_intermediate_quantization_keep_bounded_groups() {
+        let mut images = ImageCache::new();
+        let img_id = images.insert(DecodedImage {
+            width: 2,
+            height: 2,
+            data: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+            has_alpha: false,
+            is_image_mask: false,
+            premultiplied: false,
+        });
+        let inline = Arc::new(InlineImage {
+            width: 2,
+            height: 2,
+            data: vec![
+                200, 40, 10, 255, 10, 200, 40, 255, 40, 10, 200, 255, 200, 200, 10, 255,
+            ],
+            has_alpha: false,
+            is_image_mask: false,
+            premultiplied: false,
+        });
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 160.0, 160.0));
+        dl.push(solid_rect(
+            Color::rgb(0.2, 0.3, 0.7),
+            0.0,
+            0.0,
+            160.0,
+            160.0,
+        ));
+
+        // 1. Single solid FillPath inside isolated Normal alpha=0.4 (with elem alpha > 1 clamping).
+        dl.push(group_cmd(BlendMode::Normal, true, 0.4, None));
+        dl.push(RenderCommand::FillPath {
+            path: rect_path(10.0, 10.0, 50.0, 50.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::rgb(1.0, 0.2, 0.1)),
+            alpha: 1.5,
+            overprint: None,
+        });
+        dl.push(RenderCommand::PopBlendGroup);
+
+        // 2. Single solid StrokePath inside nested semi-transparent Normal groups (isolated + non-isolated).
+        dl.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+        dl.push(group_cmd(BlendMode::Normal, false, 0.6, None));
+        dl.push(RenderCommand::StrokePath {
+            path: line_path(60.0, 15.0, 140.0, 45.0),
+            style: StrokeStyle {
+                width: 6.0,
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::rgb(0.1, 0.9, 0.2)),
+            alpha: 0.8,
+            overprint: None,
+        });
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopBlendGroup);
+
+        // 3. Single DrawImage inside semi-transparent Normal group.
+        dl.push(group_cmd(BlendMode::Normal, true, 0.45, None));
+        dl.push(RenderCommand::DrawImage(ImageDraw {
+            image_id: img_id,
+            transform: Matrix::new(40.0, 0.0, 0.0, 40.0, 10.0, 70.0),
+            alpha: 0.8,
+            is_image_mask: false,
+        }));
+        dl.push(RenderCommand::PopBlendGroup);
+
+        // 4. Single DrawInlineImage inside semi-transparent Normal group.
+        dl.push(group_cmd(BlendMode::Normal, false, 0.5, None));
+        dl.push(RenderCommand::DrawInlineImage(InlineImageDraw {
+            image: inline,
+            transform: Matrix::new(40.0, 0.0, 0.0, 40.0, 70.0, 70.0),
+            alpha: 0.9,
+        }));
+        dl.push(RenderCommand::PopBlendGroup);
+
+        // 5. Empty semi-transparent group + zero-alpha single-draw group.
+        dl.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(group_cmd(BlendMode::Normal, true, 0.0, None));
+        dl.push(solid_rect(
+            Color::rgb(0.0, 0.0, 0.0),
+            120.0,
+            120.0,
+            150.0,
+            150.0,
+        ));
+        dl.push(RenderCommand::PopBlendGroup);
+
+        let (opt, stats, opt_peak) = render_optimized_with_metrics(&dl, 1.0, None, Some(&images));
+        let (ref_page, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, Some(&images));
+        let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
+
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert!(stats.mask_composite_region_px > 0);
+        assert!(page_bytes < opt_peak && opt_peak < ref_peak);
+    }
+
+    #[test]
+    fn solid_rect_opacity_uses_the_group_compositor_rounding() {
+        // A solid-color shader rounds 0.3 * 255 to 77. Applying the same
+        // opacity to the group's pixel through a pattern can give 76.
+        for (background, opacity) in [(0.0, 0.3), (0.2, 1.0)] {
+            let mut list = DisplayList::new(Rect::new(0.0, 0.0, 32.0, 32.0));
+            list.push(solid_rect(Color::gray(background), 0.0, 0.0, 32.0, 32.0));
+            for (x, color) in [
+                (0.0, Color::rgb(1.0, 0.0, 1.0)),
+                (16.0, Color::rgba(0.2, 0.5, 0.8, 0.7)),
+            ] {
+                list.push(group_cmd(BlendMode::Normal, true, opacity, None));
+                list.push(solid_rect(color, x, 4.0, x + 16.0, 28.0));
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            let (opt, _, peak) = render_optimized_with_metrics(&list, 1.0, None, None);
+            let (reference, _) = render_unoptimized_reference(&list, 1.0, None, None);
+            assert_eq!(max_channel_diff(&opt, &reference), 0);
+            assert_eq!(peak, opt.data.len() as u64);
+        }
+    }
+
+    #[test]
+    fn byte_exact_single_paints_still_fold_without_surfaces() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 48.0, 48.0));
+        dl.push(solid_rect(Color::gray(0.42), 0.0, 0.0, 48.0, 48.0));
+        let image = Arc::new(InlineImage {
+            width: 1,
+            height: 1,
+            data: vec![120, 32, 9, 160],
+            has_alpha: true,
+            is_image_mask: false,
+            premultiplied: true,
+        });
+        for alpha in [0.25, 0.5, 0.7] {
+            for draw in [
+                solid_rect(Color::rgb(1.0, 0.0, 1.0), 4.0, 4.0, 20.0, 20.0),
+                RenderCommand::DrawInlineImage(InlineImageDraw {
+                    image: image.clone(),
+                    transform: Matrix::translate(30.0, 15.0),
+                    alpha: 1.0,
+                }),
+            ] {
+                dl.push(group_cmd(BlendMode::Normal, true, alpha, None));
+                dl.push(draw);
+                dl.push(RenderCommand::PopBlendGroup);
+            }
+        }
+        let (opt, _, peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (reference, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert_eq!(max_channel_diff(&opt, &reference), 0);
+        assert_eq!(peak, opt.data.len() as u64);
+    }
+
+    #[test]
+    fn fractional_edge_coverage_rounds_before_group_opacity() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 48.0, 48.0));
+        dl.push(solid_rect(Color::gray(0.42), 0.0, 0.0, 48.0, 48.0));
+        for alpha in [0.25, 0.5, 0.7] {
+            for draw in [
+                solid_rect(Color::rgb(1.0, 0.0, 1.0), 4.75, 4.25, 20.0, 20.5),
+                stroke_cmd(
+                    line_path(3.0, 5.0, 40.0, 38.0),
+                    StrokeStyle {
+                        width: 3.0,
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                dl.push(group_cmd(BlendMode::Normal, true, alpha, None));
+                dl.push(draw);
+                dl.push(RenderCommand::PopBlendGroup);
+            }
+        }
+        let (reference, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert_eq!(max_channel_diff(&render(&dl, 1.0), &reference), 0);
+    }
+
+    #[test]
+    fn preserves_non_associative_counter_examples() {
+        // 1. Overlapping multi-element semi-transparent Normal group:
+        //    Two opaque red/green rects overlapping at group alpha=0.5 MUST NOT
+        //    fold alpha into each rect (which would produce red+green mix in overlap
+        //    instead of pure green at 0.5 over blue backdrop).
+        {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            dl.push(solid_rect(
+                Color::rgb(0.0, 0.0, 1.0),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+            ));
+            dl.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+            dl.push(solid_rect(
+                Color::rgb(1.0, 0.0, 0.0),
+                10.0,
+                10.0,
+                70.0,
+                70.0,
+            ));
+            dl.push(solid_rect(
+                Color::rgb(0.0, 1.0, 0.0),
+                30.0,
+                30.0,
+                90.0,
+                90.0,
+            ));
+            dl.push(RenderCommand::PopBlendGroup);
+
+            let (opt, stats, _) = render_optimized_with_metrics(&dl, 1.0, None, None);
+            let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+            assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+            assert!(
+                stats.mask_composite_region_px > 0,
+                "multi-element semi-transparent group must remain retained"
+            );
+            // In overlap (50, 50): green over red inside isolated group = pure green,
+            // then 0.5 over blue => R must stay 0 (naive folding would yield R ≈ 64).
+            assert_eq!(px(&opt, 50, 50)[0], 0);
+        }
+
+        // 2. Isolated Normal alpha=1.0 group containing a nested Multiply group:
+        //    Multiply inside isolated Normal sees transparent backdrop (so red
+        //    stays red), then composites Normal over blue => pure red. If the
+        //    outer isolated Normal group were falsely elided, Multiply would see
+        //    the blue backdrop => black!
+        {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            dl.push(solid_rect(
+                Color::rgb(0.0, 0.0, 1.0),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+            ));
+            dl.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            dl.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+            dl.push(solid_rect(
+                Color::rgb(1.0, 0.0, 0.0),
+                20.0,
+                20.0,
+                80.0,
+                80.0,
+            ));
+            dl.push(RenderCommand::PopBlendGroup);
+            dl.push(RenderCommand::PopBlendGroup);
+
+            let (opt, _, _) = render_optimized_with_metrics(&dl, 1.0, None, None);
+            let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+            assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+            assert_eq!(
+                px(&opt, 50, 50),
+                [255, 0, 0, 255],
+                "outer isolated group must shield inner Multiply from blue backdrop"
+            );
+        }
+
+        // 3. Isolated Normal alpha=1.0 group containing overprint:
+        //    Must not elide, because overprint against transparent != overprint
+        //    against live cyan/blue backdrop.
+        {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            dl.push(solid_rect(
+                Color::rgb(0.0, 1.0, 1.0),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+            ));
+            dl.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            dl.push(RenderCommand::FillPath {
+                path: rect_path(20.0, 20.0, 80.0, 80.0),
+                rule: FillRule::NonZero,
+                paint: Paint::Solid(Color::rgb(1.0, 0.0, 1.0)),
+                alpha: 1.0,
+                overprint: Some(Overprint {
+                    cmyk: [0.0, 1.0, 0.0, 0.0],
+                    active: Overprint::M,
+                }),
+            });
+            dl.push(RenderCommand::PopBlendGroup);
+
+            let (opt, stats, _) = render_optimized_with_metrics(&dl, 1.0, None, None);
+            let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+            assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+            assert!(
+                stats.mask_composite_region_px > 0,
+                "isolated group containing overprint must not be elided"
+            );
+        }
+
+        // 4. Isolated Normal alpha=1.0 child inside a knockout parent:
+        //    The child group is a single element of the knockout parent, so its
+        //    two inner semi-transparent rects must accumulate over each other
+        //    rather than knocking each other out!
+        {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            dl.push(solid_rect(
+                Color::rgb(0.0, 0.0, 1.0),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+            ));
+            dl.push(RenderCommand::PushBlendGroup {
+                blend_mode: BlendMode::Normal,
+                isolated: true,
+                knockout: true,
+                bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+                alpha: 1.0,
+                mask: None,
+            });
+            dl.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            dl.push(solid_rect(
+                Color::rgba(1.0, 0.0, 0.0, 0.5),
+                10.0,
+                10.0,
+                70.0,
+                70.0,
+            ));
+            dl.push(solid_rect(
+                Color::rgba(0.0, 1.0, 0.0, 0.5),
+                30.0,
+                30.0,
+                90.0,
+                90.0,
+            ));
+            dl.push(RenderCommand::PopBlendGroup);
+            dl.push(RenderCommand::PopBlendGroup);
+
+            let (opt, _, _) = render_optimized_with_metrics(&dl, 1.0, None, None);
+            let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+            assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+            // Inside the overlap (50, 50), red (0.5) under green (0.5) must
+            // retain a non-zero red contribution (knockout would have erased red).
+            assert!(
+                px(&opt, 50, 50)[0] > 40,
+                "child group inside knockout parent must not be elided: got {:?}",
+                px(&opt, 50, 50)
+            );
+        }
+
+        // 5. SoftMask group must not be elided.
+        {
+            let mut mask_dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            mask_dl.push(solid_rect(
+                Color::rgba(1.0, 1.0, 1.0, 0.5),
+                0.0,
+                0.0,
+                50.0,
+                100.0,
+            ));
+            let mask = SoftMask {
+                kind: SoftMaskKind::Alpha,
+                commands: Arc::new(mask_dl),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            };
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            dl.push(solid_rect(
+                Color::rgb(0.0, 0.0, 1.0),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+            ));
+            dl.push(group_cmd(BlendMode::Normal, true, 1.0, Some(mask)));
+            dl.push(solid_rect(
+                Color::rgb(1.0, 0.0, 0.0),
+                10.0,
+                10.0,
+                90.0,
+                90.0,
+            ));
+            dl.push(RenderCommand::PopBlendGroup);
+
+            let (opt, stats, _) = render_optimized_with_metrics(&dl, 1.0, None, None);
+            let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+            assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+            assert!(stats.mask_composite_region_px > 0);
+            // Right half (x=70) is masked out -> stays pure blue.
+            assert_eq!(px(&opt, 70, 50), [0, 0, 255, 255]);
+        }
+
+        // 6. Isolated Normal alpha=1.0 group wrapping a backdrop-dependent tiling
+        //    pattern must not be elided.
+        {
+            let mut cell = DisplayList::new(Rect::new(0.0, 0.0, 10.0, 10.0));
+            cell.push(RenderCommand::PushBlendGroup {
+                blend_mode: BlendMode::Multiply,
+                isolated: false,
+                knockout: false,
+                bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+                alpha: 1.0,
+                mask: None,
+            });
+            cell.push(solid_rect(Color::rgb(1.0, 0.0, 0.0), 0.0, 0.0, 10.0, 10.0));
+            cell.push(RenderCommand::PopBlendGroup);
+            let tiling = Arc::new(TilingPattern {
+                commands: Arc::new(cell),
+                bbox: Rect::new(0.0, 0.0, 10.0, 10.0),
+                x_step: 10.0,
+                y_step: 10.0,
+                matrix: Matrix::identity(),
+                tiling_type: 1,
+            });
+
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            dl.push(solid_rect(
+                Color::rgb(0.0, 0.0, 1.0),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+            ));
+            dl.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            dl.push(RenderCommand::FillPath {
+                path: rect_path(20.0, 20.0, 80.0, 80.0),
+                rule: FillRule::NonZero,
+                paint: Paint::Tiling(tiling),
+                alpha: 1.0,
+                overprint: None,
+            });
+            dl.push(RenderCommand::PopBlendGroup);
+
+            let (opt, stats, _) = render_optimized_with_metrics(&dl, 1.0, None, None);
+            let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+            assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+            assert!(
+                stats.mask_composite_region_px > 0,
+                "isolated group wrapping backdrop-dependent tiling must not be elided"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_groups_allocate_region_bounded_offscreen_surfaces() {
+        // Large page (1000×1200 = 4.8 MiB) with small retained groups covering
+        // at most ~100×100 px (~40 KiB): peak surface memory must stay tiny
+        // compared to full-page allocation (9.6 MiB+), while matching the
+        // unoptimized full-page render pixel-for-pixel.
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 1000.0, 1200.0));
+        dl.push(solid_rect(
+            Color::rgb(0.8, 0.85, 0.9),
+            0.0,
+            0.0,
+            1000.0,
+            1200.0,
+        ));
+
+        // 1. Small isolated Multiply group with nested Screen group.
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: true,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 1000.0, 1200.0),
+            alpha: 0.8,
+            mask: None,
+        });
+        dl.push(solid_rect(
+            Color::rgb(0.9, 0.3, 0.2),
+            100.0,
+            200.0,
+            180.0,
+            270.0,
+        ));
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Screen,
+            isolated: true,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 1000.0, 1200.0),
+            alpha: 0.7,
+            mask: None,
+        });
+        dl.push(solid_rect(
+            Color::rgb(0.2, 0.7, 0.9),
+            130.0,
+            220.0,
+            190.0,
+            280.0,
+        ));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopBlendGroup);
+
+        // 2. Small multi-rect semi-transparent non-isolated Normal group under an outer clip.
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(400.0, 500.0, 480.0, 580.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Normal,
+            isolated: false,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 1000.0, 1200.0),
+            alpha: 0.5,
+            mask: None,
+        });
+        dl.push(solid_rect(
+            Color::rgb(1.0, 0.0, 0.0),
+            350.0,
+            450.0,
+            500.0,
+            600.0,
+        ));
+        dl.push(solid_rect(
+            Color::rgb(0.0, 1.0, 0.0),
+            420.0,
+            520.0,
+            500.0,
+            600.0,
+        ));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+
+        // 3. Small knockout group.
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Normal,
+            isolated: true,
+            knockout: true,
+            bounds: Rect::new(0.0, 0.0, 1000.0, 1200.0),
+            alpha: 1.0,
+            mask: None,
+        });
+        dl.push(solid_rect(
+            Color::rgba(1.0, 0.0, 0.0, 0.5),
+            700.0,
+            800.0,
+            760.0,
+            860.0,
+        ));
+        dl.push(solid_rect(
+            Color::rgba(0.0, 0.0, 1.0, 0.5),
+            730.0,
+            830.0,
+            790.0,
+            890.0,
+        ));
+        dl.push(RenderCommand::PopBlendGroup);
+
+        // 4. Retained group completely clipped out by outer clip -> zero allocation.
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(10.0, 10.0, 30.0, 30.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: true,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 1000.0, 1200.0),
+            alpha: 1.0,
+            mask: None,
+        });
+        dl.push(solid_rect(
+            Color::rgb(1.0, 0.0, 0.0),
+            500.0,
+            500.0,
+            600.0,
+            600.0,
+        ));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+
+        let (opt, stats, opt_peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (ref_page, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, None);
+        let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
+
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert_eq!(stats.mask_composite_leak_px, 0);
+        assert!(
+            opt_peak < page_bytes + 512 * 1024,
+            "bounded offscreen surfaces should add < 512 KiB above the {page_bytes}-byte page, got {opt_peak} (reference was {ref_peak})"
+        );
+        assert!(
+            ref_peak >= page_bytes * 2,
+            "unoptimized reference should have allocated at least one full-page offscreen surface"
+        );
+    }
+
+    #[test]
+    fn clipped_out_retained_group_allocates_no_offscreen_surface() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 1000.0, 1200.0));
+        dl.push(solid_rect(
+            Color::rgb(0.8, 0.85, 0.9),
+            0.0,
+            0.0,
+            1000.0,
+            1200.0,
+        ));
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(10.0, 10.0, 30.0, 30.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: true,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 1000.0, 1200.0),
+            alpha: 1.0,
+            mask: None,
+        });
+        dl.push(solid_rect(
+            Color::rgb(1.0, 0.0, 0.0),
+            500.0,
+            500.0,
+            600.0,
+            600.0,
+        ));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+
+        let (opt, stats, opt_peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (ref_page, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, None);
+        let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
+
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert_eq!(stats.mask_composite_region_px, 0);
+        assert_eq!(
+            opt_peak, page_bytes,
+            "fully clipped-out retained group must allocate zero offscreen surface bytes (got {opt_peak} vs page {page_bytes}, ref {ref_peak})"
+        );
+    }
+
+    #[test]
+    fn many_isolated_normal_form_groups_elide_without_offscreen_overhead() {
+        // Mirrors the arXiv:1706.03762 pp. 13–15 workload: 2,561 isolated
+        // Normal transparency groups on a page.
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 612.0, 792.0));
+        for i in 0..2561 {
+            let x = (i % 50) as f64 * 12.0 + 4.0;
+            let y = (i / 50) as f64 * 15.0 + 4.0;
+            dl.push(RenderCommand::PushBlendGroup {
+                blend_mode: BlendMode::Normal,
+                isolated: true,
+                knockout: false,
+                bounds: Rect::new(x, y, x + 8.0, y + 10.0),
+                alpha: 1.0,
+                mask: None,
+            });
+            dl.push(solid_rect(
+                Color::rgba(0.2, 0.4, 0.8, 0.7),
+                x,
+                y,
+                x + 8.0,
+                y + 10.0,
+            ));
+            dl.push(RenderCommand::PopBlendGroup);
+        }
+
+        let (opt, stats, opt_peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (ref_page, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, None);
+        let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
+
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert_eq!(stats.mask_composite_region_px, 0);
+        assert_eq!(opt_peak, page_bytes);
+        assert!(ref_peak >= page_bytes * 2);
+    }
+
+    #[test]
+    fn scoped_group_path_limits_use_root_coordinates() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        dl.push(solid_rect(Color::white(), 0.0, 0.0, 100.0, 100.0));
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(40.0, 40.0, 60.0, 60.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: true,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            alpha: 1.0,
+            mask: None,
+        });
+        dl.push(solid_rect(
+            Color::rgb(0.0, 0.0, 0.0),
+            -999_990.0,
+            0.0,
+            80.0,
+            100.0,
+        ));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+
+        let (opt, _, _) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert_eq!(px(&opt, 50, 50), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn folded_solid_alpha_normalizes_color_alpha_product_first() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 80.0, 80.0));
+        dl.push(solid_rect(Color::rgb(0.0, 0.0, 1.0), 0.0, 0.0, 80.0, 80.0));
+        dl.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+        dl.push(RenderCommand::FillPath {
+            path: rect_path(10.0, 10.0, 70.0, 70.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::rgba(1.0, 0.0, 0.0, 0.5)),
+            alpha: 2.0,
+            overprint: None,
+        });
+        dl.push(RenderCommand::PopBlendGroup);
+
+        let (opt, stats, _) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert!(
+            max_channel_diff(&opt, &ref_page) <= 1,
+            "got {:?} vs ref {:?}",
+            px(&opt, 40, 40),
+            px(&ref_page, 40, 40)
+        );
+        assert_eq!(stats.mask_composite_region_px, 0);
+        assert!(
+            px(&opt, 40, 40)[0] >= 120,
+            "0.5 color.a * 2.0 elem_alpha must saturate before group 0.5, got {:?}",
+            px(&opt, 40, 40)
+        );
+    }
+
+    #[test]
+    fn elided_outer_wrapper_preserves_blend_group_depth_limit() {
+        let limits = ParseLimits {
+            max_blend_group_depth: 1,
+            ..ParseLimits::default()
+        };
+
+        // 1. Outer elidable Normal wrapper + inner masked group that must hit
+        //    max_blend_group_depth = 1 and pass through (fill remains red).
+        let empty_mask = SoftMask {
+            kind: SoftMaskKind::Alpha,
+            commands: Arc::new(DisplayList::new(Rect::new(0.0, 0.0, 80.0, 80.0))),
+            offset: (0.0, 0.0),
+            backdrop_luma: 0.0,
+            transfer: None,
+        };
+        let mut dl_mask = DisplayList::new(Rect::new(0.0, 0.0, 80.0, 80.0));
+        dl_mask.push(solid_rect(Color::white(), 0.0, 0.0, 80.0, 80.0));
+        dl_mask.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+        dl_mask.push(group_cmd(BlendMode::Normal, true, 1.0, Some(empty_mask)));
+        dl_mask.push(solid_rect(
+            Color::rgb(1.0, 0.0, 0.0),
+            10.0,
+            10.0,
+            70.0,
+            70.0,
+        ));
+        dl_mask.push(RenderCommand::PopBlendGroup);
+        dl_mask.push(RenderCommand::PopBlendGroup);
+
+        // 2. Outer elidable Normal wrapper + inner semi-transparent group that
+        //    must hit max_blend_group_depth = 1 and pass through without folding.
+        let mut dl_alpha = DisplayList::new(Rect::new(0.0, 0.0, 80.0, 80.0));
+        dl_alpha.push(solid_rect(Color::white(), 0.0, 0.0, 80.0, 80.0));
+        dl_alpha.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+        dl_alpha.push(group_cmd(BlendMode::Normal, true, 0.25, None));
+        dl_alpha.push(solid_rect(
+            Color::rgb(1.0, 0.0, 0.0),
+            10.0,
+            10.0,
+            70.0,
+            70.0,
+        ));
+        dl_alpha.push(RenderCommand::PopBlendGroup);
+        dl_alpha.push(RenderCommand::PopBlendGroup);
+
+        for dl in [&dl_mask, &dl_alpha] {
+            let mut opt_r = CpuRenderer::new().with_limits(&limits);
+            let opt = opt_r
+                .render_display_list(dl, 1.0)
+                .expect("optimized render");
+            let mut ref_r = CpuRenderer::new().with_limits(&limits);
+            ref_r
+                .begin_page(&PageRenderInfo {
+                    page_rect: dl.page_rect,
+                    scale: 1.0,
+                    background: Color::white(),
+                })
+                .unwrap();
+            for cmd in &dl.commands {
+                ref_r.execute(cmd).unwrap();
+            }
+            let ref_page = ref_r.end_page().unwrap();
+
+            assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+            assert_eq!(px(&opt, 40, 40), [255, 0, 0, 255]);
+            assert_eq!(opt_r.elided_blend_depth, 0);
+        }
+    }
+
+    #[test]
+    fn shared_soft_mask_bounds_scan_each_list_once_per_depth() {
+        let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut mask = None;
+        // Only five different lists, but expanding their shared references
+        // would visit 100^5 leaf paints.
+        for _ in 0..5 {
+            let mut dl = DisplayList::new(rect);
+            for _ in 0..100 {
+                dl.push(group_cmd(BlendMode::Normal, true, 1.0, mask.clone()));
+                dl.push(solid_rect(Color::white(), 10.0, 10.0, 20.0, 20.0));
+                dl.push(RenderCommand::PopBlendGroup);
+            }
+            mask = Some(SoftMask {
+                kind: SoftMaskKind::Alpha,
+                commands: Arc::new(dl),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            });
+        }
+        let mut mask = mask.unwrap();
+        let mut r = CpuRenderer::new();
+        r.begin_page(&PageRenderInfo {
+            page_rect: rect,
+            scale: 1.0,
+            background: Color::white(),
+        })
+        .unwrap();
+        let mut cache = MaskBoundsCache::new();
+        let cmds = [
+            group_cmd(BlendMode::Normal, true, 1.0, Some(mask.clone())),
+            solid_rect(Color::white(), 10.0, 10.0, 20.0, 20.0),
+            RenderCommand::PopBlendGroup,
+        ];
+        let bounds = r
+            .scoped_commands_bounds(&cmds, 100, 100, &mut cache)
+            .unwrap();
+        assert!(!bounds.is_empty() && bounds.area() < 100 * 100);
+        assert_eq!(cache.len(), 5);
+        let mut depths = HashMap::new();
+        assert_eq!(r.mask_group_depth(&mask.commands, 5, &mut depths), Some(5));
+        assert_eq!(depths.len(), 5);
+        assert_eq!(r.mask_group_depth(&mask.commands, 4, &mut depths), None);
+        // At a different depth the same list reaches the scan limit.
+        assert!(r.soft_mask_needs_parent_bounds(&mask, 4, &mut cache));
+        assert!(!r.soft_mask_needs_parent_bounds(&mask, 0, &mut cache));
+        mask.offset = (1.0, 0.0);
+        assert!(r.soft_mask_needs_parent_bounds(&mask, 0, &mut cache));
+    }
+
+    #[test]
+    fn soft_mask_bounds_walk_honors_the_page_deadline() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 10.0, 10.0));
+        dl.push(solid_rect(Color::white(), 0.0, 0.0, 10.0, 10.0));
+        let mask = SoftMask {
+            kind: SoftMaskKind::Alpha,
+            commands: Arc::new(dl),
+            offset: (0.0, 0.0),
+            backdrop_luma: 0.0,
+            transfer: None,
+        };
+        let mut r = CpuRenderer::new();
+        r.deadline = Some(zpdf_core::time::Instant::now());
+        let mut cache = MaskBoundsCache::new();
+        assert!(r.soft_mask_needs_parent_bounds(&mask, 0, &mut cache));
+        assert!(r.over_budget);
+        assert!(cache.is_empty());
+        let mut r = CpuRenderer::new();
+        r.deadline = Some(zpdf_core::time::Instant::now());
+        let mut depths = HashMap::new();
+        assert_eq!(r.mask_group_depth(&mask.commands, 5, &mut depths), None);
+        assert!(r.over_budget);
+        assert!(depths.is_empty());
+    }
+
+    #[test]
+    fn nested_shifted_soft_mask_preserves_source_pixels_outside_parent_crop() {
+        let mut mask_dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 100.0));
+        mask_dl.push(solid_rect(
+            Color::rgba(1.0, 1.0, 1.0, 1.0),
+            10.0,
+            20.0,
+            20.0,
+            80.0,
+        ));
+        let shifted_mask = SoftMask {
+            kind: SoftMaskKind::Alpha,
+            commands: Arc::new(mask_dl),
+            offset: (30.0, 0.0),
+            backdrop_luma: 0.0,
+            transfer: None,
+        };
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 100.0));
+        dl.push(solid_rect(Color::white(), 0.0, 0.0, 200.0, 100.0));
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: true,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 200.0, 100.0),
+            alpha: 1.0,
+            mask: None,
+        });
+        dl.push(group_cmd(BlendMode::Normal, true, 1.0, Some(shifted_mask)));
+        dl.push(solid_rect(
+            Color::rgb(1.0, 0.0, 0.0),
+            40.0,
+            20.0,
+            50.0,
+            80.0,
+        ));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopBlendGroup);
+
+        let (opt, _, _) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert_eq!(px(&opt, 45, 50), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn scoped_group_image_bounds_preserve_large_origin_footprint() {
+        let mut images = ImageCache::new();
+        let img_id = images.insert(DecodedImage {
+            width: 1,
+            height: 1,
+            data: vec![255, 0, 0, 255],
+            has_alpha: false,
+            is_image_mask: false,
+            premultiplied: false,
+        });
+
+        let x0 = 1_000_000_000.0_f64;
+        let mut dl = DisplayList::new(Rect::new(x0, 0.0, x0 + 200.0, 100.0));
+        dl.push(solid_rect(Color::white(), x0, 0.0, x0 + 200.0, 100.0));
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: true,
+            knockout: false,
+            bounds: Rect::new(x0, 0.0, x0 + 200.0, 100.0),
+            alpha: 1.0,
+            mask: None,
+        });
+        dl.push(RenderCommand::DrawImage(ImageDraw {
+            image_id: img_id,
+            transform: Matrix::new(16.0, 0.0, 0.0, 16.0, x0 + 128.0, 40.0),
+            alpha: 1.0,
+            is_image_mask: false,
+        }));
+        dl.push(RenderCommand::PopBlendGroup);
+
+        let (opt, _, _) = render_optimized_with_metrics(&dl, 1.0, None, Some(&images));
+        let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, Some(&images));
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert_eq!(px(&opt, 140, 52), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn identical_sibling_crops_reuse_soft_mask_planes_at_every_level() {
+        let rect = Rect::new(0.0, 0.0, 32.0, 32.0);
+        let mut list = DisplayList::new(rect);
+        list.push(solid_rect(Color::white(), 14.0, 14.0, 18.0, 18.0));
+        // Check the one-level case first so a cache regression fails before
+        // expanding a five-level graph with 50^5 paths to the leaf.
+        for level in 1..=5 {
+            let mask = SoftMask {
+                kind: SoftMaskKind::Alpha,
+                commands: Arc::new(list),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            };
+            list = DisplayList::new(rect);
+            let edge = 14.0 - 2.0 * f64::from(level);
+            for _ in 0..50 {
+                list.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+                list.push(group_cmd(BlendMode::Normal, true, 1.0, Some(mask.clone())));
+                list.push(solid_rect(
+                    Color::rgb(1.0, 0.0, 0.0),
+                    edge,
+                    edge,
+                    32.0 - edge,
+                    32.0 - edge,
+                ));
+                list.push(RenderCommand::PopBlendGroup);
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            let mut r = CpuRenderer::new()
+                .with_stage_timing(true)
+                .with_render_budget(None);
+            let page = r.render_display_list(&list, 1.0).unwrap();
+            assert_eq!(
+                r.stage_stats().unwrap().soft_mask_planes,
+                1,
+                "level {level}"
+            );
+            assert_eq!(px(&page, 16, 16), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 13, 16), [255; 4]);
+            assert!(r.peak_blend_surface_bytes < page.data.len() as u64 * 3);
+        }
+    }
+
+    #[test]
+    fn different_sibling_crops_share_one_mask_plane_per_level() {
+        let rect = Rect::new(0.0, 0.0, 128.0, 128.0);
+        let mut list = DisplayList::new(rect);
+        list.push(solid_rect(Color::white(), 0.0, 0.0, 12.0, 128.0));
+        // Grow outwards, checking reuse before attempting the next level.
+        // Without it, the fifth level would reach the leaf 16^5 times.
+        for level in 1..=5 {
+            let mask = SoftMask {
+                kind: SoftMaskKind::Alpha,
+                commands: Arc::new(list),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            };
+            list = DisplayList::new(rect);
+            for width in 20 * level..20 * level + 16 {
+                list.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+                list.push(group_cmd(BlendMode::Normal, true, 1.0, Some(mask.clone())));
+                list.push(solid_rect(
+                    Color::rgb(1.0, 0.0, 0.0),
+                    0.0,
+                    0.0,
+                    f64::from(width),
+                    128.0,
+                ));
+                list.push(RenderCommand::PopBlendGroup);
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            let mut r = CpuRenderer::new()
+                .with_stage_timing(true)
+                .with_render_budget(None);
+            let page = r.render_display_list(&list, 1.0).unwrap();
+            assert_eq!(
+                r.stage_stats().unwrap().soft_mask_planes,
+                1,
+                "level {level}"
+            );
+            assert_eq!(px(&page, 11, 64), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 12, 64), [255; 4]);
+            // The masked paints themselves can still use smaller surfaces.
+            assert!(r.peak_blend_surface_bytes < page.data.len() as u64 * 3);
+        }
+    }
+
+    #[test]
+    fn shared_mask_planes_ignore_unused_depth_headroom() {
+        let rect = Rect::new(0.0, 0.0, 32.0, 32.0);
+        let mut list = DisplayList::new(rect);
+        list.push(solid_rect(Color::white(), 0.0, 0.0, 16.0, 32.0));
+        for level in 1..=5 {
+            let mask = SoftMask {
+                kind: SoftMaskKind::Alpha,
+                commands: Arc::new(list),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            };
+            list = DisplayList::new(rect);
+            for wrappers in 0..=2 {
+                for _ in 0..wrappers {
+                    list.push(group_cmd(BlendMode::Normal, false, 1.0, None));
+                }
+                list.push(group_cmd(BlendMode::Normal, true, 1.0, Some(mask.clone())));
+                list.push(solid_rect(Color::rgb(1.0, 0.0, 0.0), 0.0, 0.0, 32.0, 32.0));
+                for _ in 0..=wrappers {
+                    list.push(RenderCommand::PopBlendGroup);
+                }
+            }
+            let mut r = CpuRenderer::new()
+                .with_stage_timing(true)
+                .with_render_budget(None);
+            // The deepest path uses exactly three groups per level.
+            r.max_blend_group_depth = level * 3;
+            let page = r.render_display_list(&list, 1.0).unwrap();
+            assert_eq!(
+                r.stage_stats().unwrap().soft_mask_planes,
+                1,
+                "level {level}"
+            );
+            assert_eq!(px(&page, 15, 16), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 16, 16), [255; 4]);
+        }
+    }
+
+    #[test]
+    fn cropped_mask_planes_match_origin_size_and_logical_depth() {
+        let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+        let mut commands = DisplayList::new(rect);
+        commands.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+        commands.push(solid_rect(Color::white(), 0.0, 0.0, 8.0, 16.0));
+        commands.push(RenderCommand::PopBlendGroup);
+        let mask = SoftMask {
+            kind: SoftMaskKind::Alpha,
+            commands: Arc::new(commands),
+            offset: (0.0, 0.0),
+            backdrop_luma: 0.0,
+            transfer: None,
+        };
+        let mut r = CpuRenderer::new();
+        r.max_blend_group_depth = 3;
+        r.begin_page(&PageRenderInfo {
+            page_rect: rect,
+            scale: 1.0,
+            background: Color::white(),
+        })
+        .unwrap();
+        let sample = |r: &mut CpuRenderer<'_>, x0, w, h| {
+            let region = PaintedBounds {
+                x0,
+                x1: x0 + w,
+                y0: 0,
+                y1: h,
+            };
+            r.push_blend_group_scoped(BlendMode::Multiply, true, false, 1.0, None, Some(region));
+            let plane = r.soft_mask_plane(&mask).unwrap();
+            r.pop_blend_group();
+            plane
+        };
+        let left = sample(&mut r, 0, 4, 4);
+        assert_eq!(left[0], 128);
+        let first_bytes = r.soft_mask_cache_bytes;
+        assert!(Arc::ptr_eq(&left, &sample(&mut r, 0, 4, 4)));
+        assert_eq!(r.soft_mask_cache_bytes, first_bytes);
+        assert_eq!(sample(&mut r, 8, 4, 4)[0], 0);
+        assert_eq!(sample(&mut r, 0, 4, 5).len(), 20);
+        // A passthrough wrapper changes the depth limit in the mask without
+        // changing the device window. The inner 0.5 group now passes through.
+        r.push_blend_group(BlendMode::Normal, false, false, 1.0, None);
+        let limited = sample(&mut r, 0, 4, 4);
+        assert_eq!(limited[0], 255);
+        assert!(Arc::ptr_eq(&limited, &sample(&mut r, 0, 4, 4)));
+        r.pop_blend_group();
+        assert!(Arc::ptr_eq(&left, &sample(&mut r, 0, 4, 4)));
+        assert_eq!(r.soft_mask_cache_bytes, first_bytes + 16 + 20 + 16);
+        r.max_soft_mask_cache_bytes = first_bytes;
+        assert_eq!(sample(&mut r, 4, 4, 4)[0], 128);
+        assert_eq!(r.soft_mask_cache_bytes, first_bytes);
+        assert_eq!(r.soft_mask_planes.len(), 1);
+    }
+
+    #[test]
+    fn idle_crop_masks_yield_to_a_larger_parent_clip() {
+        let mut r = CpuRenderer::new();
+        r.clip_mask_bytes = MAX_CLIP_MASK_BYTES - 100;
+        let small = r.take_mask(8, 8).unwrap();
+        r.recycle_mask(small, None);
+        let parent = r.take_mask(10, 10).unwrap();
+        assert_eq!(parent.data().len(), 100);
+        assert_eq!(r.clip_mask_bytes, MAX_CLIP_MASK_BYTES);
+        assert!(r.mask_pool.is_empty());
+        assert!(r.take_mask(1, 1).is_none());
+    }
+
+    #[test]
+    fn group_opacity_keeps_each_intermediate_byte() {
+        for isolated in [false, true] {
+            let mut list = DisplayList::new(Rect::new(0.0, 0.0, 24.0, 24.0));
+            list.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            for _ in 0..100 {
+                list.push(group_cmd(BlendMode::Normal, isolated, 0.75, None));
+                list.push(solid_rect(
+                    Color::rgba(0.0, 0.0, 0.0, 0.002),
+                    4.0,
+                    4.0,
+                    20.0,
+                    20.0,
+                ));
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            list.push(RenderCommand::PopBlendGroup);
+            let (reference, _) = render_unoptimized_reference(&list, 1.0, None, None);
+            let opt = render(&list, 1.0);
+            if !isolated {
+                assert_eq!(px(&reference, 12, 12), [155, 155, 155, 255]);
+            }
+            assert_eq!(max_channel_diff(&opt, &reference), 0, "isolated={isolated}");
+        }
+
+        // Applying 0.5 at every pop retains a nonzero byte even when the
+        // floating-point product of the enclosing opacities rounds to zero.
+        let mut nested = DisplayList::new(Rect::new(0.0, 0.0, 24.0, 24.0));
+        for _ in 0..10 {
+            nested.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+        }
+        nested.push(solid_rect(Color::rgb(0.0, 0.0, 0.0), 4.0, 4.0, 20.0, 20.0));
+        for _ in 0..10 {
+            nested.push(RenderCommand::PopBlendGroup);
+        }
+        let (reference, _) = render_unoptimized_reference(&nested, 1.0, None, None);
+        assert_eq!(max_channel_diff(&render(&nested, 1.0), &reference), 0);
+    }
+
+    #[test]
+    fn type3_glyph_clips_keep_the_parent_mask_budget() {
+        let (fonts, id) = type3_image_fonts(b"0 0 500 1000 re W n 0 0 1000 1000 re f");
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 75.0, 100.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+        dl.push(type3_run(id, 1, Matrix::new(5.0, 0.0, 0.0, 5.0, 5.0, 20.0)));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+        let run = |direct| {
+            let mut r = CpuRenderer::new().with_fonts(&fonts);
+            r.direct_blend_replay = direct;
+            r.begin_page(&PageRenderInfo {
+                page_rect: dl.page_rect,
+                scale: 1.0,
+                background: Color::white(),
+            })
+            .unwrap();
+            r.clip_mask_bytes = MAX_CLIP_MASK_BYTES - 2 * 100 * 100;
+            r.execute_commands(&dl.commands).unwrap();
+            r.end_page().unwrap()
+        };
+        let reference = run(true);
+        assert_eq!(px(&reference, 15, 50), [0, 0, 0, 255]);
+        assert_eq!(px(&reference, 50, 50), [255; 4]);
+        assert_eq!(max_channel_diff(&run(false), &reference), 0);
+    }
+
+    #[test]
+    fn sibling_crops_reuse_cleared_masks_without_exhausting_clip_work() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 32.0, 32.0));
+        for _ in 0..10 {
+            dl.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+            dl.push(RenderCommand::PushClip {
+                path: rect_path(2.0, 2.0, 4.0, 4.0),
+                rule: FillRule::NonZero,
+            });
+            dl.push(RenderCommand::PopClip);
+            dl.push(solid_rect(Color::white(), 2.0, 2.0, 16.0, 16.0));
+            dl.push(RenderCommand::PopBlendGroup);
+        }
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 8.0, 32.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(solid_rect(Color::rgb(1.0, 0.0, 0.0), 0.0, 0.0, 32.0, 32.0));
+        dl.push(RenderCommand::PopClip);
+
+        let mut r = CpuRenderer::new().with_render_budget(None);
+        r.begin_page(&PageRenderInfo {
+            page_rect: dl.page_rect,
+            scale: 1.0,
+            background: Color::white(),
+        })
+        .unwrap();
+        let initial = MAX_CLIP_PIXEL_WORK - 10 * 16 * 16;
+        r.clip_pixel_spent = initial;
+        r.execute_commands(&dl.commands).unwrap();
+        assert!(r.clip_pixel_spent - initial < 2 * 32 * 32);
+        assert_eq!(r.clip_mask_bytes, 16 * 16 + 32 * 32);
+        let page = r.end_page().unwrap();
+        assert_eq!(px(&page, 4, 16), [255, 0, 0, 255]);
+        assert_eq!(px(&page, 16, 16), [255; 4]);
+    }
+
+    #[test]
+    fn different_sibling_crops_leave_clip_work_for_a_later_page_fill() {
+        let rect = Rect::new(0.0, 0.0, 128.0, 128.0);
+        let clip = |x0, x1| RenderCommand::PushClip {
+            path: rect_path(x0, 0.0, x1, 128.0),
+            rule: FillRule::NonZero,
+        };
+        for (min_width, mask_width) in [(111, 128), (16, 32)] {
+            let mut list = DisplayList::new(rect);
+            for width in min_width..min_width + 16 {
+                list.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+                list.push(clip(128.0 - f64::from(width), 128.0));
+                list.push(solid_rect(
+                    Color::rgb(0.0, 0.0, 1.0),
+                    0.0,
+                    0.0,
+                    128.0,
+                    128.0,
+                ));
+                list.push(RenderCommand::PopClip);
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            let split = list.commands.len();
+            list.push(clip(0.0, 32.0));
+            list.push(solid_rect(
+                Color::rgb(1.0, 0.0, 0.0),
+                0.0,
+                0.0,
+                128.0,
+                128.0,
+            ));
+            list.push(RenderCommand::PopClip);
+            let mut r = CpuRenderer::new().with_render_budget(None);
+            r.begin_page(&PageRenderInfo {
+                page_rect: rect,
+                scale: 1.0,
+                background: Color::white(),
+            })
+            .unwrap();
+            // Leave room for 16 clip extents, one mask and a final clip.
+            r.clip_pixel_spent = MAX_CLIP_PIXEL_WORK - 18 * 128 * 128;
+            r.execute_commands(&list.commands[..split]).unwrap();
+            let pooled = r.clip_mask_bytes;
+            r.execute_commands(&list.commands[split..]).unwrap();
+            let page = r.end_page().unwrap();
+            let (reference, _) = render_unoptimized_reference(&list, 1.0, None, None);
+            assert_eq!(px(&page, 16, 64), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 127, 64), [0, 0, 255, 255]);
+            assert_eq!(max_channel_diff(&page, &reference), 0);
+            assert_eq!(pooled, mask_width * 128);
+        }
+    }
+
+    #[test]
+    fn slicing_an_outer_mask_leaves_room_for_inner_clips() {
+        for inner_depth in [1, 2] {
+            // As on an 8000 x 8000 page, the parent masks fit exactly, but
+            // parking one and keeping a 75% slice displaces the last clip.
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let clip = |width| RenderCommand::PushClip {
+                path: rect_path(0.0, 0.0, width, 100.0),
+                rule: FillRule::NonZero,
+            };
+            dl.push(clip(75.0));
+            dl.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+            for _ in 1..inner_depth {
+                dl.push(clip(100.0));
+            }
+            dl.push(clip(25.0));
+            dl.push(solid_rect(
+                Color::rgb(1.0, 0.0, 0.0),
+                0.0,
+                0.0,
+                100.0,
+                100.0,
+            ));
+            for _ in 0..inner_depth {
+                dl.push(RenderCommand::PopClip);
+            }
+            dl.push(RenderCommand::PopBlendGroup);
+            dl.push(RenderCommand::PopClip);
+
+            let initial = MAX_CLIP_MASK_BYTES - (1 + inner_depth) * 100 * 100;
+            let reference = render_with_clip_budget(&dl, 1.0, initial, 0);
+            let mut r = CpuRenderer::new();
+            r.begin_page(&PageRenderInfo {
+                page_rect: dl.page_rect,
+                scale: 1.0,
+                background: Color::white(),
+            })
+            .unwrap();
+            r.clip_mask_bytes = initial;
+            r.execute_commands(&dl.commands).unwrap();
+            let opt = r.end_page().unwrap();
+            assert_eq!(px(&opt, 10, 50), [255, 0, 0, 255]);
+            assert_eq!(px(&opt, 50, 50), [255; 4]);
+            assert_eq!(max_channel_diff(&opt, &reference), 0);
+        }
+    }
+
+    #[test]
+    fn nested_stroke_clip_bounds_include_all_live_group_surfaces() {
+        // The page, two Multiply surfaces and a stroke scratch need four
+        // RGBA rasters. Check the real sizes without allocating those rasters.
+        for size in [6000_u32, 4096] {
+            let mut r = CpuRenderer::new();
+            r.rect_y1 = size as f32;
+            r.blend_surface_bytes = u64::from(size).pow(2) * 4;
+            let side = f64::from(size);
+            let cmds = [
+                group_cmd(BlendMode::Multiply, true, 1.0, None),
+                // With the edge pixel included, this fits a half-width crop.
+                solid_rect(Color::white(), 0.0, 0.0, side / 2.0 - 1.0, side),
+                RenderCommand::PushClipStroke {
+                    path: line_path(10.0, 0.0, 10.0, side),
+                    style: StrokeStyle::default(),
+                },
+                solid_rect(Color::white(), 0.0, 0.0, side, side),
+                RenderCommand::PopClip,
+                RenderCommand::PopBlendGroup,
+            ];
+            let bounds = r
+                .scoped_commands_bounds(&cmds, size, size, &mut MaskBoundsCache::new())
+                .unwrap();
+            if size == 6000 {
+                assert_eq!(bounds, PaintedBounds::whole(size, size));
+            } else {
+                assert_eq!(bounds.x1, size / 2, "scratch fits at the smaller size");
+            }
+        }
+    }
+
+    #[test]
+    fn near_full_group_crops_do_not_accumulate_in_the_surface_pool() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 128.0, 128.0));
+        for width in 122..=126 {
+            dl.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+            dl.push(solid_rect(
+                Color::rgb(0.9, 0.7, 0.8),
+                0.0,
+                0.0,
+                width as f64,
+                128.0,
+            ));
+            dl.push(RenderCommand::PopBlendGroup);
+        }
+        let (opt, _, peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (reference, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert_eq!(max_channel_diff(&opt, &reference), 0);
+        assert_eq!(ref_peak, 2 * opt.data.len() as u64);
+        assert!(
+            peak <= ref_peak,
+            "peak {peak} exceeded page + scratch {ref_peak}"
+        );
+    }
+
+    #[test]
+    fn scoped_group_does_not_cull_against_budget_skipped_inner_clip() {
+        // 1. Direct planner test on a 4096×4096 raster (16 MiB per clip mask,
+        //    so 8 nested masks fit in MAX_CLIP_MASK_BYTES = 128 MiB and a 9th
+        //    cannot be guaranteed). Starting from an empty mask cache, the 9th
+        //    disjoint clip must NOT cull the fill from `scoped_commands_bounds`.
+        let mut r = CpuRenderer::new();
+        r.scale = 1.0;
+        r.scale_y = 1.0;
+        r.rect_x0 = 0.0;
+        r.rect_y0 = 0.0;
+        r.rect_y1 = 4096.0;
+
+        let mut cmds = Vec::new();
+        for _ in 0..8 {
+            cmds.push(RenderCommand::PushClip {
+                path: rect_path(0.0, 0.0, 4096.0, 4096.0),
+                rule: FillRule::NonZero,
+            });
+        }
+        // 9th clip is disjoint from the fill at (1000..1100, 1000..1100).
+        cmds.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 100.0, 100.0),
+            rule: FillRule::NonZero,
+        });
+        cmds.push(solid_rect(
+            Color::rgb(1.0, 0.0, 0.0),
+            1000.0,
+            1000.0,
+            1100.0,
+            1100.0,
+        ));
+        for _ in 0..9 {
+            cmds.push(RenderCommand::PopClip);
+        }
+
+        let bounds = r
+            .scoped_commands_bounds(&cmds, 4096, 4096, &mut MaskBoundsCache::new())
+            .expect("balanced clips");
+        assert!(
+            !bounds.is_empty(),
+            "9th clip exceeding MAX_CLIP_MASK_BYTES must not cull the fill"
+        );
+        assert!(bounds.x0 <= 1000 && bounds.x1 >= 1100);
+
+        // 2. Full render parity when a full-page group exhausts clip budget on
+        //    the second inner clip.
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        dl.push(solid_rect(Color::white(), 0.0, 0.0, 100.0, 100.0));
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: true,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            alpha: 1.0,
+            mask: None,
+        });
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 100.0, 100.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 10.0, 10.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(solid_rect(
+            Color::rgb(1.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            100.0,
+            100.0,
+        ));
+        dl.push(RenderCommand::PopClip);
+        dl.push(RenderCommand::PopClip);
+        dl.push(RenderCommand::PopBlendGroup);
+
+        let mask_bytes = 100u64 * 100u64;
+        let starting_bytes = MAX_CLIP_MASK_BYTES - mask_bytes;
+
+        let mut opt_r = CpuRenderer::new();
+        opt_r
+            .begin_page(&PageRenderInfo {
+                page_rect: dl.page_rect,
+                scale: 1.0,
+                background: Color::white(),
+            })
+            .unwrap();
+        opt_r.clip_mask_bytes = starting_bytes;
+        opt_r.execute_commands(&dl.commands).unwrap();
+        let opt = opt_r.end_page().unwrap();
+
+        let mut ref_r = CpuRenderer::new();
+        ref_r
+            .begin_page(&PageRenderInfo {
+                page_rect: dl.page_rect,
+                scale: 1.0,
+                background: Color::white(),
+            })
+            .unwrap();
+        ref_r.clip_mask_bytes = starting_bytes;
+        for cmd in &dl.commands {
+            ref_r.execute(cmd).unwrap();
+        }
+        let ref_page = ref_r.end_page().unwrap();
+
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert_eq!(px(&opt, 65, 35), [255, 0, 0, 255]);
     }
 }
