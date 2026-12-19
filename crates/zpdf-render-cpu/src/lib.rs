@@ -207,7 +207,8 @@ struct SoftMaskPlaneKey {
     transfer: usize,
     origin: (u32, u32),
     size: (u32, u32),
-    blend_depth: usize,
+    /// Only restricted or unproven subtrees need a depth-specific key.
+    remaining_depth: Option<usize>,
 }
 
 impl SoftMaskPlaneKey {
@@ -221,18 +222,21 @@ impl SoftMaskPlaneKey {
                 .as_ref()
                 .map(|lut| std::sync::Arc::as_ptr(lut) as *const () as usize)
                 .unwrap_or(0),
-            // Sibling crops can share a plane only in the same device window
-            // and with the same remaining depth for groups inside the mask.
             origin: (renderer.dev_origin_x, renderer.dev_origin_y),
             size,
-            blend_depth: renderer.logical_blend_depth(),
+            remaining_depth: None,
         }
     }
 }
 
 /// Cached soft-mask coverage plane plus strong references to the `Arc`s whose
 /// addresses form [`SoftMaskPlaneKey`], preventing freed-address aliasing.
-type SoftMaskPlaneEntry = (Arc<DisplayList>, Option<Arc<[u8; 256]>>, Arc<[u8]>);
+struct SoftMaskPlaneEntry {
+    _commands: Arc<DisplayList>,
+    _transfer: Option<Arc<[u8; 256]>>,
+    plane: Arc<[u8]>,
+    required_depth: usize,
+}
 
 /// Whether a mask needs its parent window, keyed by list and scan depth.
 /// The borrowed command slice keeps every reachable list alive for this pass.
@@ -2284,7 +2288,8 @@ impl<'a> CpuRenderer<'a> {
         let saved_clip = self.current_clip.take();
         let saved_clip_bounds = self.clip_bounds.take();
         let saved_clip_stack = std::mem::take(&mut self.clip_stack);
-        let saved_mask_pool = std::mem::take(&mut self.mask_pool);
+        // Cleared masks match by size. Leave them available for reuse or
+        // eviction when a band needs space alongside the live page clips.
         let saved_soft_masks = std::mem::take(&mut self.soft_mask_planes);
         let saved_soft_mask_accounting = std::mem::take(&mut self.soft_mask_accounting);
         let saved_soft_mask_bytes = std::mem::replace(&mut self.soft_mask_cache_bytes, 0);
@@ -2508,14 +2513,6 @@ impl<'a> CpuRenderer<'a> {
         });
         self.pooled_surface_bytes = kept_bytes;
 
-        // Drop any band-local clip masks and restore the caller's clip/origin state.
-        let band_mask_bytes: u64 = self
-            .mask_pool
-            .iter()
-            .map(|m| m.width() as u64 * m.height() as u64)
-            .sum();
-        self.clip_mask_bytes = self.clip_mask_bytes.saturating_sub(band_mask_bytes);
-        self.mask_pool = saved_mask_pool;
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
         self.clip_bounds = saved_clip_bounds;
@@ -5866,7 +5863,7 @@ impl<'a> CpuRenderer<'a> {
         let saved_clip = self.current_clip.take();
         let saved_clip_bounds = self.clip_bounds.take();
         let saved_clip_stack = std::mem::take(&mut self.clip_stack);
-        let saved_mask_pool = std::mem::take(&mut self.mask_pool);
+        // Keep idle page masks evictable by take_mask during band replay.
         let saved_soft_masks = std::mem::take(&mut self.soft_mask_planes);
         let saved_soft_mask_accounting = std::mem::take(&mut self.soft_mask_accounting);
         let saved_soft_mask_bytes = std::mem::replace(&mut self.soft_mask_cache_bytes, 0);
@@ -6206,13 +6203,6 @@ impl<'a> CpuRenderer<'a> {
         });
         self.pooled_surface_bytes = kept_bytes;
 
-        let band_mask_bytes: u64 = self
-            .mask_pool
-            .iter()
-            .map(|m| m.width() as u64 * m.height() as u64)
-            .sum();
-        self.clip_mask_bytes = self.clip_mask_bytes.saturating_sub(band_mask_bytes);
-        self.mask_pool = saved_mask_pool;
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
         self.clip_bounds = saved_clip_bounds;
@@ -6648,6 +6638,65 @@ impl<'a> CpuRenderer<'a> {
         self.recycle_surface(elem, elem_dirty);
     }
 
+    /// Maximum number of simultaneously open groups inside a mask, including
+    /// groups in its child masks. Memoize only complete answers: a list may
+    /// be reached from siblings with different remaining depth.
+    fn mask_group_depth(
+        &mut self,
+        list: &DisplayList,
+        remaining: usize,
+        memo: &mut HashMap<*const DisplayList, usize>,
+    ) -> Option<usize> {
+        let id = std::ptr::from_ref(list);
+        if let Some(&depth) = memo.get(&id) {
+            return (depth <= remaining).then_some(depth);
+        }
+        let mut open = 0usize;
+        let mut required = 0;
+        for (idx, cmd) in list.commands.iter().enumerate() {
+            if idx & 63 == 0 && self.check_deadline() {
+                return None;
+            }
+            match cmd {
+                RenderCommand::PushBlendGroup { mask, .. } => {
+                    open += 1;
+                    let available = remaining.checked_sub(open)?;
+                    let nested = match mask {
+                        Some(child) => self.mask_group_depth(&child.commands, available, memo)?,
+                        None => 0,
+                    };
+                    required = required.max(open + nested);
+                }
+                RenderCommand::PopBlendGroup => open = open.checked_sub(1)?,
+                // Tile and Type 3 programs can open additional groups outside
+                // this command list. Keep the exact limit for those masks.
+                RenderCommand::FillPath {
+                    paint: Paint::Tiling(_),
+                    ..
+                }
+                | RenderCommand::StrokePath {
+                    paint: Paint::Tiling(_),
+                    ..
+                } => return None,
+                RenderCommand::DrawGlyphRun(run)
+                    if matches!(run.paint, Paint::Tiling(_))
+                        || self
+                            .font_cache
+                            .and_then(|fc| fc.get(run.font_id))
+                            .is_some_and(|font| font.is_type3()) =>
+                {
+                    return None
+                }
+                _ => {}
+            }
+        }
+        if open != 0 {
+            return None;
+        }
+        memo.insert(id, required);
+        Some(required)
+    }
+
     /// Coverage plane for `mask`, honoring its page-space offset. The base
     /// raster (at build position) is cached per mask identity; offset uses are
     /// derived by shifting it — exact wherever the base raster painted, and
@@ -6679,10 +6728,23 @@ impl<'a> CpuRenderer<'a> {
         let dx = (mask.offset.0 * self.scale).round() as i64;
         let dy = (-mask.offset.1 * self.scale_y).round() as i64;
 
-        let key = SoftMaskPlaneKey::new(mask, self, (w, h));
-        if let Some((_, _, base)) = self.soft_mask_planes.get(&key) {
+        // Rasterization starts one level below the group being pushed.
+        let remaining = self
+            .max_blend_group_depth
+            .saturating_sub(self.logical_blend_depth().saturating_add(1));
+        let shared = SoftMaskPlaneKey::new(mask, self, (w, h));
+        let restricted = SoftMaskPlaneKey {
+            remaining_depth: Some(remaining),
+            ..shared
+        };
+        if let Some(entry) = self
+            .soft_mask_planes
+            .get(&shared)
+            .filter(|entry| entry.required_depth <= remaining)
+            .or_else(|| self.soft_mask_planes.get(&restricted))
+        {
             // Clone out of the map before any `&mut self` accounting call.
-            let base = Arc::clone(base);
+            let base = Arc::clone(&entry.plane);
             if dx == 0 && dy == 0 {
                 self.tock(t, |s| &mut s.soft_mask_ns);
                 return Some(base);
@@ -6714,13 +6776,24 @@ impl<'a> CpuRenderer<'a> {
                 entry_bytes = base_bytes.saturating_add(delta.added_bytes);
             }
             if entry_bytes <= self.max_soft_mask_cache_bytes {
+                // Bound the recursive proof even with a custom depth limit.
+                // An incomplete proof only permits same-depth reuse.
+                let (key, required_depth) = match self.mask_group_depth(
+                    &mask.commands,
+                    remaining.min(64),
+                    &mut HashMap::new(),
+                ) {
+                    Some(depth) => (shared, depth),
+                    None => (restricted, remaining),
+                };
                 self.soft_mask_planes.insert(
                     key,
-                    (
-                        Arc::clone(&mask.commands),
-                        mask.transfer.clone(),
-                        Arc::clone(&base),
-                    ),
+                    SoftMaskPlaneEntry {
+                        _commands: Arc::clone(&mask.commands),
+                        _transfer: mask.transfer.clone(),
+                        plane: Arc::clone(&base),
+                        required_depth,
+                    },
                 );
                 self.soft_mask_accounting.commit(delta);
                 self.soft_mask_cache_bytes = self.soft_mask_cache_bytes.saturating_add(entry_bytes);
@@ -13123,6 +13196,59 @@ mod tests {
     }
 
     #[test]
+    fn banded_replay_can_evict_idle_page_and_crop_masks() {
+        let rect = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let clip = |width| RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, width, 64.0),
+            rule: FillRule::NonZero,
+        };
+        let mut r = CpuRenderer::new().with_render_budget(None);
+        r.begin_page(&PageRenderInfo {
+            page_rect: rect,
+            scale: 1.0,
+            background: Color::white(),
+        })
+        .unwrap();
+        // Two full masks and a half-width mask fit, leaving less room than
+        // a single 64 x 8 band. All three masks are idle at the next group.
+        let reserved = MAX_CLIP_MASK_BYTES - 2 * 64 * 64 - 32 * 64 - 128;
+        r.clip_mask_bytes = reserved;
+        r.execute_commands(&[
+            clip(64.0),
+            clip(64.0),
+            RenderCommand::PopClip,
+            RenderCommand::PopClip,
+            group_cmd(BlendMode::Multiply, true, 1.0, None),
+            clip(64.0),
+            solid_rect(Color::white(), 0.0, 0.0, 31.0, 64.0),
+            RenderCommand::PopClip,
+            RenderCommand::PopBlendGroup,
+        ])
+        .unwrap();
+        assert_eq!(r.clip_mask_bytes, MAX_CLIP_MASK_BYTES - 128);
+        let rec = RecordedNonIsolatedGroup {
+            blend_mode: BlendMode::Multiply,
+            alpha: 1.0,
+            mask: None,
+            nesting: 0,
+            cmds: vec![
+                clip(8.0),
+                solid_rect(Color::rgb(1.0, 0.0, 0.0), 0.0, 0.0, 64.0, 64.0),
+                RenderCommand::PopClip,
+            ],
+        };
+        r.finish_recorded_non_isolated_group_budgeted(rec, 64 * 8 * 8);
+        let pooled: u64 = r.mask_pool.iter().map(|m| m.data().len() as u64).sum();
+        assert_eq!(r.clip_mask_bytes, reserved + pooled);
+        assert!(r.clip_mask_bytes <= MAX_CLIP_MASK_BYTES);
+        let page = r.end_page().unwrap();
+        for y in 0..64 {
+            assert_eq!(px(&page, 7, y), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 8, y), [255; 4]);
+        }
+    }
+
+    #[test]
     fn banded_non_isolated_screen_group_matches_single_pass() {
         // Verify multi-band slicing in `finish_recorded_non_isolated_group_budgeted`
         // (including active clip mask and soft mask) matches a single full pass
@@ -13946,8 +14072,8 @@ mod tests {
         };
         let extract_mask_inline_arcs = |renderer: &CpuRenderer<'_>| {
             let mut arcs: Vec<Arc<zpdf_display_list::InlineImage>> = Vec::new();
-            for (dl, _, _) in renderer.soft_mask_planes.values() {
-                for cmd in &dl.commands {
+            for entry in renderer.soft_mask_planes.values() {
+                for cmd in &entry._commands.commands {
                     if let RenderCommand::DrawInlineImage(draw) = cmd {
                         arcs.push(Arc::clone(&draw.image));
                     }
@@ -14409,9 +14535,9 @@ mod tests {
         // InlineImage pixel buffers reachable from `soft_mask_planes`.
         let mut seen_inlines = std::collections::HashSet::new();
         let mut actual_retained: u64 = 0;
-        for (dl_arc, _, plane) in renderer.soft_mask_planes.values() {
-            actual_retained += plane.len() as u64;
-            for cmd in &dl_arc.commands {
+        for entry in renderer.soft_mask_planes.values() {
+            actual_retained += entry.plane.len() as u64;
+            for cmd in &entry._commands.commands {
                 if let RenderCommand::DrawInlineImage(d) = cmd {
                     if seen_inlines.insert(Arc::as_ptr(&d.image) as usize) {
                         actual_retained += d.image.data.len() as u64;
@@ -16256,6 +16382,10 @@ mod tests {
             .unwrap();
         assert!(!bounds.is_empty() && bounds.area() < 100 * 100);
         assert_eq!(cache.len(), 5);
+        let mut depths = HashMap::new();
+        assert_eq!(r.mask_group_depth(&mask.commands, 5, &mut depths), Some(5));
+        assert_eq!(depths.len(), 5);
+        assert_eq!(r.mask_group_depth(&mask.commands, 4, &mut depths), None);
         // At a different depth the same list reaches the scan limit.
         assert!(r.soft_mask_needs_parent_bounds(&mask, 4, &mut cache));
         assert!(!r.soft_mask_needs_parent_bounds(&mask, 0, &mut cache));
@@ -16280,6 +16410,12 @@ mod tests {
         assert!(r.soft_mask_needs_parent_bounds(&mask, 0, &mut cache));
         assert!(r.over_budget);
         assert!(cache.is_empty());
+        let mut r = CpuRenderer::new();
+        r.deadline = Some(zpdf_core::time::Instant::now());
+        let mut depths = HashMap::new();
+        assert_eq!(r.mask_group_depth(&mask.commands, 5, &mut depths), None);
+        assert!(r.over_budget);
+        assert!(depths.is_empty());
     }
 
     #[test]
@@ -16455,6 +16591,46 @@ mod tests {
     }
 
     #[test]
+    fn shared_mask_planes_ignore_unused_depth_headroom() {
+        let rect = Rect::new(0.0, 0.0, 32.0, 32.0);
+        let mut list = DisplayList::new(rect);
+        list.push(solid_rect(Color::white(), 0.0, 0.0, 16.0, 32.0));
+        for level in 1..=5 {
+            let mask = SoftMask {
+                kind: SoftMaskKind::Alpha,
+                commands: Arc::new(list),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            };
+            list = DisplayList::new(rect);
+            for wrappers in 0..=2 {
+                for _ in 0..wrappers {
+                    list.push(group_cmd(BlendMode::Normal, false, 1.0, None));
+                }
+                list.push(group_cmd(BlendMode::Normal, true, 1.0, Some(mask.clone())));
+                list.push(solid_rect(Color::rgb(1.0, 0.0, 0.0), 0.0, 0.0, 32.0, 32.0));
+                for _ in 0..=wrappers {
+                    list.push(RenderCommand::PopBlendGroup);
+                }
+            }
+            let mut r = CpuRenderer::new()
+                .with_stage_timing(true)
+                .with_render_budget(None);
+            // The deepest path uses exactly three groups per level.
+            r.max_blend_group_depth = level * 3;
+            let page = r.render_display_list(&list, 1.0).unwrap();
+            assert_eq!(
+                r.stage_stats().unwrap().soft_mask_planes,
+                1,
+                "level {level}"
+            );
+            assert_eq!(px(&page, 15, 16), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 16, 16), [255; 4]);
+        }
+    }
+
+    #[test]
     fn cropped_mask_planes_match_origin_size_and_logical_depth() {
         let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
         let mut commands = DisplayList::new(rect);
@@ -16498,8 +16674,11 @@ mod tests {
         // A passthrough wrapper changes the depth limit in the mask without
         // changing the device window. The inner 0.5 group now passes through.
         r.push_blend_group(BlendMode::Normal, false, false, 1.0, None);
-        assert_eq!(sample(&mut r, 0, 4, 4)[0], 255);
+        let limited = sample(&mut r, 0, 4, 4);
+        assert_eq!(limited[0], 255);
+        assert!(Arc::ptr_eq(&limited, &sample(&mut r, 0, 4, 4)));
         r.pop_blend_group();
+        assert!(Arc::ptr_eq(&left, &sample(&mut r, 0, 4, 4)));
         assert_eq!(r.soft_mask_cache_bytes, first_bytes + 16 + 20 + 16);
         r.max_soft_mask_cache_bytes = first_bytes;
         assert_eq!(sample(&mut r, 4, 4, 4)[0], 128);

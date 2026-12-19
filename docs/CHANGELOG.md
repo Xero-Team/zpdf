@@ -18,8 +18,9 @@
   - Skip fully clipped groups and crop retained surfaces when the clip and
     scratch budgets allow. Keep parent dimensions for Type 3 glyph programs
     with unknown clip requirements. Keep a common parent window for repeated
-    soft masks so sibling crops can reuse coverage at the same depth. Round
-    crops containing clips up to reusable sizes to limit mask allocations.
+    soft masks and share coverage when the remaining nesting limit can fit
+    the entire mask. Round crops containing clips up to reusable sizes and
+    let banded rendering reuse or evict idle masks within the page budget.
   - Evict incompatible idle surfaces in FIFO order before a new blend-group
     allocation so slightly different near-page-sized crops cannot accumulate.
 
