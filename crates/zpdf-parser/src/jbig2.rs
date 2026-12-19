@@ -3030,6 +3030,7 @@ impl<'a> Decoder<'a> {
                 rows: info.height,
                 black_is_1: true,
                 byte_align: false,
+                ..Default::default()
             };
             let packed = crate::ccitt::decode(r.rest(), &params, self.budget)?;
             let bm = unpack_rows(&packed, info.width, info.height)?;
@@ -3724,6 +3725,7 @@ impl<'a> Decoder<'a> {
                     rows: ch,
                     black_is_1: true,
                     byte_align: false,
+                    ..Default::default()
                 };
                 let packed = crate::ccitt::decode(mmr_data, &params, self.budget)?;
                 (unpack_rows(&packed, cw, ch)?, end)
@@ -4076,6 +4078,7 @@ impl<'a> Decoder<'a> {
                 rows: hdph,
                 black_is_1: true,
                 byte_align: false,
+                ..Default::default()
             };
             let packed = crate::ccitt::decode(r.rest(), &params, self.budget)?;
             unpack_rows(&packed, collective_w, hdph)?
@@ -4306,6 +4309,7 @@ impl<'a> Decoder<'a> {
                     rows: hgh,
                     black_is_1: true,
                     byte_align: false,
+                    ..Default::default()
                 };
                 let packed = crate::ccitt::decode(mmr_data, &params, self.budget)?;
                 unpack_rows(&packed, hgw, hgh)?

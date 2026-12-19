@@ -234,6 +234,18 @@
     symbol ID (keeping arithmetic `IARI` / Huffman refinement bits synchronized)
     and report the skipped count once per region.
 
+- Improve `CCITTFaxDecode` Group 3 and Group 4 conformance (ITU-T T.4/T.6,
+  ISO 32000-1 §7.4.6 Table 11): (#174)
+  - Parse and honour `/EndOfLine`, `/EndOfBlock` (default `true`), and
+    `/DamagedRowsBeforeError` in `CcittParams`.
+  - Resync Group 3 (`K >= 0`) decoding at the next EOL after damaged rows or
+    trailing overrun bits, stopping cleanly at 6×EOL RTC (1-D) and
+    `6 × (EOL + 1)` RTC (2-D) as well as Group 4 (`K < 0`) 2×EOL EOFB.
+  - Preserve byte-aligned Group 3 rows when padding and the next run resemble
+    an optional EOL. Check for a complete row and a complete RTC before
+    discarding data. Count empty tagged lines as damaged and keep completed
+    black runs when a horizontal pair is truncated.
+
 ### Content (`zpdf-content`)
 
 - Parse integers and reals directly from bytes in
