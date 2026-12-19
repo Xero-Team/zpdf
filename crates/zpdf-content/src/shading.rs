@@ -63,8 +63,10 @@ impl MeshParametricEval {
         for i in 0..count {
             let index = ((2 * i + 1) * triangles.len() as u64 / (2 * count)) as usize;
             // Rotate corners so a regular stride cannot always hit vertex 0.
-            let t = triangles[index].v[i as usize % 3].rgb[0];
-            for (total, channel) in sum.iter_mut().zip(self.eval(f64::from(t))) {
+            let MeshColor::Parameter(t) = triangles[index].v[i as usize % 3].color else {
+                return [0.5; 3];
+            };
+            for (total, channel) in sum.iter_mut().zip(self.eval(t)) {
                 *total += f64::from(channel);
             }
         }
@@ -123,7 +125,7 @@ pub enum ShadingKind {
     /// pre-tessellated triangles already transformed into **page space**.
     /// When `parametric` is `None`, each vertex carries resolved RGB and
     /// rasterization Gouraud-interpolates RGB. When `parametric` is `Some`,
-    /// each vertex carries its decoded scalar parameter `t` in `rgb[0]` and
+    /// each vertex carries its decoded scalar parameter `t` and
     /// rasterization interpolates `t` per pixel before evaluating `/Function`
     /// (ISO 32000-1 §8.7.4.5.5–§8.7.4.5.8).
     Mesh {
@@ -132,12 +134,20 @@ pub enum ShadingKind {
     },
 }
 
-/// A mesh-shading vertex with page-space position and RGB or `[t, 0, 0]`.
+/// All vertices of a mesh use the same variant, selected by its `/Function`.
+#[derive(Debug, Clone, Copy)]
+pub enum MeshColor {
+    Rgb([f32; 3]),
+    /// Preserve decoded precision at discontinuities in stitching functions.
+    Parameter(f64),
+}
+
+/// A mesh-shading vertex with page-space position and colour or parameter.
 #[derive(Debug, Clone, Copy)]
 pub struct MeshVertex {
     pub x: f32,
     pub y: f32,
-    pub rgb: [f32; 3],
+    pub color: MeshColor,
 }
 
 /// A mesh-shading triangle (three Gouraud-shaded vertices).
@@ -147,6 +157,28 @@ pub struct MeshTriangle {
 }
 
 impl ShadingDef {
+    /// Size the image for one full pass of a parametric mesh. Overlapping
+    /// triangles still pay the per-evaluation cost during rasterization.
+    pub(crate) fn fit_raster_to_budget(&self, w: u32, h: u32) -> (u32, u32) {
+        let ShadingKind::Mesh {
+            parametric: Some(eval),
+            ..
+        } = &self.kind
+        else {
+            return (w, h);
+        };
+        let samples = (MAX_MESH_PARAMETRIC_WORK / eval.work_per_eval()).max(1);
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels <= samples {
+            return (w, h);
+        }
+        let scale = (samples as f64 / pixels as f64).sqrt();
+        // If the shorter axis rounds up to one pixel, the longer axis alone
+        // must fit the sample allowance.
+        let fit = |n: u32| ((f64::from(n) * scale) as u32).clamp(1, samples as u32);
+        (fit(w), fit(h))
+    }
+
     /// Approximate heap bytes held: the colour LUT plus any mesh triangles and
     /// retained parametric `/Function` data.
     pub fn heap_bytes(&self) -> usize {
@@ -451,10 +483,10 @@ fn rasterize_mesh(
     if rw <= 0.0 || rh <= 0.0 || w == 0 || h == 0 {
         return Some(buf);
     }
-    let to_px = |x: f32, y: f32| -> (f32, f32) {
+    let to_px = |x: f32, y: f32| {
         (
-            ((x as f64 - region.x0) / rw * w as f64) as f32,
-            ((region.y1 - y as f64) / rh * h as f64) as f32,
+            (x as f64 - region.x0) / rw * w as f64,
+            (region.y1 - y as f64) / rh * h as f64,
         )
     };
     // Each triangle scans its clipped bounding box, so a mesh of large
@@ -509,53 +541,58 @@ fn raster_triangle(
     tri: &MeshTriangle,
     parametric: Option<&MeshParametricEval>,
     remaining_work: &mut u64,
-    to_px: &impl Fn(f32, f32) -> (f32, f32),
+    to_px: &impl Fn(f32, f32) -> (f64, f64),
 ) -> Option<u64> {
-    let p = [
-        to_px(tri.v[0].x, tri.v[0].y),
-        to_px(tri.v[1].x, tri.v[1].y),
-        to_px(tri.v[2].x, tri.v[2].y),
-    ];
-    let c = [tri.v[0].rgb, tri.v[1].rgb, tri.v[2].rgb];
+    use MeshColor::{Parameter, Rgb};
+    let p = tri.v.map(|v| to_px(v.x, v.y));
+    let (c, parameters) = match (tri.v.map(|v| v.color), parametric) {
+        ([Rgb(a), Rgb(b), Rgb(c)], None) => ([a, b, c], None),
+        ([Parameter(a), Parameter(b), Parameter(c)], Some(eval)) => {
+            ([[0.0; 3]; 3], Some((eval, a, b - a, c - a)))
+        }
+        _ => return Some(0), // Inconsistent vertex data in a caller-built mesh.
+    };
     let minx = p
         .iter()
         .map(|q| q.0)
-        .fold(f32::INFINITY, f32::min)
+        .fold(f64::INFINITY, f64::min)
         .floor()
         .max(0.0) as i32;
     let maxx = p
         .iter()
         .map(|q| q.0)
-        .fold(f32::NEG_INFINITY, f32::max)
+        .fold(f64::NEG_INFINITY, f64::max)
         .ceil()
-        .min(w as f32) as i32;
+        .min(w as f64) as i32;
     let miny = p
         .iter()
         .map(|q| q.1)
-        .fold(f32::INFINITY, f32::min)
+        .fold(f64::INFINITY, f64::min)
         .floor()
         .max(0.0) as i32;
     let maxy = p
         .iter()
         .map(|q| q.1)
-        .fold(f32::NEG_INFINITY, f32::max)
+        .fold(f64::NEG_INFINITY, f64::max)
         .ceil()
-        .min(h as f32) as i32;
+        .min(h as f64) as i32;
     let area = edge(p[0], p[1], p[2]);
     if area.abs() < 1e-7 {
         return Some(0); // degenerate
     }
     let scanned = (maxx - minx).max(0) as u64 * (maxy - miny).max(0) as u64;
     let inv = 1.0 / area;
-    // An edge a→b is a "top or left" edge (its zero-coverage pixels are filled).
-    let tl = |a: (f32, f32), b: (f32, f32)| -> bool { a.1 > b.1 || (a.1 == b.1 && a.0 < b.0) };
+    // Account for opposite winding so only one triangle owns a shared edge.
+    let tl = |a: (f64, f64), b: (f64, f64)| -> bool {
+        (a.1 > b.1 || (a.1 == b.1 && a.0 < b.0)) == (area > 0.0)
+    };
     let (tl0, tl1, tl2) = (tl(p[1], p[2]), tl(p[2], p[0]), tl(p[0], p[1]));
     for y in miny..maxy {
         // One-entry per-row cache avoids re-evaluating `/Function` on constant
         // parameter spans.
         let mut row_cache: Option<(u64, [f32; 3])> = None;
         for x in minx..maxx {
-            let s = (x as f32 + 0.5, y as f32 + 0.5);
+            let s = (x as f64 + 0.5, y as f64 + 0.5);
             let w0 = edge(p[1], p[2], s);
             let w1 = edge(p[2], p[0], s);
             let w2 = edge(p[0], p[1], s);
@@ -571,9 +608,8 @@ fn raster_triangle(
             if !inside {
                 continue;
             }
-            let (b0, b1, b2) = (w0 * inv, w1 * inv, w2 * inv);
-            let [r, g, bl] = if let Some(eval) = parametric {
-                let t = (b0 * c[0][0] + b1 * c[1][0] + b2 * c[2][0]) as f64;
+            let [r, g, bl] = if let Some((eval, base, d1, d2)) = parameters {
+                let t = base + (w1 * inv) * d1 + (w2 * inv) * d2;
                 let bits = t.to_bits();
                 match row_cache {
                     Some((prev_bits, rgb)) if prev_bits == bits => rgb,
@@ -589,6 +625,7 @@ fn raster_triangle(
                     }
                 }
             } else {
+                let [b0, b1, b2] = [w0, w1, w2].map(|w| (w * inv) as f32);
                 [
                     b0 * c[0][0] + b1 * c[1][0] + b2 * c[2][0],
                     b0 * c[0][1] + b1 * c[1][1] + b2 * c[2][1],
@@ -607,7 +644,7 @@ fn raster_triangle(
 
 /// Signed area (×2) of triangle `a,b,c` — the edge function for `c` against `a→b`.
 #[inline]
-fn edge(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+fn edge(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
     (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
 }
 
@@ -731,17 +768,17 @@ mod tests {
                 MeshVertex {
                     x: 0.0,
                     y: 0.0,
-                    rgb: [1.0, 0.0, 0.0],
+                    color: MeshColor::Rgb([1.0, 0.0, 0.0]),
                 },
                 MeshVertex {
                     x: 1.0,
                     y: 0.0,
-                    rgb: [0.0, 1.0, 0.0],
+                    color: MeshColor::Rgb([0.0, 1.0, 0.0]),
                 },
                 MeshVertex {
                     x: 0.0,
                     y: 1.0,
-                    rgb: [0.0, 0.0, 1.0],
+                    color: MeshColor::Rgb([0.0, 0.0, 1.0]),
                 },
             ],
         };
@@ -776,7 +813,7 @@ mod tests {
             v: [MeshVertex {
                 x: 0.0,
                 y: 0.0,
-                rgb: [t, 0.0, 0.0],
+                color: MeshColor::Parameter(t),
             }; 3],
         };
         let mut mesh = vec![tri(0.0); 1_024];
@@ -797,10 +834,39 @@ mod tests {
         }
 
         let mut repeated = tri(0.0);
-        repeated.v[0].rgb[0] = 1.0;
+        repeated.v[0].color = MeshColor::Parameter(1.0);
         mesh.fill(repeated);
         let eval = MeshParametricEval::new(|t| [t as f32; 3]);
         assert!((eval.sampled_mean(&mesh)[0] - 1.0 / 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn thin_mesh_fits_the_work_budget_but_overdraw_still_stops() {
+        let tri = MeshTriangle {
+            v: [(-1.0, -1.0), (4.0, -1.0), (-1.0, 4.0)].map(|(x, y)| MeshVertex {
+                x,
+                y,
+                color: MeshColor::Parameter(f64::from(x)),
+            }),
+        };
+        let eval =
+            MeshParametricEval::with_accounting(|_| [1.0; 3], 0, MAX_MESH_PARAMETRIC_WORK / 4);
+        let mut def = ramp_def(
+            ShadingKind::Mesh {
+                triangles: vec![tri],
+                parametric: Some(eval),
+            },
+            (false, false),
+        );
+        assert_eq!(def.fit_raster_to_budget(768, 1), (4, 1));
+        assert_eq!(def.fit_raster_to_budget(1, 768), (1, 4));
+        assert_eq!(def.fit_raster_to_budget(2, 2), (2, 2));
+        let region = Rect::new(0.0, 0.0, 1.0, 1.0);
+        assert!(rasterize(&def, region, 4, 1).is_some());
+        if let ShadingKind::Mesh { triangles, .. } = &mut def.kind {
+            triangles.push(tri);
+        }
+        assert!(rasterize(&def, region, 4, 1).is_none());
     }
 
     #[test]
@@ -812,17 +878,17 @@ mod tests {
                 MeshVertex {
                     x: -10.0,
                     y: -10.0,
-                    rgb,
+                    color: MeshColor::Rgb(rgb),
                 },
                 MeshVertex {
                     x: 30.0,
                     y: -10.0,
-                    rgb,
+                    color: MeshColor::Rgb(rgb),
                 },
                 MeshVertex {
                     x: -10.0,
                     y: 30.0,
-                    rgb,
+                    color: MeshColor::Rgb(rgb),
                 },
             ],
         };

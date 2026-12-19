@@ -67,7 +67,8 @@ fn pattern_page(shading: &[u8], content: &str) -> Vec<u8> {
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
             /Resources << /Pattern << /P 6 0 R >> /Shading << /Sh 5 0 R >> \
-            /ExtGState << /Half << /ca 0.5 >> >> >> >>"
+            /ExtGState << /Half << /ca 0.5 >> /HideStroke << /CA 0 /ca 1 >> \
+            /HalfStroke << /CA 0.5 /ca 0 >> >> >> >>"
             .to_vec(),
         format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
@@ -80,15 +81,163 @@ fn pattern_page(shading: &[u8], content: &str) -> Vec<u8> {
 }
 
 fn red_axial(background: &str, bbox: &str) -> Vec<u8> {
+    let background = if background.is_empty() {
+        String::new()
+    } else {
+        format!("/Background [{background}]")
+    };
     format!(
         "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] \
-        /BBox [{bbox}] /Background [{background}] \
+        /BBox [{bbox}] {background} \
         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >>"
     )
     .into_bytes()
 }
 
 const PATTERN_FILL: &str = "/Pattern cs /P scn 0 0 100 100 re f";
+
+fn function_mesh(size: u32, params: &str, vertices: &[u8], function: Vec<u8>) -> Vec<u8> {
+    let mut mesh = format!(
+        "<< /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 \
+        {params} /Function 6 0 R /Length {} >>\nstream\n",
+        vertices.len()
+    )
+    .into_bytes();
+    mesh.extend_from_slice(vertices);
+    mesh.extend_from_slice(b"\nendstream");
+    assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {size} {size}] /Contents 4 0 R \
+                 /Resources << /Shading << /Sh 5 0 R >> >> >>"
+        )
+        .into_bytes(),
+        b"<< /Length 6 >>\nstream\n/Sh sh\nendstream".to_vec(),
+        mesh,
+        function,
+    ])
+}
+
+#[test]
+fn expensive_lattice_is_resized_before_rasterization() {
+    // 32 instructions × 768² samples exceeds the 16M work allowance.
+    let calc = format!("{{ {}dup dup }}", "dup pop ".repeat(15));
+    let function = format!(
+        "<< /FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1] \
+        /Length {} >>\nstream\n{calc}\nendstream",
+        calc.len()
+    );
+    let pdf = function_mesh(
+        384,
+        "/ShadingType 5 /VerticesPerRow 2 /Decode [0 384 0 384 0 1]",
+        &[0, 0, 0, 255, 0, 255, 0, 255, 0, 255, 255, 255],
+        function.into_bytes(),
+    );
+    let (_, images) = interpret_pdf(&pdf);
+    let img = images.get(0).expect("a valid lattice must still paint");
+    assert_eq!(img.width, img.height);
+    assert!(
+        (700..=707).contains(&img.width),
+        "unexpected size {}",
+        img.width
+    );
+    assert!(
+        img.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+        "no gaps on the shared edge"
+    );
+    assert!(img.data[0] < 5 && img.data[img.data.len() - 4] > 250);
+}
+
+#[test]
+fn hard_stop_preserves_constant_parameter_in_triangles_and_patches() {
+    let function = b"<< /FunctionType 3 /Domain [0 1] /Bounds [0.7] /Encode [0 1 0 1] \
+        /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> \
+                    << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >>] >>";
+    let triangle = vec![0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0];
+    let mut patch = vec![
+        0, 0, 0, 0, 85, 0, 170, 0, 255, 85, 255, 170, 255, 255, 255, 255, 170, 255, 85, 255, 0,
+        170, 0, 85, 0,
+    ];
+    let mut tensor = patch.clone();
+    tensor.extend_from_slice(&[85, 85, 85, 170, 170, 170, 170, 85]);
+    for vertices in [&mut patch, &mut tensor] {
+        vertices.extend_from_slice(&[0; 4]);
+    }
+    for (kind, vertices) in [(4, triangle), (6, patch), (7, tensor)] {
+        let pdf = function_mesh(
+            65,
+            &format!("/ShadingType {kind} /BitsPerFlag 8 /Decode [0 65 0 65 0.7 1]"),
+            &vertices,
+            function.to_vec(),
+        );
+        let (_, images) = interpret_pdf(&pdf);
+        let img = images.get(0).expect("mesh");
+        let mut green = 0;
+        for &p in img.data.as_chunks::<4>().0.iter().filter(|p| p[3] != 0) {
+            assert_eq!(
+                p,
+                [0, 255, 0, 255],
+                "Type {kind} must select the second interval"
+            );
+            green += 1;
+        }
+        assert!(green > 8_000);
+    }
+}
+
+#[cfg(feature = "cpu-render")]
+#[test]
+fn pattern_restores_the_outer_clip_after_compositing() {
+    let shading = red_axial("0 1 0", "10 10 60 70");
+    let img = render_pdf(&pattern_page(
+        &shading,
+        "q 0 0 50 100 re W n /Pattern cs /P scn 5.5 5 85 85 re f \
+         0 0 1 rg 0 0 100 20 re f Q 0 g 90 0 10 100 re f",
+    ));
+    // The shading's own clip leaves the green background and the shape's
+    // fractional left edge intact.
+    assert_eq!(pixel(&img, 30, 69), [255, 0, 0, 255]);
+    assert_eq!(pixel(&img, 10, 69), [0, 255, 0, 255]);
+    let edge = pixel(&img, 5, 69);
+    assert!(
+        (126..=129).contains(&edge[0]) && edge[1] == 255 && edge[2] == edge[0],
+        "{edge:?}"
+    );
+    // The blue rectangle still sees the original W clip, then Q releases it.
+    assert_eq!(pixel(&img, 2, 90), [0, 0, 255, 255]);
+    assert_eq!(pixel(&img, 70, 90), [255; 4]);
+    assert_eq!(pixel(&img, 70, 69), [255; 4]);
+    assert_eq!(pixel(&img, 95, 69), [0, 0, 0, 255]);
+}
+
+#[cfg(feature = "cpu-render")]
+#[test]
+fn pattern_applies_shape_coverage_once_over_its_background() {
+    let shading = red_axial("0 1 0", "-100 -100 200 200");
+    for opacity in ["", "/Half gs"] {
+        let shape = "0 0 m 100 0 l 0 100 l h f";
+        let reference = render_pdf(&pattern_page(
+            &shading,
+            &format!("{opacity} 1 0 0 rg {shape}"),
+        ));
+        let img = render_pdf(&pattern_page(
+            &shading,
+            &format!("{opacity} /Pattern cs /P scn {shape}"),
+        ));
+        for x in 10..90 {
+            let expected = pixel(&reference, x, x);
+            let got = pixel(&img, x, x);
+            assert!(expected[1] > 0 && expected[1] < 255);
+            assert!(
+                got.into_iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 1),
+                "{opacity} at {x}: got {got:?}, expected {expected:?}"
+            );
+        }
+    }
+}
 
 #[test]
 fn pattern_background_precedes_the_bbox_clip_in_one_transparency_group() {
@@ -151,6 +300,47 @@ fn skewed_pattern_bbox_has_the_same_edge_coverage_as_vector_clipped_sh() {
         for x in 77..85 {
             assert_eq!(pixel(&pattern, x, 319), pixel(&reference, x, 319), "x={x}");
         }
+    }
+}
+
+#[cfg(feature = "cpu-render")]
+#[test]
+fn shading_pattern_strokes_use_stroke_alpha_and_preserve_fill_opacity() {
+    // A normal stroke and an anisotropic stroke expanded into an outline.
+    // The blue fill afterwards must still use the original nonstroking /ca.
+    let strokes = "/Pattern CS /P SCN 6 w 8 20 m 92 20 l S \
+                   4 0 0 1 0 0 cm 2 40 m 23 40 l S \
+                   0 0 1 rg 8 75 4 10 re f";
+    let disjoint = red_axial("0 1 0", "200 200 300 300");
+    let hidden = render_pdf(&pattern_page(
+        &disjoint,
+        &format!("/HideStroke gs {strokes}"),
+    ));
+    for y in [79, 59] {
+        assert_eq!(pixel(&hidden, 40, y), [255; 4], "zero /CA at y={y}");
+    }
+    assert_eq!(pixel(&hidden, 40, 20), [0, 0, 255, 255]);
+
+    for bg in ["0 1 0", ""] {
+        let shading = red_axial(bg, "10 10 60 70");
+        let img = render_pdf(&pattern_page(
+            &shading,
+            &format!("/HalfStroke gs {strokes}"),
+        ));
+        for y in [79, 59] {
+            let red = pixel(&img, 40, y);
+            assert!(
+                red[0] == 255 && (126..=129).contains(&red[1]) && red[1] == red[2],
+                "{red:?}"
+            );
+            let outside = pixel(&img, 12, y);
+            if bg.is_empty() {
+                assert_eq!(outside, [255; 4]);
+            } else {
+                assert_eq!(outside, [red[1], 255, red[1], 255]);
+            }
+        }
+        assert_eq!(pixel(&img, 40, 20), [255; 4], "fill /ca must remain zero");
     }
 }
 

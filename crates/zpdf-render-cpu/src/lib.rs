@@ -56,7 +56,7 @@ pub struct CpuRenderer<'a> {
     /// clips are skipped (the page renders complete but slightly over-painted).
     clip_pixel_spent: u64,
     /// Bytes retained by clip masks: the active one, those saved on the clip
-    /// stack and the zeroed ones in `mask_pool`.
+    /// and blend stacks and the zeroed ones in `mask_pool`.
     clip_mask_bytes: u64,
     /// Zeroed page-sized clip masks left by popped clips. A popped mask is
     /// cleared over its own `clip_bounds` — the only pixels it can be non-zero
@@ -578,6 +578,14 @@ fn fit_raster_to_pixel_limit(
     None
 }
 
+/// The clip inherited by an isolated group belongs to its composite. Local
+/// clips (including a shading's `/BBox`) operate on the group surface alone.
+struct OuterClip {
+    mask: tiny_skia::Mask,
+    bounds: Option<PaintedBounds>,
+    stack: Vec<ClipFrame>,
+}
+
 struct BlendEntry {
     /// The parked parent raster (the group's backdrop), restored and composited
     /// onto at `pop`. A 1×1 placeholder for a `passthrough` entry.
@@ -592,6 +600,7 @@ struct BlendEntry {
     /// Rasterized soft-mask coverage (one byte per pixel), multiplied into the
     /// group before compositing.
     mask: Option<Arc<[u8]>>,
+    outer_clip: Option<OuterClip>,
     /// Knockout group: each element composites against the group's initial
     /// backdrop rather than the accumulation of preceding elements.
     knockout: bool,
@@ -4225,6 +4234,7 @@ impl<'a> CpuRenderer<'a> {
                     blend_mode,
                     alpha,
                     mask: None,
+                    outer_clip: None,
                     knockout: false,
                     backdrop: None,
                     passthrough: true,
@@ -4274,6 +4284,7 @@ impl<'a> CpuRenderer<'a> {
                     blend_mode,
                     alpha,
                     mask: None,
+                    outer_clip: None,
                     knockout: false,
                     backdrop: None,
                     passthrough: true,
@@ -4301,12 +4312,24 @@ impl<'a> CpuRenderer<'a> {
         // fresh surface of its own.
         let backdrop_dirty = self.dirty.take();
 
+        // Applying fractional coverage to each layer would leave some of the
+        // background showing through even a fully opaque foreground layer.
+        let outer_clip = if isolated && !knockout {
+            self.current_clip.take().map(|mask| OuterClip {
+                mask,
+                bounds: self.clip_bounds.take(),
+                stack: std::mem::take(&mut self.clip_stack),
+            })
+        } else {
+            None
+        };
         self.blend_stack.push(BlendEntry {
             pixmap,
             dirty: backdrop_dirty,
             blend_mode,
             alpha,
             mask: mask_plane,
+            outer_clip,
             knockout,
             backdrop,
             passthrough: false,
@@ -4479,6 +4502,7 @@ impl<'a> CpuRenderer<'a> {
                     blend_mode: rec.blend_mode,
                     alpha: rec.alpha,
                     mask: None,
+                    outer_clip: None,
                     knockout: false,
                     backdrop: None,
                     passthrough: true,
@@ -4687,6 +4711,7 @@ impl<'a> CpuRenderer<'a> {
                                                         &group_color,
                                                         &paint,
                                                         rect,
+                                                        None,
                                                     );
                                                 }
                                                 for_region_rows(region, w, |range| {
@@ -4721,6 +4746,7 @@ impl<'a> CpuRenderer<'a> {
                                             &group_color,
                                             &paint,
                                             rect,
+                                            None,
                                         );
                                     }
                                 }
@@ -5175,6 +5201,17 @@ impl<'a> CpuRenderer<'a> {
             return;
         }
 
+        let clipped = entry.outer_clip.is_some();
+        if let Some(outer) = entry.outer_clip {
+            // A truncated group can leave local clips open.
+            while !self.clip_stack.is_empty() {
+                self.pop_clip();
+            }
+            self.current_clip = Some(outer.mask);
+            self.clip_bounds = outer.bounds;
+            self.clip_stack = outer.stack;
+        }
+
         // Timed from here: folding the mask and compositing the group is the
         // actual blend-group cost, while the guards above do no work.
         let t = self.tick();
@@ -5310,7 +5347,12 @@ impl<'a> CpuRenderer<'a> {
 
         let t_composite = self.tick();
         if let Some(rect) = region.and_then(PaintedBounds::to_rect) {
-            composite_group_region(&mut base, &group_pixmap, &paint, rect);
+            let clip = if clipped {
+                self.current_clip.as_ref()
+            } else {
+                None
+            };
+            composite_group_region(&mut base, &group_pixmap, &paint, rect, clip);
         }
         self.tock(t_composite, |s| &mut s.mask_composite_ns);
 
@@ -8857,7 +8899,7 @@ fn transform_display_list_for_cpu(
 /// Composite a finished blend group onto its backdrop, confined to `region`
 /// (device pixels, half-open) instead of the whole raster.
 ///
-/// Equivalent to `base.draw_pixmap(0, 0, group, paint, identity, None)` and
+/// Equivalent to `base.draw_pixmap(0, 0, group, paint, identity, clip)` and
 /// pixel-identical to it inside the region: same pattern shader, same filter
 /// quality, same blend pipeline, same integer alignment. The only difference is
 /// that the blit stops at the region, which is exact wherever the group is
@@ -8870,6 +8912,7 @@ fn composite_group_region(
     group: &tiny_skia::Pixmap,
     paint: &tiny_skia::PixmapPaint,
     region: tiny_skia::Rect,
+    clip: Option<&tiny_skia::Mask>,
 ) {
     let scoped = tiny_skia::Paint {
         shader: tiny_skia::Pattern::new(
@@ -8885,7 +8928,7 @@ fn composite_group_region(
         anti_alias: false,
         ..Default::default()
     };
-    base.fill_rect(region, &scoped, tiny_skia::Transform::identity(), None);
+    base.fill_rect(region, &scoped, tiny_skia::Transform::identity(), clip);
 }
 
 /// Bytes of an RGBA surface.

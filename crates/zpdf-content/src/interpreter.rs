@@ -4331,7 +4331,7 @@ impl<'a> ContentInterpreter<'a> {
         shading_type: i64,
         to_page: Matrix,
     ) -> Option<crate::shading::ShadingDef> {
-        use crate::shading::{MeshTriangle, MeshVertex, ShadingDef, ShadingKind};
+        use crate::shading::{MeshColor, MeshTriangle, MeshVertex, ShadingDef, ShadingKind};
 
         let bits_coord = dict.get_i64("BitsPerCoordinate").ok()? as u32;
         let bits_comp = dict.get_i64("BitsPerComponent").ok()? as u32;
@@ -4377,12 +4377,12 @@ impl<'a> ContentInterpreter<'a> {
         // Gouraud-interpolated in RGB.
         let has_funcs = !funcs.is_empty();
         let this: &Self = &*self;
-        let mut resolve = |comps: &[f64]| -> [f32; 3] {
+        let mut resolve = |comps: &[f64]| {
             if has_funcs {
-                [comps.first().copied().unwrap_or(0.0) as f32, 0.0, 0.0]
+                MeshColor::Parameter(comps[0])
             } else {
                 let c = this.components_to_rgb(&cs, comps);
-                [c.r, c.g, c.b]
+                MeshColor::Rgb([c.r, c.g, c.b])
             }
         };
 
@@ -4396,25 +4396,20 @@ impl<'a> ContentInterpreter<'a> {
         let mut triangles = Vec::with_capacity(tris.len());
         let mut acc = [0.0f64; 3];
         let nverts = (tris.len() * 3).max(1) as f64;
-        for t in &tris {
-            let mut v = [MeshVertex {
-                x: 0.0,
-                y: 0.0,
-                rgb: [0.0; 3],
-            }; 3];
-            for (k, &(sx, sy, rgb)) in t.iter().enumerate() {
+        for t in tris {
+            let v = t.map(|(sx, sy, color)| {
                 let p = Point::new(sx, sy).transform(&to_page);
-                v[k] = MeshVertex {
+                if let MeshColor::Rgb(rgb) = color {
+                    for (total, channel) in acc.iter_mut().zip(rgb) {
+                        *total += f64::from(channel);
+                    }
+                }
+                MeshVertex {
                     x: p.x as f32,
                     y: p.y as f32,
-                    rgb,
-                };
-                if !has_funcs {
-                    acc[0] += rgb[0] as f64;
-                    acc[1] += rgb[1] as f64;
-                    acc[2] += rgb[2] as f64;
+                    color,
                 }
-            }
+            });
             triangles.push(MeshTriangle { v });
         }
         let bbox = dict
@@ -4885,29 +4880,42 @@ impl<'a> ContentInterpreter<'a> {
         &mut self,
         def: &crate::shading::ShadingDef,
         region: Rect,
+        alpha: f32,
     ) -> bool {
+        // Image draws normally read /ca. A pattern used as stroke paint must
+        // use /CA instead, even when it has only the shading image.
+        let saved_fill_alpha = self.current.fill_alpha;
         let Some([r, g, b]) = def.background else {
-            return self.emit_shading_image(def, region);
+            self.current.fill_alpha = alpha;
+            let painted = self.emit_shading_image(def, region);
+            self.current.fill_alpha = saved_fill_alpha;
+            return painted;
         };
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
         }
         let mark = self.display_list.commands.len();
-        // Apply opacity, blend mode and soft mask once to the composed pattern.
-        let alpha = std::mem::replace(&mut self.current.fill_alpha, 1.0);
+        // Even at full opacity the shape's fractional coverage must apply to
+        // the composed pattern once, after the shading covers its background.
+        self.current.fill_alpha = 1.0;
         let blend_mode = std::mem::replace(&mut self.current.blend_mode, BlendMode::Normal);
         let mask = self.current.soft_mask.take();
-        let grouped = alpha != 1.0 || blend_mode != BlendMode::Normal || mask.is_some();
-        if grouped {
-            self.display_list.push(RenderCommand::PushBlendGroup {
-                blend_mode,
-                isolated: true,
-                knockout: false,
-                bounds: region,
-                alpha,
-                mask: mask.clone(),
-            });
-        }
+        self.display_list.push(RenderCommand::PushBlendGroup {
+            blend_mode,
+            isolated: true,
+            knockout: false,
+            bounds: region,
+            alpha,
+            mask: mask.clone(),
+        });
+        // Cover fractional pixels at the shape bounds completely. The outer
+        // clip or stencil supplies the silhouette.
+        let region = Rect::new(
+            region.x0.floor() - 1.0,
+            region.y0.floor() - 1.0,
+            region.x1.ceil() + 1.0,
+            region.y1.ceil() + 1.0,
+        );
         let mut path = Path::new();
         path.rect(region);
         self.emit_painted(RenderCommand::FillPath {
@@ -4919,13 +4927,13 @@ impl<'a> ContentInterpreter<'a> {
         });
         // A collapsed shading still leaves the pattern background visible.
         let painted = def.to_page.inverse().is_none() || self.emit_shading_image(def, region);
-        self.current.fill_alpha = alpha;
+        self.current.fill_alpha = saved_fill_alpha;
         self.current.blend_mode = blend_mode;
         self.current.soft_mask = mask;
         if !painted {
             // Image admission failed. Leave the caller's solid fallback clean.
             self.display_list.truncate_commands(mark);
-        } else if grouped {
+        } else {
             self.display_list.push(RenderCommand::PopBlendGroup);
         }
         painted
@@ -4987,6 +4995,7 @@ impl<'a> ContentInterpreter<'a> {
         };
         let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
         let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
+        let (w, h) = def.fit_raster_to_budget(w, h);
         // Gradient/mesh evaluation is CPU work here, and the result reaches a
         // render backend as an ordinary image — so this is the only place a
         // shading's cost can be attributed. (Both backends paint only
@@ -9253,7 +9262,11 @@ impl<'a> ContentInterpreter<'a> {
                                 path: outline.clone(),
                                 rule: FillRule::NonZero,
                             });
-                            if self.emit_shading_image_for_pattern(&def, bounds) {
+                            if self.emit_shading_image_for_pattern(
+                                &def,
+                                bounds,
+                                self.current.stroke_alpha,
+                            ) {
                                 self.display_list.push(RenderCommand::PopClip);
                                 return;
                             }
@@ -9337,7 +9350,11 @@ impl<'a> ContentInterpreter<'a> {
                                 path: page_path.clone(),
                                 style: style.clone(),
                             });
-                            if self.emit_shading_image_for_pattern(&def, bounds) {
+                            if self.emit_shading_image_for_pattern(
+                                &def,
+                                bounds,
+                                self.current.stroke_alpha,
+                            ) {
                                 self.display_list.push(RenderCommand::PopClip);
                                 return;
                             }
@@ -9451,7 +9468,11 @@ impl<'a> ContentInterpreter<'a> {
                                     rule,
                                 });
                             }
-                            let emitted = self.emit_shading_image_for_pattern(&def, bounds);
+                            let emitted = self.emit_shading_image_for_pattern(
+                                &def,
+                                bounds,
+                                self.current.fill_alpha,
+                            );
                             if push_clip {
                                 if !emitted && self.display_list.commands.len() == clip_idx + 1 {
                                     self.display_list.commands.pop();
@@ -9500,7 +9521,7 @@ impl<'a> ContentInterpreter<'a> {
                 {
                     return false;
                 }
-                self.emit_shading_image_for_pattern(def, bounds)
+                self.emit_shading_image_for_pattern(def, bounds, self.current.fill_alpha)
             }
             PatternPaint::Tiling { def, base_ctm } => {
                 let Some(tiling) =
@@ -11655,7 +11676,7 @@ impl<'a> ContentInterpreter<'a> {
                             path: clip_path,
                             rule: FillRule::NonZero,
                         });
-                        self.emit_shading_image_for_pattern(&def, bounds);
+                        self.emit_shading_image_for_pattern(&def, bounds, self.current.fill_alpha);
                         self.display_list.push(RenderCommand::PopClip);
                         true
                     }
@@ -15265,7 +15286,7 @@ mod tests {
     /// it as a plain image. Assert it is actually attributed.
     #[test]
     fn emit_shading_image_attributes_shading_cost() {
-        use crate::shading::{MeshTriangle, MeshVertex, ShadingDef, ShadingKind};
+        use crate::shading::{MeshColor, MeshTriangle, MeshVertex, ShadingDef, ShadingKind};
 
         let def = ShadingDef {
             kind: ShadingKind::Mesh {
@@ -15274,17 +15295,17 @@ mod tests {
                         MeshVertex {
                             x: 0.0,
                             y: 0.0,
-                            rgb: [1.0, 0.0, 0.0],
+                            color: MeshColor::Rgb([1.0, 0.0, 0.0]),
                         },
                         MeshVertex {
                             x: 1.0,
                             y: 0.0,
-                            rgb: [0.0, 1.0, 0.0],
+                            color: MeshColor::Rgb([0.0, 1.0, 0.0]),
                         },
                         MeshVertex {
                             x: 0.0,
                             y: 1.0,
-                            rgb: [0.0, 0.0, 1.0],
+                            color: MeshColor::Rgb([0.0, 0.0, 1.0]),
                         },
                     ],
                 }],
