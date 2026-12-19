@@ -4000,9 +4000,12 @@ impl<'a> SlideConverter<'a> {
         {
             return Ok(false);
         }
-        let CommandBounds::Known(ink) =
-            compute_commands_bounds(std::slice::from_ref(cmd), (0.0, 0.0), self.font_cache)
-        else {
+        let CommandBounds::Known(ink) = compute_bounds(
+            std::slice::from_ref(cmd),
+            (0.0, 0.0),
+            self.font_cache,
+            GlyphBounds::Tight,
+        ) else {
             return Ok(false);
         };
         if ink.width() <= 0.0 || ink.height() <= 0.0 {
@@ -4459,10 +4462,44 @@ enum CommandBounds {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum GlyphBounds {
+    ControlPoints,
+    Tight,
+}
+
+/// Only editable text needs the actual extrema. A control point outside the
+/// ink is safe for a conservative raster crop but would stretch the text warp.
+fn tight_outline_bounds(commands: &[zpdf_font::OutlineCommand]) -> Option<tiny_skia_path::Rect> {
+    use zpdf_font::OutlineCommand::*;
+    let mut path = tiny_skia_path::PathBuilder::new();
+    for &cmd in commands {
+        match cmd {
+            MoveTo(x, y) => path.move_to(x as f32, y as f32),
+            LineTo(x, y) => path.line_to(x as f32, y as f32),
+            QuadTo(x1, y1, x, y) => path.quad_to(x1 as f32, y1 as f32, x as f32, y as f32),
+            CurveTo(x1, y1, x2, y2, x, y) => path.cubic_to(
+                x1 as f32, y1 as f32, x2 as f32, y2 as f32, x as f32, y as f32,
+            ),
+            Close => path.close(),
+        }
+    }
+    path.finish()?.compute_tight_bounds()
+}
+
 fn compute_commands_bounds(
     commands: &[RenderCommand],
     offset: (f32, f32),
     font_cache: &FontCache,
+) -> CommandBounds {
+    compute_bounds(commands, offset, font_cache, GlyphBounds::ControlPoints)
+}
+
+fn compute_bounds(
+    commands: &[RenderCommand],
+    offset: (f32, f32),
+    font_cache: &FontCache,
+    glyph_bounds: GlyphBounds,
 ) -> CommandBounds {
     let dx = offset.0 as f64;
     let dy = offset.1 as f64;
@@ -4555,6 +4592,9 @@ fn compute_commands_bounds(
                 }
                 for glyph in &run.glyphs {
                     let Some(outline) = font.glyph_outline(glyph.glyph_id) else {
+                        if glyph_bounds == GlyphBounds::Tight {
+                            return CommandBounds::Unknown;
+                        }
                         continue;
                     };
                     if outline.commands.is_empty() {
@@ -4570,6 +4610,20 @@ fn compute_commands_bounds(
                         let page_y = run.transform.b * tx + run.transform.d * ty + run.transform.f;
                         include_pt(page_x, page_y)
                     };
+                    if glyph_bounds == GlyphBounds::Tight {
+                        // try_fitted_text only accepts axis-aligned transforms.
+                        // Opposite corners therefore suffice after solving the
+                        // quadratic and cubic extrema in font space.
+                        let Some(r) = tight_outline_bounds(&outline.commands) else {
+                            return CommandBounds::Unknown;
+                        };
+                        if !include_outline(r.left().into(), r.top().into())
+                            || !include_outline(r.right().into(), r.bottom().into())
+                        {
+                            return CommandBounds::Unknown;
+                        }
+                        continue;
+                    }
                     for oc in &outline.commands {
                         let ok = match *oc {
                             zpdf_font::OutlineCommand::MoveTo(x, y)
@@ -23034,15 +23088,20 @@ mod export_tests {
     }
 
     fn scaled_substitute_slide(content: &[u8]) -> PptxSlide {
+        scaled_substitute_slide_with_font(
+            content,
+            include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf"),
+        )
+    }
+
+    fn scaled_substitute_slide_with_font(content: &[u8], data: &[u8]) -> PptxSlide {
         let mut widths = zpdf_font::CidWidths::new(1000.0);
         widths.set(65, 2000.0);
         widths.set(66, 500.0);
         let mut font = LoadedFont::new_substitute(
             zpdf_font::PdfFontType::TrueType,
             "ZpdfCoveragePrimary".into(),
-            include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf")
-                .as_slice()
-                .into(),
+            data.into(),
             0,
             widths,
         )
@@ -23062,6 +23121,72 @@ mod export_tests {
             &ConversionOptions::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn quadratic_substitute_warp_uses_ink_not_the_control_point() {
+        // Replace the fixture's rectangular A with M 0 0 Q 1000 500 0 1000 Z.
+        let mut data =
+            include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf").to_vec();
+        let probe = LoadedFont::new_with_data(
+            zpdf_font::PdfFontType::TrueType,
+            "Probe".into(),
+            data.clone(),
+            zpdf_font::CidWidths::new(1000.0),
+        );
+        let gid = probe.unicode_glyph('A' as u32).unwrap().0 as usize;
+        let read_offset =
+            |bytes: &[u8]| u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let table = |tag: &[u8]| {
+            let entry = data[12..]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .find(|e| &e[..4] == tag)
+                .unwrap();
+            read_offset(&entry[8..])
+        };
+        let start = table(b"glyf") + read_offset(&data[table(b"loca") + 4 * gid..]);
+        let glyph = &mut data[start..];
+        glyph[2..10].copy_from_slice(&[0, 0, 0, 0, 3, 232, 3, 232]);
+        glyph[10..12].copy_from_slice(&2u16.to_be_bytes()); // last point index
+        glyph[14..17].copy_from_slice(&[1, 0, 1]); // on, off, on
+        for (chunk, delta) in glyph[17..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip([0i16, 1000, -1000, 0, 500, 500])
+        {
+            chunk.copy_from_slice(&delta.to_be_bytes());
+        }
+        let slide = scaled_substitute_slide_with_font(b"BT /F1 40 Tf 20 40 Td (A) Tj ET", &data);
+        let SlideElement::TextBox {
+            width_emu,
+            height_emu,
+            fit_to_ink: true,
+            ..
+        } = &slide.elements[0]
+        else {
+            panic!("expected editable fitted text");
+        };
+        // The curve reaches x=500 at t=0.5. At 40pt and 2x it spans 40pt.
+        assert_eq!(*width_emu, pt_to_emu(40.0));
+        assert_eq!(*height_emu, pt_to_emu(40.0));
+    }
+
+    #[test]
+    fn cubic_substitute_warp_finds_both_axis_extrema() {
+        use zpdf_font::OutlineCommand::*;
+        let ink = tight_outline_bounds(&[
+            MoveTo(0.0, 0.0),
+            CurveTo(1000.0, 0.0, 1000.0, 1000.0, 0.0, 1000.0),
+            CurveTo(0.0, -1000.0, -1000.0, -1000.0, -1000.0, 1000.0),
+            Close,
+        ])
+        .unwrap();
+        assert_eq!((ink.left(), ink.right()), (-1000.0, 750.0));
+        assert_eq!((ink.top(), ink.bottom()), (-500.0, 1000.0));
+        assert!(tight_outline_bounds(&[MoveTo(0.0, 0.0), LineTo(f64::NAN, 1.0)]).is_none());
     }
 
     #[test]
