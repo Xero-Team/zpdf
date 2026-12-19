@@ -50,9 +50,11 @@
   - Support symbol-dictionary `SDCTXUSED` (bit 8) and `SDCTXRETAINED` (bit 9)
     coding-context retention and reuse across referred symbol dictionaries with
     template validation and memory-budget accounting (T.88 §7.4.2.1.1, §7.4.2.2).
+    Huffman dictionaries carry the arithmetic refinement state through both
+    single-symbol refinements and multi-symbol aggregates.
   - Skip only the offending instance when a text region decodes an out-of-range
     symbol ID (keeping arithmetic `IARI` / Huffman refinement bits synchronized)
-    instead of discarding the entire text region.
+    and report the skipped count once per region.
 
 ### Writer (`zpdf-writer`)
 

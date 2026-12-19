@@ -923,8 +923,8 @@ fn refine_context(
     ctx
 }
 
-/// Decode a generic refinement region (T.88 6.3.5). `cx` must hold at least
-/// `1 << 13` contexts and is shared across calls within one segment.
+/// Decode a generic refinement region (T.88 6.3.5). The caller owns the
+/// template-sized context array and may retain it across dictionaries.
 fn decode_refinement(
     mq: &mut MqDecoder,
     cx: &mut [u8],
@@ -1067,6 +1067,12 @@ fn place_instance(
     }
 }
 
+fn warn_skipped_symbols(skipped: usize) {
+    if skipped != 0 {
+        warn!("JBIG2Decode: skipped {skipped} text region instances with out-of-range symbol IDs");
+    }
+}
+
 /// Arithmetic text-region core (T.88 6.4.5). Decodes `num_instances` placements
 /// off the live MQ stream and returns the region bitmap.
 #[allow(clippy::too_many_arguments)]
@@ -1090,6 +1096,7 @@ fn decode_text_region_arith(
         -decode_int(mq, ctx.iadt)?.ok_or_else(|| err("unexpected OOB in IADT"))? * strips;
     let mut firsts: i64 = 0;
     let mut inst = 0usize;
+    let mut skipped = 0;
 
     'instances: while inst < num_instances {
         let dt = decode_int(mq, ctx.iadt)?.ok_or_else(|| err("unexpected OOB in IADT"))?;
@@ -1170,10 +1177,7 @@ fn decode_text_region_arith(
             };
 
             let Some(sym) = sym_opt else {
-                warn!(
-                    "JBIG2Decode: text region symbol id {id} out of range ({} symbols); skipping instance",
-                    symbols.len()
-                );
+                skipped += 1;
                 inst += 1;
                 continue;
             };
@@ -1182,6 +1186,7 @@ fn decode_text_region_arith(
             inst += 1;
         }
     }
+    warn_skipped_symbols(skipped);
     Ok(bm)
 }
 
@@ -1666,6 +1671,129 @@ impl HuffSel<'_> {
             HuffSel::Std(t) => t,
             HuffSel::Custom(t) => t,
         }
+    }
+}
+
+/// Text segments supply an ID table. Dictionary aggregates instead use
+/// fixed-width IDs over all imported and declared new symbols (T.88 Table 17).
+enum HuffSymbolIds {
+    Table(HuffTable),
+    Fixed(u32),
+}
+
+impl HuffSymbolIds {
+    fn read(&self, br: &mut BitReader) -> Result<usize> {
+        match self {
+            Self::Fixed(bits) => Ok(br.read_bits(*bits) as usize),
+            Self::Table(table) => table
+                .decode(br)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| err("unexpected OOB in symbol ID")),
+        }
+    }
+}
+
+struct HuffTextTables<'a> {
+    ids: HuffSymbolIds,
+    fs: HuffSel<'a>,
+    ds: HuffSel<'a>,
+    dt: HuffSel<'a>,
+    rdw: HuffSel<'a>,
+    rdh: HuffSel<'a>,
+    rdx: HuffSel<'a>,
+    rdy: HuffSel<'a>,
+    rsize: HuffSel<'a>,
+}
+
+/// A Huffman dictionary still codes refinement bitmaps arithmetically.
+struct HuffRefAgg<'a> {
+    instances: HuffSel<'a>,
+    geom: TextRegionGeom,
+    tables: HuffTextTables<'a>,
+    cx_gr: &'a mut [u8],
+}
+
+impl<'a> HuffTextTables<'a> {
+    fn select(ids: HuffSymbolIds, huff_flags: u16, custom: &'a [HuffTable]) -> Result<Self> {
+        // Resolve in field order so each custom selector consumes the next
+        // referred table (T.88 7.4.4.1.2 Table 32).
+        let mut custom = custom.iter();
+        let mut pick = |selector: u16, standard: &[usize]| {
+            if let Some(&n) = standard.get(usize::from(selector)) {
+                Ok(HuffSel::Std(standard_huff_table(n)))
+            } else {
+                custom
+                    .next()
+                    .map(HuffSel::Custom)
+                    .ok_or_else(|| err("SBHUFF references missing custom table"))
+            }
+        };
+        Ok(Self {
+            ids,
+            fs: pick(huff_flags & 3, &[6, 7])?,
+            ds: pick((huff_flags >> 2) & 3, &[8, 9, 10])?,
+            dt: pick((huff_flags >> 4) & 3, &[11, 12, 13])?,
+            rdw: pick((huff_flags >> 6) & 3, &[14, 15])?,
+            rdh: pick((huff_flags >> 8) & 3, &[14, 15])?,
+            rdx: pick((huff_flags >> 10) & 3, &[14, 15])?,
+            rdy: pick((huff_flags >> 12) & 3, &[14, 15])?,
+            rsize: pick((huff_flags >> 14) & 1, &[1])?,
+        })
+    }
+
+    /// Each RSIZE block starts a fresh MQ decoder, but the GR state belongs
+    /// to the surrounding text region or symbol dictionary.
+    fn refinement(
+        &self,
+        br: &mut BitReader,
+        cx_gr: &mut [u8],
+        geom: &TextRegionGeom,
+        sym: &Bitmap,
+        (width, height): (usize, usize),
+        (rdw, rdh): (i64, i64),
+    ) -> Result<Bitmap> {
+        let rdx = self
+            .rdx
+            .table()
+            .decode(br)
+            .ok_or_else(|| err("unexpected OOB in Huffman RDX"))?;
+        let rdy = self
+            .rdy
+            .table()
+            .decode(br)
+            .ok_or_else(|| err("unexpected OOB in Huffman RDY"))?;
+        let rsize = self
+            .rsize
+            .table()
+            .decode(br)
+            .ok_or_else(|| err("unexpected OOB in Huffman RSIZE"))?;
+        let rsize = usize::try_from(rsize).map_err(|_| err("negative or invalid Huffman RSIZE"))?;
+        br.byte_align();
+        let start = br.byte_pos();
+        let end = start
+            .checked_add(rsize)
+            .filter(|&e| e <= br.data.len())
+            .ok_or_else(|| err("truncated Huffman refinement payload"))?;
+        br.pos = end
+            .checked_mul(8)
+            .ok_or_else(|| err("Huffman refinement bit offset overflow"))?;
+        let budget = mq_iteration_budget(rsize);
+        let mut mq = MqDecoder::new(&br.data[start..end], budget);
+        decode_refinement(
+            &mut mq,
+            cx_gr,
+            width,
+            height,
+            sym,
+            &RefinementParams {
+                template: geom.r_template,
+                tpgron: false,
+                at: geom.r_at,
+                dx: ((rdw >> 1) + rdx) as i32,
+                dy: ((rdh >> 1) + rdy) as i32,
+            },
+            budget,
+        )
     }
 }
 
@@ -2522,7 +2650,7 @@ impl<'a> Decoder<'a> {
 
         // T.88 7.4.2.2 step 3: when SDCTXUSED=1, clone GB/GR contexts from the
         // last referred symbol dictionary segment (templates must match).
-        let (init_cx_gb, init_cx_gr) = if ctx_used {
+        let (init_cx_gb, mut init_cx_gr) = if ctx_used {
             let Some(prev_num) = h
                 .referred
                 .iter()
@@ -2576,45 +2704,6 @@ impl<'a> Decoder<'a> {
         // in referral order. Other referred segment types are ignored.
         let input = self.imported_symbols(h, MAX_SYMBOLS)?;
 
-        // Resolve the Huffman tables for SDHUFF (selectors 0/1 = standard,
-        // 3 = next custom table in referral order). DH uses B.4/B.5, DW uses
-        // B.2/B.3, BMSIZE uses B.1, AGGINST uses B.1.
-        let custom = self.referred_huff_tables(h);
-        let mut custom_iter = custom.iter();
-        let mut next_custom = || -> Result<&HuffTable> {
-            custom_iter
-                .next()
-                .ok_or_else(|| err("SDHUFF references missing custom table"))
-        };
-
-        let (dh_tab, dw_tab, bmsize_tab) = if sd_huff {
-            let dh = match huff_dh_sel {
-                0 => HuffSel::Std(standard_huff_table(4)),
-                1 => HuffSel::Std(standard_huff_table(5)),
-                _ => HuffSel::Custom(next_custom()?),
-            };
-            let dw = match huff_dw_sel {
-                0 => HuffSel::Std(standard_huff_table(2)),
-                1 => HuffSel::Std(standard_huff_table(3)),
-                _ => HuffSel::Custom(next_custom()?),
-            };
-            let bmsize = match huff_bm_sel {
-                0 => HuffSel::Std(standard_huff_table(1)),
-                _ => HuffSel::Custom(next_custom()?),
-            };
-            // AGGINST table selection only matters for refinement+aggregation;
-            // consume the selector so subsequent custom tables align.
-            if sd_refagg {
-                let _agg = match huff_agg_sel {
-                    0 => HuffSel::Std(standard_huff_table(1)),
-                    _ => HuffSel::Custom(next_custom()?),
-                };
-            }
-            (Some(dh), Some(dw), Some(bmsize))
-        } else {
-            (None, None, None)
-        };
-
         let total_input_plus_new = input.len() + num_new;
         // T.88 6.5.8.2.3 / A.3: arithmetic IAID uses ceil(log2(n)) bits (0 when
         // there is a single symbol); only Huffman coding clamps to >= 1.
@@ -2633,14 +2722,57 @@ impl<'a> Decoder<'a> {
 
         // Decode the new symbols, then the export flags, off one live stream.
         if sd_huff {
+            // Resolve the Huffman tables for SDHUFF (selectors 0/1 = standard,
+            // 3 = next custom table in referral order). DH uses B.4/B.5, DW uses
+            // B.2/B.3, BMSIZE uses B.1, AGGINST uses B.1.
+            let custom = self.referred_huff_tables(h);
+            let mut custom_iter = custom.iter();
+            let mut next_custom = || -> Result<&HuffTable> {
+                custom_iter
+                    .next()
+                    .ok_or_else(|| err("SDHUFF references missing custom table"))
+            };
+            let dh = match huff_dh_sel {
+                0 => HuffSel::Std(standard_huff_table(4)),
+                1 => HuffSel::Std(standard_huff_table(5)),
+                _ => HuffSel::Custom(next_custom()?),
+            };
+            let dw = match huff_dw_sel {
+                0 => HuffSel::Std(standard_huff_table(2)),
+                1 => HuffSel::Std(standard_huff_table(3)),
+                _ => HuffSel::Custom(next_custom()?),
+            };
+            let bmsize = match huff_bm_sel {
+                0 => HuffSel::Std(standard_huff_table(1)),
+                _ => HuffSel::Custom(next_custom()?),
+            };
+            let aggregation = if sd_refagg {
+                let instances = match huff_agg_sel {
+                    0 => HuffSel::Std(standard_huff_table(1)),
+                    _ => HuffSel::Custom(next_custom()?),
+                };
+                // Table 17: B.6/B.8/B.11 for placement, B.15 for all four
+                // refinement deltas and B.1 for RSIZE, with fixed-width IDs.
+                let flags = (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12);
+                let ids = HuffSymbolIds::Fixed(sym_code_len.max(1));
+                Some(HuffRefAgg {
+                    instances,
+                    geom: TextRegionGeom::aggregate(r_template, r_at),
+                    tables: HuffTextTables::select(ids, flags, &[])?,
+                    cx_gr: &mut init_cx_gr,
+                })
+            } else {
+                None
+            };
             let exported = self.decode_symbol_dict_huff(
                 r.rest(),
                 num_new,
                 num_ex,
-                &input,
-                dh_tab.as_ref().unwrap(),
-                dw_tab.as_ref().unwrap(),
-                bmsize_tab.as_ref().unwrap(),
+                input,
+                dh.table(),
+                dw.table(),
+                bmsize.table(),
+                aggregation,
             )?;
             let retained = ctx_retained.then_some(RetainedSymbolContexts {
                 template,
@@ -2887,45 +3019,87 @@ impl<'a> Decoder<'a> {
         Ok((exported, retained))
     }
 
-    /// Huffman symbol-dictionary body (T.88 6.5.8.2.3 / 6.5.9). Height-class
-    /// collective bitmaps are MMR-coded (size 0) or fixed at BMSIZE bytes, then
-    /// sliced per symbol width. Export flags use the table-B.1 run lengths.
+    /// Decode one SDREFAGG symbol before reading the next width (T.88 6.5.8.2).
+    fn decode_huff_aggregate(
+        &mut self,
+        br: &mut BitReader,
+        size: (usize, usize),
+        symbols: &[Rc<Bitmap>],
+        agg: &mut HuffRefAgg,
+    ) -> Result<Bitmap> {
+        let count = agg
+            .instances
+            .table()
+            .decode(br)
+            .ok_or_else(|| err("unexpected OOB in Huffman AGGINST"))?;
+        if !(1..=MAX_INSTANCES as i64).contains(&count) {
+            return Err(err("implausible aggregate instance count"));
+        }
+        if count == 1 {
+            let id = agg.tables.ids.read(br)?;
+            let sym = symbols
+                .get(id)
+                .ok_or_else(|| err(format!("refinement symbol id {id} out of range")))?;
+            return agg
+                .tables
+                .refinement(br, agg.cx_gr, &agg.geom, sym, size, (0, 0));
+        }
+        // Each placement needs at least one ID bit and one RI bit. Do not
+        // let the reader's zero padding manufacture arbitrarily many instances.
+        let bits_left = br.data.len().saturating_mul(8).saturating_sub(br.pos);
+        if count as usize > bits_left / 2 {
+            return Err(err("truncated Huffman aggregate"));
+        }
+        self.decode_huff_placements(
+            br,
+            size,
+            &agg.geom,
+            symbols,
+            count as usize,
+            &agg.tables,
+            agg.cx_gr,
+        )
+    }
+
+    /// Huffman symbol dictionaries (T.88 6.5.8.2.3 / 6.5.9) either refine
+    /// each symbol inline or slice a collective bitmap after the height class.
     #[allow(clippy::too_many_arguments)]
     fn decode_symbol_dict_huff(
         &mut self,
         payload: &[u8],
         num_new: usize,
         num_ex: usize,
-        input: &[Rc<Bitmap>],
-        dh_tab: &HuffSel,
-        dw_tab: &HuffSel,
-        bmsize_tab: &HuffSel,
+        mut symbols: Vec<Rc<Bitmap>>,
+        dh_tab: &HuffTable,
+        dw_tab: &HuffTable,
+        bmsize_tab: &HuffTable,
+        mut aggregation: Option<HuffRefAgg>,
     ) -> Result<Vec<Rc<Bitmap>>> {
         let mut br = BitReader::new(payload);
-        let mut new_syms: Vec<Rc<Bitmap>> = Vec::with_capacity(num_new.min(1024));
+        // Previously decoded symbols immediately become valid references.
+        let imported = symbols.len();
+        let total = imported + num_new;
         let mut hc_height: i64 = 0;
-        let mut total_area: usize = 0;
+        let mut total_area = 0u64;
         let mut iterations = 0usize;
-        while new_syms.len() < num_new {
+        while symbols.len() < total {
             iterations += 1;
             if iterations > num_new.saturating_mul(2) {
                 return Err(err("symbol dictionary decode exceeded iteration budget"));
             }
             let dh = dh_tab
-                .table()
                 .decode(&mut br)
                 .ok_or_else(|| err("unexpected OOB in Huffman DH"))?;
             hc_height += dh;
             if hc_height <= 0 || hc_height > MAX_DIMENSION as i64 {
                 return Err(err(format!("implausible symbol height {hc_height}")));
             }
-            let class_start = new_syms.len();
             let mut widths: Vec<usize> = Vec::new();
             let mut sym_width: i64 = 0;
             let mut totwidth: i64 = 0;
             let mut width_iterations = 0usize;
             // OOB from DW ends the height class.
-            while let Some(dw) = dw_tab.table().decode(&mut br) {
+            while let Some(dw) = dw_tab.decode(&mut br) {
                 width_iterations += 1;
                 if width_iterations > num_new.saturating_add(1) {
                     return Err(err(
@@ -2936,21 +3110,31 @@ impl<'a> Decoder<'a> {
                 if sym_width <= 0 || sym_width > MAX_DIMENSION as i64 {
                     return Err(err(format!("implausible symbol width {sym_width}")));
                 }
-                if class_start + widths.len() >= num_new {
+                let index = symbols.len() + widths.len();
+                if index >= total {
                     return Err(err("more symbols coded than declared"));
                 }
-                totwidth += sym_width;
-                widths.push(sym_width as usize);
-                total_area = total_area.saturating_add((sym_width * hc_height) as usize);
-                if total_area > self.pixels.max_pixels {
+                total_area += (sym_width * hc_height) as u64;
+                if total_area > self.pixels.max_pixels as u64 {
                     return Err(err("symbol dictionary exceeds the pixel limit"));
                 }
                 // Every new symbol is alive until the export flags are read.
                 self.pixels.reserve(
-                    total_area as u64
-                        + (new_syms.len() + widths.len()) as u64 * RETAINED_BITMAP_OVERHEAD,
+                    total_area + (index - imported + 1) as u64 * RETAINED_BITMAP_OVERHEAD,
                     "symbol dictionary",
                 )?;
+                if let Some(agg) = &mut aggregation {
+                    let bm = self.decode_huff_aggregate(
+                        &mut br,
+                        (sym_width as usize, hc_height as usize),
+                        &symbols,
+                        agg,
+                    )?;
+                    symbols.push(Rc::new(bm));
+                } else {
+                    totwidth += sym_width;
+                    widths.push(sym_width as usize);
+                }
             }
             if totwidth <= 0 {
                 continue;
@@ -2958,7 +3142,6 @@ impl<'a> Decoder<'a> {
             // BMSIZE (T.88 6.5.9): 0 → uncompressed byte-aligned rows of
             // `ch * ceil(cw / 8)` bytes; >0 → MMR-coded in `bmsize` bytes.
             let bmsize = bmsize_tab
-                .table()
                 .decode(&mut br)
                 .ok_or_else(|| err("unexpected OOB in Huffman BMSIZE"))?;
             let bmsize =
@@ -3007,14 +3190,13 @@ impl<'a> Decoder<'a> {
                         }
                     }
                 }
-                new_syms.push(Rc::new(sym));
+                symbols.push(Rc::new(sym));
                 x0 += w;
             }
         }
 
         // Export flags via table B.1 run lengths (T.88 6.5.10).
         let ex_tab = standard_huff_table(1);
-        let total = input.len() + new_syms.len();
         let mut exported: Vec<Rc<Bitmap>> = Vec::with_capacity(num_ex.min(1024));
         let mut idx = 0usize;
         let mut exporting = false;
@@ -3033,13 +3215,7 @@ impl<'a> Decoder<'a> {
                 return Err(err("invalid symbol export run length"));
             }
             if exporting {
-                for i in idx..idx + run as usize {
-                    exported.push(if i < input.len() {
-                        Rc::clone(&input[i])
-                    } else {
-                        Rc::clone(&new_syms[i - input.len()])
-                    });
-                }
+                exported.extend_from_slice(&symbols[idx..idx + run as usize]);
             }
             idx += run as usize;
             exporting = !exporting;
@@ -3184,105 +3360,70 @@ impl<'a> Decoder<'a> {
         num_instances: usize,
     ) -> Result<(RegionInfo, Bitmap)> {
         let custom = self.referred_huff_tables(h);
-        let mut custom_iter = custom.iter();
-        let mut next_custom = || -> Result<&HuffTable> {
-            custom_iter
-                .next()
-                .ok_or_else(|| err("SBHUFF references missing custom table"))
-        };
-
-        // Field-table selectors (T.88 7.4.4.1.2 Table 32).
-        let fs_sel = huff_flags & 3;
-        let ds_sel = (huff_flags >> 2) & 3;
-        let dt_sel = (huff_flags >> 4) & 3;
-        let rdw_sel = (huff_flags >> 6) & 3;
-        let rdh_sel = (huff_flags >> 8) & 3;
-        let rdx_sel = (huff_flags >> 10) & 3;
-        let rdy_sel = (huff_flags >> 12) & 3;
-        let rsize_sel = (huff_flags >> 14) & 1;
-
-        let fs_tab = match fs_sel {
-            0 => HuffSel::Std(standard_huff_table(6)),
-            1 => HuffSel::Std(standard_huff_table(7)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let ds_tab = match ds_sel {
-            0 => HuffSel::Std(standard_huff_table(8)),
-            1 => HuffSel::Std(standard_huff_table(9)),
-            2 => HuffSel::Std(standard_huff_table(10)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let dt_tab = match dt_sel {
-            0 => HuffSel::Std(standard_huff_table(11)),
-            1 => HuffSel::Std(standard_huff_table(12)),
-            2 => HuffSel::Std(standard_huff_table(13)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rdw_tab = match rdw_sel {
-            0 => HuffSel::Std(standard_huff_table(14)),
-            1 => HuffSel::Std(standard_huff_table(15)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rdh_tab = match rdh_sel {
-            0 => HuffSel::Std(standard_huff_table(14)),
-            1 => HuffSel::Std(standard_huff_table(15)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rdx_tab = match rdx_sel {
-            0 => HuffSel::Std(standard_huff_table(14)),
-            1 => HuffSel::Std(standard_huff_table(15)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rdy_tab = match rdy_sel {
-            0 => HuffSel::Std(standard_huff_table(14)),
-            1 => HuffSel::Std(standard_huff_table(15)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rsize_tab = match rsize_sel {
-            0 => HuffSel::Std(standard_huff_table(1)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-
         let mut br = BitReader::new(payload);
-        // Symbol-ID Huffman table (T.88 7.4.4.1.4): 35 run-code lengths, then
-        // the per-symbol code lengths decoded with those run codes.
-        let id_tab = read_symbol_id_huff_table(&mut br, symbols.len())?;
-
-        let mut bm = Bitmap::new(info.width, info.height, geom.def_pixel)?;
-        self.pixels.cover(bm.data.len());
-        let strips = geom.strips;
-        // T.88 6.4.11: refinement arithmetic contexts persist across all
-        // refined instances in the same Huffman text region.
+        let ids = HuffSymbolIds::Table(read_symbol_id_huff_table(&mut br, symbols.len())?);
+        let tables = HuffTextTables::select(ids, huff_flags, &custom)?;
         let mut cx_gr = if geom.sb_refine {
-            vec![0u8; 1 << 13]
+            vec![0u8; 1 << gr_context_bits(geom.r_template)]
         } else {
             Vec::new()
         };
+        let bm = self.decode_huff_placements(
+            &mut br,
+            (info.width, info.height),
+            geom,
+            symbols,
+            num_instances,
+            &tables,
+            &mut cx_gr,
+        )?;
+        Ok((info.clone(), bm))
+    }
 
-        let mut stript = -dt_tab
+    /// A dictionary aggregate uses the same placement stream as a Huffman
+    /// text region, starting at the current bit position (T.88 Table 17).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_huff_placements(
+        &mut self,
+        br: &mut BitReader,
+        size: (usize, usize),
+        geom: &TextRegionGeom,
+        symbols: &[Rc<Bitmap>],
+        num_instances: usize,
+        tables: &HuffTextTables,
+        cx_gr: &mut [u8],
+    ) -> Result<Bitmap> {
+        let mut bm = Bitmap::new(size.0, size.1, geom.def_pixel)?;
+        self.pixels.cover(bm.data.len());
+        let strips = geom.strips;
+        let mut stript = -tables
+            .dt
             .table()
-            .decode(&mut br)
+            .decode(br)
             .ok_or_else(|| err("unexpected OOB in Huffman DT"))?
             * strips;
         let mut firsts: i64 = 0;
         let mut inst = 0usize;
+        let mut skipped = 0;
 
         'instances: while inst < num_instances {
-            let dt = dt_tab
+            let dt = tables
+                .dt
                 .table()
-                .decode(&mut br)
+                .decode(br)
                 .ok_or_else(|| err("unexpected OOB in Huffman DT"))?;
             stript += dt * strips;
-            let dfs = fs_tab
+            let dfs = tables
+                .fs
                 .table()
-                .decode(&mut br)
+                .decode(br)
                 .ok_or_else(|| err("unexpected OOB in Huffman FS"))?;
             firsts += dfs;
             let mut curs = firsts;
             let mut first = true;
             loop {
                 if !first {
-                    let Some(ids) = ds_tab.table().decode(&mut br) else {
+                    let Some(ids) = tables.ds.table().decode(br) else {
                         break; // OOB ends the strip
                     };
                     curs += ids + geom.ds_offset;
@@ -3297,42 +3438,24 @@ impl<'a> Decoder<'a> {
                     br.read_bits(geom.log_strips) as i64
                 };
                 let t = stript + curt;
-                let id_raw = id_tab
-                    .decode(&mut br)
-                    .ok_or_else(|| err("unexpected OOB in symbol ID"))?;
-                let sym_opt = usize::try_from(id_raw)
-                    .ok()
-                    .and_then(|id| symbols.get(id).cloned());
+                let id = tables.ids.read(br)?;
+                let sym_opt = symbols.get(id);
 
                 let refined = if geom.sb_refine {
                     let ri = br.read_bit();
                     if ri != 0 {
-                        let sym = sym_opt
-                            .as_ref()
-                            .ok_or_else(|| err(format!("symbol id {id_raw} out of range")))?;
-                        let rdw = rdw_tab
+                        let sym =
+                            sym_opt.ok_or_else(|| err(format!("symbol id {id} out of range")))?;
+                        let rdw = tables
+                            .rdw
                             .table()
-                            .decode(&mut br)
+                            .decode(br)
                             .ok_or_else(|| err("unexpected OOB in Huffman RDW"))?;
-                        let rdh = rdh_tab
+                        let rdh = tables
+                            .rdh
                             .table()
-                            .decode(&mut br)
+                            .decode(br)
                             .ok_or_else(|| err("unexpected OOB in Huffman RDH"))?;
-                        let rdx = rdx_tab
-                            .table()
-                            .decode(&mut br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RDX"))?;
-                        let rdy = rdy_tab
-                            .table()
-                            .decode(&mut br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RDY"))?;
-                        let rsize = rsize_tab
-                            .table()
-                            .decode(&mut br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RSIZE"))?;
-                        let rsize = usize::try_from(rsize)
-                            .map_err(|_| err("negative or invalid Huffman RSIZE"))?;
-                        br.byte_align();
                         let nw = sym.width as i64 + rdw;
                         let nh = sym.height as i64 + rdh;
                         if nw <= 0
@@ -3344,36 +3467,14 @@ impl<'a> Decoder<'a> {
                         }
                         self.pixels
                             .check(nw as usize, nh as usize, "refined symbol")?;
-                        let dx = (rdw >> 1) + rdx;
-                        let dy = (rdh >> 1) + rdy;
-                        let start = br.byte_pos();
-                        let end = start
-                            .checked_add(rsize)
-                            .filter(|&e| e <= payload.len())
-                            .ok_or_else(|| err("truncated Huffman refinement payload"))?;
-                        let refine_payload = &payload[start..end];
-                        let refine_budget = mq_iteration_budget(refine_payload.len());
-                        let mut mq = MqDecoder::new(refine_payload, refine_budget);
-                        let refined = decode_refinement(
-                            &mut mq,
-                            &mut cx_gr,
-                            nw as usize,
-                            nh as usize,
+                        Some(tables.refinement(
+                            br,
+                            cx_gr,
+                            geom,
                             sym,
-                            &RefinementParams {
-                                template: geom.r_template,
-                                tpgron: false,
-                                at: geom.r_at,
-                                dx: dx as i32,
-                                dy: dy as i32,
-                            },
-                            refine_budget,
-                        )?;
-                        // Advance past the refinement MQ data using RSIZE.
-                        br.pos = end
-                            .checked_mul(8)
-                            .ok_or_else(|| err("Huffman refinement bit offset overflow"))?;
-                        Some(refined)
+                            (nw as usize, nh as usize),
+                            (rdw, rdh),
+                        )?)
                     } else {
                         None
                     }
@@ -3382,19 +3483,17 @@ impl<'a> Decoder<'a> {
                 };
 
                 let Some(sym) = sym_opt else {
-                    warn!(
-                        "JBIG2Decode: Huffman text region symbol id {id_raw} out of range ({} symbols); skipping instance",
-                        symbols.len()
-                    );
+                    skipped += 1;
                     inst += 1;
                     continue;
                 };
 
-                curs += place_instance(&mut bm, &sym, refined, t, curs, geom, &mut self.pixels)?;
+                curs += place_instance(&mut bm, sym, refined, t, curs, geom, &mut self.pixels)?;
                 inst += 1;
             }
         }
-        Ok((info.clone(), bm))
+        warn_skipped_symbols(skipped);
+        Ok(bm)
     }
 
     /// Pattern dictionary segment (T.88 6.7 / 7.4.4). Decodes one wide generic
@@ -5576,6 +5675,166 @@ mod tests {
     }
 
     #[test]
+    fn huff_refagg_updates_and_reuses_gr_contexts() {
+        let input = bitmap_from(&["####", "#..#", "#..#", "####"]);
+        let first = bitmap_from(&["#..#", ".##.", ".##.", "#..#"]);
+        let second = bitmap_from(&["####", "#.##", "##.#", "####"]);
+        for template in [0, 1] {
+            let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 4, 0));
+            stream.extend(segment(1, 0, &[], 1, &symbol_dict_payload(&[&input])));
+            let mut cx_gr = vec![0; 1 << gr_context_bits(template)];
+            let mut budget = DecodeBudget::new(u64::MAX);
+            let mut decoder = Decoder::new(&mut budget, u64::MAX);
+            decoder.process_segments(&stream).unwrap();
+
+            // First refine one symbol, then reuse its GR state in an aggregate
+            // containing the refined and unrefined versions side by side.
+            for (number, reference, target) in [(2, &input, &first), (3, &first, &second)] {
+                let aggregate = number == 3;
+                let mut flags = 0x0203u16 | (u16::from(template) << 12);
+                if aggregate {
+                    flags |= 0x0100; // SDCTXUSED
+                }
+                let mut dict = flags.to_be_bytes().to_vec();
+                let params = RefinementParams {
+                    template,
+                    tpgron: false,
+                    at: nominal_refine_at(),
+                    dx: 0,
+                    dy: 0,
+                };
+                if template == 0 {
+                    for (x, y) in params.at {
+                        dict.extend([x as u8, y as u8]);
+                    }
+                }
+                dict.extend(1u32.to_be_bytes()); // one exported
+                dict.extend(1u32.to_be_bytes()); // one new
+                let mut bits = BitWriter::new();
+                let b1 = standard_huff_table(1);
+                let b15 = standard_huff_table(15);
+                huff_encode(&mut bits, &standard_huff_table(4), Some(4)); // DH
+                huff_encode(
+                    &mut bits,
+                    &standard_huff_table(2),
+                    Some(if aggregate { 8 } else { 4 }),
+                );
+                huff_encode(&mut bits, &b1, Some(if aggregate { 2 } else { 1 })); // AGGINST
+                if aggregate {
+                    huff_encode(&mut bits, &standard_huff_table(11), Some(1)); // initial DT
+                    huff_encode(&mut bits, &standard_huff_table(11), Some(1)); // DT
+                    huff_encode(&mut bits, &standard_huff_table(6), Some(0)); // FS
+                }
+                bits.write_bit(0); // fixed-width ID of the imported symbol
+                if aggregate {
+                    bits.write_bit(1); // RI
+                    huff_encode(&mut bits, &b15, Some(0)); // RDW
+                    huff_encode(&mut bits, &b15, Some(0)); // RDH
+                }
+                huff_encode(&mut bits, &b15, Some(0)); // RDX
+                huff_encode(&mut bits, &b15, Some(0)); // RDY
+                let mut mq = MqEncoder::new();
+                encode_refinement(&mut mq, &mut cx_gr, target, reference, &params);
+                let payload = mq.finish();
+                huff_encode(&mut bits, &b1, Some(payload.len() as i64));
+                bits.byte_align();
+                bits.out.extend(payload);
+                if aggregate {
+                    huff_encode(&mut bits, &standard_huff_table(8), Some(1)); // DS
+                    bits.write_bit(0); // ID
+                    bits.write_bit(0); // RI
+                    huff_encode(&mut bits, &standard_huff_table(8), None); // end strip
+                }
+                huff_encode(&mut bits, &standard_huff_table(2), None); // end class
+                huff_encode(&mut bits, &b1, Some(1)); // skip imported symbol
+                huff_encode(&mut bits, &b1, Some(1)); // export new symbol
+                dict.extend(bits.finish());
+                let encoded = segment(number, 0, &[number - 1], 1, &dict);
+                decoder.process_segments(&encoded).unwrap();
+                let retained = decoder
+                    .symbol_contexts
+                    .get(&number)
+                    .expect("retained GR state");
+                assert_eq!(retained.cx_gr, cx_gr);
+                stream.extend(encoded);
+            }
+            stream.extend(segment(
+                4,
+                6,
+                &[3],
+                1,
+                &text_region_payload(8, 4, 1, &[(0, 0)]),
+            ));
+            let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+            assert_eq!(
+                out,
+                packed_from(&["#####..#", "#.##.##.", "##.#.##.", "#####..#"])
+            );
+            assert_matches_hayro_oracle(&stream, &out);
+        }
+    }
+
+    #[test]
+    fn huff_refagg_can_reference_new_symbols_but_never_retains_a_failed_dictionary() {
+        let input = bitmap_from(&["####", "#..#", "#..#", "####"]);
+        let first = bitmap_from(&["#..#", ".##.", ".##.", "#..#"]);
+        let second = bitmap_from(&["####", "#.##", "##.#", "####"]);
+        let mut budget = DecodeBudget::new(u64::MAX);
+        let mut decoder = Decoder::new(&mut budget, u64::MAX);
+        decoder
+            .process_segments(&segment(1, 0, &[], 1, &symbol_dict_payload(&[&input])))
+            .unwrap();
+
+        let mut dict = 0x1203u16.to_be_bytes().to_vec(); // Huffman, REFAGG, retain, GR template 1
+        dict.extend(1u32.to_be_bytes()); // export the last symbol
+        dict.extend(2u32.to_be_bytes());
+        let mut bits = BitWriter::new();
+        let mut cx_gr = vec![0; 1 << gr_context_bits(1)];
+        let params = RefinementParams {
+            template: 1,
+            tpgron: false,
+            at: nominal_refine_at(),
+            dx: 1,
+            dy: -1,
+        };
+        let b1 = standard_huff_table(1);
+        let b2 = standard_huff_table(2);
+        let b15 = standard_huff_table(15);
+        huff_encode(&mut bits, &standard_huff_table(4), Some(4));
+        for (id, reference, target) in [(0, &input, &first), (1, &first, &second)] {
+            huff_encode(&mut bits, &b2, Some(if id == 0 { 4 } else { 0 }));
+            huff_encode(&mut bits, &b1, Some(1));
+            bits.write_bits(id, 2); // one input + two new symbols
+            huff_encode(&mut bits, &b15, Some(1));
+            huff_encode(&mut bits, &b15, Some(-1));
+            let mut mq = MqEncoder::new();
+            encode_refinement(&mut mq, &mut cx_gr, target, reference, &params);
+            let payload = mq.finish();
+            huff_encode(&mut bits, &b1, Some(payload.len() as i64));
+            bits.byte_align();
+            bits.out.extend(payload);
+        }
+        let truncated = dict.len() + bits.out.len() - 1;
+        huff_encode(&mut bits, &b2, None);
+        huff_encode(&mut bits, &b1, Some(2));
+        huff_encode(&mut bits, &b1, Some(1));
+        dict.extend(bits.finish());
+
+        decoder
+            .process_segments(&segment(2, 0, &[1], 1, &dict[..truncated]))
+            .unwrap();
+        assert!(decoder.symbol_dicts[&2].is_none());
+        assert!(!decoder.symbol_contexts.contains_key(&2));
+        decoder
+            .process_segments(&segment(3, 0, &[1], 1, &dict))
+            .unwrap();
+        let exported = decoder.symbol_dicts[&3].as_ref().unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].data, second.data);
+        assert_eq!(decoder.symbol_contexts[&3].cx_gr, cx_gr);
+    }
+
+    #[test]
     fn huff_symbol_dict_rejects_bmsize_past_segment_end() {
         // Positive BMSIZE values extending past the segment payload — including
         // values large enough to saturate `usize::MAX` on 32-bit/WASM targets
@@ -7217,6 +7476,48 @@ mod tests {
         ));
         let bad_out = decode_test(&bad_stream, &Jbig2Params { globals: None }).unwrap();
         assert_eq!(bad_out, vec![0xFF; 4]); // dependent text region stays white
+    }
+
+    #[test]
+    fn repeated_bad_symbol_ids_warn_once_per_region() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tracing::{span, Event, Metadata, Subscriber};
+
+        struct Warnings(Arc<AtomicUsize>);
+        impl Subscriber for Warnings {
+            fn enabled(&self, meta: &Metadata<'_>) -> bool {
+                *meta.level() == tracing::Level::WARN
+            }
+            fn event(&self, _: &Event<'_>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let symbol = bitmap_from(&["##"]);
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 1, 0));
+        stream.extend(segment(1, 0, &[], 1, &symbol_dict_payload(&[&symbol; 3])));
+        let mut ids = vec![(3, 0); 64];
+        ids.push((1, 2));
+        let region = text_region_payload(8, 1, 3, &ids);
+        stream.extend(segment(2, 6, &[1], 1, &region));
+        stream.extend(segment(3, 6, &[1], 1, &region));
+        let warnings = Arc::new(AtomicUsize::new(0));
+        // Keep both dispatchers registered so tracing considers our scoped
+        // subscriber even if another test first hits this callsite in parallel.
+        let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let out = tracing::subscriber::with_default(Warnings(warnings.clone()), || {
+            decode_test(&stream, &Jbig2Params { globals: None }).unwrap()
+        });
+        assert_eq!(out, packed_from(&["..##...."]));
+        assert_eq!(warnings.load(Ordering::Relaxed), 2);
     }
 
     #[test]
