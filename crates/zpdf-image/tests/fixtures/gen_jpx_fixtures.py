@@ -6,6 +6,7 @@
 # decoder under test (hayro-jpeg2000) is pure Rust. Lossless (reversible 5/3)
 # fixtures come with byte-exact .raw references; the lossy (irreversible 9/7)
 # fixture is checked with a tolerance.
+import io
 import pathlib
 
 from PIL import Image
@@ -82,6 +83,29 @@ def two_channel_pattern():
 two = two_channel_pattern()
 two.save(OUT / "two_channel.j2k", irreversible=False)
 (OUT / "two_channel_ref.raw").write_bytes(two.tobytes())
+
+# Black and white columns with one decomposition in the tile and four in
+# the main header. Reuse the same 8-bit gray geometry, moving the encoder's
+# COD and QCD into the tile header so they override the main defaults.
+stripes = Image.frombytes("L", (W, H), bytes([0, 255]) * (W * H // 2))
+encoded = io.BytesIO()
+stripes.save(encoded, "JPEG2000", no_jp2=True, num_resolutions=2, irreversible=False)
+stream = encoded.getvalue()
+main = (OUT / "gray.j2k").read_bytes().split(b"\xff\x90", 1)[0]
+tile = stream[stream.index(b"\xff\x90"):]
+override = stream[stream.index(b"\xff\x52"):stream.index(b"\xff\x90")]
+# Psot (bytes 6..10) covers the 12-byte SOT marker segment and all tile data.
+length = int.from_bytes(tile[6:10], "big") + len(override)
+tile = tile[:6] + length.to_bytes(4, "big") + tile[10:12] + override + tile[12:]
+striped_path = OUT / "tile_override.j2k"
+striped_path.write_bytes(main + tile)
+assert Image.open(striped_path).tobytes() == stripes.tobytes()
+
+# Negative 5/3 filter weights can drive alpha below red on the third column.
+row = bytes([0, 0, 0, 255, 0, 0, 0, 0, 64, 0, 0, 64, 0, 0, 0, 0])
+associated = Image.frombytes("RGBA", (W, H), row * (W * H // 4))
+associated.save(OUT / "premultiplied.jp2", irreversible=False, mct=0)
+assert Image.open(OUT / "premultiplied.jp2").tobytes() == associated.tobytes()
 
 for name in ("rgb.jp2", "gray.j2k", "rgba.jp2", "rgb_lossy.jp2", "two_channel.j2k"):
     data = (OUT / name).read_bytes()

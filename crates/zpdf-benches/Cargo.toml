@@ -100,5 +100,13 @@ name = "tiling_pattern"
 harness = false
 
 [[bench]]
+name = "shading_dpi"
+harness = false
+
+[[bench]]
+name = "jpx_decode"
+harness = false
+
+[[bench]]
 name = "jbig2_generic"
 harness = false

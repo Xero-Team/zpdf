@@ -4,6 +4,11 @@
 
 ### Compatibility
 
+- **Additive:** `zpdf_image::decode_image_xobject_resolved_with_limits_and_target_resolution`
+  accepts an optional `(u32, u32)` device-pixel target resolution hint for
+  `JPXDecode` wavelet level skipping without changing existing decode signatures.
+  `decode_image_xobject_for_draw` also reports native dimensions and
+  `FootprintScan::is_reduced()` indicates whether decoding used fewer samples. (#169)
 - **Breaking:** exhaustive `zpdf_display_list::PositionedGlyph` struct literals
   must add `x_scale: 1.0` or use `..PositionedGlyph::default()`. `Default`
   initializes `x_scale` to `1.0`, and `PositionedGlyph::effective_x_scale()`
@@ -26,6 +31,32 @@
   `StrokeStyle::linear_transform`, `StrokeStyle::page_space_width_bound`,
   `StrokeStyle::transformed`). Exhaustive struct literals must add
   `transform: None` or `..Default::default()`. (#165)
+
+### Content & Shading (`zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
+
+- Size shading rasters (`sh` and `PatternType 2` shading patterns, ISO 32000-1
+  §8.7.4) from the target render scale via `ContentInterpreter::with_shading_scale`
+  and `PageInterpretOptions::shading_scale`, wired through `zpdf-cli`, `zpdf-wasm`,
+  and `zpdf-benches`. (#163)
+  - Replaces the hardcoded 768 px long-side cap with device-pixel resolution
+    capped by the configured raster pixel budget (`max_page_pixels`,
+    `max_image_pixels`, and `MAX_RASTER_PIXELS`), the remaining image cache
+    capacity, and an 8192 px per-side ceiling. With enough capacity, hard
+    colour stops at 300 DPI span at most 1 device pixel and thumbnail shadings
+    shrink to their device footprint.
+  - Intersects shading raster regions with the visible clip/page box and
+    `ShadingDef::finite_geometry_bounds()` (meshes and non-extended radial
+    shadings) so small meshes no longer rasterize across the full clip or page.
+  - Aligns page shadings to the output pixel grid even under fractional
+    clips. Tiling patterns sample in cell coordinates, so translating the
+    pattern preserves its detail. Without a target scale, finite crops
+    retain the original sampling grid.
+  - Handles triangle fans in tiny thumbnails and fills shared edges
+    without gaps even when adjacent triangles have different winding.
+  - Narrows scanlines for thin diagonal triangles, checks the page deadline
+    during rasterization and reduces mesh resolution when needed to fit
+    the fixed scan budget. The separate overlap limit still applies on all
+    targets including WebAssembly.
 
 ### Content and rendering (`zpdf-content`)
 
@@ -52,6 +83,23 @@
   outer shape coverage and fill or stroke opacity once to the composed
   pattern. (#162)
 
+### Images (`zpdf-image`, `zpdf-content`)
+
+- Decode JPEG 2000 (`JPXDecode`, ISO 32000-1 §7.4.9) images at reduced
+  resolution for small draws by passing the draw's device-pixel footprint into
+  `hayro-jpeg2000`'s `DecodeSettings::target_resolution` when
+  `ContentInterpreter::with_image_downscale` is active. (#169)
+  - Checks the native codestream against `max_image_pixels` before choosing
+    a wavelet level. Strict decoding continues to reject truncated streams.
+  - Keeps full resolution for JP2 `pclr` palettes, PDF `/Indexed` images,
+    Separation and DeviceN tints, external masks and embedded alpha
+    (`/SMaskInData 1` or `2`). Retries strict native decoding if a tile
+    offers fewer wavelet levels than the main header specifies.
+  - Caches a reduced image by its requested footprint, charges the actual
+    buffer size and preserves the first copy when a larger draw requires
+    a second, full-resolution decode. The copy can still serve nearby
+    sizes if the full source does not fit in the cache.
+
 ### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
 
 - Stretch substituted non-embedded glyphs horizontally to match declared PDF
@@ -75,6 +123,42 @@
     with a rectangular text warp where possible and rasterizes mixed scales
     and clipped artwork using the scaled outlines.
 
+### Fonts and WASM (`zpdf-font`, `zpdf-wasm`)
+
+- Shrink CJK CMap data linked into `zpdf-wasm` and native binaries. (#181)
+  - Compress Adobe mapping pages and multi-character text separately at
+    build time with `flate2` and inflate each on first use.
+  - Preserve all six codecs' double-byte results for manually configured
+    `CidCMap::legacy` with compact exceptions to the shared Adobe data.
+    Named CMaps keep Adobe mappings. The original public codec tables remain
+    available to direct callers without adding their full size to WASM.
+
+### Performance (`zpdf-render-cpu`)
+
+- Elide associative `Normal` transparency groups and bound retained offscreen
+  blend surfaces to their device-space content extent in `CpuRenderer`
+  (`render_display_list`, soft-mask rasterization, and tiling cell rendering).
+  (#204)
+  - Draw eligible full-opacity isolated `Normal` groups directly on the
+    target when they contribute at most one paint or composite. Retain
+    intermediate surfaces for repeated paints to preserve 8-bit rounding.
+  - Composite pixel-aligned solid rectangles from one premultiplied pixel
+    and reuse the source bytes of unfiltered image copies. Keep rounding for
+    fractional coverage, nested opacity and backdrop interpolation. Soft masks
+    with a transfer function preserve rounding throughout their contents.
+  - Skip fully clipped groups and crop retained surfaces when the clip and
+    scratch budgets allow. Account for transformed pen widths and retain
+    the parent window for viewport-dependent dashes, transformed stroke
+    clips and Type 3 glyph programs with unknown clip requirements.
+    Keep a common parent window for repeated
+    soft masks and share coverage when the remaining nesting limit can fit
+    the entire mask, including backdrop-independent tiling cells. Round
+    clipped crops up to reusable sizes. Index cleared clip masks by size
+    so banded rendering can reuse or evict them without scanning the page
+    pool. Retain at most one band of incompatible mask sizes.
+  - Evict incompatible idle surfaces in FIFO order before a new blend-group
+    allocation so slightly different near-page-sized crops cannot accumulate.
+
 ### Rendering and content (`zpdf-display-list`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
 
 - Preserve directional stroke widths, caps, joins, and dash lengths under
@@ -87,6 +171,37 @@
   PPTX (editable freeform geometry for standalone solid strokes, raster
   fallback for clipped or composited artwork) backends expand strokes and dashes in
   pre-transform user space before mapping to device space. (#165)
+
+### Images & Masks (`zpdf-image`, `zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
+
+- Cap finer `/SMask` and `/Mask` colour-layer upsampling at the draw's
+  device-pixel size (`min(mask_size, device_size)`, never below the colour
+  layer's native dimensions) via new additive APIs
+  `apply_smask_image_with_max_size`, `apply_smask_image_with_matte_and_max_size`,
+  `apply_stencil_mask_with_limits_and_max_size`,
+  `ContentInterpreter::with_mask_upsample_scale`, and
+  `PageInterpretOptions::mask_upsample_scale` (preserving the existing public
+  `apply_smask_image` and `apply_stencil_mask` signatures). (#170)
+  - Mask capping requires an explicit scale. Image downscaling alone still
+    averages premultiplied pixels at full mask resolution. Draws that would
+    filter a capped mask twice use the original samples. The first capped
+    copy stays available for matching draws and counts against the per-image
+    cache budget even after a full-resolution decode.
+  - Uses integer area-averaging (`box_downscale_alpha` /
+    `box_downscale_stencil_bits`) when reducing high-resolution MRC masks by 2×
+    or more on either axis so thin strokes keep their coverage without
+    allocating or upsampling full-resolution RGBA buffers at low DPI.
+  - Wired through `zpdf-cli`, `zpdf-wasm`, and `zpdf-benches::pipeline`; output
+    at high DPI (device size >= mask size) is unchanged.
+
+### Tooling (`tools/diff-hayro`)
+
+- Check in the detached `zpdf`-vs-`hayro` differential render harness under
+  `tools/diff-hayro/` (excluded from the Cargo workspace so `hayro` never
+  enters normal dependencies): `render <engine> <pdf> <out.png> <dpi>`,
+  `diff <a.png> <b.png>` (composite-on-white largest-channel delta > 48 with
+  optional `[zpdf | hayro | diff]` montage), and `run_corpus.py` with per-file
+  timeouts, memory caps, TSV reports, and triage montages. (#186)
 
 ### Parser and filters (`zpdf-parser`, `zpdf-benches`)
 
