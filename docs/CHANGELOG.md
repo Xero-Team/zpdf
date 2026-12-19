@@ -19,6 +19,13 @@
   `parametric: Option<MeshParametricEval>`. Replace `MeshVertex { rgb, .. }`
   with `MeshVertex { color: MeshColor::Rgb(rgb), .. }` for Gouraud colours
   or use `MeshColor::Parameter(t)` for a decoded `f64` input. (#162)
+- **Breaking (`zpdf-display-list`, pre-1.0):** `StrokeStyle` adds a public
+  `transform: Option<[f32; 4]>` field (defaulting to `None` in
+  `StrokeStyle::default()`) to carry the normalized 2×2 linear part of a
+  non-uniform stroking CTM (`StrokeStyle::from_ctm_linear`,
+  `StrokeStyle::linear_transform`, `StrokeStyle::page_space_width_bound`,
+  `StrokeStyle::transformed`). Exhaustive struct literals must add
+  `transform: None` or `..Default::default()`. (#165)
 
 ### Content and rendering (`zpdf-content`)
 
@@ -82,8 +89,10 @@
     fractional coverage, nested opacity and backdrop interpolation. Soft masks
     with a transfer function preserve rounding throughout their contents.
   - Skip fully clipped groups and crop retained surfaces when the clip and
-    scratch budgets allow. Keep parent dimensions for Type 3 glyph programs
-    with unknown clip requirements. Keep a common parent window for repeated
+    scratch budgets allow. Account for transformed pen widths and retain
+    the parent window for viewport-dependent dashes, transformed stroke
+    clips and Type 3 glyph programs with unknown clip requirements.
+    Keep a common parent window for repeated
     soft masks and share coverage when the remaining nesting limit can fit
     the entire mask, including backdrop-independent tiling cells. Round
     clipped crops up to reusable sizes. Index cleared clip masks by size
@@ -91,6 +100,19 @@
     pool. Retain at most one band of incompatible mask sizes.
   - Evict incompatible idle surfaces in FIFO order before a new blend-group
     allocation so slightly different near-page-sized crops cannot accumulate.
+
+### Rendering and content (`zpdf-display-list`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
+
+- Preserve directional stroke widths, caps, joins, and dash lengths under
+  non-uniform (anisotropic or sheared) CTMs per ISO 32000-1 §8.4.3.2 /
+  §8.4.3.6 / §8.5.3.2 instead of collapsing the CTM to an averaged scalar.
+  `ContentInterpreter::stroke_style` attaches the normalized 2×2 linear CTM on
+  `StrokeStyle::transform` for non-uniform transforms (leaving uniform
+  similarity CTMs as `None`), and CPU, wgpu, SVG (matrix-transformed stroke
+  with `vector-effect` off and page-space clips/tiling masks preserved), and
+  PPTX (editable freeform geometry for standalone solid strokes, raster
+  fallback for clipped or composited artwork) backends expand strokes and dashes in
+  pre-transform user space before mapping to device space. (#165)
 
 ### Writer (`zpdf-writer`)
 
