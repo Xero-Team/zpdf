@@ -445,6 +445,33 @@ pub fn decode_image_xobject_resolved_with_limits(
     colorspace: Option<ResolvedColorSpace>,
     limits: &ParseLimits,
 ) -> Result<DecodedImage> {
+    decode_image_xobject_resolved_with_limits_and_target_resolution(
+        decoded_data,
+        dict,
+        fill_rgb,
+        colorspace,
+        limits,
+        None,
+    )
+}
+
+/// Like [`decode_image_xobject_resolved_with_limits`], accepting an optional
+/// `target_resolution` hint `(width, height)` in device pixels for JPEG 2000
+/// (`JPXDecode`) streams so wavelet decomposition levels above the draw
+/// footprint can be skipped (ISO 32000-1 §7.4.9).
+///
+/// Palette / PDF `/Indexed` JPX images always decode at full resolution so
+/// palette indices are never corrupted, and `strict: true` remains enabled so
+/// truncated codestreams still return an error. Non-JPX streams ignore
+/// `target_resolution`.
+pub fn decode_image_xobject_resolved_with_limits_and_target_resolution(
+    decoded_data: &[u8],
+    dict: &PdfDict,
+    fill_rgb: [u8; 3],
+    colorspace: Option<ResolvedColorSpace>,
+    limits: &ParseLimits,
+    target_resolution: Option<(u32, u32)>,
+) -> Result<DecodedImage> {
     // JPEG 2000 first: the codestream carries its own dimensions, colour
     // space, bit depth and alpha, and /ColorSpace + /BitsPerComponent may
     // legally be absent from the dict (spec 7.4.9). A present /ColorSpace
@@ -461,7 +488,7 @@ pub fn decode_image_xobject_resolved_with_limits(
         if let Some(cs) = &cs {
             cs.validate(0)?;
         }
-        return decode_jpx_image(decoded_data, dict, cs.as_ref(), limits);
+        return decode_jpx_image(decoded_data, dict, cs.as_ref(), limits, target_resolution);
     }
 
     let width_value = dict.get_i64("Width")?;
@@ -1013,9 +1040,20 @@ fn decode_jpx_image(
     dict: &PdfDict,
     colorspace: Option<&ResolvedColorSpace>,
     limits: &ParseLimits,
+    target_resolution: Option<(u32, u32)>,
 ) -> Result<DecodedImage> {
     use hayro_jpeg2000::{ColorSpace as JpxColorSpace, DecodeSettings, DecoderContext, Image};
     use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    // A PDF `/Indexed` space looks up raw integer indices, and a JP2 `pclr`
+    // palette box is also cleared inside hayro-jpeg2000; skipping wavelet
+    // levels on palette indices would interpolate/corrupt index values.
+    let is_pdf_indexed = matches!(colorspace, Some(ResolvedColorSpace::Indexed { .. }));
+    let requested_resolution = if is_pdf_indexed {
+        None
+    } else {
+        target_resolution.filter(|&(w, h)| w > 0 && h > 0)
+    };
 
     // hayro-jpeg2000 is a third-party decoder that panics (slice-index OOB) on
     // some malformed/unusual JPX codestreams; input pre-validation cannot cover
@@ -1029,11 +1067,8 @@ fn decode_jpx_image(
         // JP2 palette resolved here would be applied twice.
         let settings = DecodeSettings {
             strict: true,
-            resolve_palette_indices: !matches!(
-                colorspace,
-                Some(ResolvedColorSpace::Indexed { .. })
-            ),
-            ..DecodeSettings::default()
+            resolve_palette_indices: !is_pdf_indexed,
+            target_resolution: requested_resolution,
         };
         Image::new(data, &settings)
     }))
@@ -1058,7 +1093,9 @@ fn decode_jpx_image(
     }
     let dict_w = dict.get_i64("Width").unwrap_or(width as i64);
     let dict_h = dict.get_i64("Height").unwrap_or(height as i64);
-    if (dict_w, dict_h) != (width as i64, height as i64) {
+    if (dict_w, dict_h) != (width as i64, height as i64)
+        && (requested_resolution.is_none() || width as i64 > dict_w || height as i64 > dict_h)
+    {
         tracing::warn!(
             "JPX codestream is {width}x{height} but the dict says {dict_w}x{dict_h}; \
              using the codestream dimensions"

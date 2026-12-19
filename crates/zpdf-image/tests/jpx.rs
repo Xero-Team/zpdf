@@ -5,6 +5,7 @@
 use zpdf_core::{ParseLimits, PdfDict, PdfName, PdfObject, PdfString};
 use zpdf_image::{
     decode_image_xobject, decode_image_xobject_resolved, decode_image_xobject_resolved_with_limits,
+    decode_image_xobject_resolved_with_limits_and_target_resolution,
     decode_image_xobject_with_limits, DecodedImage, ResolvedColorSpace,
 };
 
@@ -338,4 +339,115 @@ fn jpx_component_samples_obey_decoded_byte_limit() {
 fn two_channel_codestream_without_colorspace_errors() {
     let err = decode_image_xobject(TWO_CHANNEL_J2K, &jpx_dict(W as i64, H as i64)).unwrap_err();
     assert!(err.to_string().contains("2 colour channels"), "{err}");
+}
+
+const LARGE_RGB_JP2: &[u8] = include_bytes!("fixtures/large_rgb.jp2");
+const INDEXED_8BIT_JP2: &[u8] = include_bytes!("fixtures/indexed_8bit.jp2");
+
+#[test]
+fn jpx_target_resolution_skips_wavelet_levels_and_keeps_palette_full_res() {
+    let full = decode_image_xobject_resolved_with_limits_and_target_resolution(
+        LARGE_RGB_JP2,
+        &jpx_dict(1024, 1024),
+        [0, 0, 0],
+        None,
+        &ParseLimits::default(),
+        None,
+    )
+    .expect("full decode");
+    assert_eq!((full.width, full.height), (1024, 1024));
+
+    let reduced = decode_image_xobject_resolved_with_limits_and_target_resolution(
+        LARGE_RGB_JP2,
+        &jpx_dict(1024, 1024),
+        [0, 0, 0],
+        None,
+        &ParseLimits::default(),
+        Some((128, 128)),
+    )
+    .expect("reduced decode");
+    assert!(
+        reduced.width < full.width && reduced.height < full.height,
+        "expected reduced wavelet decode, got {}x{}",
+        reduced.width,
+        reduced.height
+    );
+    assert!(
+        reduced.width >= 128 && reduced.height >= 128,
+        "reduced decode must cover target_resolution 128x128, got {}x{}",
+        reduced.width,
+        reduced.height
+    );
+
+    // JP2 `pclr` palette image must stay at full resolution.
+    let full_pal = decode_image_xobject_resolved_with_limits_and_target_resolution(
+        INDEXED_8BIT_JP2,
+        &jpx_dict(W as i64, H as i64),
+        [0, 0, 0],
+        None,
+        &ParseLimits::default(),
+        None,
+    )
+    .expect("full palette decode");
+    let pal_with_target = decode_image_xobject_resolved_with_limits_and_target_resolution(
+        INDEXED_8BIT_JP2,
+        &jpx_dict(W as i64, H as i64),
+        [0, 0, 0],
+        None,
+        &ParseLimits::default(),
+        Some((4, 4)),
+    )
+    .expect("palette decode with target");
+    assert_eq!(
+        (pal_with_target.width, pal_with_target.height),
+        (full_pal.width, full_pal.height),
+        "JP2 palette images must ignore target_resolution"
+    );
+    assert_eq!(pal_with_target.data, full_pal.data);
+
+    // PDF `/Indexed` colour space on a bare codestream must also stay at full resolution.
+    let lookup: Vec<u8> = (0u8..=255).flat_map(|i| [i, 255 - i, 128]).collect();
+    let indexed_cs = ResolvedColorSpace::Indexed {
+        base: Box::new(ResolvedColorSpace::Rgb),
+        hival: 255,
+        lookup,
+    };
+    let idx_full = decode_image_xobject_resolved_with_limits_and_target_resolution(
+        GRAY_J2K,
+        &jpx_dict(W as i64, H as i64),
+        [0, 0, 0],
+        Some(indexed_cs.clone()),
+        &ParseLimits::default(),
+        None,
+    )
+    .expect("full indexed decode");
+    let idx_target = decode_image_xobject_resolved_with_limits_and_target_resolution(
+        GRAY_J2K,
+        &jpx_dict(W as i64, H as i64),
+        [0, 0, 0],
+        Some(indexed_cs),
+        &ParseLimits::default(),
+        Some((4, 4)),
+    )
+    .expect("indexed decode with target");
+    assert_eq!(
+        (idx_target.width, idx_target.height),
+        (idx_full.width, idx_full.height),
+        "PDF /Indexed JPX must stay at full resolution"
+    );
+    assert_eq!(idx_target.data, idx_full.data);
+
+    // Strict mode remains enabled: truncated codestream must still error.
+    let truncated = decode_image_xobject_resolved_with_limits_and_target_resolution(
+        &LARGE_RGB_JP2[..LARGE_RGB_JP2.len() / 2],
+        &jpx_dict(1024, 1024),
+        [0, 0, 0],
+        None,
+        &ParseLimits::default(),
+        Some((128, 128)),
+    );
+    assert!(
+        truncated.is_err(),
+        "truncated JPX codestream must still fail under strict: true with target_resolution"
+    );
 }

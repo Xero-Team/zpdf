@@ -429,6 +429,10 @@ struct ImageSource {
     /// The source is in the image cache; draws without a cached footprint
     /// use it, and the CPU backend filters it on draw.
     unfiltered: bool,
+    /// True when the stored image came from a reduced-resolution JPX wavelet
+    /// decode (smaller than full codestream dimensions). A later draw needing
+    /// a larger footprint bypasses reuse and decodes once at full resolution.
+    reduced_resolution: bool,
     /// The decoded pixels, kept from the second decode on so that further
     /// footprints need no decode. Counted against the image byte limit.
     retained: Option<zpdf_image::DecodedImage>,
@@ -5976,6 +5980,7 @@ impl<'a> ContentInterpreter<'a> {
                             decodes: 1,
                             filtered_bytes: 0,
                             unfiltered: false,
+                            reduced_resolution: false,
                             retained: None,
                         },
                     );
@@ -5998,21 +6003,46 @@ impl<'a> ContentInterpreter<'a> {
         }
         // A soft mask's `/Matte` is a colour in this space.
         let matte_colorspace = smask_ref.and_then(|_| colorspace.clone());
-        let mut image = match zpdf_image::decode_image_xobject_resolved_with_limits(
-            &decoded_data,
-            &image_dict,
-            self.fill_rgb_u8(),
-            colorspace,
-            &self.parse_limits,
-        ) {
-            Ok(img) => img,
-            Err(e) => {
-                self.type3_image_dropped = true;
-                self.stats.diagnostics.record_object_failure(obj_id, &e);
-                tracing::warn!("failed to decode image: {e}");
-                return;
-            }
+        // On the first decode of a JPX XObject with `with_image_downscale`
+        // active, pass the draw's device-pixel footprint as `target_resolution`
+        // so hayro-jpeg2000 can skip higher wavelet levels. If a later draw on
+        // the same page needs a larger footprint (`image_sources` already has
+        // an entry), decode at full resolution once so the retained source
+        // serves every draw without decoding a third time.
+        let jpx_target = if !embed_type3_inline && !self.image_sources.contains_key(&obj_id) {
+            self.jpx_target_resolution(&transform)
+        } else {
+            None
         };
+        let mut image =
+            match zpdf_image::decode_image_xobject_resolved_with_limits_and_target_resolution(
+                &decoded_data,
+                &image_dict,
+                self.fill_rgb_u8(),
+                colorspace,
+                &self.parse_limits,
+                jpx_target,
+            ) {
+                Ok(img) => img,
+                Err(e) => {
+                    self.type3_image_dropped = true;
+                    self.stats.diagnostics.record_object_failure(obj_id, &e);
+                    tracing::warn!("failed to decode image: {e}");
+                    return;
+                }
+            };
+        let reduced_resolution = jpx_target.is_some()
+            && !image.is_image_mask
+            && (image_dict
+                .get_i64("Width")
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .is_none_or(|dw| image.width < dw)
+                || image_dict
+                    .get_i64("Height")
+                    .ok()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .is_none_or(|dh| image.height < dh));
 
         // /SMask (soft mask) decodes through the full image path — filters,
         // predictors, any bpc, /Decode — and its gray level becomes the alpha.
@@ -6074,7 +6104,9 @@ impl<'a> ContentInterpreter<'a> {
             return;
         }
         // Insert once and remember the id so repeat draws skip the decode above.
-        let Some(image_id) = self.store_decoded_image(obj_id, image, &transform, intent) else {
+        let Some(image_id) =
+            self.store_decoded_image(obj_id, image, &transform, intent, reduced_resolution)
+        else {
             self.rejected_image_objects.insert(obj_id);
             return;
         };
@@ -6119,10 +6151,35 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
+    /// Device-pixel draw extent `(width, height)` for reduced-resolution JPX
+    /// decoding when [`Self::with_image_downscale`] is active.
+    fn jpx_target_resolution(&self, transform: &Matrix) -> Option<(u32, u32)> {
+        let scale = self.image_downscale_scale;
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
+        let s = f64::from(scale);
+        let dev_w = (transform.a.hypot(transform.b) * s).ceil();
+        let dev_h = (transform.c.hypot(transform.d) * s).ceil();
+        if !dev_w.is_finite() || !dev_h.is_finite() || dev_w <= 0.0 || dev_h <= 0.0 {
+            return None;
+        }
+        Some((
+            dev_w.clamp(1.0, u32::MAX as f64) as u32,
+            dev_h.clamp(1.0, u32::MAX as f64) as u32,
+        ))
+    }
+
     /// The cached copy of an image XObject this draw can use: its footprint,
     /// or the source once the source is in the image cache.
     fn stored_image(&self, obj_id: ObjectId, transform: &Matrix) -> Option<zpdf_image::ImageId> {
         let source = self.image_sources.get(&obj_id)?;
+        if source.reduced_resolution {
+            let needed = self.jpx_target_resolution(transform)?;
+            if needed.0 > source.width || needed.1 > source.height {
+                return None;
+            }
+        }
         let (width, height) = self.image_footprint(transform, source.width, source.height);
         if let Some(&image_id) = self.image_obj_cache.get(&(obj_id, width, height)) {
             return Some(image_id);
@@ -6146,6 +6203,7 @@ impl<'a> ContentInterpreter<'a> {
         image: zpdf_image::DecodedImage,
         transform: &Matrix,
         intent: zpdf_color::RenderIntent,
+        reduced_resolution: bool,
     ) -> Option<zpdf_image::ImageId> {
         let (width, height) = (image.width, image.height);
         let bytes = u64::try_from(image.data.capacity()).unwrap_or(u64::MAX);
@@ -6153,6 +6211,11 @@ impl<'a> ContentInterpreter<'a> {
         // entry no longer describes this stream.
         let (decodes, filtered_bytes) = match self.image_sources.get(&obj_id) {
             Some(source) if (source.width, source.height) == (width, height) => {
+                (source.decodes.saturating_add(1), source.filtered_bytes)
+            }
+            Some(source) if source.reduced_resolution && !reduced_resolution => {
+                // Re-decoded at full resolution for a larger draw; count as the
+                // second decode so the full source can be retained.
                 (source.decodes.saturating_add(1), source.filtered_bytes)
             }
             _ => (1, 0),
@@ -6167,6 +6230,7 @@ impl<'a> ContentInterpreter<'a> {
                 decodes,
                 filtered_bytes,
                 unfiltered: false,
+                reduced_resolution,
                 retained: None,
             },
         );
@@ -6212,6 +6276,15 @@ impl<'a> ContentInterpreter<'a> {
         let Some(source) = self.image_sources.get(&obj_id) else {
             return Stored::NeedsDecode;
         };
+        if source.reduced_resolution {
+            let needs_larger = match self.jpx_target_resolution(transform) {
+                Some((dw, dh)) => dw > source.width || dh > source.height,
+                None => true,
+            };
+            if needs_larger {
+                return Stored::NeedsDecode;
+            }
+        }
         let Some(pixels) = &source.retained else {
             if source.decodes >= 2 {
                 // After its second decode the source fit the byte limit
