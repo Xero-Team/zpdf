@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Compatibility
+
+- **Breaking:** exhaustive `zpdf_display_list::PositionedGlyph` struct literals
+  must add `x_scale: 1.0` or use `..PositionedGlyph::default()`. `Default`
+  initializes `x_scale` to `1.0`, and `PositionedGlyph::effective_x_scale()`
+  normalizes non-positive/non-finite values to `1.0`. Struct size changes from
+  20 to 24 bytes. (#159)
+- **Breaking:** constructors of `zpdf_pptx_export::SlideElement::TextBox`
+  must set `fit_to_ink: false` for ordinary auto-fitting text. Exhaustive
+  patterns must include the new field or use `..`. (#159)
+
+### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
+
+- Stretch substituted non-embedded glyphs horizontally to match declared PDF
+  `/Widths` (and `/W` / `/DW` / Standard-14 metrics) instead of leaving each
+  glyph at its substitute face's native outline width. (#159)
+  - Add `PositionedGlyph::x_scale` (`f32`) and `effective_x_scale()`,
+    `LoadedFont::substitute_advance_lookup()`,
+    `LoadedFont::native_glyph_advance_em()`, and
+    `zpdf_font::substitute_width_scale()`.
+  - Compute `x_scale = pdf_advance_em / native_advance_em` in
+    `ContentInterpreter` for substituted primary fonts and draw-time
+    `FontProvider` fallback faces (horizontal writing mode only; embedded and
+    Type 3 fonts remain unstretched at `1.0`), and apply it to text clipping
+    and stroked text (`build_glyph_clip_path`).
+  - Resolve synthesized Standard 14 metrics by glyph name after applying
+    `/Encoding` and `/Differences`. Reuse one advance lookup per drawing
+    font within a show, including alternating fallback faces.
+  - Honour `PositionedGlyph::effective_x_scale()` consistently across CPU
+    rendering, wgpu GPU rendering (including independent x/y glyph atlas keys),
+    SVG export, and PPTX export. PPTX keeps uniformly scaled text editable
+    with a rectangular text warp where possible and rasterizes mixed scales
+    and clipped artwork using the scaled outlines.
+
 ### Performance (`zpdf-render-cpu`)
 
 - Elide associative `Normal` transparency groups and bound retained offscreen

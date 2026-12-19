@@ -21,6 +21,36 @@ fn mixed_faces_preserve_original_widths_text_and_visible_glyphs() {
 }
 
 #[test]
+fn one_show_alternating_provider_faces_preserves_positions_and_widths() {
+    let doc = fixtures::document(false, 0, false, 1);
+    let page = doc.page(0).unwrap();
+    let mut fonts = doc.load_page_fonts(&page);
+    let content = format!("BT /F1 10 Tf <{}> Tj ET", "00020007".repeat(64));
+    let dl = ContentInterpreter::new(page.effective_box())
+        .with_fonts(&mut fonts)
+        .interpret(content.as_bytes());
+    assert_eq!(dl.commands.len(), 128);
+    for (i, cmd) in dl.commands.iter().enumerate() {
+        let zpdf::display_list::RenderCommand::DrawGlyphRun(run) = cmd else {
+            panic!("expected a drawing run")
+        };
+        let font = fonts.get(run.font_id).unwrap();
+        let (bytes, advance) = if i % 2 == 0 {
+            (font_workloads::FALLBACK, 8.0)
+        } else {
+            (zpdf_benches::font_pack_workloads::CJK, 10.0)
+        };
+        assert_eq!(font.font_data.as_deref(), Some(bytes));
+        let [glyph] = run.glyphs.as_slice() else {
+            panic!("expected one glyph per run")
+        };
+        assert_eq!(glyph.x, (i / 2 * 18 + i % 2 * 8) as f32);
+        assert_eq!(glyph.advance, advance);
+        assert!((glyph.x_scale - advance / 10.0).abs() < 1e-5);
+    }
+}
+
+#[test]
 fn forms_and_vertical_origins_keep_original_pdf_placement() {
     for form in [false, true] {
         let doc = fixtures::document(true, 0, form, 1);
