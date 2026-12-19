@@ -11404,6 +11404,10 @@ impl<'a> ContentInterpreter<'a> {
                 unreadable_embedded,
             )
         });
+        if self.timed_out {
+            // A partially resolved show no longer has valid primary glyph IDs.
+            return;
+        }
 
         // Text render modes 4–7 also *add the glyph outlines to the clipping
         // path* (applied at ET). Accumulate them in page space now — regardless
@@ -11726,12 +11730,17 @@ impl<'a> ContentInterpreter<'a> {
                 return None;
             }
         }
-        let mut ids: Option<Vec<FontId>> = None;
-        let mut reassigned: Option<Vec<bool>> = None;
+        // None keeps the primary glyph (and its existing scale), even when a
+        // neighbour changes glyph ID without changing the drawing font.
+        let mut replacements: Option<Vec<Option<FontId>>> = None;
         let mut offset = 0;
         let mut previous = None;
         let mut run_loaded_companion: Option<std::sync::Arc<zpdf_font::LoadedFont>> = None;
         for (index, glyph) in glyphs.iter_mut().enumerate() {
+            if text_deadline_reached(index, self.deadline) {
+                self.timed_out = true;
+                return None;
+            }
             let cmap = cache.get(font_id)?.cid_cmap.as_ref();
             let (code, length, raw, end) = next_text_code(cmap, composite, bytes, offset)?;
             offset = end;
@@ -11872,79 +11881,30 @@ impl<'a> ContentInterpreter<'a> {
                     drawing
                 }
             };
-            if drawing != original && ids.is_none() {
-                ids = Some(vec![font_id; index]);
-                reassigned = Some(vec![false; index]);
-            }
             if drawing != original {
+                replacements.get_or_insert_with(|| vec![None; index]);
                 glyph.glyph_id = drawing.glyph_id;
             }
-            if let Some(ids) = &mut ids {
-                ids.push(drawing.font_id);
-            }
-            if let Some(flags) = &mut reassigned {
-                flags.push(drawing != original);
+            if let Some(ids) = &mut replacements {
+                ids.push((drawing != original).then_some(drawing.font_id));
             }
         }
-        let ids = ids?;
-        let reassigned = reassigned.unwrap_or_default();
-        let can_scale_fallback = !vertical
-            && font_size.is_finite()
-            && h_scale.is_finite()
-            && font_size != 0.0
-            && h_scale != 0.0;
+        let replacements = replacements?;
         let denom = (font_size as f64) * (h_scale as f64);
-
-        // Group into contiguous drawing-font runs first, then build one
-        // `SubstituteAdvanceLookup` per run so long fallback runs parse each
-        // fallback face once instead of once per glyph.
-        let mut runs: Vec<(FontId, Vec<(PositionedGlyph, bool)>)> = Vec::new();
-        for ((id, glyph), changed) in ids.into_iter().zip(std::mem::take(glyphs)).zip(reassigned) {
-            if let Some((_, current)) = runs.last_mut().filter(|(previous, _)| *previous == id) {
-                current.push((glyph, changed));
-            } else {
-                runs.push((id, vec![(glyph, changed)]));
-            }
-        }
-        let cache = self.font_cache.as_deref();
-        let out = runs
-            .into_iter()
-            .map(|(run_font_id, mut items)| {
-                if items.iter().any(|(_, changed)| *changed) {
-                    let lookup = if can_scale_fallback {
-                        cache
-                            .and_then(|c| c.get(run_font_id))
-                            .filter(|f| f.is_substitute && !f.is_type3())
-                            .map(|f| f.substitute_advance_lookup())
-                    } else {
-                        None
-                    };
-                    for (glyph, changed) in &mut items {
-                        if *changed {
-                            glyph.x_scale = match &lookup {
-                                Some(sub) => {
-                                    // `glyph.advance = adv_units / div * (font_size * h_scale)`
-                                    // preserves the sign of `font_size * h_scale`; dividing by
-                                    // `denom` recovers the positive PDF advance in em units for
-                                    // both positive and negative `font_size`/`h_scale`.
-                                    let pdf_adv_em = glyph.advance as f64 / denom;
-                                    zpdf_font::substitute_width_scale(
-                                        pdf_adv_em,
-                                        sub.native_advance_em(glyph.glyph_id),
-                                    )
-                                }
-                                None => 1.0,
-                            };
-                        }
-                    }
-                }
-                (
-                    run_font_id,
-                    items.into_iter().map(|(g, _)| g).collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-        Some(out)
+        let runs = resolved_glyph_runs(
+            font_id,
+            replacements.into_iter().zip(std::mem::take(glyphs)),
+            (!vertical && denom.is_finite() && denom != 0.0).then_some(denom),
+            self.deadline,
+            |id| {
+                cache
+                    .get(id)
+                    .filter(|f| f.is_substitute && !f.is_type3())
+                    .map(|f| f.substitute_advance_lookup())
+            },
+        );
+        self.timed_out |= runs.is_none();
+        runs
     }
 
     /// At `ET`, fold any text-clip accumulated during the block (render modes
@@ -12001,6 +11961,44 @@ impl<'a> ContentInterpreter<'a> {
         };
         self.text_matrix = self.text_matrix.concat(&advance);
     }
+}
+
+/// Preserve paint order, but parse and vary each drawing face only once per
+/// show-text operation, even if the provider alternates faces on every glyph.
+/// Return None on timeout so the caller can discard the entire show.
+fn resolved_glyph_runs<'a>(
+    primary: FontId,
+    glyphs: impl Iterator<Item = (Option<FontId>, PositionedGlyph)>,
+    horizontal_em: Option<f64>,
+    deadline: Option<zpdf_core::time::Instant>,
+    mut lookup: impl FnMut(FontId) -> Option<zpdf_font::SubstituteAdvanceLookup<'a>>,
+) -> Option<Vec<(FontId, Vec<PositionedGlyph>)>> {
+    let mut lookups = HashMap::new();
+    let mut runs: Vec<(FontId, Vec<PositionedGlyph>)> = Vec::new();
+    for (index, (replacement, mut glyph)) in glyphs.enumerate() {
+        if text_deadline_reached(index, deadline) {
+            return None;
+        }
+        let id = replacement.unwrap_or(primary);
+        if replacement.is_some() {
+            glyph.x_scale = 1.0;
+            if let Some(em) = horizontal_em {
+                if let Some(sub) = lookups.entry(id).or_insert_with(|| lookup(id)) {
+                    // Both advance and em carry the font-size and Tz signs.
+                    glyph.x_scale = zpdf_font::substitute_width_scale(
+                        glyph.advance as f64 / em,
+                        sub.native_advance_em(glyph.glyph_id),
+                    );
+                }
+            }
+        }
+        if let Some((_, current)) = runs.last_mut().filter(|(prev, _)| *prev == id) {
+            current.push(glyph);
+        } else {
+            runs.push((id, vec![glyph]));
+        }
+    }
+    Some(runs)
 }
 
 /// Resolve any indirect-reference values among an image XObject's scalar
@@ -14006,6 +14004,69 @@ mod tests {
             .interpret(content);
         assert_eq!(dl.commands.len(), 1);
         assert!(matches!(&dl.commands[0], RenderCommand::DrawGlyphRun(_)));
+    }
+
+    #[test]
+    fn alternating_drawing_faces_build_one_advance_lookup_per_font() {
+        use zpdf_font::{CidWidths, LoadedFont, PdfFontType};
+
+        let face = |bytes: &'static [u8]| {
+            LoadedFont::new_substitute(
+                PdfFontType::TrueType,
+                "Fallback".into(),
+                bytes.into(),
+                0,
+                CidWidths::new(1000.0),
+            )
+            .unwrap()
+        };
+        let fonts = [
+            face(include_bytes!(
+                "../../zpdf-font/tests/fixtures/coverage-fallback.ttf"
+            )),
+            face(include_bytes!(
+                "../../zpdf-font/tests/fixtures/noto-sans-sc-subset.ttf"
+            )),
+        ];
+        // GID 2 has distinct native advances (1 and 0.608 em). A negative
+        // horizontal scale must cancel the sign of the positioned advance.
+        let glyph = PositionedGlyph {
+            glyph_id: 2,
+            advance: -8.0,
+            ..Default::default()
+        };
+        let mut builds = [0; 2];
+        let runs = resolved_glyph_runs(
+            9,
+            (0..10_000).map(|i| (Some(i % 2), glyph)),
+            Some(-10.0),
+            None,
+            |id| {
+                builds[id as usize] += 1;
+                Some(fonts[id as usize].substitute_advance_lookup())
+            },
+        )
+        .unwrap();
+        assert_eq!(builds, [1, 1]);
+        assert_eq!(runs.len(), 10_000);
+        for (index, (id, glyphs)) in runs.iter().enumerate() {
+            assert_eq!(*id as usize, index % 2);
+            assert_eq!(glyphs.len(), 1);
+            let expected = 0.8 / [1.0, 0.608][index % 2];
+            assert!((glyphs[0].x_scale - expected).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn expired_fallback_advance_pass_drops_partial_runs() {
+        let runs = resolved_glyph_runs(
+            0,
+            (0..512).map(|i| (Some(1 + i % 2), PositionedGlyph::default())),
+            Some(12.0),
+            Some(zpdf_core::time::Instant::now()),
+            |_| None,
+        );
+        assert!(runs.is_none());
     }
 
     #[test]

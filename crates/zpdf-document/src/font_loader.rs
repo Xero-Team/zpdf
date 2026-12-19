@@ -275,6 +275,17 @@ pub fn load_single_font_dict_with_fallback(
             apply_descriptor_variations(file, dict, comp);
         }
     }
+    // Wait for both /Differences and any inherited Type 1 encoding. Explicit
+    // PDF widths (including /MissingWidth) are always keyed by source code.
+    if matches!(subtype, "Type1" | "MMType1" | "TrueType")
+        && (font.is_substitute || !font.has_font_data())
+        && dict.get("Widths").is_none()
+    {
+        let descriptor = (font.base_font == "Unknown")
+            .then(|| resolve_dict(file, dict, "FontDescriptor"))
+            .flatten();
+        seed_standard_widths(&mut font, descriptor.as_ref());
+    }
     Ok((font, diagnostics, companion, embedded_file_id))
 }
 
@@ -466,16 +477,49 @@ fn substitute_font_name<'a>(
         .unwrap_or(base_font)
 }
 
+/// Standard 14 metrics describe glyphs, not arbitrary re-encoded byte slots
+/// (ISO 32000-1 §9.6.2 and §9.6.6). Unknown names have no synthetic width:
+/// let the drawing program supply its own advance in that case.
+fn seed_standard_widths(font: &mut LoadedFont, descriptor: Option<&zpdf_core::PdfDict>) {
+    use zpdf_font::encoding::{SYMBOL_ENCODING, WIN_ANSI_ENCODING, ZAPF_DINGBATS_ENCODING};
+
+    let name = substitute_font_name(&font.base_font, descriptor);
+    let Some(metrics) = zpdf_font::standard_fonts::lookup(name) else {
+        return;
+    };
+    let slots = match name {
+        "Symbol" => &SYMBOL_ENCODING,
+        "ZapfDingbats" => &ZAPF_DINGBATS_ENCODING,
+        _ => &WIN_ANSI_ENCODING,
+    };
+    let by_name: std::collections::HashMap<_, _> = slots
+        .iter()
+        .zip(metrics.widths)
+        .filter_map(|(&glyph, &width)| (width > 0).then_some((glyph?, width)))
+        .collect();
+    // A metrics-only LoadedFont::new_standard already contains raw slots.
+    // Rebuild the table so unmapped codes cannot retain an unrelated width.
+    let mut widths = CidWidths::new(font.cid_widths.default_width());
+    for code in 0..=u8::MAX {
+        let glyph = match &font.encoding {
+            Some(encoding) => encoding.glyph_name(code),
+            None => slots[code as usize],
+        };
+        if let Some(&width) = glyph.and_then(|g| by_name.get(g)) {
+            widths.set(u16::from(code), f64::from(width));
+        }
+    }
+    font.cid_widths = widths;
+}
+
 /// Try to substitute an installed system font for a simple font whose embedded
-/// program is absent or unusable. The PDF /Widths stay authoritative for
-/// advances when present; otherwise the standard-14 metrics (if the name
-/// matches one) seed the widths.
+/// program is absent or unusable. Standard 14 metrics are attached after encoding.
 fn try_system_substitute_simple(
     file: &PdfFile,
     descriptor: Option<&zpdf_core::PdfDict>,
     base_font: &str,
     font_type: PdfFontType,
-    mut cid_widths: CidWidths,
+    cid_widths: CidWidths,
     provider: Option<&FontProvider>,
 ) -> Option<LoadedFont> {
     let hints = descriptor_hints(file, descriptor);
@@ -484,15 +528,6 @@ fn try_system_substitute_simple(
         Some(provider) => provider.find_font(lookup_name, hints, None),
         None => zpdf_font::system::find_system_font(lookup_name, hints, None),
     }?;
-    if cid_widths.is_empty() && !cid_widths.has_authoritative_default() {
-        if let Some(metrics) = zpdf_font::standard_fonts::lookup(lookup_name) {
-            for (code, &w) in metrics.widths.iter().enumerate() {
-                if w > 0 {
-                    cid_widths.set(code as u16, w as f64);
-                }
-            }
-        }
-    }
     LoadedFont::new_substitute(
         font_type,
         base_font.to_string(),
@@ -2732,6 +2767,30 @@ mod tests {
         let mut encoding =
             zpdf_font::encoding::Encoding::from_base(&zpdf_font::encoding::STANDARD_ENCODING);
         apply_differences(None, &dict, &mut encoding);
+    }
+
+    #[test]
+    fn standard_metrics_without_a_face_follow_the_effective_encoding() {
+        let file = PdfFile::parse(crate::test_util::build_pdf(&[
+            "<< /Type /Catalog >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+                /Encoding << /BaseEncoding /StandardEncoding /Differences [105 /W /unknown] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol \
+                /Encoding << /BaseEncoding /Symbol /Differences [65 /Beta] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+        ]))
+        .unwrap();
+        let provider = FontProvider::memory_only();
+        let load =
+            |id| load_single_font_with_provider(&file, ObjectId(id, 0), Some(&provider)).unwrap();
+        let helvetica = load(2);
+        assert!(!helvetica.has_font_data());
+        assert_eq!(helvetica.cid_widths.get_opt(105), Some(944.0));
+        assert_eq!(helvetica.cid_widths.get_opt(106), None);
+        // StandardEncoding 39 is quoteright, not WinAnsi quotesingle.
+        assert_eq!(helvetica.cid_widths.get_opt(39), Some(222.0));
+        assert_eq!(load(3).cid_widths.get_opt(65), Some(667.0));
+        assert_eq!(load(4).cid_widths.get_opt(33), Some(974.0));
     }
 
     #[test]

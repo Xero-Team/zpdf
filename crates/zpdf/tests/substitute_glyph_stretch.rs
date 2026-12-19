@@ -114,6 +114,52 @@ fn memory_provider_with_fixture() -> Arc<FontProvider> {
 }
 
 #[test]
+fn reencoded_standard_widths_follow_names_but_pdf_widths_follow_codes() {
+    let provider = Arc::new(FontProvider::memory_only());
+    provider
+        .register_with_aliases(COVERAGE_PRIMARY_TTF, 0, &["Helvetica"])
+        .unwrap();
+    for (widths, expected) in [
+        ("", 0.944_f32),
+        ("/FirstChar 105 /LastChar 105 /Widths [375]", 0.375),
+    ] {
+        let pdf = assemble_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R \
+              /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_vec(),
+            stream_obj("", b"BT /F1 40 Tf 10 40 Td (iW) Tj ET"),
+            format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica {widths} \
+                /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [105 /W] >> >>"
+            )
+            .into_bytes(),
+        ]);
+        let doc = PdfDocument::open(pdf)
+            .unwrap()
+            .with_font_provider(Arc::clone(&provider));
+        let page = zpdf::interpret_page(&doc, 0, PageInterpretOptions::default()).unwrap();
+        let RenderCommand::DrawGlyphRun(run) = &page.display_list.commands[0] else {
+            panic!("expected substituted text")
+        };
+        let font = page.fonts.get(run.font_id).unwrap();
+        assert!(font.is_substitute);
+        let [first, second] = run.glyphs.as_slice() else {
+            panic!("expected two W glyphs")
+        };
+        assert_eq!(first.glyph_id, font.unicode_glyph('W' as u32).unwrap().0);
+        assert_eq!(first.glyph_id, second.glyph_id);
+        assert!(
+            (first.x_scale - expected).abs() < 1e-5,
+            "{widths}: {first:?}"
+        );
+        assert!((first.advance - 40.0 * expected).abs() < 1e-4);
+        assert_eq!(second.x, first.advance);
+    }
+}
+
+#[test]
 fn substituted_glyphs_stretch_to_pdf_widths_while_embedded_stay_native() {
     // Draw 'A' at y=100 (device y in 20..65) and 'B' at y=30 (device y in 95..140).
     let content = b"BT /F1 40 Tf 0 0 0 rg 20 100 Td (A) Tj 0 -70 Td (B) Tj ET";
