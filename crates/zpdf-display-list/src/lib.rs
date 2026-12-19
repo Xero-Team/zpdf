@@ -676,11 +676,7 @@ impl SoftMask {
                                 LineJoin::Miter => style.miter_limit.clamp(1.0, 100.0) as f64,
                                 _ => std::f64::consts::SQRT_2,
                             };
-                            let w = if style.width.is_finite() && style.width > 0.0 {
-                                style.width as f64
-                            } else {
-                                1.0
-                            };
+                            let w = style.page_space_width_bound().max(1.0) as f64;
                             let pad = w * 0.5 * reach.max(std::f64::consts::SQRT_2) + 1.0;
                             let padded = Rect::new(b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad);
                             cur_clip = Some(intersect_clip(cur_clip, padded));
@@ -841,7 +837,7 @@ impl StrokeStyle {
         let s1 = a.hypot(b);
         let s2 = c.hypot(d);
         let max_axis = s1.max(s2);
-        if !max_axis.is_finite() || max_axis <= 1e-12 {
+        if !max_axis.is_finite() || max_axis == 0.0 {
             return (0.0, None);
         }
         let dot = a * c + b * d;
@@ -851,14 +847,16 @@ impl StrokeStyle {
         }
         let max_sv = Self::max_linear_scale(a, b, c, d);
         let det = a * d - b * c;
-        if max_sv.is_finite() && max_sv > 1e-12 && det.abs() > 1e-6 * max_sv * max_sv {
+        if max_sv.is_finite() && max_sv > 0.0 && det.abs() > 1e-6 * max_sv * max_sv {
             let norm = [
                 (a / max_sv) as f32,
                 (b / max_sv) as f32,
                 (c / max_sv) as f32,
                 (d / max_sv) as f32,
             ];
-            if norm.iter().all(|v| v.is_finite()) {
+            // Narrowing to f32 can move a near-singular matrix across the
+            // cutoff. Only use max_sv when the stored transform survives.
+            if Self::validated_linear(norm).is_some() {
                 return (max_sv as f32, Some(norm));
             }
         }
@@ -868,7 +866,10 @@ impl StrokeStyle {
     /// Validated invertible 2×2 linear transform `[a, b, c, d]` in `f64`, or
     /// `None` when the stroke is uniform or the transform is degenerate.
     pub fn linear_transform(&self) -> Option<[f64; 4]> {
-        let [a, b, c, d] = self.transform?;
+        Self::validated_linear(self.transform?)
+    }
+
+    fn validated_linear([a, b, c, d]: [f32; 4]) -> Option<[f64; 4]> {
         let (a, b, c, d) = (a as f64, b as f64, c as f64, d as f64);
         if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
             return None;
@@ -2211,8 +2212,8 @@ fn commands_ink_bounds(cmds: &[RenderCommand], bbox: Rect) -> Option<Rect> {
             }
             RenderCommand::StrokePath { path, style, .. } => {
                 if let Some((px0, py0, px1, py1)) = path_rect(path) {
-                    let pad = if style.width.is_finite() && style.width > 0.0 {
-                        let w = style.width as f64;
+                    let w = style.page_space_width_bound() as f64;
+                    let pad = if w > 0.0 {
                         let factor = match style.join {
                             LineJoin::Miter => {
                                 if style.miter_limit.is_finite() {
@@ -3369,6 +3370,40 @@ mod tiling_backdrop_tests {
     }
 
     #[test]
+    fn tiling_ink_and_blend_bounds_include_unnormalized_stroke() {
+        let mut path = Path::new();
+        path.move_to(zpdf_core::Point::new(5.0, 2.0));
+        path.line_to(zpdf_core::Point::new(5.0, 8.0));
+        let tile = tiling_with(vec![
+            RenderCommand::PushBlendGroup {
+                blend_mode: BlendMode::Multiply,
+                isolated: true,
+                knockout: false,
+                bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+                alpha: 1.0,
+                mask: None,
+            },
+            RenderCommand::StrokePath {
+                path,
+                style: StrokeStyle {
+                    width: 1.0,
+                    transform: Some([8.0, 0.0, 0.0, 1.0]),
+                    join: LineJoin::Round,
+                    ..Default::default()
+                },
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+            },
+            RenderCommand::PopBlendGroup,
+        ]);
+        let segments = tile.blend_segments().expect("blend segments");
+        for bounds in [tile.ink_bounds().unwrap(), segments[0].bounds.unwrap()] {
+            assert!(bounds.x0 <= 1.0 && bounds.x1 >= 9.0, "{bounds:?}");
+        }
+    }
+
+    #[test]
     fn stroke_ink_bounds_honor_large_finite_miter_limit() {
         // A width-2 stroke with miter_limit 200 can project a miter tip ~150
         // units beyond its vertex; clamping at 100 would drop neighboring copies
@@ -3705,6 +3740,19 @@ mod tiling_backdrop_tests {
         );
         acct.commit(d_mask2);
         assert_eq!(acct.delta_for_soft_mask(&mask2).added_bytes, 0);
+    }
+
+    #[test]
+    fn stroke_scale_preserves_tiny_ctms_and_validates_stored_precision() {
+        let (scale, transform) = StrokeStyle::from_ctm_linear(1e-13, 0.0, 0.0, 1e-13);
+        assert!(transform.is_none());
+        assert!((scale * 1e14 - 10.0).abs() < 1e-5);
+        let d = 1.000000001e-6;
+        let (scale, transform) = StrokeStyle::from_ctm_linear(1.0, 0.0, 0.0, d);
+        assert!(transform.is_none());
+        assert_eq!(scale, ((1.0 + d) * 0.5) as f32);
+        let (_, transform) = StrokeStyle::from_ctm_linear(1.0, 0.0, 0.0, 1.01e-6);
+        assert!(transform.is_some());
     }
 
     #[test]
