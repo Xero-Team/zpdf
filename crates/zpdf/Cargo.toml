@@ -16,6 +16,10 @@ default = ["cpu-render"]
 cpu-render = ["dep:zpdf-render-cpu"]
 gpu-render = ["dep:zpdf-render-wgpu"]
 
+[[example]]
+name = "font_pack"
+required-features = ["cpu-render"]
+
 [dependencies]
 zpdf-core.workspace = true
 zpdf-parser.workspace = true

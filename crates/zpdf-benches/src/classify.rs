@@ -390,6 +390,7 @@ mod tests {
                     x: i as f32,
                     y: 0.0,
                     advance: 6.0,
+                    x_scale: 1.0,
                 })
                 .collect(),
             paint: Paint::Solid(Color::black()),

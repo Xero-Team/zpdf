@@ -7,18 +7,15 @@ pub struct DisplayList {
     pub page_rect: Rect,
     /// Visual commands executed in order by render backends.
     ///
-    /// Callers that retain [`Self::expanded_glyph_runs`],
-    /// [`Self::pattern_ranges`], or [`Self::type3_glyph_ranges`] must treat
-    /// `commands` as append-only while those ranges are live (do not insert,
-    /// remove, or reorder entries before a recorded range). Call
-    /// [`Self::clear_command_ranges`] (or all three of
-    /// [`Self::clear_expanded_glyph_runs`], [`Self::clear_pattern_ranges`],
-    /// and [`Self::clear_type3_glyph_ranges`]) before mutating `commands`
-    /// in-place so recorded ranges cannot silently refer to different commands.
+    /// Treat `commands` as append-only while command ranges or text clip
+    /// indices are live. Call [`Self::clear_command_ranges`] before removing,
+    /// inserting, or reordering entries in-place so recorded indices cannot
+    /// silently refer to different commands.
     pub commands: Vec<RenderCommand>,
     expanded_glyph_runs: Vec<ExpandedGlyphRun>,
     pattern_ranges: Vec<(usize, usize)>,
     type3_glyph_ranges: Vec<(usize, usize)>,
+    text_clip_glyph_runs: Vec<usize>,
 }
 
 impl DisplayList {
@@ -29,6 +26,7 @@ impl DisplayList {
             expanded_glyph_runs: Vec::new(),
             pattern_ranges: Vec::new(),
             type3_glyph_ranges: Vec::new(),
+            text_clip_glyph_runs: Vec::new(),
         }
     }
 
@@ -36,11 +34,24 @@ impl DisplayList {
         self.commands.push(cmd);
     }
 
+    /// Record a visible glyph run whose outlines also form part of the
+    /// clipping path accumulated until the end of the text object (`ET`).
+    pub fn push_text_clip_glyph_run(&mut self, run: GlyphRun) {
+        self.text_clip_glyph_runs.push(self.commands.len());
+        self.push(RenderCommand::DrawGlyphRun(run));
+    }
+
+    /// Whether the painted run at `index` also contributes to a text clip.
+    pub fn glyph_run_contributes_to_clip(&self, index: usize) -> bool {
+        self.text_clip_glyph_runs.binary_search(&index).is_ok()
+    }
+
     /// Truncate `self.commands` to `len`, dropping incomplete expanded glyph
     /// runs and clipping pattern and Type 3 glyph ranges to the surviving
     /// command prefix.
     pub fn truncate_commands(&mut self, len: usize) {
         self.commands.truncate(len);
+        self.text_clip_glyph_runs.retain(|&i| i < len);
         self.expanded_glyph_runs.retain(|e| e.cmd_end <= len);
         for ranges in [&mut self.pattern_ranges, &mut self.type3_glyph_ranges] {
             ranges.retain_mut(|(start, end)| {
@@ -87,14 +98,14 @@ impl DisplayList {
         });
     }
 
-    /// Discard all command-index-keyed ranges (`expanded_glyph_runs`,
-    /// `pattern_ranges`, and `type3_glyph_ranges`). Call before removing,
+    /// Discard all command ranges and text clip indices. Call before removing,
     /// inserting, or reordering entries in `self.commands` in-place so
     /// recorded ranges cannot silently refer to different commands.
     pub fn clear_command_ranges(&mut self) {
         self.expanded_glyph_runs.clear();
         self.pattern_ranges.clear();
         self.type3_glyph_ranges.clear();
+        self.text_clip_glyph_runs.clear();
     }
 
     /// Discard all recorded expanded glyph runs. When mutating `self.commands`
@@ -212,6 +223,10 @@ impl DisplayList {
             .saturating_add(
                 (self.expanded_glyph_runs.capacity() as u64)
                     .saturating_mul(std::mem::size_of::<ExpandedGlyphRun>() as u64),
+            )
+            .saturating_add(
+                (self.text_clip_glyph_runs.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<usize>() as u64),
             )
             .saturating_add(
                 ((self.pattern_ranges.capacity() + self.type3_glyph_ranges.capacity()) as u64)
@@ -2342,7 +2357,9 @@ mod tests {
             ..PositionedGlyph::default()
         };
         assert_eq!(glyph.code_len, 0);
-        assert_eq!(std::mem::size_of::<PositionedGlyph>(), 20);
+        assert_eq!(glyph.x_scale, 1.0);
+        assert_eq!(glyph.effective_x_scale(), 1.0);
+        assert_eq!(std::mem::size_of::<PositionedGlyph>(), 24);
     }
 
     #[test]
@@ -2428,6 +2445,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -2452,6 +2470,20 @@ mod tests {
 
         dl.clear_expanded_glyph_runs();
         assert!(dl.expanded_glyph_runs().is_empty());
+    }
+
+    #[test]
+    fn text_clip_indices_only_track_surviving_glyph_runs() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        dl.push_text_clip_glyph_run(sample_glyph_run(1));
+        dl.push_text_clip_glyph_run(sample_glyph_run(2));
+        assert!(dl.glyph_run_contributes_to_clip(1));
+        dl.truncate_commands(1);
+        dl.push(RenderCommand::DrawGlyphRun(sample_glyph_run(3)));
+        assert!(dl.glyph_run_contributes_to_clip(0));
+        assert!(!dl.glyph_run_contributes_to_clip(1));
+        dl.clear_command_ranges();
+        assert!(!dl.glyph_run_contributes_to_clip(0));
     }
 
     #[test]
@@ -2580,14 +2612,14 @@ pub struct GlyphRun {
     pub h_scale: f32,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct PositionedGlyph {
     pub glyph_id: u16,
     /// Source byte length of `code` in the PDF text string (`1..=4`), or `0`
     /// when unspecified by a synthetic caller (or via `..PositionedGlyph::default()`),
     /// in which case exporters infer the byte width from the logical font's
     /// CMap or `/ToUnicode` table. Fits in the alignment padding after
-    /// `glyph_id` without increasing struct size (20 bytes).
+    /// `glyph_id`.
     pub code_len: u8,
     /// Raw big-endian source character code bytes from the PDF string (before
     /// CID/CMap mapping). `/ToUnicode` CMaps are keyed by these packed source
@@ -2597,6 +2629,40 @@ pub struct PositionedGlyph {
     pub x: f32,
     pub y: f32,
     pub advance: f32,
+    /// Per-glyph horizontal stretch factor applied to the glyph outline shape
+    /// on top of [`GlyphRun::h_scale`] (`1.0` for embedded fonts; `pdf_width /
+    /// substitute_advance` when a non-embedded font is rendered with a
+    /// substituted face whose metrics differ from the PDF `/Widths`).
+    /// Non-positive or non-finite values normalize to `1.0` via
+    /// [`Self::effective_x_scale`].
+    pub x_scale: f32,
+}
+
+impl Default for PositionedGlyph {
+    fn default() -> Self {
+        Self {
+            glyph_id: 0,
+            code_len: 0,
+            code: 0,
+            x: 0.0,
+            y: 0.0,
+            advance: 0.0,
+            x_scale: 1.0,
+        }
+    }
+}
+
+impl PositionedGlyph {
+    /// Sanitized per-glyph horizontal stretch factor: returns `self.x_scale`
+    /// when finite and strictly positive, otherwise `1.0`.
+    #[inline]
+    pub fn effective_x_scale(&self) -> f32 {
+        if self.x_scale.is_finite() && self.x_scale > 0.0 {
+            self.x_scale
+        } else {
+            1.0
+        }
+    }
 }
 
 // -- Image --

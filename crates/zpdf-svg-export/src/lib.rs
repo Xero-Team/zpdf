@@ -4923,10 +4923,10 @@ impl<'a> SvgWriter<'a> {
         let (x0, y1, scale) = (self.x0, self.y1, self.scale);
         let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
         let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        let mut record_bounds = |pts: &[(f64, f64)], off: (f32, f32)| {
+        let mut record_bounds = |pts: &[(f64, f64)], off: (f32, f32), glyph_h_scale: f64| {
             let tm = &run.transform;
             for &(gx, gy) in pts {
-                let tx = gx / upem * run.font_size as f64 * run.h_scale as f64 + off.0 as f64;
+                let tx = gx / upem * run.font_size as f64 * glyph_h_scale + off.0 as f64;
                 let ty = gy / upem * run.font_size as f64 + off.1 as f64;
                 let px = tm.a * tx + tm.c * ty + tm.e;
                 let py = tm.b * tx + tm.d * ty + tm.f;
@@ -4947,6 +4947,7 @@ impl<'a> SvgWriter<'a> {
                 continue;
             };
             let off = (glyph.x, glyph.y);
+            let glyph_h_scale = (run.h_scale * glyph.effective_x_scale()) as f64;
             let mut ok = true;
             let mut part = String::new();
             for cmd in &outline.commands {
@@ -4956,12 +4957,28 @@ impl<'a> SvgWriter<'a> {
                 }
                 match *cmd {
                     OutlineCommand::MoveTo(x, y) => {
-                        ok &= self.push_glyph_point(&mut part, 'M', &[(x, y)], upem, run, off);
-                        record_bounds(&[(x, y)], off);
+                        ok &= self.push_glyph_point(
+                            &mut part,
+                            'M',
+                            &[(x, y)],
+                            upem,
+                            run,
+                            off,
+                            glyph_h_scale,
+                        );
+                        record_bounds(&[(x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::LineTo(x, y) => {
-                        ok &= self.push_glyph_point(&mut part, 'L', &[(x, y)], upem, run, off);
-                        record_bounds(&[(x, y)], off);
+                        ok &= self.push_glyph_point(
+                            &mut part,
+                            'L',
+                            &[(x, y)],
+                            upem,
+                            run,
+                            off,
+                            glyph_h_scale,
+                        );
+                        record_bounds(&[(x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::QuadTo(x1, y1, x, y) => {
                         ok &= self.push_glyph_point(
@@ -4971,8 +4988,9 @@ impl<'a> SvgWriter<'a> {
                             upem,
                             run,
                             off,
+                            glyph_h_scale,
                         );
-                        record_bounds(&[(x1, y1), (x, y)], off);
+                        record_bounds(&[(x1, y1), (x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
                         ok &= self.push_glyph_point(
@@ -4982,8 +5000,9 @@ impl<'a> SvgWriter<'a> {
                             upem,
                             run,
                             off,
+                            glyph_h_scale,
                         );
-                        record_bounds(&[(x1, y1), (x2, y2), (x, y)], off);
+                        record_bounds(&[(x1, y1), (x2, y2), (x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::Close => part.push('Z'),
                 }
@@ -6367,6 +6386,7 @@ impl<'a> SvgWriter<'a> {
 
     /// Append one SVG path verb whose points run through the glyph transform.
     /// Returns false (caller drops the glyph) on non-finite/corrupt geometry.
+    #[allow(clippy::too_many_arguments)]
     fn push_glyph_point(
         &self,
         d: &mut String,
@@ -6375,15 +6395,16 @@ impl<'a> SvgWriter<'a> {
         upem: f64,
         run: &GlyphRun,
         off: (f32, f32),
+        glyph_h_scale: f64,
     ) -> bool {
         d.push(verb);
         for (i, &(gx, gy)) in points.iter().enumerate() {
             if i > 0 {
                 d.push(' ');
             }
-            // font units → text space; the shape x carries Th (Tz/100), the
-            // offset already includes it (accumulated advance).
-            let tx = gx / upem * run.font_size as f64 * run.h_scale as f64 + off.0 as f64;
+            // font units → text space; the shape x carries Th * glyph.x_scale,
+            // while the offset already includes Th (accumulated advance).
+            let tx = gx / upem * run.font_size as f64 * glyph_h_scale + off.0 as f64;
             let ty = gy / upem * run.font_size as f64 + off.1 as f64;
             let tm = &run.transform;
             let px = tm.a * tx + tm.c * ty + tm.e;
@@ -7488,6 +7509,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 1.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -7961,6 +7983,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -11359,6 +11382,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 16.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(dense_red),
             alpha: 1.0,
@@ -11758,6 +11782,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -11766,6 +11791,7 @@ mod tests {
                     x: 20.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 2,
@@ -11774,6 +11800,7 @@ mod tests {
                     x: 40.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -11878,6 +11905,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 40.0,
+                    x_scale: 1.0,
                 }],
                 paint,
                 alpha: 1.0,
@@ -12013,6 +12041,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12021,6 +12050,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12141,6 +12171,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12149,6 +12180,7 @@ mod tests {
                     x: 20.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12240,6 +12272,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint,
                 alpha: 1.0,
@@ -12339,6 +12372,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12347,6 +12381,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12472,6 +12507,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 8.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Tiling(std::sync::Arc::clone(&tiling)),
                 alpha: 1.0,
@@ -12665,6 +12701,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 20.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -12767,6 +12804,7 @@ mod tests {
             x,
             y: 0.0,
             advance: 20.0,
+            x_scale: 1.0,
         };
         dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
             font_id,
@@ -12989,6 +13027,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Tiling(Arc::clone(&tiling)),
                 alpha: 1.0,
@@ -13093,6 +13132,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 80.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -13213,6 +13253,7 @@ mod tests {
                 x: (i * 20) as f32,
                 y: 0.0,
                 advance: 20.0,
+                x_scale: 1.0,
             })
             .collect();
         let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 20.0));
@@ -13371,6 +13412,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 80.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::black()),
                 alpha: 1.0,
@@ -13530,6 +13572,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Tiling(Arc::clone(&tiling)),
                 alpha: 1.0,
@@ -13786,6 +13829,7 @@ mod tests {
                 x: 50.0,
                 y: 0.0,
                 advance: 60.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14095,6 +14139,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 100.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::black()),
                 alpha: 1.0,
@@ -14475,6 +14520,7 @@ mod tests {
                 x: 10.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14497,6 +14543,7 @@ mod tests {
                 x: 70.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14541,6 +14588,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 0.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14558,6 +14606,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14717,6 +14766,7 @@ mod tests {
                 x: 10.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14739,6 +14789,7 @@ mod tests {
                 x: 70.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14957,6 +15008,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14980,6 +15032,7 @@ mod tests {
                 x: 0.0,
                 y: 20.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -15047,6 +15100,104 @@ mod tests {
         assert!(
             p2_surviving_blue.blue() > 240 && p2_surviving_blue.red() < 15,
             "placement 2 surviving blue bitmap must stay blue (not reuse red slot 0 PNG), got {p2_surviving_blue:?}"
+        );
+    }
+
+    #[test]
+    fn svg_honours_per_glyph_x_scale_matching_cpu_oracle() {
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            std::sync::Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 240.0, 200.0));
+        dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+            font_id,
+            font_size: 100.0,
+            glyphs: vec![
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 10.0,
+                    y: 110.0,
+                    advance: 200.0,
+                    x_scale: 2.0,
+                },
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 10.0,
+                    y: 10.0,
+                    advance: 50.0,
+                    x_scale: 0.5,
+                },
+            ],
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+            transform: Matrix::identity(),
+            h_scale: 1.0,
+        }));
+
+        let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid SVG");
+        let mut svg_pix = resvg::tiny_skia::Pixmap::new(240, 200).expect("pixmap");
+        svg_pix.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                240.0 / tree.size().width(),
+                200.0 / tree.size().height(),
+            ),
+            &mut svg_pix.as_mut(),
+        );
+
+        let mut cpu = zpdf_render_cpu::CpuRenderer::new().with_fonts(&fonts);
+        let cpu_page = cpu.render_display_list(&dl, 1.0).expect("cpu render");
+
+        let x_span = |data: &[u8], y0: u32, y1: u32| -> (u32, u32) {
+            let (mut lo, mut hi) = (u32::MAX, 0u32);
+            for y in y0..y1 {
+                for x in 0..240u32 {
+                    let i = ((y * 240 + x) * 4) as usize;
+                    if data[i] < 200 {
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                    }
+                }
+            }
+            (lo, hi)
+        };
+
+        let (svg_wide_0, svg_wide_1) = x_span(svg_pix.data(), 10, 95);
+        let (svg_narrow_0, svg_narrow_1) = x_span(svg_pix.data(), 105, 195);
+        let (cpu_wide_0, cpu_wide_1) = x_span(&cpu_page.data, 10, 95);
+        let (cpu_narrow_0, cpu_narrow_1) = x_span(&cpu_page.data, 105, 195);
+
+        assert!(
+            svg_wide_0.abs_diff(cpu_wide_0) <= 1 && svg_wide_1.abs_diff(cpu_wide_1) <= 1,
+            "SVG 2x stretched glyph ({svg_wide_0}..={svg_wide_1}) must match CPU ({cpu_wide_0}..={cpu_wide_1})"
+        );
+        assert!(
+            svg_narrow_0.abs_diff(cpu_narrow_0) <= 1 && svg_narrow_1.abs_diff(cpu_narrow_1) <= 1,
+            "SVG 0.5x condensed glyph ({svg_narrow_0}..={svg_narrow_1}) must match CPU ({cpu_narrow_0}..={cpu_narrow_1})"
+        );
+        let wide_w = (svg_wide_1 - svg_wide_0 + 1) as f32;
+        let narrow_w = (svg_narrow_1 - svg_narrow_0 + 1) as f32;
+        assert!(
+            (wide_w / narrow_w - 4.0).abs() < 0.3,
+            "2x vs 0.5x stretched glyphs must have ~4:1 width ratio ({wide_w} vs {narrow_w})"
         );
     }
 }

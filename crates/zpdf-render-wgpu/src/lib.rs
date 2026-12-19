@@ -4783,6 +4783,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 12.0,
+                x_scale: 1.0,
             };
             50_000
         ];
@@ -4877,6 +4878,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 12.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(std::sync::Arc::clone(&tiling)),
             alpha: 1.0,
@@ -4952,6 +4954,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 10.0,
+                x_scale: 1.0,
             })
             .collect();
         let run = zpdf_display_list::GlyphRun {
@@ -5151,6 +5154,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 30.0,
+                x_scale: 1.0,
             })
             .collect();
         let run = zpdf_display_list::GlyphRun {
@@ -5283,6 +5287,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 12.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(std::sync::Arc::clone(&tiling)),
             alpha: 1.0,

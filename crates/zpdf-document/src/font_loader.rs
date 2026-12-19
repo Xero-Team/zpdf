@@ -275,6 +275,24 @@ pub fn load_single_font_dict_with_fallback(
             apply_descriptor_variations(file, dict, comp);
         }
     }
+    // Wait for both /Differences and any inherited Type 1 encoding. Explicit
+    // PDF widths (including /MissingWidth) are always keyed by source code.
+    if matches!(subtype, "Type1" | "MMType1" | "TrueType")
+        && (font.is_substitute || !font.has_font_data())
+        && dict.get("Widths").is_none()
+    {
+        let descriptor = (font.base_font == "Unknown")
+            .then(|| resolve_dict(file, dict, "FontDescriptor"))
+            .flatten();
+        let name = substitute_font_name(&font.base_font, descriptor.as_ref());
+        if let Some(widths) = zpdf_font::standard_fonts::encoded_widths(
+            name,
+            font.encoding.as_ref(),
+            font.cid_widths.default_width(),
+        ) {
+            font.cid_widths = widths;
+        }
+    }
     Ok((font, diagnostics, companion, embedded_file_id))
 }
 
@@ -467,15 +485,13 @@ fn substitute_font_name<'a>(
 }
 
 /// Try to substitute an installed system font for a simple font whose embedded
-/// program is absent or unusable. The PDF /Widths stay authoritative for
-/// advances when present; otherwise the standard-14 metrics (if the name
-/// matches one) seed the widths.
+/// program is absent or unusable. Standard 14 metrics are attached after encoding.
 fn try_system_substitute_simple(
     file: &PdfFile,
     descriptor: Option<&zpdf_core::PdfDict>,
     base_font: &str,
     font_type: PdfFontType,
-    mut cid_widths: CidWidths,
+    cid_widths: CidWidths,
     provider: Option<&FontProvider>,
 ) -> Option<LoadedFont> {
     let hints = descriptor_hints(file, descriptor);
@@ -484,15 +500,6 @@ fn try_system_substitute_simple(
         Some(provider) => provider.find_font(lookup_name, hints, None),
         None => zpdf_font::system::find_system_font(lookup_name, hints, None),
     }?;
-    if cid_widths.is_empty() && !cid_widths.has_authoritative_default() {
-        if let Some(metrics) = zpdf_font::standard_fonts::lookup(lookup_name) {
-            for (code, &w) in metrics.widths.iter().enumerate() {
-                if w > 0 {
-                    cid_widths.set(code as u16, w as f64);
-                }
-            }
-        }
-    }
     LoadedFont::new_substitute(
         font_type,
         base_font.to_string(),
@@ -724,6 +731,15 @@ fn parse_encoding(
             };
             let base = match base_obj {
                 Some(PdfObject::Name(n)) => base_encoding_by_name(n.as_str()),
+                // ISO 32000-1 §9.6.6: /Differences modifies the built-in
+                // encoding when /BaseEncoding is absent. Only use the two
+                // standard names here, never a substring such as "Symbols".
+                None => dict
+                    .get_name("BaseFont")
+                    .ok()
+                    .and_then(|font| font.rsplit('+').next())
+                    .filter(|&name| matches!(name, "Symbol" | "ZapfDingbats"))
+                    .and_then(base_encoding_by_name),
                 _ => None,
             }
             .unwrap_or_else(|| default_simple_base(subtype));
@@ -2830,6 +2846,78 @@ mod tests {
         let mut encoding =
             zpdf_font::encoding::Encoding::from_base(&zpdf_font::encoding::STANDARD_ENCODING);
         apply_differences(None, &dict, &mut encoding);
+    }
+
+    #[test]
+    fn standard_metrics_without_a_face_follow_the_effective_encoding() {
+        let file = PdfFile::parse(crate::test_util::build_pdf(&[
+            "<< /Type /Catalog >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+                /Encoding << /BaseEncoding /StandardEncoding /Differences [105 /W /unknown] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol \
+                /Encoding << /BaseEncoding /Symbol /Differences [65 /Beta] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /StandardEncoding >>",
+        ]))
+        .unwrap();
+        let provider = FontProvider::memory_only();
+        let load =
+            |id| load_single_font_with_provider(&file, ObjectId(id, 0), Some(&provider)).unwrap();
+        let helvetica = load(2);
+        assert!(!helvetica.has_font_data());
+        assert_eq!(helvetica.cid_widths.get_opt(105), Some(944.0));
+        assert_eq!(helvetica.cid_widths.get_opt(106), None);
+        // StandardEncoding 39 is quoteright, not WinAnsi quotesingle.
+        assert_eq!(helvetica.cid_widths.get_opt(39), Some(222.0));
+        assert_eq!(load(3).cid_widths.get_opt(65), Some(667.0));
+        assert_eq!(load(4).cid_widths.get_opt(33), Some(974.0));
+        assert_eq!(load(5).simple_glyph_advance(174, 0), 600.0); // fi
+        assert_eq!(helvetica.cid_widths.get_opt(164), Some(167.0)); // fraction
+        assert_eq!(helvetica.cid_widths.get_opt(174), Some(500.0)); // fi
+        assert_eq!(helvetica.cid_widths.get_opt(175), Some(500.0)); // fl
+    }
+
+    #[test]
+    fn symbolic_differences_preserve_unmodified_builtin_codes() {
+        let file = PdfFile::parse(crate::test_util::build_pdf(&[
+            "<< /Type /Catalog >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol \
+                /Encoding << /Differences [65 /Beta] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Encoding 4 0 R >>",
+            "<< /Type /Encoding /Differences [33 /a2] >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol \
+                /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /Beta] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol \
+                /Encoding << /Differences [65 /Beta] >> /FirstChar 65 /LastChar 66 /Widths [350 475] >>",
+            "<< /Type /Font /Subtype /TrueType /BaseFont /NotoSansSymbols \
+                /Encoding << /Differences [65 /Beta] >> >>",
+        ]))
+        .unwrap();
+        let provider = FontProvider::memory_only();
+        let load =
+            |id| load_single_font_with_provider(&file, ObjectId(id, 0), Some(&provider)).unwrap();
+        // Each override intentionally selects the glyph of the next, untouched code.
+        for (id, first, glyph, advance) in [(2, 65, "Beta", 667.0), (3, 33, "a2", 961.0)] {
+            let font = load(id);
+            assert!(!font.has_font_data());
+            for code in [first, first + 1] {
+                assert_eq!(font.simple_glyph_advance(u16::from(code), 0), advance);
+                assert_eq!(
+                    font.encoding.as_ref().unwrap().glyph_name(code),
+                    Some(glyph)
+                );
+            }
+        }
+        let explicit_base = load(5);
+        assert_eq!(
+            explicit_base.encoding.as_ref().unwrap().glyph_name(66),
+            Some("B")
+        );
+        assert_eq!(explicit_base.cid_widths.get_opt(66), None);
+        let explicit_widths = load(6);
+        assert_eq!(explicit_widths.simple_glyph_advance(65, 0), 350.0);
+        assert_eq!(explicit_widths.simple_glyph_advance(66, 0), 475.0);
+        assert_eq!(load(7).encoding.unwrap().glyph_name(66), Some("B"));
     }
 
     #[test]

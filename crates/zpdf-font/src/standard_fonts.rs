@@ -1,6 +1,7 @@
 //! Built-in metrics for the 14 standard PDF fonts (PDF spec, Appendix D).
 //!
-//! Width tables indexed by WinAnsiEncoding character code (0-255).
+//! Width tables indexed by WinAnsiEncoding (or native Symbol and Zapf
+//! Dingbats codes), supplemented by name for other encodings.
 //! Values are in 1/1000 of a text space unit.
 
 pub struct StandardFontMetrics {
@@ -17,6 +18,137 @@ pub fn lookup(name: &str) -> Option<&'static StandardFontMetrics> {
         .find(|(n, _)| *n == canonical)
         .map(|(_, m)| m)
 }
+
+/// Rebuild missing simple-font widths in source-code order after applying
+/// the font's effective encoding (ISO 32000-1 §9.6.2 and §9.6.6). Unknown
+/// glyph names stay unset so the drawing face can supply its own advance.
+pub fn encoded_widths(
+    name: &str,
+    encoding: Option<&crate::encoding::Encoding>,
+    default_width: f64,
+) -> Option<crate::CidWidths> {
+    use crate::encoding::{SYMBOL_ENCODING, WIN_ANSI_ENCODING, ZAPF_DINGBATS_ENCODING};
+
+    let name = normalize_name(name);
+    let metrics = lookup(name)?;
+    let slots = match name {
+        "Symbol" => &SYMBOL_ENCODING,
+        "ZapfDingbats" => &ZAPF_DINGBATS_ENCODING,
+        _ => &WIN_ANSI_ENCODING,
+    };
+    let by_name = glyph_widths(name, slots, metrics);
+    let mut widths = crate::CidWidths::new(default_width);
+    for code in 0..=u8::MAX {
+        let glyph = match encoding {
+            Some(encoding) => encoding.glyph_name(code),
+            None => slots[code as usize],
+        };
+        if let Some(&width) = glyph.and_then(|g| by_name.get(g)) {
+            widths.set(u16::from(code), f64::from(width));
+        }
+    }
+    Some(widths)
+}
+
+fn glyph_widths(
+    name: &str,
+    slots: &crate::encoding::EncodingTable,
+    metrics: &StandardFontMetrics,
+) -> std::collections::HashMap<&'static str, u16> {
+    let mut by_name = std::collections::HashMap::with_capacity(315);
+    for (&glyph, &width) in slots.iter().zip(metrics.widths) {
+        if let Some(glyph) = glyph {
+            by_name.insert(glyph, width);
+        }
+    }
+    // AFM names available to /Differences even when the native PDF
+    // encoding has no slot for them.
+    match name {
+        "Symbol" => {
+            by_name.insert("apple", 790);
+        }
+        "ZapfDingbats" => by_name.extend([
+            ("a89", 390),
+            ("a90", 390),
+            ("a93", 317),
+            ("a94", 317),
+            ("a91", 276),
+            ("a92", 276),
+            ("a205", 509),
+            ("a85", 509),
+            ("a206", 410),
+            ("a86", 410),
+            ("a87", 234),
+            ("a88", 234),
+            ("a95", 334),
+            ("a96", 334),
+        ]),
+        _ => {
+            let column = match name {
+                "Helvetica" | "Helvetica-Oblique" => 0,
+                "Helvetica-Bold" | "Helvetica-BoldOblique" => 1,
+                "Times-Roman" => 2,
+                "Times-Bold" => 3,
+                "Times-Italic" => 4,
+                "Times-BoldItalic" => 5,
+                _ => 6, // All Courier faces are monospaced.
+            };
+            for &(names, widths) in EXTRA_LATIN_WIDTHS {
+                for &glyph in names {
+                    by_name.insert(glyph, widths[column]);
+                }
+            }
+        }
+    }
+    by_name
+}
+
+// Adobe Core 14 AFM advances for glyphs outside WinAnsi, grouped by identical
+// widths. Columns are Helvetica (regular, bold), Times (roman, bold, italic,
+// bold italic), Courier. Oblique Helvetica and Courier use their upright widths.
+#[rustfmt::skip]
+static EXTRA_LATIN_WIDTHS: &[(&[&str], [u16; 7])] = &[
+    (&["Abreve", "Amacron", "Aogonek"], [667, 722, 722, 722, 611, 667, 600]),
+    (&["Cacute", "Ccaron"], [722, 722, 667, 722, 667, 667, 600]),
+    (&["Dcaron", "Dcroat", "Uhungarumlaut", "Umacron", "Uogonek", "Uring"], [722, 722, 722, 722, 722, 722, 600]),
+    (&["Delta"], [612, 612, 612, 612, 612, 612, 600]),
+    (&["Ecaron", "Edotaccent", "Emacron", "Eogonek"], [667, 667, 611, 667, 611, 667, 600]),
+    (&["Gbreve", "Gcommaaccent", "Ohungarumlaut", "Omacron"], [778, 778, 722, 778, 722, 722, 600]),
+    (&["Idotaccent", "Imacron", "Iogonek"], [278, 278, 333, 389, 333, 389, 600]),
+    (&["Kcommaaccent"], [667, 722, 722, 778, 667, 667, 600]),
+    (&["Lacute", "Lcommaaccent", "Lslash"], [556, 611, 611, 667, 556, 611, 600]),
+    (&["Lcaron"], [556, 611, 611, 667, 611, 611, 600]),
+    (&["Nacute", "Ncaron", "Ncommaaccent"], [722, 722, 722, 722, 667, 722, 600]),
+    (&["Racute", "Rcaron", "Rcommaaccent"], [722, 722, 667, 722, 611, 667, 600]),
+    (&["Sacute", "Scedilla", "Scommaaccent"], [667, 667, 556, 556, 500, 556, 600]),
+    (&["Tcaron", "Tcommaaccent", "Zacute", "Zdotaccent"], [611, 611, 611, 667, 556, 611, 600]),
+    (&["abreve", "amacron", "aogonek"], [556, 556, 444, 500, 500, 500, 600]),
+    (&["breve", "caron", "dotaccent", "hungarumlaut", "ogonek", "ring"], [333, 333, 333, 333, 333, 333, 600]),
+    (&["cacute", "ccaron"], [500, 556, 444, 444, 444, 444, 600]),
+    (&["commaaccent"], [250, 250, 250, 250, 250, 250, 600]),
+    (&["dcaron"], [643, 743, 588, 672, 544, 608, 600]),
+    (&["dcroat"], [556, 611, 500, 556, 500, 500, 600]),
+    (&["dotlessi", "imacron"], [278, 278, 278, 278, 278, 278, 600]),
+    (&["ecaron", "edotaccent", "emacron", "eogonek"], [556, 556, 444, 444, 444, 444, 600]),
+    (&["fi", "fl"], [500, 611, 556, 556, 500, 556, 600]),
+    (&["fraction"], [167, 167, 167, 167, 167, 167, 600]),
+    (&["gbreve", "gcommaaccent", "ohungarumlaut", "omacron"], [556, 611, 500, 500, 500, 500, 600]),
+    (&["greaterequal", "lessequal", "notequal"], [549, 549, 549, 549, 549, 549, 600]),
+    (&["iogonek", "lacute", "lcommaaccent", "lslash"], [222, 278, 278, 278, 278, 278, 600]),
+    (&["kcommaaccent"], [500, 556, 500, 556, 444, 500, 600]),
+    (&["lcaron"], [299, 400, 344, 394, 300, 382, 600]),
+    (&["lozenge"], [471, 494, 471, 494, 471, 494, 600]),
+    (&["minus"], [584, 584, 564, 570, 675, 606, 600]),
+    (&["nacute", "ncaron", "ncommaaccent", "uhungarumlaut", "umacron", "uogonek", "uring"], [556, 611, 500, 556, 500, 556, 600]),
+    (&["partialdiff"], [476, 494, 476, 494, 476, 494, 600]),
+    (&["racute", "rcaron", "rcommaaccent"], [333, 389, 333, 444, 389, 389, 600]),
+    (&["radical"], [453, 549, 453, 549, 453, 549, 600]),
+    (&["sacute", "scedilla", "scommaaccent"], [500, 556, 389, 389, 389, 389, 600]),
+    (&["summation"], [600, 600, 600, 600, 600, 600, 600]),
+    (&["tcaron"], [317, 389, 326, 416, 300, 366, 600]),
+    (&["tcommaaccent"], [278, 333, 278, 333, 278, 278, 600]),
+    (&["zacute", "zdotaccent"], [500, 500, 444, 444, 389, 389, 600]),
+];
 
 fn normalize_name(name: &str) -> &str {
     match name {
@@ -442,14 +574,18 @@ static SYMBOL_WIDTHS: [u16; 256] = [
     549,521,549,603,439,576,713,686,493,686,494,480,200,480,549,0,
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-//  (Euro)                                         ϒ   ′   ≤   ⁄   ∞   ƒ
-    0,620,247,549,167,713,500,753,753,753,753,1042,987,603,987,603,
-//  ♣   ♦   ♥   ♠   ↔   ←   ↑   →   ↓   °   ±   ″   ≥   ×   ∝   ∂
-    400,549,411,500,549,549,549,549,549,549,549,549,549,549,549,494,
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+//  160-175
+    750,620,247,549,167,713,500,753,753,753,753,1042,987,603,987,603,
+//  176-191
+    400,549,411,549,549,713,494,460,549,549,549,549,1000,603,1000,658,
+//  192-207
+    823,686,795,987,768,768,823,768,768,713,713,713,713,713,713,713,
+//  208-223
+    768,713,790,790,890,823,549,250,713,603,603,1042,987,603,987,603,
+//  224-239
+    494,329,790,790,786,713,384,384,384,384,384,384,494,494,494,494,
+//  240-255
+    0,329,274,686,686,686,384,384,384,384,384,384,494,494,494,0,
 ];
 
 // ZapfDingbats
@@ -484,3 +620,38 @@ static ZAPF_DINGBATS_WIDTHS: [u16; 256] = [
 //  240-255
     0,874,760,946,771,865,771,888,967,888,831,873,927,970,918,0,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoding::{Encoding, STANDARD_ENCODING, SYMBOL_ENCODING, ZAPF_DINGBATS_ENCODING};
+
+    #[test]
+    fn standard_fonts_cover_native_encodings_and_all_afm_names() {
+        for &(name, ref metrics) in STANDARD_FONTS {
+            let (slots, native, count) = match name {
+                "Symbol" => (&SYMBOL_ENCODING, &SYMBOL_ENCODING, 190),
+                "ZapfDingbats" => (&ZAPF_DINGBATS_ENCODING, &ZAPF_DINGBATS_ENCODING, 202),
+                _ => (&crate::encoding::WIN_ANSI_ENCODING, &STANDARD_ENCODING, 315),
+            };
+            let by_name = glyph_widths(name, slots, metrics);
+            assert_eq!(by_name.len(), count, "{name}");
+            assert!(by_name.values().all(|&width| width > 0), "{name}");
+            let mut encoding = Encoding::from_base(native);
+            let first = native.iter().flatten().next().unwrap();
+            encoding.apply_difference(1, first);
+            let widths = encoded_widths(name, Some(&encoding), 1000.0).unwrap();
+            for code in 0..=u8::MAX {
+                if let Some(glyph) = encoding.glyph_name(code) {
+                    assert_eq!(
+                        widths.get_opt(u16::from(code)),
+                        Some(f64::from(by_name[glyph])),
+                        "{name} {code} /{glyph}"
+                    );
+                } else {
+                    assert_eq!(widths.get_opt(u16::from(code)), None, "{name} {code}");
+                }
+            }
+        }
+    }
+}

@@ -6112,7 +6112,7 @@ impl<'a> CpuRenderer<'a> {
                 &outline,
                 upem,
                 run.font_size,
-                run.h_scale,
+                run.h_scale * glyph.effective_x_scale(),
                 &run.transform,
                 glyph.x,
                 glyph.y,
@@ -6165,7 +6165,13 @@ impl<'a> CpuRenderer<'a> {
             // Transform each glyph outline point:
             // glyph_coord (font units) → text space → user space → page space → pixel space
             let skia_path = self.build_outline_transformed_path(
-                &outline, upem, font_size, h_scale, tm, glyph.x, glyph.y,
+                &outline,
+                upem,
+                font_size,
+                h_scale * glyph.effective_x_scale(),
+                tm,
+                glyph.x,
+                glyph.y,
             );
             if let Some(path) = skia_path {
                 let painted = if let Some(ref mut pixmap) = self.pixmap {
@@ -9784,6 +9790,7 @@ mod tests {
                 x: 1.0,
                 y: 1.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             transform: zpdf_core::Matrix::identity(),
             paint: Paint::Solid(Color::black()),
@@ -10474,6 +10481,7 @@ mod tests {
                     x: k as f32 * 12.0,
                     y: 0.0,
                     advance: 12.0,
+                    x_scale: 1.0,
                 })
                 .collect(),
             paint: Paint::Solid(Color::rgb(0.0, 0.0, 0.0)),
@@ -10551,6 +10559,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 12.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::rgb(0.0, 0.0, 0.0)),
             alpha: 1.0,
@@ -10638,6 +10647,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 12.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(mul_tile),
             alpha: 1.0,
@@ -10677,6 +10687,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 12.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(norm_tile),
             alpha: 1.0,
@@ -12537,6 +12548,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12545,6 +12557,7 @@ mod tests {
                     x: 20.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12647,6 +12660,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 40.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12655,6 +12669,7 @@ mod tests {
                     x: 40.0,
                     y: 0.0,
                     advance: 40.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12798,6 +12813,7 @@ mod tests {
             x,
             y: 0.0,
             advance: 20.0,
+            x_scale: 1.0,
         };
         let extract_mask_inline_arcs = |renderer: &CpuRenderer<'_>| {
             let mut arcs: Vec<Arc<zpdf_display_list::InlineImage>> = Vec::new();
@@ -12970,6 +12986,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 80.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -13219,6 +13236,7 @@ mod tests {
                 x: (i * 20) as f32,
                 y: 0.0,
                 advance: 20.0,
+                x_scale: 1.0,
             })
             .collect();
         let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 20.0));
@@ -13372,6 +13390,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 80.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::black()),
                 alpha: 1.0,

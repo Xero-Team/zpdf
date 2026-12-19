@@ -6,12 +6,16 @@ Text and image placement applies the display-list transform, including
 translation, scaling, rotation and reflection. Rotated/reflected objects use
 the `SlideElement::Transformed` wrapper and translucent native paints (solid
 fills, strokes, and text) use the `SlideElement::Opacity` wrapper (serialized
-as DrawingML `<a:alpha val="..."/>`); exhaustive enum matches must handle both
-wrappers (e.g. recursively unwrapping `element` while combining transform/alpha
-modifiers), while existing opaque/untransformed `TextBox`/`Rectangle`/`Ellipse`/
-`Line`/`FreeformPath`/`Image` construction is unchanged. Sheared bitmaps,
+as DrawingML `<a:alpha val="..."/>`). Exhaustive enum matches must handle both
+wrappers by unwrapping `element` and combining the modifiers. Sheared bitmaps,
 masks, clips, knockout groups, and non-Normal blends flatten to cropped PNGs
 when no exact editable DrawingML equivalent exists.
+
+Set `SlideElement::TextBox::fit_to_ink` to `false` for ordinary auto-fitting
+text. For uniformly stretched substitute glyphs, the exporter can keep the
+text editable by fitting it to the scaled outline bounds with DrawingML's
+`textPlain` warp. Mixed scales, custom glyph spacing, and scaled fills that
+may contribute to a text clip use cropped PNGs to preserve the glyph shapes.
 
 ## Overview
 
