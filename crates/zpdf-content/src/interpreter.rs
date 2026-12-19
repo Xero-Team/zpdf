@@ -105,6 +105,13 @@ pub struct ContentInterpreter<'a> {
     image_mask_cache: HashMap<(ObjectId, [u8; 3], u32, u32), zpdf_display_list::ImageId>,
     /// Decoded size of each stencil in `image_mask_cache`.
     image_mask_sizes: HashMap<ObjectId, (u32, u32)>,
+    /// Cache for colour image XObjects painted under an active ExtGState
+    /// `/TR` or `/TR2` transfer function, kept separate from `image_obj_cache`
+    /// so transferred and un-transferred draws of the same XObject never alias.
+    transferred_image_cache:
+        HashMap<(ObjectId, TransferFunctions, u32, u32), zpdf_display_list::ImageId>,
+    /// Decoded size of each colour image XObject seen under `/TR` or `/TR2`.
+    transferred_image_sizes: HashMap<ObjectId, (u32, u32)>,
     /// Decoded size of each image XObject in `image_obj_cache`, and its pixels
     /// while they are retained to filter further footprints.
     image_sources: HashMap<ObjectId, ImageSource>,
@@ -662,6 +669,7 @@ struct InheritedGraphicsStateKey {
     fill_cs: u8,
     stroke_cs: u8,
     rendering_intent: u8,
+    transfer_fn: Option<TransferFunctions>,
     fill_overprint: bool,
     stroke_overprint: bool,
     overprint_mode: u8,
@@ -740,6 +748,7 @@ impl InheritedGraphicsStateKey {
             fill_cs,
             stroke_cs,
             rendering_intent: Self::intent_tag(state.rendering_intent),
+            transfer_fn: state.transfer_fn.clone(),
             fill_overprint: state.fill_overprint,
             stroke_overprint: state.stroke_overprint,
             overprint_mode: state.overprint_mode,
@@ -1316,6 +1325,66 @@ enum Type3InlineColorKey {
     },
 }
 
+/// Active graphics-state transfer functions from ExtGState `/TR` or `/TR2`
+/// (ISO 32000-1 §10.5, Table 58).
+///
+/// Pre-sampled into three 256-entry RGB lookup tables (`[R, G, B]`). Identity
+/// transfer functions normalize to `None` in `GraphicsState::transfer_fn` so
+/// ordinary documents incur zero per-paint overhead.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TransferFunctions {
+    rgb: std::sync::Arc<[[u8; 256]; 3]>,
+}
+
+impl TransferFunctions {
+    fn from_luts(luts: [[u8; 256]; 3]) -> Option<Self> {
+        let is_identity = luts
+            .iter()
+            .all(|lut| lut.iter().enumerate().all(|(i, &v)| v == i as u8));
+        (!is_identity).then(|| Self {
+            rgb: std::sync::Arc::new(luts),
+        })
+    }
+
+    fn apply_color(&self, c: Color) -> Color {
+        let [r_lut, g_lut, b_lut] = &*self.rgb;
+        let map = |v: f32, lut: &[u8; 256]| -> f32 {
+            let idx = (v.clamp(0.0, 1.0) * 255.0).round() as usize;
+            lut[idx.min(255)] as f32 / 255.0
+        };
+        Color {
+            r: map(c.r, r_lut),
+            g: map(c.g, g_lut),
+            b: map(c.b, b_lut),
+            a: c.a,
+        }
+    }
+
+    fn apply_rgba_bytes(&self, data: &mut [u8], premultiplied: bool) {
+        let [r_lut, g_lut, b_lut] = &*self.rgb;
+        for px in data.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            if a == 0 {
+                continue;
+            }
+            if !premultiplied || a == 255 {
+                px[0] = r_lut[px[0] as usize];
+                px[1] = g_lut[px[1] as usize];
+                px[2] = b_lut[px[2] as usize];
+            } else {
+                let a32 = u32::from(a);
+                let half = a32 / 2;
+                let ur = ((u32::from(px[0]) * 255 + half) / a32).min(255) as usize;
+                let ug = ((u32::from(px[1]) * 255 + half) / a32).min(255) as usize;
+                let ub = ((u32::from(px[2]) * 255 + half) / a32).min(255) as usize;
+                px[0] = ((u32::from(r_lut[ur]) * a32 + 127) / 255) as u8;
+                px[1] = ((u32::from(g_lut[ug]) * a32 + 127) / 255) as u8;
+                px[2] = ((u32::from(b_lut[ub]) * a32 + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GraphicsState {
     ctm: Matrix,
@@ -1356,6 +1425,9 @@ struct GraphicsState {
     /// Colour rendering intent (`ri` operator / ExtGState /RI). Applied when
     /// compiling ICCBased profiles into transforms.
     rendering_intent: zpdf_color::RenderIntent,
+    /// ExtGState `/TR` or `/TR2` transfer functions (ISO 32000-1 §10.5).
+    /// `None` represents `/Identity` / `/Default`.
+    transfer_fn: Option<TransferFunctions>,
     /// ExtGState /op — nonstroking (fill/text-fill/image) overprint (8.6.7).
     fill_overprint: bool,
     /// ExtGState /OP — stroking (and text-stroke) overprint (8.6.7).
@@ -1406,6 +1478,7 @@ impl Default for GraphicsState {
             blend_mode: BlendMode::Normal,
             soft_mask: None,
             rendering_intent: zpdf_color::RenderIntent::RelativeColorimetric,
+            transfer_fn: None,
             fill_overprint: false,
             stroke_overprint: false,
             overprint_mode: 0,
@@ -1503,6 +1576,8 @@ impl<'a> ContentInterpreter<'a> {
             image_obj_cache: HashMap::new(),
             image_mask_cache: HashMap::new(),
             image_mask_sizes: HashMap::new(),
+            transferred_image_cache: HashMap::new(),
+            transferred_image_sizes: HashMap::new(),
             image_sources: HashMap::new(),
             retained_image_bytes: 0,
             image_downscale_scale: 0.0,
@@ -4813,9 +4888,12 @@ impl<'a> ContentInterpreter<'a> {
         let shading_started = zpdf_core::time::Instant::now();
         let buf = crate::shading::rasterize(def, region, w, h);
         self.stats.shading_ns += shading_started.elapsed().as_nanos() as u64;
-        let Some(buf) = buf else {
+        let Some(mut buf) = buf else {
             return false;
         };
+        if let Some(tr) = &self.current.transfer_fn {
+            tr.apply_rgba_bytes(&mut buf, true);
+        }
         self.stats.shading_rasters += 1;
         let image = zpdf_image::DecodedImage {
             width: w,
@@ -5426,6 +5504,17 @@ impl<'a> ContentInterpreter<'a> {
             if let Ok(ri) = dict.get_name("RI") {
                 self.current.rendering_intent = zpdf_color::RenderIntent::from_pdf_name(ri);
             }
+            // /TR2 and /TR: transfer functions (ISO 32000-1 §10.5, Table 58).
+            // `/TR2` takes precedence over `/TR` when both appear in the same dict.
+            if let Some(tr2) = dict.get("TR2") {
+                if let Some(parsed) = self.parse_ext_gstate_transfer(tr2, true) {
+                    self.current.transfer_fn = parsed;
+                }
+            } else if let Some(tr) = dict.get("TR") {
+                if let Some(parsed) = self.parse_ext_gstate_transfer(tr, false) {
+                    self.current.transfer_fn = parsed;
+                }
+            }
         }
         // /BM: a name or an array of names (use the first supported one).
         let bm_name = match dict.get("BM") {
@@ -5466,6 +5555,81 @@ impl<'a> ContentInterpreter<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Sample one 1-input PDF transfer function into a 256-entry 8-bit LUT.
+    /// Returns `None` if the object is neither `/Identity` nor a valid 1-input
+    /// function that evaluates on `[0, 1]`.
+    fn sample_transfer_channel(&self, obj: &PdfObject) -> Option<[u8; 256]> {
+        let identity_lut = || std::array::from_fn(|i| i as u8);
+        if matches!(&self.resolve_plain(obj), PdfObject::Name(n) if n.as_str() == "Identity") {
+            return Some(identity_lut());
+        }
+        let f = self.parse_function(obj)?;
+        let mut lut = [0u8; 256];
+        let mut any_ok = false;
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let x = i as f64 / 255.0;
+            let out = match f.eval(&[x]).and_then(|v| v.first().copied()) {
+                Some(v) => {
+                    any_ok = true;
+                    v
+                }
+                None => x,
+            };
+            *slot = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        any_ok.then_some(lut)
+    }
+
+    /// Parse ExtGState `/TR` or `/TR2` (ISO 32000-1 §10.5, Table 58).
+    /// Returns `Some(None)` for `/Identity` (or `/Default` on `/TR2`),
+    /// `Some(Some(tf))` for active non-identity transfer functions, and `None`
+    /// for malformed entries (leaving the current state unchanged).
+    fn parse_ext_gstate_transfer(
+        &self,
+        obj: &PdfObject,
+        allow_default: bool,
+    ) -> Option<Option<TransferFunctions>> {
+        match self.resolve_plain(obj) {
+            PdfObject::Name(n) if n.as_str() == "Identity" => Some(None),
+            PdfObject::Name(n) if allow_default && n.as_str() == "Default" => Some(None),
+            PdfObject::Name(_) => None,
+            PdfObject::Array(arr) => {
+                if arr.len() != 4 {
+                    return None;
+                }
+                // Validate all 4 entries (ISO 32000-1 Table 58); on an RGB
+                // output device, the first three apply to R, G, and B.
+                let r = self.sample_transfer_channel(&arr[0])?;
+                let g = self.sample_transfer_channel(&arr[1])?;
+                let b = self.sample_transfer_channel(&arr[2])?;
+                let _k = self.sample_transfer_channel(&arr[3])?;
+                Some(TransferFunctions::from_luts([r, g, b]))
+            }
+            _ => {
+                let lut = self.sample_transfer_channel(obj)?;
+                Some(TransferFunctions::from_luts([lut, lut, lut]))
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_transfer_color(&self, c: Color) -> Color {
+        match &self.current.transfer_fn {
+            Some(tr) => tr.apply_color(c),
+            None => c,
+        }
+    }
+
+    #[inline]
+    fn effective_fill_color(&self) -> Color {
+        self.apply_transfer_color(self.current.fill_color)
+    }
+
+    #[inline]
+    fn effective_stroke_color(&self) -> Color {
+        self.apply_transfer_color(self.current.stroke_color)
     }
 
     /// Resolve an ExtGState `/SMask`, reusing a cached [`SoftMask`] when the
@@ -5562,6 +5726,10 @@ impl<'a> ContentInterpreter<'a> {
         self.current.blend_mode = BlendMode::Normal;
         self.current.fill_alpha = 1.0;
         self.current.stroke_alpha = 1.0;
+        // Soft masks have their own `/TR` transfer function (ISO 32000-1
+        // §11.6.5.2); clear the outer page's output transfer function so it
+        // does not alter mask opacity.
+        self.current.transfer_fn = None;
         // The detached mask display list starts unclipped; clear inherited
         // clip bounds and clip_elision_bounds so clips and shadings inside /G
         // are never clipped or elided against the outer page's clip (which is
@@ -5684,6 +5852,10 @@ impl<'a> ContentInterpreter<'a> {
         self.current.blend_mode = BlendMode::Normal;
         self.current.fill_alpha = 1.0;
         self.current.stroke_alpha = 1.0;
+        // Soft masks have their own `/TR` transfer function (ISO 32000-1
+        // §11.6.5.2); clear the outer page's output transfer function so it
+        // does not alter mask opacity.
+        self.current.transfer_fn = None;
         self.current.clip_bounds = None;
         self.current.clip_elision_bounds = None;
 
@@ -5825,48 +5997,63 @@ impl<'a> ContentInterpreter<'a> {
         }
         let transform = self.current.ctm;
 
+        let active_transfer = self.current.transfer_fn.clone();
         if embed_type3_inline {
-            if let Some(&(width, height)) = self.image_mask_sizes.get(&obj_id) {
-                if cs_produces_no_marks(&self.current.fill_cs) {
-                    return;
-                }
-                let footprint = self.image_footprint(&transform, width, height);
-                let key = (obj_id, Some(self.fill_rgb_u8()), footprint);
-                if let Some(inline) = self.type3_inline_xobject_cache.get(&key).cloned() {
-                    self.emit_inline_image_draw(inline, transform);
-                    return;
-                }
-                if self
-                    .type3_rejected_xobject_footprints
-                    .contains(&(obj_id, footprint))
+            if active_transfer.is_none() {
+                if let Some(&(width, height)) = self.image_mask_sizes.get(&obj_id) {
+                    if cs_produces_no_marks(&self.current.fill_cs) {
+                        return;
+                    }
+                    let footprint = self.image_footprint(&transform, width, height);
+                    let key = (obj_id, Some(self.fill_rgb_u8()), footprint);
+                    if let Some(inline) = self.type3_inline_xobject_cache.get(&key).cloned() {
+                        self.emit_inline_image_draw(inline, transform);
+                        return;
+                    }
+                    if self
+                        .type3_rejected_xobject_footprints
+                        .contains(&(obj_id, footprint))
+                    {
+                        self.type3_image_dropped = true;
+                        return;
+                    }
+                } else if let Some(&(width, height)) = self.type3_inline_xobject_sizes.get(&obj_id)
                 {
-                    self.type3_image_dropped = true;
-                    return;
-                }
-            } else if let Some(&(width, height)) = self.type3_inline_xobject_sizes.get(&obj_id) {
-                let footprint = self.image_footprint(&transform, width, height);
-                let key = (obj_id, None, footprint);
-                if let Some(inline) = self.type3_inline_xobject_cache.get(&key).cloned() {
-                    self.emit_inline_image_draw(inline, transform);
-                    return;
-                }
-                if self
-                    .type3_rejected_xobject_footprints
-                    .contains(&(obj_id, footprint))
-                {
-                    self.type3_image_dropped = true;
-                    return;
+                    let footprint = self.image_footprint(&transform, width, height);
+                    let key = (obj_id, None, footprint);
+                    if let Some(inline) = self.type3_inline_xobject_cache.get(&key).cloned() {
+                        self.emit_inline_image_draw(inline, transform);
+                        return;
+                    }
+                    if self
+                        .type3_rejected_xobject_footprints
+                        .contains(&(obj_id, footprint))
+                    {
+                        self.type3_image_dropped = true;
+                        return;
+                    }
                 }
             }
         } else {
             // Fast path: this image object is already stored at the size this
             // draw uses — re-emit it under the current CTM/alpha without
             // re-decoding (huge win for repeated symbols).
-            if let Some(image_id) = self.stored_image(obj_id, &transform) {
+            if let Some(tr) = &active_transfer {
+                if let Some(&(width, height)) = self.transferred_image_sizes.get(&obj_id) {
+                    let (fw, fh) = self.image_footprint(&transform, width, height);
+                    if let Some(&image_id) =
+                        self.transferred_image_cache
+                            .get(&(obj_id, tr.clone(), fw, fh))
+                    {
+                        self.emit_image_draw(image_id, transform, false);
+                        return;
+                    }
+                }
+            } else if let Some(image_id) = self.stored_image(obj_id, &transform) {
                 self.emit_image_draw(image_id, transform, false);
                 return;
             }
-            if self.rejected_image_objects.contains(&obj_id) {
+            if active_transfer.is_none() && self.rejected_image_objects.contains(&obj_id) {
                 self.type3_image_dropped = true;
                 return;
             }
@@ -5883,17 +6070,19 @@ impl<'a> ContentInterpreter<'a> {
             }
             // A new footprint of a known image comes from its retained source
             // rather than from decoding the stream again.
-            match self.store_from_retained(obj_id, &transform) {
-                Stored::Image(image_id) => {
-                    self.emit_image_draw(image_id, transform, false);
-                    return;
+            if active_transfer.is_none() {
+                match self.store_from_retained(obj_id, &transform) {
+                    Stored::Image(image_id) => {
+                        self.emit_image_draw(image_id, transform, false);
+                        return;
+                    }
+                    Stored::Skipped => {
+                        self.type3_image_dropped = true;
+                        self.rejected_image_objects.insert(obj_id);
+                        return;
+                    }
+                    Stored::NeedsDecode => {}
                 }
-                Stored::Skipped => {
-                    self.type3_image_dropped = true;
-                    self.rejected_image_objects.insert(obj_id);
-                    return;
-                }
-                Stored::NeedsDecode => {}
             }
         }
 
@@ -5946,6 +6135,7 @@ impl<'a> ContentInterpreter<'a> {
         // converted source row, not a full-resolution RGBA allocation. Later
         // sizes retain the existing two-decode/source-retention policy.
         if !embed_type3_inline
+            && active_transfer.is_none()
             && self.image_downscale_scale > 0.0
             && !self.image_sources.contains_key(&obj_id)
         {
@@ -6030,21 +6220,33 @@ impl<'a> ContentInterpreter<'a> {
             );
         }
 
+        // Apply graphics-state `/TR`/`/TR2` to colour images (stencils already
+        // baked the transferred fill colour via `self.fill_rgb_u8()`).
+        if !image.is_image_mask {
+            if let Some(tr) = &active_transfer {
+                tr.apply_rgba_bytes(&mut image.data, image.premultiplied);
+            }
+        }
+
         if embed_type3_inline {
             let is_mask = image.is_image_mask;
             let (src_w, src_h) = (image.width, image.height);
-            if is_mask {
-                self.image_mask_sizes.insert(obj_id, (src_w, src_h));
-            } else {
-                self.type3_inline_xobject_sizes
-                    .insert(obj_id, (src_w, src_h));
+            if active_transfer.is_none() {
+                if is_mask {
+                    self.image_mask_sizes.insert(obj_id, (src_w, src_h));
+                } else {
+                    self.type3_inline_xobject_sizes
+                        .insert(obj_id, (src_w, src_h));
+                }
             }
             let footprint = self.image_footprint(&transform, src_w, src_h);
             let color_key = is_mask.then(|| self.fill_rgb_u8());
             if let Some(inline) = self.emit_draw_inline_image(image) {
-                self.type3_inline_xobject_cache
-                    .insert((obj_id, color_key, footprint), inline);
-            } else {
+                if active_transfer.is_none() {
+                    self.type3_inline_xobject_cache
+                        .insert((obj_id, color_key, footprint), inline);
+                }
+            } else if active_transfer.is_none() {
                 self.type3_rejected_xobject_footprints
                     .insert((obj_id, footprint));
             }
@@ -6064,6 +6266,19 @@ impl<'a> ContentInterpreter<'a> {
             };
             self.image_mask_cache.insert(key, image_id);
             self.emit_image_draw(image_id, transform, true);
+            return;
+        }
+        if let Some(tr) = active_transfer {
+            self.transferred_image_sizes
+                .insert(obj_id, (image.width, image.height));
+            let image = self.fit_image_to_footprint(image, &transform);
+            let (w, h) = (image.width, image.height);
+            let Some(image_id) = self.admit_image(image) else {
+                return;
+            };
+            self.transferred_image_cache
+                .insert((obj_id, tr, w, h), image_id);
+            self.emit_image_draw(image_id, transform, false);
             return;
         }
         // Insert once and remember the id so repeat draws skip the decode above.
@@ -6592,35 +6807,36 @@ impl<'a> ContentInterpreter<'a> {
                 }),
             }
         };
-        let type3_cache_key =
-            if let (Some((font_id, glyph_id, idx)), Some(color_key)) = (type3_slot, color_key) {
-                let w = norm
-                    .get_i64("Width")
-                    .ok()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0);
-                let h = norm
-                    .get_i64("Height")
-                    .ok()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0);
-                let footprint = self.image_footprint(&self.current.ctm, w, h);
-                let key = (font_id, glyph_id, idx, color_key, footprint);
-                if embed_type3_inline {
-                    if let Some(image) = self.type3_inline_fallback_cache.get(&key) {
-                        self.emit_inline_image_draw(std::sync::Arc::clone(image), self.current.ctm);
-                        return;
-                    }
-                } else if let Some(&(image_id, cached_is_mask)) =
-                    self.type3_inline_image_cache.get(&key)
-                {
-                    self.emit_image_draw(image_id, self.current.ctm, cached_is_mask);
+        let type3_cache_key = if self.current.transfer_fn.is_some() && !is_mask {
+            None
+        } else if let (Some((font_id, glyph_id, idx)), Some(color_key)) = (type3_slot, color_key) {
+            let w = norm
+                .get_i64("Width")
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let h = norm
+                .get_i64("Height")
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let footprint = self.image_footprint(&self.current.ctm, w, h);
+            let key = (font_id, glyph_id, idx, color_key, footprint);
+            if embed_type3_inline {
+                if let Some(image) = self.type3_inline_fallback_cache.get(&key) {
+                    self.emit_inline_image_draw(std::sync::Arc::clone(image), self.current.ctm);
                     return;
                 }
-                Some(key)
-            } else {
-                None
-            };
+            } else if let Some(&(image_id, cached_is_mask)) =
+                self.type3_inline_image_cache.get(&key)
+            {
+                self.emit_image_draw(image_id, self.current.ctm, cached_is_mask);
+                return;
+            }
+            Some(key)
+        } else {
+            None
+        };
         let decoded = match zpdf_parser::filters::decode_stream_borrowed_with_limits(
             &data,
             &norm,
@@ -6649,7 +6865,12 @@ impl<'a> ContentInterpreter<'a> {
             colorspace,
             &self.parse_limits,
         ) {
-            Ok(img) => {
+            Ok(mut img) => {
+                if !img.is_image_mask {
+                    if let Some(tr) = &self.current.transfer_fn {
+                        tr.apply_rgba_bytes(&mut img.data, img.premultiplied);
+                    }
+                }
                 if embed_type3_inline {
                     if let Some(inline) = self.emit_draw_inline_image(img) {
                         if let Some(key) = type3_cache_key {
@@ -6673,7 +6894,7 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Current fill colour as 8-bit RGB, for painting `/ImageMask` stencils.
     fn fill_rgb_u8(&self) -> [u8; 3] {
-        let c = self.current.fill_color;
+        let c = self.effective_fill_color();
         let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         [to_u8(c.r), to_u8(c.g), to_u8(c.b)]
     }
@@ -6761,6 +6982,11 @@ impl<'a> ContentInterpreter<'a> {
                     invert,
                     &self.parse_limits,
                 );
+            }
+        }
+        if !decoded.is_image_mask {
+            if let Some(tr) = &self.current.transfer_fn {
+                tr.apply_rgba_bytes(&mut decoded.data, decoded.premultiplied);
             }
         }
         self.emit_draw_image(decoded);
@@ -9089,7 +9315,7 @@ impl<'a> ContentInterpreter<'a> {
         let paint = if self.type3_glyph && !self.current.stroke_color_explicit {
             Paint::Inherited
         } else {
-            Paint::Solid(self.current.stroke_color)
+            Paint::Solid(self.effective_stroke_color())
         };
         let cmd = RenderCommand::FillPath {
             path: outline,
@@ -9173,7 +9399,7 @@ impl<'a> ContentInterpreter<'a> {
         let paint = if self.type3_glyph && !self.current.stroke_color_explicit {
             Paint::Inherited
         } else {
-            Paint::Solid(self.current.stroke_color)
+            Paint::Solid(self.effective_stroke_color())
         };
         let cmd = RenderCommand::StrokePath {
             path: page_path,
@@ -9290,7 +9516,7 @@ impl<'a> ContentInterpreter<'a> {
         let paint = if self.type3_glyph && !self.current.fill_color_explicit {
             Paint::Inherited
         } else {
-            Paint::Solid(self.current.fill_color)
+            Paint::Solid(self.effective_fill_color())
         };
         let cmd = RenderCommand::FillPath {
             path: page_path,
@@ -9455,14 +9681,19 @@ impl<'a> ContentInterpreter<'a> {
             cell_state.stroke_cs = ActiveColorSpace::DeviceGray;
         }
         if uncolored {
-            cell_state.fill_color = pattern_color;
-            cell_state.stroke_color = pattern_color;
+            let transferred = self.apply_transfer_color(pattern_color);
+            cell_state.fill_color = transferred;
+            cell_state.stroke_color = transferred;
             cell_state.fill_cs = ActiveColorSpace::DeviceGray;
             cell_state.stroke_cs = ActiveColorSpace::DeviceGray;
-            // Uncolored cell colour is the pattern's base-space tint, not
-            // tracked as a colorant; overprint is off inside the cell.
+            // Uncolored cell colour is the pattern's base-space tint, already
+            // transferred here; keep cell transfer identity so it is not
+            // applied twice.
+            cell_state.transfer_fn = None;
             cell_state.fill_colorant = None;
             cell_state.stroke_colorant = None;
+        } else {
+            cell_state.transfer_fn = self.current.transfer_fn.clone();
         }
         let cell_font_id = self.base_font_id;
 
@@ -9862,7 +10093,7 @@ impl<'a> ContentInterpreter<'a> {
             return;
         }
         // GlyphRun is a fill operation. Stroke modes use actual outline paths.
-        let paint_color = self.current.fill_color;
+        let paint_color = self.effective_fill_color();
         self.emit_glyph_run_with_paint(
             font_id,
             font_size,
@@ -10499,7 +10730,7 @@ impl<'a> ContentInterpreter<'a> {
                         font_id,
                         font_size,
                         glyphs: seg_glyphs,
-                        paint: Paint::Solid(paint_color),
+                        paint: Paint::Solid(self.apply_transfer_color(paint_color)),
                         alpha,
                         overprint,
                         transform,

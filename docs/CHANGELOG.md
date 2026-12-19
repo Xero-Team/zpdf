@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Content & Graphics State (`zpdf-content`)
+
+- Apply ExtGState `/TR` and `/TR2` transfer functions (ISO 32000-1 §10.5,
+  Table 58) at paint time to solid fills/strokes, text, shadings, tiling
+  patterns, and images. (#167)
+  - Supports `/Identity`, `/Default` (on `/TR2`, which takes precedence over
+    `/TR` when both are present), single 1-in functions, and 4-element
+    per-channel function arrays, pre-sampled into 256-entry RGB lookup tables
+    with zero overhead when identity.
+  - Preserves premultiplied alpha invariants on transparent pixels, keeps
+    overprint colorants and output intents unchanged, and isolates transferred
+    images from un-transferred cache entries.
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new
