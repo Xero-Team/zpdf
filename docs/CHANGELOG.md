@@ -57,7 +57,9 @@
 - Validate candidate `EI` terminators for filtered inline images in
   `ContentTokenizer::scan_for_ei` with a bounded content-operator and
   non-ASCII binary look-ahead so payloads containing ` EI ` no longer truncate
-  the inline image prematurely. (#178)
+  the inline image prematurely. Limit token and binary probes to 4 KiB and
+  64 KiB, respectively. Preserve enclosing `BX`/`EX` sections and avoid
+  parsing another image while checking a candidate. (#178)
 
 ### Writer (`zpdf-writer`)
 

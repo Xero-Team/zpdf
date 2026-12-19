@@ -47,6 +47,17 @@ const MAX_RETAINED_OBJECTS: usize = 100_000;
 const MAX_CONTENT_NAME_BYTES: usize = 64 * 1024;
 const MAX_CONTENT_OPERATOR_BYTES: usize = 256;
 const MAX_CONTENT_STRING_BYTES: usize = 16 * 1024 * 1024;
+const EI_TOKEN_BYTES: usize = 4 * 1024;
+const EI_BINARY_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenMode {
+    /// Only top-level operators in the actual stream can start an image
+    /// or change the enclosing compatibility section.
+    Content,
+    /// Look-ahead and nested operands read `BI` as an ordinary operator.
+    Lexical,
+}
 
 /// Tokenizer for PDF content streams.
 /// Content streams contain sequences of: operand* operator
@@ -55,6 +66,7 @@ pub struct ContentTokenizer<'a> {
     pos: usize,
     /// Current array/dict nesting depth (see `MAX_CONTENT_DEPTH`).
     depth: u32,
+    compatibility_depth: u32,
     /// Objects retained by nested arrays/dicts over this tokenizer's lifetime.
     retained_objects: usize,
     diagnostics: zpdf_core::ProcessingDiagnostics,
@@ -66,6 +78,7 @@ impl<'a> ContentTokenizer<'a> {
             data,
             pos: 0,
             depth: 0,
+            compatibility_depth: 0,
             retained_objects: 0,
             diagnostics: Default::default(),
         }
@@ -96,6 +109,16 @@ impl<'a> ContentTokenizer<'a> {
             && rest
                 .get(keyword.len())
                 .is_none_or(|&b| is_whitespace(b) || is_delimiter(b))
+    }
+
+    /// Probe just the first parameter or `ID` after a lexical `BI`.
+    /// A clipped prefix of `ID` (including its missing delimiter) is undecided.
+    fn inline_image_header_follows(&mut self, clipped: bool) -> Option<bool> {
+        self.skip_whitespace();
+        if clipped && b"ID".starts_with(&self.data[self.pos..]) {
+            return None;
+        }
+        Some(self.peek() == Some(b'/') || self.starts_keyword(b"ID"))
     }
 
     fn retain_slot(&mut self) -> bool {
@@ -131,9 +154,13 @@ impl<'a> ContentTokenizer<'a> {
 
     /// Iterator recovery semantics, also used by the interpreter's borrowed path.
     pub(crate) fn next_borrowed_recovering(&mut self) -> Option<BorrowedContentToken<'a>> {
+        self.read_recovering(TokenMode::Content)
+    }
+
+    fn read_recovering(&mut self, mode: TokenMode) -> Option<BorrowedContentToken<'a>> {
         loop {
             let before = self.pos;
-            if let Some(token) = self.next_borrowed() {
+            if let Some(token) = self.read_token(mode) {
                 return Some(token);
             }
             if self.is_eof() {
@@ -146,6 +173,10 @@ impl<'a> ContentTokenizer<'a> {
     }
 
     pub(crate) fn next_borrowed(&mut self) -> Option<BorrowedContentToken<'a>> {
+        self.read_token(TokenMode::Content)
+    }
+
+    fn read_token(&mut self, mode: TokenMode) -> Option<BorrowedContentToken<'a>> {
         self.skip_whitespace();
 
         if self.is_eof() {
@@ -193,8 +224,20 @@ impl<'a> ContentTokenizer<'a> {
             }
             _ if b.is_ascii_alphabetic() || b == b'\'' || b == b'"' || b == b'*' => {
                 let op = self.read_operator();
-                if op == "BI" {
-                    return Some(self.read_inline_image());
+                if mode == TokenMode::Content {
+                    match op.as_ref() {
+                        "BI" => return Some(self.read_inline_image()),
+                        "BX" => {
+                            self.compatibility_depth = self.compatibility_depth.saturating_add(1)
+                        }
+                        "EX" => {
+                            self.compatibility_depth = self.compatibility_depth.saturating_sub(1)
+                        }
+                        _ => {}
+                    }
+                } else if self.depth > 0 && op == "BI" {
+                    // An image cannot be an operand of an array or dictionary.
+                    self.malformed();
                 }
                 Some(BorrowedContentToken::Operator(op))
             }
@@ -402,7 +445,7 @@ impl<'a> ContentTokenizer<'a> {
                 self.malformed();
                 break;
             }
-            if let Some(BorrowedContentToken::Operand(obj)) = self.next_borrowed() {
+            if let Some(BorrowedContentToken::Operand(obj)) = self.read_token(TokenMode::Lexical) {
                 if self.retain_slot() {
                     items.push(obj);
                 }
@@ -436,14 +479,14 @@ impl<'a> ContentTokenizer<'a> {
                 // A dictionary key must be a name. Consume one malformed token
                 // and keep looking instead of manufacturing a key from it.
                 let before = self.pos;
-                let _ = self.next_borrowed();
+                let _ = self.read_token(TokenMode::Lexical);
                 if self.pos == before {
                     self.pos += 1;
                 }
                 continue;
             }
             let key = self.read_name();
-            if let Some(BorrowedContentToken::Operand(val)) = self.next_borrowed() {
+            if let Some(BorrowedContentToken::Operand(val)) = self.read_token(TokenMode::Lexical) {
                 if self.retain_slot() {
                     dict.insert(key, val);
                 }
@@ -488,7 +531,9 @@ impl<'a> ContentTokenizer<'a> {
             if self.peek() == Some(b'/') {
                 let key = self.read_name();
                 self.skip_whitespace();
-                if let Some(BorrowedContentToken::Operand(val)) = self.next_borrowed() {
+                if let Some(BorrowedContentToken::Operand(val)) =
+                    self.read_token(TokenMode::Lexical)
+                {
                     if self.retain_slot() {
                         dict.insert(key, val);
                     }
@@ -586,6 +631,8 @@ impl<'a> ContentTokenizer<'a> {
         let data = self.data;
         let mut i = start;
         let mut fallback: Option<usize> = None;
+        // First ambiguous image end and the next competing literal to probe.
+        let mut deferred_literal: Option<(usize, usize)> = None;
 
         while i + 2 <= data.len() {
             if &data[i..i + 2] == b"EI" {
@@ -604,7 +651,25 @@ impl<'a> ContentTokenizer<'a> {
                     // filtered inline-image payload (Issue #178; reference:
                     // hayro-syntax `src/content/mod.rs`).
                     let tail = &data[i + 2..];
-                    if tail_looks_like_content(tail) && !has_binary_or_stray_ei_before_next_bi(tail)
+                    if starts_literal(tail) {
+                        if deferred_literal.is_some_and(|(_, next)| i < next) {
+                            i += 2;
+                            continue;
+                        }
+                        if let Some(offset) = deferred_literal_range(tail) {
+                            let first = deferred_literal.map_or(end, |(first, _)| first);
+                            deferred_literal = Some((first, i + 2 + offset));
+                            i += 2;
+                            continue;
+                        }
+                        if let Some((first, _)) = deferred_literal {
+                            // No proof of an unterminated string. The later
+                            // opener may be nested inside valid long text.
+                            return first;
+                        }
+                    }
+                    if tail_looks_like_content(tail, self.compatibility_depth) != Some(false)
+                        && !has_binary_or_stray_ei_before_next_bi(tail)
                     {
                         return end;
                     }
@@ -616,34 +681,64 @@ impl<'a> ContentTokenizer<'a> {
     }
 }
 
+fn starts_literal(tail: &[u8]) -> bool {
+    tail.iter()
+        .take(EI_TOKEN_BYTES)
+        .copied()
+        .find(|&b| !is_whitespace(b))
+        == Some(b'(')
+}
+
+/// A run of `EI (` markers with no closing delimiter would repeatedly scan
+/// and buffer the same unterminated string. Keep these candidates as fallbacks
+/// and skip duplicate probes up to the last competing opener. Only a true EOF
+/// without a closing delimiter rules out every opener in the run.
+fn deferred_literal_range(tail: &[u8]) -> Option<usize> {
+    let window = &tail[..tail.len().min(EI_BINARY_BYTES)];
+    if window.contains(&b')') {
+        return None;
+    }
+    if window.len() == tail.len() {
+        return Some(window.len());
+    }
+    window.windows(3).enumerate().rev().find_map(|(pos, w)| {
+        (is_whitespace(w[0]) && &w[1..] == b"EI" && starts_literal(&window[pos + 3..]))
+            .then_some(pos + 1)
+    })
+}
+
 /// Bounded look-ahead verifying that `tail` (immediately after a candidate `EI`)
 /// begins with syntactically valid PDF content stream operators rather than
-/// remaining filtered inline-image data.
-fn tail_looks_like_content(tail: &[u8]) -> bool {
-    const MAX_CHECK_BYTES: usize = 4096;
+/// remaining filtered inline-image data. `None` means the byte window ran
+/// out mid-token. Leave that candidate to the independent binary check.
+fn tail_looks_like_content(tail: &[u8], mut compat_depth: u32) -> Option<bool> {
     const MAX_CHECK_OPS: usize = 20;
     const MAX_CHECK_TOKENS: usize = 128;
 
+    // Limit the input itself so even a single string, nested operand, or
+    // comment skipped by a BI probe cannot consume the remaining stream.
+    let clipped = tail.len() > EI_TOKEN_BYTES;
+    let tail = &tail[..tail.len().min(EI_TOKEN_BYTES)];
     let mut tok = ContentTokenizer::new(tail);
     let mut ops = 0usize;
     let mut tokens = 0usize;
     let mut pending_operands = 0usize;
-    let mut compat_depth = 0usize;
 
-    while ops < MAX_CHECK_OPS && tokens < MAX_CHECK_TOKENS && tok.pos < MAX_CHECK_BYTES {
+    while ops < MAX_CHECK_OPS && tokens < MAX_CHECK_TOKENS {
         tok.skip_whitespace();
         if tok.is_eof() {
-            return tok.diagnostics().malformed_content == 0 && (pending_operands == 0 || ops > 0);
+            return (!clipped).then_some(pending_operands == 0 || ops > 0);
         }
-        if looks_like_inline_image_start(tail, tok.pos) {
-            return tok.diagnostics().malformed_content == 0 && pending_operands == 0;
-        }
-        let before_malformed = tok.diagnostics().malformed_content;
-        let Some(token) = tok.next_borrowed_recovering() else {
-            return false;
+        let Some(token) = tok.read_recovering(TokenMode::Lexical) else {
+            return Some(false);
         };
-        if tok.diagnostics().malformed_content > before_malformed {
-            return false;
+        if clipped && tok.is_eof() {
+            // The artificial EOF can split a keyword or produce a spurious
+            // unterminated-string/array/dictionary diagnostic.
+            return None;
+        }
+        if tok.diagnostics().malformed_content != 0 {
+            return Some(false);
         }
         tokens += 1;
         match token {
@@ -652,35 +747,37 @@ fn tail_looks_like_content(tail: &[u8]) -> bool {
             }
             BorrowedContentToken::Operator(op) => {
                 let op_str = op.as_ref();
-                if op_str == "BX" {
-                    compat_depth += 1;
+                if op_str == "BI" {
+                    if pending_operands != 0 {
+                        return Some(false);
+                    }
+                    return tok.inline_image_header_follows(clipped);
+                } else if op_str == "BX" {
+                    compat_depth = compat_depth.saturating_add(1);
                 } else if op_str == "EX" {
                     if compat_depth == 0 {
-                        return false;
+                        return Some(false);
                     }
                     compat_depth -= 1;
                 } else if compat_depth == 0 && !is_standard_pdf_operator(op_str) {
-                    return false;
+                    return Some(false);
                 }
                 ops += 1;
                 pending_operands = 0;
             }
-            BorrowedContentToken::InlineImage { .. } => {
-                // Handled above without recursion via `looks_like_inline_image_start`.
-                return false;
-            }
+            BorrowedContentToken::InlineImage { .. } => unreachable!("lexical look-ahead"),
         }
     }
 
-    tok.diagnostics().malformed_content == 0 && (ops > 0 || tokens > 0)
+    Some(true)
 }
 
 /// Bounded scan after a candidate `EI` checking whether non-ASCII binary bytes
 /// or another standalone `EI` appear outside literal strings, comments, and
 /// names before EOF or the start of another inline image (`BI`).
 fn has_binary_or_stray_ei_before_next_bi(tail: &[u8]) -> bool {
-    const MAX_LOOKAHEAD_BYTES: usize = 64 * 1024;
-    let limit = tail.len().min(MAX_LOOKAHEAD_BYTES);
+    let clipped = tail.len() > EI_BINARY_BYTES;
+    let tail = &tail[..tail.len().min(EI_BINARY_BYTES)];
 
     let mut pos = 0usize;
     let mut string_depth = 0usize;
@@ -688,7 +785,7 @@ fn has_binary_or_stray_ei_before_next_bi(tail: &[u8]) -> bool {
     let mut in_comment = false;
     let mut in_name = false;
 
-    while pos < limit {
+    while pos < tail.len() {
         let b = tail[pos];
         if in_comment {
             if b == b'\r' || b == b'\n' {
@@ -736,7 +833,7 @@ fn has_binary_or_stray_ei_before_next_bi(tail: &[u8]) -> bool {
             b'B' if pos + 2 <= tail.len()
                 && tail[pos + 1] == b'I'
                 && (pos == 0 || is_whitespace(tail[pos - 1]) || is_delimiter(tail[pos - 1]))
-                && looks_like_inline_image_start(tail, pos) =>
+                && looks_like_inline_image_start(tail, pos, clipped) =>
             {
                 // Reached a legitimate subsequent inline image before any
                 // binary data or stray `EI`.
@@ -745,9 +842,9 @@ fn has_binary_or_stray_ei_before_next_bi(tail: &[u8]) -> bool {
             b'E' if pos + 2 <= tail.len()
                 && tail[pos + 1] == b'I'
                 && (pos == 0 || is_whitespace(tail[pos - 1]))
-                && (pos + 2 >= tail.len()
-                    || is_whitespace(tail[pos + 2])
-                    || is_delimiter(tail[pos + 2])) =>
+                && tail
+                    .get(pos + 2)
+                    .map_or(!clipped, |&next| is_whitespace(next) || is_delimiter(next)) =>
             {
                 // A standalone `EI` outside strings/comments and before any `BI`
                 // indicates our earlier candidate was inside the image payload.
@@ -757,23 +854,24 @@ fn has_binary_or_stray_ei_before_next_bi(tail: &[u8]) -> bool {
         }
     }
 
-    false
+    // A string still open at true EOF cannot hide the rest of the payload.
+    // At the window boundary its closing delimiter may simply be out of view.
+    !clipped && string_depth != 0
 }
 
 /// Returns `true` if `data[pos..]` starts with a token-delimited `BI` followed
 /// by the beginning of an inline-image dictionary (`/Key` or `ID`).
-fn looks_like_inline_image_start(data: &[u8], pos: usize) -> bool {
+fn looks_like_inline_image_start(data: &[u8], pos: usize, clipped: bool) -> bool {
     let mut tok = ContentTokenizer::new(&data[pos..]);
     if !tok.starts_keyword(b"BI") {
         return false;
     }
     tok.pos += 2;
-    tok.skip_whitespace();
-    matches!(tok.peek(), Some(b'/')) || tok.starts_keyword(b"ID")
+    tok.inline_image_header_follows(clipped) == Some(true)
 }
 
-/// Standard PDF content-stream operators (ISO 32000-1 Table 51 / Table A.1),
-/// excluding `ID` and `EI` which are only valid inside an inline image.
+/// Standard PDF content-stream operators (ISO 32000-1 Table 51 / Table A.1).
+/// Inline-image operators are handled separately by the look-ahead.
 fn is_standard_pdf_operator(op: &str) -> bool {
     matches!(
         op,
@@ -838,7 +936,6 @@ fn is_standard_pdf_operator(op: &str) -> bool {
             | "K"
             | "k"
             | "sh"
-            | "BI"
             | "Do"
             | "MP"
             | "DP"
@@ -1143,6 +1240,134 @@ mod tests {
             panic!("expected array operand");
         };
         assert_eq!(items.len(), MAX_RETAINED_OBJECTS);
+    }
+
+    #[test]
+    fn ei_lookahead_never_dispatches_an_image_during_recovery_or_inside_operands() {
+        let mut tok = ContentTokenizer::new(b"] BI /F /Fl ID bytes EI Q");
+        let Some(BorrowedContentToken::Operator(op)) = tok.read_recovering(TokenMode::Lexical)
+        else {
+            panic!("recovery must return the BI operator without reading the image");
+        };
+        assert_eq!(op, "BI");
+        assert_eq!(&tok.data[tok.pos..], b" /F /Fl ID bytes EI Q");
+        assert_eq!(tok.diagnostics().malformed_content, 1);
+        for tail in [
+            &b" ] BI /F /Fl ID bytes EI Q"[..],
+            b" [ BI /F /Fl ID bytes EI ] Q",
+            b" << /Value BI /F /Fl ID bytes EI >> Q",
+            b" << BI /F /Fl ID bytes EI >> Q",
+        ] {
+            assert_eq!(tail_looks_like_content(tail, 0), Some(false));
+        }
+
+        let mut stream = b"BI /F /Fl ID x".to_vec();
+        let start = stream.len() - 1;
+        stream.extend_from_slice(&b" EI ] BI /F /Fl ID x".repeat(4096));
+        let end = stream.len();
+        stream.extend_from_slice(b" EI Q");
+        let mut tok = ContentTokenizer::new(&stream);
+        let Some(ContentToken::InlineImage { data, .. }) = tok.next() else {
+            panic!("expected one filtered image");
+        };
+        assert_eq!(data, stream[start..end]);
+        assert!(matches!(tok.next(), Some(ContentToken::Operator(op)) if op == "Q"));
+        assert_eq!(tok.diagnostics().malformed_content, 0);
+    }
+
+    #[test]
+    fn ei_token_window_is_inconclusive_for_partial_tokens_and_headers() {
+        for suffix in [
+            &b"("[..],
+            b"<41",
+            b"[ 42",
+            b"<< /Key 1",
+            b" T",
+            b"% comment",
+            b" BI % comment",
+            b" BI I",
+            b" BI ID",
+        ] {
+            let mut tail = vec![b' '; EI_TOKEN_BYTES - suffix.len()];
+            tail.extend_from_slice(suffix);
+            tail.extend_from_slice(b"bad\xff");
+            assert_eq!(tail_looks_like_content(&tail, 0), None, "{suffix:?}");
+        }
+        // A genuine EOF inside a literal is still damage.
+        assert_eq!(tail_looks_like_content(b" (unterminated", 0), Some(false));
+        let repeated = b" EI (".repeat(EI_TOKEN_BYTES);
+        assert_eq!(tail_looks_like_content(&repeated[3..], 0), None);
+        assert!(has_binary_or_stray_ei_before_next_bi(&repeated[3..]));
+    }
+
+    #[test]
+    fn ei_candidates_with_unterminated_strings_keep_the_actual_image_data() {
+        let mut payload = b"x".to_vec();
+        payload.extend_from_slice(&b" EI (".repeat(20_000));
+        let mut stream = b"BI /F /Fl ID ".to_vec();
+        stream.extend_from_slice(&payload);
+        stream.extend_from_slice(b" EI Q");
+        let mut tok = ContentTokenizer::new(&stream);
+        assert!(
+            matches!(tok.next(), Some(ContentToken::InlineImage { data, .. }) if data == payload)
+        );
+        assert!(matches!(tok.next(), Some(ContentToken::Operator(op)) if op == "Q"));
+    }
+
+    #[test]
+    fn ei_before_a_long_literal_preserves_the_next_image() {
+        for size in [EI_TOKEN_BYTES, EI_BINARY_BYTES + 1] {
+            let mut stream = b"BI /F /AHx ID 00> EI ( EI \xff EI (".to_vec();
+            stream.extend_from_slice(&vec![b'x'; size]);
+            stream.extend_from_slice(b")) Tj BI /F /AHx ID FF> EI Q");
+            let mut tok = ContentTokenizer::new(&stream);
+            assert!(
+                matches!(tok.next(), Some(ContentToken::InlineImage { data, .. }) if data == b"00>")
+            );
+            assert!(
+                matches!(tok.next(), Some(ContentToken::Operand(PdfObject::String(s)))
+                if s.0.len() == size + b" EI \xff EI ()".len())
+            );
+            assert!(matches!(tok.next(), Some(ContentToken::Operator(op)) if op == "Tj"));
+            assert!(
+                matches!(tok.next(), Some(ContentToken::InlineImage { data, .. }) if data == b"FF>")
+            );
+            assert_eq!(tok.diagnostics().malformed_content, 0);
+        }
+    }
+
+    #[test]
+    fn filtered_inline_images_keep_the_enclosing_compatibility_depth() {
+        for (prefix, between) in [("BX", "EX"), ("BX BX", "PrivateOp EX AnotherOp EX")] {
+            let input = format!("{prefix} BI /F /AHx ID 11> EI {between} BI /F /AHx ID 22> EI Q");
+            let mut tok = ContentTokenizer::new(input.as_bytes());
+            let tokens: Vec<_> = tok.by_ref().collect();
+            let images: Vec<_> = tokens
+                .iter()
+                .filter_map(|token| match token {
+                    ContentToken::InlineImage { data, .. } => Some(data.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(images, [b"11>", b"22>"]);
+            assert!(matches!(tokens.last(), Some(ContentToken::Operator(op)) if op == "Q"));
+            assert_eq!(tok.diagnostics().malformed_content, 0);
+            assert_eq!(tok.compatibility_depth, 0);
+        }
+        assert_eq!(tail_looks_like_content(b" EX PrivateOp", 1), Some(false));
+        assert_eq!(tail_looks_like_content(b" EX", 0), Some(false));
+    }
+
+    #[test]
+    fn ei_binary_probe_does_not_peek_beyond_the_window() {
+        let mut tail = vec![b' '; EI_BINARY_BYTES - 2];
+        tail.extend_from_slice(b"EI");
+        // True EOF completes the token. A byte outside the probe cannot.
+        assert!(has_binary_or_stray_ei_before_next_bi(&tail));
+        tail.push(b' ');
+        assert!(!has_binary_or_stray_ei_before_next_bi(&tail));
+        *tail.last_mut().unwrap() = b'x';
+        assert!(!has_binary_or_stray_ei_before_next_bi(&tail));
     }
 
     #[test]
