@@ -176,7 +176,7 @@ pub fn load_single_font_with_fallback(
     font_ref: ObjectId,
     provider: Option<&FontProvider>,
 ) -> Result<LoadedFontFallback> {
-    let obj = file.resolve(font_ref)?;
+    let obj = file.resolve_shared(font_ref)?;
     let dict = obj.as_dict()?;
     let (font, mut diagnostics, companion, embedded_file_id) =
         load_single_font_dict_with_fallback(file, dict, provider)?;
@@ -307,7 +307,7 @@ pub fn load_embedded_companion_ref(
     if max_bytes == 0 {
         return None;
     }
-    let obj = file.resolve(font_ref).ok()?;
+    let obj = file.resolve_shared(font_ref).ok()?;
     let dict = obj.as_dict().ok()?;
     load_embedded_companion_dict(file, dict, max_bytes)
 }
@@ -324,8 +324,8 @@ pub fn load_embedded_companion_form_inline(
     if max_bytes == 0 {
         return None;
     }
-    let form_obj = file.resolve(form_id).ok()?;
-    let form_dict = match &form_obj {
+    let form_obj = file.resolve_shared(form_id).ok()?;
+    let form_dict = match &*form_obj {
         PdfObject::Stream(stream) => &stream.dict,
         PdfObject::Dict(dict) => dict,
         _ => return None,
@@ -352,7 +352,7 @@ pub fn load_embedded_companion_resources_inline(
     if max_bytes == 0 {
         return None;
     }
-    let res_obj = file.resolve(resources_id).ok()?;
+    let res_obj = file.resolve_shared(resources_id).ok()?;
     let res_dict = res_obj.as_dict().ok()?;
     let fonts = resolve_dict(file, res_dict, "Font")?;
     let PdfObject::Dict(font_dict) = fonts.get(font_name)? else {
@@ -463,7 +463,7 @@ fn descriptor_hints(
 
 fn resolve_f64(file: &PdfFile, dict: &zpdf_core::PdfDict, key: &str) -> Option<f64> {
     match dict.get(key) {
-        Some(PdfObject::Ref(id)) => file.resolve(*id).ok().and_then(|o| o.as_f64().ok()),
+        Some(PdfObject::Ref(id)) => file.resolve_shared(*id).ok().and_then(|o| o.as_f64().ok()),
         Some(other) => other.as_f64().ok(),
         None => None,
     }
@@ -717,17 +717,25 @@ fn parse_encoding(
 ) -> Option<zpdf_font::encoding::Encoding> {
     use zpdf_font::encoding::{base_encoding_by_name, Encoding};
 
-    let enc_obj = match dict.get("Encoding").cloned() {
-        Some(PdfObject::Ref(r)) => file.resolve(r).ok(),
+    let shared_enc: Option<std::sync::Arc<PdfObject>>;
+    let enc_obj = match dict.get("Encoding") {
+        Some(PdfObject::Ref(r)) => {
+            shared_enc = file.resolve_shared(*r).ok();
+            shared_enc.as_deref()
+        }
         other => other,
     };
 
     match enc_obj {
         Some(PdfObject::Name(n)) => base_encoding_by_name(n.as_str()).map(Encoding::from_base),
         Some(PdfObject::Dict(enc_dict)) => {
+            let shared_base: Option<std::sync::Arc<PdfObject>>;
             let base_obj = match enc_dict.get("BaseEncoding") {
-                Some(PdfObject::Ref(r)) => file.resolve(*r).ok(),
-                other => other.cloned(),
+                Some(PdfObject::Ref(r)) => {
+                    shared_base = file.resolve_shared(*r).ok();
+                    shared_base.as_deref()
+                }
+                other => other,
             };
             let base = match base_obj {
                 Some(PdfObject::Name(n)) => base_encoding_by_name(n.as_str()),
@@ -744,7 +752,7 @@ fn parse_encoding(
             }
             .unwrap_or_else(|| default_simple_base(subtype));
             let mut encoding = Encoding::from_base(base);
-            apply_differences(Some(file), &enc_dict, &mut encoding);
+            apply_differences(Some(file), enc_dict, &mut encoding);
             Some(encoding)
         }
         // No /Encoding: symbolic fonts use their built-in cmap; others get a default.
@@ -765,13 +773,17 @@ fn apply_differences(
     enc_dict: &zpdf_core::PdfDict,
     encoding: &mut zpdf_font::encoding::Encoding,
 ) {
+    let shared_diffs: Option<std::sync::Arc<PdfObject>>;
     let diffs_obj = match enc_dict.get("Differences") {
-        Some(PdfObject::Ref(r)) => file.and_then(|f| f.resolve(*r).ok()),
-        other => other.cloned(),
+        Some(PdfObject::Ref(r)) => {
+            shared_diffs = file.and_then(|f| f.resolve_shared(*r).ok());
+            shared_diffs.as_deref()
+        }
+        other => other,
     };
     if let Some(PdfObject::Array(diffs)) = diffs_obj {
         let mut code = Some(0u16);
-        for obj in &diffs {
+        for obj in diffs {
             match obj {
                 PdfObject::Integer(n) => code = u8::try_from(*n).ok().map(u16::from),
                 PdfObject::Name(name) => {
@@ -805,28 +817,35 @@ fn parse_type0_encoding(file: &PdfFile, dict: &zpdf_core::PdfDict) -> zpdf_font:
         Some(PdfObject::Name(n)) => {
             CidCMap::predefined(n.as_str()).unwrap_or_else(|| identity_fallback(n.as_str()))
         }
-        Some(PdfObject::Ref(r)) => match file.resolve(*r) {
-            Ok(PdfObject::Name(n)) => {
-                CidCMap::predefined(n.as_str()).unwrap_or_else(|| identity_fallback(n.as_str()))
-            }
-            Ok(PdfObject::Stream(s)) => {
-                let data = file.resolve_stream_data(*r).or_else(|_| {
-                    zpdf_parser::filters::decode_stream_with_limits(&s.data, &s.dict, file.limits())
-                });
-                let mut cmap = match data {
-                    Ok(d) => CidCMap::parse(&d),
-                    Err(e) => {
-                        tracing::warn!("undecodable embedded CMap: {e}; using Identity-H");
-                        CidCMap::identity(0)
-                    }
-                };
-                // /WMode may also live on the stream dict.
-                if let Ok(wmode) = s.dict.get_i64("WMode") {
-                    cmap.apply_stream_wmode(wmode);
+        Some(PdfObject::Ref(r)) => match file.resolve_shared(*r) {
+            Ok(obj) => match &*obj {
+                PdfObject::Name(n) => {
+                    CidCMap::predefined(n.as_str()).unwrap_or_else(|| identity_fallback(n.as_str()))
                 }
-                cmap
-            }
-            _ => CidCMap::identity(0),
+                PdfObject::Stream(s) => {
+                    let data = file.resolve_stream_data(*r).or_else(|_| {
+                        zpdf_parser::filters::decode_stream_with_limits(
+                            &s.data,
+                            &s.dict,
+                            file.limits(),
+                        )
+                    });
+                    let mut cmap = match data {
+                        Ok(d) => CidCMap::parse(&d),
+                        Err(e) => {
+                            tracing::warn!("undecodable embedded CMap: {e}; using Identity-H");
+                            CidCMap::identity(0)
+                        }
+                    };
+                    // /WMode may also live on the stream dict.
+                    if let Ok(wmode) = s.dict.get_i64("WMode") {
+                        cmap.apply_stream_wmode(wmode);
+                    }
+                    cmap
+                }
+                _ => CidCMap::identity(0),
+            },
+            Err(_) => CidCMap::identity(0),
         },
         _ => CidCMap::identity(0),
     }
@@ -2525,11 +2544,11 @@ fn parse_cid_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
         // in the range silently defaulted to /DW — breaking advances (and thus
         // inter-glyph spacing), so the text drifts.
         let resolved = if let PdfObject::Ref(id) = &w_array[i] {
-            file.resolve(*id).ok()
+            file.resolve_shared(*id).ok()
         } else {
             None
         };
-        let entry = resolved.as_ref().unwrap_or(&w_array[i]);
+        let entry = resolved.as_deref().unwrap_or(&w_array[i]);
 
         match entry {
             PdfObject::Array(arr) => {
@@ -2698,7 +2717,7 @@ fn parse_simple_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
 /// not cover, 0 when absent (Table 122).
 fn missing_width(file: &PdfFile, descriptor: &zpdf_core::PdfDict) -> f64 {
     match descriptor.get("MissingWidth") {
-        Some(PdfObject::Ref(id)) => file.resolve(*id).ok().and_then(|o| o.as_f64().ok()),
+        Some(PdfObject::Ref(id)) => file.resolve_shared(*id).ok().and_then(|o| o.as_f64().ok()),
         Some(other) => other.as_f64().ok(),
         None => None,
     }

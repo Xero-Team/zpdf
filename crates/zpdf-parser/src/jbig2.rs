@@ -29,9 +29,8 @@ use crate::filters::DecodeBudget;
 /// CCITT decoder and the ParseLimits::max_stream_bytes default).
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 /// Hard cap on any single bitmap's pixel count (page, region, or symbol).
-/// Internal bitmaps spend one byte per pixel, so this also bounds working
-/// memory. `ParseLimits::max_image_pixels` tightens it per decode
-/// ([`PixelLimits`]).
+/// `ParseLimits::max_image_pixels` tightens it per decode. [`PixelLimits`]
+/// accounts for retained storage separately, including row padding.
 const MAX_BITMAP_PIXELS: usize = 1 << 28;
 /// Region drawing (halftone pattern placement, text-region symbol placement)
 /// may composite at most this many passes over the largest page or region
@@ -158,7 +157,7 @@ struct PixelLimits {
     charged: HashSet<usize>,
 }
 
-/// Bytes charged per retained bitmap on top of its pixels: the `Bitmap`
+/// Bytes charged per retained bitmap on top of its storage: the `Bitmap`
 /// header and its `Rc` allocation.
 const RETAINED_BITMAP_OVERHEAD: u64 = 64;
 
@@ -244,20 +243,30 @@ impl PixelLimits {
 
     /// Account for an owned bitmap kept alive for later segments.
     fn retain_bitmap(&mut self, bm: &Bitmap, what: &str) -> Result<()> {
-        self.retain(bm.data.len() as u64 + RETAINED_BITMAP_OVERHEAD, what)
+        self.retain(Bitmap::retention_bytes(bm.width, bm.height), what)
     }
 
     /// Account for a dictionary's list of shared bitmaps: one pointer slot per
-    /// entry, plus each bitmap's pixels the first time it is retained. (A
-    /// failure aborts the whole decode, so marking before the check is fine.)
-    fn retain_shared(&mut self, bitmaps: &[Rc<Bitmap>], what: &str) -> Result<()> {
-        let mut bytes = std::mem::size_of_val(bitmaps) as u64;
+    /// entry, each newly retained bitmap once, and any saved coding contexts.
+    /// A rejected dictionary drops its bitmaps, so commit addresses only
+    /// after the entire export list fits.
+    fn retain_shared(
+        &mut self,
+        bitmaps: &[Rc<Bitmap>],
+        context_bytes: u64,
+        what: &str,
+    ) -> Result<()> {
+        let mut bytes = (std::mem::size_of_val(bitmaps) as u64).saturating_add(context_bytes);
+        let mut pending = HashSet::new();
         for bm in bitmaps {
-            if self.charged.insert(Rc::as_ptr(bm) as usize) {
-                bytes += bm.data.len() as u64 + RETAINED_BITMAP_OVERHEAD;
+            let addr = Rc::as_ptr(bm) as usize;
+            if !self.charged.contains(&addr) && pending.insert(addr) {
+                bytes = bytes.saturating_add(Bitmap::retention_bytes(bm.width, bm.height));
             }
         }
-        self.retain(bytes, what)
+        self.retain(bytes, what)?;
+        self.charged.extend(pending);
+        Ok(())
     }
 
     /// Account for `pixels` about to be composited. Once the budget is spent
@@ -275,70 +284,283 @@ impl PixelLimits {
     }
 }
 
+/// All newly decoded symbols stay live until the export flags are read.
+/// Check their cumulative pixel and storage limits independently.
+#[derive(Default)]
+struct SymbolBudget {
+    pixels: usize,
+    bytes: u64,
+}
+
+impl SymbolBudget {
+    fn reserve(&mut self, limits: &PixelLimits, width: usize, height: usize) -> Result<()> {
+        self.pixels = self.pixels.saturating_add(width.saturating_mul(height));
+        if self.pixels > limits.max_pixels {
+            return Err(err("symbol dictionary exceeds the pixel limit"));
+        }
+        self.bytes = self
+            .bytes
+            .saturating_add(Bitmap::retention_bytes(width, height));
+        limits.reserve(self.bytes, "symbol dictionary")
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Bitmaps — one byte per pixel (0 = white, 1 = black, JBIG2 native polarity).
+// Bitmaps — bit-packed MSB-first `u64` rows (0 = white, 1 = black, JBIG2
+// native polarity). Trailing padding bits past `width` in the last word of
+// each row are always kept 0. Modeled after `hayro-jbig2`'s `bitmap.rs`.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+const WORD_BITS: usize = 64;
+
+#[inline]
+fn tail_word_mask(width: usize) -> u64 {
+    let rem = width & (WORD_BITS - 1);
+    if rem == 0 {
+        u64::MAX
+    } else {
+        u64::MAX << (WORD_BITS - rem)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Bitmap {
     width: usize,
     height: usize,
-    data: Vec<u8>,
+    /// `u64` words per row (`width.div_ceil(64)`).
+    stride: usize,
+    words: Vec<u64>,
 }
 
 impl Bitmap {
+    fn words_per_row(width: usize) -> usize {
+        width.div_ceil(WORD_BITS)
+    }
+
+    /// Keep the one-byte-per-pixel budget floor, but cover the full padded
+    /// word when a row is narrower than eight pixels.
+    fn retention_bytes(width: usize, height: usize) -> u64 {
+        let row_bytes = Self::words_per_row(width) as u64 * std::mem::size_of::<u64>() as u64;
+        row_bytes
+            .max(width as u64)
+            .saturating_mul(height as u64)
+            .saturating_add(RETAINED_BITMAP_OVERHEAD)
+    }
+
     fn new(width: usize, height: usize, fill: u8) -> Result<Self> {
-        let pixels = width
+        let _pixels = width
             .checked_mul(height)
             .filter(|&p| p <= MAX_BITMAP_PIXELS)
             .ok_or_else(|| err(format!("bitmap {width}x{height} exceeds the pixel limit")))?;
+        let stride = Self::words_per_row(width);
+        let word_count = stride.saturating_mul(height);
+        let mut words = if fill == 0 {
+            vec![0u64; word_count]
+        } else {
+            vec![u64::MAX; word_count]
+        };
+        if fill != 0 && stride > 0 {
+            let mask = tail_word_mask(width);
+            if mask != u64::MAX {
+                for y in 0..height {
+                    words[y * stride + stride - 1] &= mask;
+                }
+            }
+        }
         Ok(Self {
             width,
             height,
-            data: vec![fill; pixels],
+            stride,
+            words,
         })
+    }
+
+    #[inline]
+    fn pixel_count(&self) -> usize {
+        self.width.saturating_mul(self.height)
+    }
+
+    fn resize_rows(&mut self, new_h: usize, fill: u8) {
+        if new_h <= self.height {
+            return;
+        }
+        let old_h = self.height;
+        let fill_word = if fill == 0 { 0u64 } else { u64::MAX };
+        self.words.resize(new_h * self.stride, fill_word);
+        if fill != 0 && self.stride > 0 {
+            let mask = tail_word_mask(self.width);
+            if mask != u64::MAX {
+                for y in old_h..new_h {
+                    self.words[y * self.stride + self.stride - 1] &= mask;
+                }
+            }
+        }
+        self.height = new_h;
     }
 
     /// Pixel value with all-white (0) outside the bitmap, as the generic
     /// decoding templates require at the edges.
-    #[inline]
+    #[inline(always)]
     fn get(&self, x: i64, y: i64) -> u8 {
         if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
             0
         } else {
-            self.data[y as usize * self.width + x as usize]
+            let xu = x as usize;
+            let yu = y as usize;
+            ((self.words[yu * self.stride + (xu >> 6)] >> (63 - (xu & 63))) & 1) as u8
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn set(&mut self, x: usize, y: usize, v: u8) {
-        self.data[y * self.width + x] = v;
+        let idx = y * self.stride + (x >> 6);
+        let bit = 1u64 << (63 - (x & 63));
+        if v != 0 {
+            self.words[idx] |= bit;
+        } else {
+            self.words[idx] &= !bit;
+        }
+    }
+
+    #[inline(always)]
+    fn get_row_byte(&self, y: usize, byte_idx: usize) -> u32 {
+        let word_idx = byte_idx >> 3;
+        if word_idx >= self.stride {
+            return 0;
+        }
+        let shift = (7 - (byte_idx & 7)) * 8;
+        ((self.words[y * self.stride + word_idx] >> shift) & 0xFF) as u32
+    }
+
+    #[inline(always)]
+    fn set_row_byte(&mut self, y: usize, byte_idx: usize, value: u8) {
+        let word_idx = byte_idx >> 3;
+        let shift = (7 - (byte_idx & 7)) * 8;
+        let idx = y * self.stride + word_idx;
+        let mask = 0xFFu64 << shift;
+        self.words[idx] = (self.words[idx] & !mask) | ((value as u64) << shift);
+    }
+
+    #[inline]
+    fn copy_row_above(&mut self, y: usize) {
+        if y > 0 && self.stride > 0 {
+            let s = self.stride;
+            self.words.copy_within((y - 1) * s..y * s, y * s);
+        }
+    }
+}
+
+/// Apply JBIG2 combination operator `op` to `d` and `s` under bitmask `mask`.
+#[inline(always)]
+fn combine_word_masked(d: u64, s: u64, op: u8, mask: u64) -> u64 {
+    let combined = match op {
+        0 => d | s,
+        1 => d & s,
+        2 => d ^ s,
+        3 => !(d ^ s),
+        _ => s,
+    };
+    (d & !mask) | (combined & mask)
+}
+
+/// Combine `len` bits starting at `src_bit` of `src_row` into `dst_row`
+/// starting at `dst_bit` using JBIG2 combination operator `op`.
+#[inline]
+fn combine_row_bits(
+    dst_row: &mut [u64],
+    dst_bit: usize,
+    src_row: &[u64],
+    src_bit: usize,
+    mut len: usize,
+    op: u8,
+) {
+    if len == 0 {
+        return;
+    }
+    if (dst_bit & 63) == 0 && (src_bit & 63) == 0 {
+        let mut dw = dst_bit >> 6;
+        let mut sw = src_bit >> 6;
+        let full_words = len >> 6;
+        match op {
+            0 => {
+                for i in 0..full_words {
+                    dst_row[dw + i] |= src_row[sw + i];
+                }
+            }
+            1 => {
+                for i in 0..full_words {
+                    dst_row[dw + i] &= src_row[sw + i];
+                }
+            }
+            2 => {
+                for i in 0..full_words {
+                    dst_row[dw + i] ^= src_row[sw + i];
+                }
+            }
+            3 => {
+                for i in 0..full_words {
+                    dst_row[dw + i] = !(dst_row[dw + i] ^ src_row[sw + i]);
+                }
+            }
+            _ => {
+                dst_row[dw..dw + full_words].copy_from_slice(&src_row[sw..sw + full_words]);
+            }
+        }
+        dw += full_words;
+        sw += full_words;
+        let rem = len & 63;
+        if rem > 0 {
+            let mask = u64::MAX << (64 - rem);
+            dst_row[dw] = combine_word_masked(dst_row[dw], src_row[sw], op, mask);
+        }
+        return;
+    }
+
+    let mut d_pos = dst_bit;
+    let mut s_pos = src_bit;
+    while len > 0 {
+        let d_off = d_pos & 63;
+        let chunk = len.min(64 - d_off);
+        let s_word_idx = s_pos >> 6;
+        let s_off = s_pos & 63;
+        let mut s_bits = src_row[s_word_idx] << s_off;
+        if s_off + chunk > 64 {
+            s_bits |= src_row[s_word_idx + 1] >> (64 - s_off);
+        }
+        let shifted_src = s_bits >> d_off;
+        let mask = if chunk == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << chunk) - 1) << (64 - d_off - chunk)
+        };
+        let d_word = &mut dst_row[d_pos >> 6];
+        *d_word = combine_word_masked(*d_word, shifted_src, op, mask);
+        d_pos += chunk;
+        s_pos += chunk;
+        len -= chunk;
     }
 }
 
 /// Combine `src` onto `dst` at (x0, y0) with a JBIG2 combination operator
 /// (0 = OR, 1 = AND, 2 = XOR, 3 = XNOR, 4 = REPLACE), clipping to `dst`.
 fn compose_bitmap(dst: &mut Bitmap, src: &Bitmap, x0: usize, y0: usize, op: u8) {
-    for sy in 0..src.height {
+    if x0 >= dst.width || y0 >= dst.height || src.width == 0 || src.height == 0 {
+        return;
+    }
+    let w = src.width.min(dst.width - x0);
+    let h = src.height.min(dst.height - y0);
+    let ds = dst.stride;
+    let ss = src.stride;
+    for sy in 0..h {
         let py = y0 + sy;
-        if py >= dst.height {
-            break;
-        }
-        for sx in 0..src.width {
-            let px = x0 + sx;
-            if px >= dst.width {
-                break;
-            }
-            let s = src.data[sy * src.width + sx];
-            let d = &mut dst.data[py * dst.width + px];
-            *d = match op {
-                0 => *d | s,
-                1 => *d & s,
-                2 => *d ^ s,
-                3 => 1 ^ (*d ^ s),
-                _ => s, // REPLACE
-            };
-        }
+        combine_row_bits(
+            &mut dst.words[py * ds..(py + 1) * ds],
+            x0,
+            &src.words[sy * ss..(sy + 1) * ss],
+            0,
+            w,
+            op,
+        );
     }
 }
 
@@ -368,28 +590,21 @@ fn draw_clipped(
     pixels.charge(w * h)?;
     let (sx0, sy0) = ((dx0 - x0) as usize, (dy0 - y0) as usize);
     let (dx0, dy0) = (dx0 as usize, dy0 as usize);
+    let ds = dst.stride;
+    let ss = src.stride;
     for row in 0..h {
-        let s = (sy0 + row) * src.width + sx0;
-        let d = (dy0 + row) * dst.width + dx0;
-        combine_row(&mut dst.data[d..d + w], &src.data[s..s + w], op);
+        let sy = sy0 + row;
+        let dy = dy0 + row;
+        combine_row_bits(
+            &mut dst.words[dy * ds..(dy + 1) * ds],
+            dx0,
+            &src.words[sy * ss..(sy + 1) * ss],
+            sx0,
+            w,
+            op,
+        );
     }
     Ok(())
-}
-
-/// Combine a run of source pixels into a destination run (operators as in
-/// [`draw_clipped`]). The operator is matched once per run, not per pixel.
-#[inline]
-fn combine_row(dst: &mut [u8], src: &[u8], op: u8) {
-    match op {
-        0 => dst.iter_mut().zip(src).for_each(|(d, &s)| *d |= s),
-        1 => dst.iter_mut().zip(src).for_each(|(d, &s)| *d &= s),
-        2 => dst.iter_mut().zip(src).for_each(|(d, &s)| *d ^= s),
-        3 => dst
-            .iter_mut()
-            .zip(src)
-            .for_each(|(d, &s)| *d = 1 ^ (*d ^ s)),
-        _ => dst.copy_from_slice(src),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +696,7 @@ impl<'a> MqDecoder<'a> {
     }
 
     /// DECODE (T.88 E.3.2): one bit under the adaptive context `cx[idx]`.
+    #[inline(always)]
     fn decode(&mut self, cx: &mut [u8], idx: usize) -> Result<u8> {
         self.decode_count += 1;
         if self.decode_count > self.decode_budget {
@@ -493,58 +709,88 @@ impl<'a> MqDecoder<'a> {
         let (qe16, nmps, nlps, switch) = QE_TABLE[i];
         let qe = qe16 as u32;
 
-        let d;
         let mut a = self.a.wrapping_sub(qe);
-        if self.chigh < qe {
-            // LPS interval selected on the code register.
-            if a < qe {
-                // Conditional exchange: actually the MPS.
-                a = qe;
-                d = mps;
-                i = nmps as usize;
-            } else {
-                a = qe;
-                d = 1 ^ mps;
-                if switch == 1 {
-                    mps = d;
-                }
-                i = nlps as usize;
-            }
-        } else {
+        if self.chigh >= qe {
             self.chigh -= qe;
             if a & 0x8000 != 0 {
                 self.a = a;
                 return Ok(mps);
             }
-            if a < qe {
+            let d = if a < qe {
                 // Conditional exchange: actually the LPS.
-                d = 1 ^ mps;
+                let lps = 1 ^ mps;
                 if switch == 1 {
-                    mps = d;
+                    mps = lps;
                 }
                 i = nlps as usize;
+                lps
             } else {
-                d = mps;
                 i = nmps as usize;
-            }
+                mps
+            };
+            self.renormalize(&mut a);
+            self.a = a;
+            cx[idx] = ((i as u8) << 1) | mps;
+            return Ok(d);
         }
 
-        // RENORMD.
-        loop {
-            if self.ct == 0 {
-                self.byte_in();
+        // LPS interval selected on the code register.
+        let d = if a < qe {
+            // Conditional exchange: actually the MPS.
+            a = qe;
+            i = nmps as usize;
+            mps
+        } else {
+            a = qe;
+            let lps = 1 ^ mps;
+            if switch == 1 {
+                mps = lps;
             }
-            a <<= 1;
-            self.chigh = ((self.chigh << 1) & 0xFFFF) | ((self.clow >> 15) & 1);
-            self.clow = (self.clow << 1) & 0xFFFF;
-            self.ct -= 1;
-            if a & 0x8000 != 0 {
-                break;
-            }
-        }
+            i = nlps as usize;
+            lps
+        };
+        self.renormalize(&mut a);
         self.a = a;
         cx[idx] = ((i as u8) << 1) | mps;
         Ok(d)
+    }
+
+    /// Batched RENORMD (T.88 E.3.3): shifts `a`, `chigh`, `clow` in batches up
+    /// to `self.ct`, bit-identical to the single-bit shift loop.
+    #[inline(always)]
+    fn renormalize(&mut self, a: &mut u32) {
+        while *a & 0x8000 == 0 {
+            if self.ct == 0 {
+                self.byte_in();
+            }
+            let shifts_needed = a.leading_zeros() - 16;
+            let batch = shifts_needed.min(self.ct as u32);
+            *a <<= batch;
+            self.chigh = ((self.chigh << batch) | (self.clow >> (16 - batch))) & 0xFFFF;
+            self.clow = (self.clow << batch) & 0xFFFF;
+            self.ct -= batch as i32;
+        }
+    }
+
+    /// Decode `count` consecutive MPS symbols under `state` in O(1) when every
+    /// symbol stays on the non-renormalizing MPS path and fits the budget
+    /// (modeled after `hayro-jbig2`'s `decode_mps_run`, adapted to T.88 Annex E
+    /// `chigh` convention).
+    #[inline(always)]
+    fn decode_mps_run(&mut self, state: u8, count: u32) -> bool {
+        let qe = QE_TABLE[(state >> 1) as usize].0 as u32;
+        let total_qe = qe * count;
+        if self.chigh >= total_qe
+            && self.a >= 0x8000 + total_qe
+            && self.decode_count.saturating_add(count as usize) <= self.decode_budget
+        {
+            self.chigh -= total_qe;
+            self.a -= total_qe;
+            self.decode_count += count as usize;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -621,11 +867,64 @@ struct GenericParams {
     tpgdon: bool,
     /// Adaptive template pixels A1..A4 (templates 1–3 use only A1).
     at: [(i8, i8); 4],
+    /// Extended template (EXTTEMPLATE=1, GBTEMPLATE=0) AT pixels A1..A12 (T.88 7.4.6.3).
+    ext_at: Option<[(i8, i8); 12]>,
+}
+
+/// Number of context bits for a generic region template (T.88 6.2.5.3).
+#[inline]
+fn gb_context_bits(template: u8) -> u32 {
+    match template {
+        0 => 16,
+        1 => 13,
+        _ => 10,
+    }
+}
+
+/// Number of context bits for a generic refinement template (T.88 6.3.5.3).
+#[inline]
+fn gr_context_bits(r_template: u8) -> u32 {
+    if r_template == 0 {
+        13
+    } else {
+        10
+    }
+}
+
+/// Validate an adaptive template pixel offset (T.88 6.2.5.4 / Figure 7):
+/// it must reference an already-decoded pixel (`y < 0`, or `y == 0 && x < 0`).
+#[inline]
+fn validate_at_pixel(at: (i8, i8)) -> Result<(i8, i8)> {
+    if at.1 > 0 || (at.1 == 0 && at.0 >= 0) {
+        return Err(err(format!(
+            "invalid non-causal adaptive template pixel ({}, {})",
+            at.0, at.1
+        )));
+    }
+    Ok(at)
 }
 
 #[inline]
 fn at_pixel(bm: &Bitmap, x: i64, y: i64, at: (i8, i8)) -> usize {
     bm.get(x + at.0 as i64, y + at.1 as i64) as usize
+}
+
+/// Context bit positions for EXTTEMPLATE AT pixels A1..A12 (T.88 6.2.5.7 /
+/// Figure 3(b)), aligned with `context0`'s nominal layout so the SLTP context
+/// (`0x9B25`) is preserved. Matches `hayro-jbig2` `src/decode/generic.rs`.
+const EXTENDED_TEMPLATE_BITS: [u32; 12] = [1, 13, 9, 14, 12, 5, 2, 3, 11, 4, 15, 10];
+
+/// GB extended template 0 context — 16 bits (4 fixed pixels + 12 AT pixels A1..A12).
+#[inline]
+fn context0_ext(bm: &Bitmap, x: i64, y: i64, at: &[(i8, i8); 12]) -> usize {
+    let mut ctx = (bm.get(x - 1, y) as usize)
+        | (bm.get(x + 1, y - 1) as usize) << 6
+        | (bm.get(x, y - 1) as usize) << 7
+        | (bm.get(x - 1, y - 1) as usize) << 8;
+    for (i, &bit) in EXTENDED_TEMPLATE_BITS.iter().enumerate() {
+        ctx |= at_pixel(bm, x, y, at[i]) << bit;
+    }
+    ctx
 }
 
 /// GB template 0 context — 16 bits, bit layout per T.88 6.2.5.7 (AT pixels
@@ -734,6 +1033,262 @@ fn decode_generic(
     decode_generic_with_skip(mq, cx, width, height, p, None, budget)
 }
 
+#[derive(Clone, Copy)]
+struct DefaultTemplateFastParams {
+    prev2_initial_shift: u32,
+    prev2_initial_mask: u32,
+    prev1_shift: u32,
+    prev1_initial_mask: u32,
+    shift_mask: u32,
+    prev2_next_mask: u32,
+    prev1_next_mask: u32,
+    full_context: u32,
+}
+
+/// Bit-exact incremental sliding-window masks for T.88 nominal AT templates
+/// 0–3 (credited to `hayro-jbig2`'s `decode/generic.rs`).
+const DEFAULT_TEMPLATE0_FAST_PARAMS: DefaultTemplateFastParams = DefaultTemplateFastParams {
+    prev2_initial_shift: 6,
+    prev2_initial_mask: 0xf800,
+    prev1_shift: 0,
+    prev1_initial_mask: 0x07f0,
+    shift_mask: 0x7bf7,
+    prev2_next_mask: 0x0800,
+    prev1_next_mask: 0x0010,
+    full_context: 0xffff,
+};
+
+const DEFAULT_TEMPLATE1_FAST_PARAMS: DefaultTemplateFastParams = DefaultTemplateFastParams {
+    prev2_initial_shift: 4,
+    prev2_initial_mask: 0x1e00,
+    prev1_shift: 1,
+    prev1_initial_mask: 0x01f8,
+    shift_mask: 0x0efb,
+    prev2_next_mask: 0x0200,
+    prev1_next_mask: 0x0008,
+    full_context: 0x1fff,
+};
+
+const DEFAULT_TEMPLATE2_FAST_PARAMS: DefaultTemplateFastParams = DefaultTemplateFastParams {
+    prev2_initial_shift: 1,
+    prev2_initial_mask: 0x0380,
+    prev1_shift: 3,
+    prev1_initial_mask: 0x007c,
+    shift_mask: 0x01bd,
+    prev2_next_mask: 0x0080,
+    prev1_next_mask: 0x0004,
+    full_context: 0x03ff,
+};
+
+const DEFAULT_TEMPLATE3_FAST_PARAMS: DefaultTemplateFastParams = DefaultTemplateFastParams {
+    prev2_initial_shift: 0,
+    prev2_initial_mask: 0x0000,
+    prev1_shift: 1,
+    prev1_initial_mask: 0x03f0,
+    shift_mask: 0x01f7,
+    prev2_next_mask: 0x0000,
+    prev1_next_mask: 0x0010,
+    full_context: 0x03ff,
+};
+
+#[inline]
+fn has_default_at_pixels(template: u8, at: &[(i8, i8); 4]) -> bool {
+    match template {
+        0 => at[0] == (3, -1) && at[1] == (-3, -1) && at[2] == (2, -2) && at[3] == (-2, -2),
+        1 => at[0] == (3, -1),
+        2 | 3 => at[0] == (2, -1),
+        _ => false,
+    }
+}
+
+/// Fast-path arithmetic generic region decoder for nominal AT templates 0–3
+/// without a SKIP bitmap: operates on packed `u64` rows with 64-pixel word-level
+/// and 8-pixel byte-level MPS run skipping plus incremental sliding-window
+/// context updates (modeled after `hayro-jbig2`'s `decode/generic.rs`).
+macro_rules! decode_default_template_fast_loop {
+    (
+        $bm:expr,
+        $mq:expr,
+        $cx:expr,
+        $tpgdon:expr,
+        $tpgd_cx:expr,
+        $budget:expr,
+        $params:expr
+    ) => {{
+        const BYTE_BITS: u32 = 8;
+        let width = $bm.width;
+        let height = $bm.height;
+        let stride = $bm.stride;
+        let uses_prev2 = ($params).prev2_next_mask != 0;
+        let full_bytes = (width - 1) / 8;
+        let last_byte_bits = ((width - 1) & 7) + 1;
+        let mut ltp = false;
+        let mut iterations = 0usize;
+
+        for y in 0..height {
+            if $tpgdon {
+                iterations += 1;
+                if iterations > $budget {
+                    return Err(err("generic region MQ decode exceeded iteration budget"));
+                }
+                ltp ^= $mq.decode($cx, $tpgd_cx)? == 1;
+                if ltp {
+                    $bm.copy_row_above(y);
+                    continue;
+                }
+            }
+
+            let has_prev2 = uses_prev2 && y >= 2;
+            let has_prev1 = y >= 1;
+            let mut val_prev2 = if has_prev2 {
+                $bm.get_row_byte(y - 2, 0) << ($params).prev2_initial_shift
+            } else {
+                0
+            };
+            let mut val_prev1 = if has_prev1 {
+                $bm.get_row_byte(y - 1, 0)
+            } else {
+                0
+            };
+            let mut context = (val_prev2 & ($params).prev2_initial_mask)
+                | ((val_prev1 >> ($params).prev1_shift) & ($params).prev1_initial_mask);
+
+            let mut byte_idx = 0usize;
+            while byte_idx < full_bytes {
+                // 64-pixel word-level MPS fast-run on aligned word boundaries
+                // when both reference rows and their lookahead byte are uniform.
+                if (byte_idx & 7) == 0 && byte_idx + 8 <= full_bytes && iterations + 64 <= $budget {
+                    let word_idx = byte_idx >> 3;
+                    if context == 0 {
+                        let p2_zero = !has_prev2
+                            || ($bm.words[(y - 2) * stride + word_idx] == 0
+                                && $bm.get_row_byte(y - 2, byte_idx + 8) == 0);
+                        let p1_zero = !has_prev1
+                            || ($bm.words[(y - 1) * stride + word_idx] == 0
+                                && $bm.get_row_byte(y - 1, byte_idx + 8) == 0);
+                        if p2_zero && p1_zero {
+                            let state = $cx[0];
+                            if (state & 1) == 0 && $mq.decode_mps_run(state, 64) {
+                                iterations += 64;
+                                // Output word is already 0 from Bitmap::new.
+                                val_prev2 = 0;
+                                val_prev1 = 0;
+                                byte_idx += 8;
+                                continue;
+                            }
+                        }
+                    } else if context == ($params).full_context {
+                        let p2_ones = !uses_prev2
+                            || (has_prev2
+                                && $bm.words[(y - 2) * stride + word_idx] == u64::MAX
+                                && $bm.get_row_byte(y - 2, byte_idx + 8) == 0xFF);
+                        let p1_ones = has_prev1
+                            && $bm.words[(y - 1) * stride + word_idx] == u64::MAX
+                            && $bm.get_row_byte(y - 1, byte_idx + 8) == 0xFF;
+                        if p2_ones && p1_ones {
+                            let state = $cx[context as usize];
+                            if (state & 1) == 1 && $mq.decode_mps_run(state, 64) {
+                                iterations += 64;
+                                $bm.words[y * stride + word_idx] = u64::MAX;
+                                val_prev2 = if has_prev2 {
+                                    0xFF << ($params).prev2_initial_shift
+                                } else {
+                                    0
+                                };
+                                val_prev1 = 0xFF;
+                                byte_idx += 8;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                val_prev2 = if has_prev2 {
+                    (val_prev2 << BYTE_BITS)
+                        | ($bm.get_row_byte(y - 2, byte_idx + 1) << ($params).prev2_initial_shift)
+                } else {
+                    0
+                };
+                val_prev1 = if has_prev1 {
+                    (val_prev1 << BYTE_BITS) | $bm.get_row_byte(y - 1, byte_idx + 1)
+                } else {
+                    0
+                };
+
+                // 8-pixel byte-level MPS fast-run when the sliding context stays
+                // constant across all 8 pixels of this byte.
+                if iterations + 8 <= $budget {
+                    let prev2_mask = ($params).prev2_next_mask * 0xFF;
+                    let prev1_mask = ($params).prev1_next_mask * 0xFF;
+                    let incoming_prev2 = val_prev2 & prev2_mask;
+                    let incoming_prev1 = (val_prev1 >> ($params).prev1_shift) & prev1_mask;
+                    let uniform_color =
+                        if context == 0 && incoming_prev2 == 0 && incoming_prev1 == 0 {
+                            Some(0u8)
+                        } else if context == ($params).full_context
+                            && incoming_prev2 == prev2_mask
+                            && incoming_prev1 == prev1_mask
+                        {
+                            Some(1u8)
+                        } else {
+                            None
+                        };
+                    if let Some(color) = uniform_color {
+                        let state = $cx[context as usize];
+                        if (state & 1) == color && $mq.decode_mps_run(state, BYTE_BITS) {
+                            iterations += 8;
+                            if color == 1 {
+                                $bm.set_row_byte(y, byte_idx, 0xFF);
+                            }
+                            byte_idx += 1;
+                            continue;
+                        }
+                    }
+                }
+
+                let mut byte = 0u8;
+                for bit in (0..BYTE_BITS).rev() {
+                    iterations += 1;
+                    if iterations > $budget {
+                        return Err(err("generic region MQ decode exceeded iteration budget"));
+                    }
+                    let pixel = $mq.decode($cx, context as usize)? as u32;
+                    byte |= (pixel as u8) << bit;
+                    context = ((context & ($params).shift_mask) << 1)
+                        | pixel
+                        | ((val_prev2 >> bit) & ($params).prev2_next_mask)
+                        | ((val_prev1 >> (bit + ($params).prev1_shift))
+                            & ($params).prev1_next_mask);
+                }
+                if byte != 0 {
+                    $bm.set_row_byte(y, byte_idx, byte);
+                }
+                byte_idx += 1;
+            }
+
+            val_prev2 <<= BYTE_BITS;
+            val_prev1 <<= BYTE_BITS;
+            let mut byte = 0u8;
+            for k in 0..last_byte_bits {
+                iterations += 1;
+                if iterations > $budget {
+                    return Err(err("generic region MQ decode exceeded iteration budget"));
+                }
+                let pixel = $mq.decode($cx, context as usize)? as u32;
+                byte |= (pixel as u8) << (7 - k);
+                context = ((context & ($params).shift_mask) << 1)
+                    | pixel
+                    | ((val_prev2 >> (7 - k)) & ($params).prev2_next_mask)
+                    | ((val_prev1 >> (7 + ($params).prev1_shift - k as u32))
+                        & ($params).prev1_next_mask);
+            }
+            if byte != 0 {
+                $bm.set_row_byte(y, full_bytes, byte);
+            }
+        }
+    }};
+}
+
 /// Generic region decoder with an optional `SKIP` bitmap (T.88 6.2.5.7 step
 /// 3a / Annex C.5 Table C.4). Pixels where `skip` is non-zero stay 0 without
 /// consuming an MQ decision.
@@ -752,8 +1307,53 @@ fn decode_generic_with_skip(
         return Err(err("generic region MQ decode exceeded iteration budget"));
     }
     let mut bm = Bitmap::new(width, height, 0)?;
-    let ctx_at = context_fn(p.template);
+    if width == 0 || height == 0 {
+        return Ok(bm);
+    }
     let tpgd_cx = tpgd_context(p.template);
+    if skip.is_none() && p.ext_at.is_none() && has_default_at_pixels(p.template, &p.at) {
+        match p.template {
+            0 => decode_default_template_fast_loop!(
+                bm,
+                mq,
+                cx,
+                p.tpgdon,
+                tpgd_cx,
+                budget,
+                DEFAULT_TEMPLATE0_FAST_PARAMS
+            ),
+            1 => decode_default_template_fast_loop!(
+                bm,
+                mq,
+                cx,
+                p.tpgdon,
+                tpgd_cx,
+                budget,
+                DEFAULT_TEMPLATE1_FAST_PARAMS
+            ),
+            2 => decode_default_template_fast_loop!(
+                bm,
+                mq,
+                cx,
+                p.tpgdon,
+                tpgd_cx,
+                budget,
+                DEFAULT_TEMPLATE2_FAST_PARAMS
+            ),
+            _ => decode_default_template_fast_loop!(
+                bm,
+                mq,
+                cx,
+                p.tpgdon,
+                tpgd_cx,
+                budget,
+                DEFAULT_TEMPLATE3_FAST_PARAMS
+            ),
+        }
+        return Ok(bm);
+    }
+
+    let ctx_at = context_fn(p.template);
     let mut ltp = false;
     let mut iterations = 0usize;
 
@@ -767,10 +1367,7 @@ fn decode_generic_with_skip(
             }
             ltp ^= mq.decode(cx, tpgd_cx)? == 1;
             if ltp {
-                if y > 0 {
-                    let w = bm.width;
-                    bm.data.copy_within((y - 1) * w..y * w, y * w);
-                }
+                bm.copy_row_above(y);
                 continue;
             }
         }
@@ -782,7 +1379,11 @@ fn decode_generic_with_skip(
             if iterations > budget {
                 return Err(err("generic region MQ decode exceeded iteration budget"));
             }
-            let ctx = ctx_at(&bm, x as i64, y as i64, &p.at);
+            let ctx = if let Some(ext_at) = &p.ext_at {
+                context0_ext(&bm, x as i64, y as i64, ext_at)
+            } else {
+                ctx_at(&bm, x as i64, y as i64, &p.at)
+            };
             let pixel = mq.decode(cx, ctx)?;
             if pixel == 1 {
                 bm.set(x, y, 1);
@@ -866,8 +1467,8 @@ fn refine_context(
     ctx
 }
 
-/// Decode a generic refinement region (T.88 6.3.5). `cx` must hold at least
-/// `1 << 13` contexts and is shared across calls within one segment.
+/// Decode a generic refinement region (T.88 6.3.5). The caller owns the
+/// template-sized context array and may retain it across dictionaries.
 fn decode_refinement(
     mq: &mut MqDecoder,
     cx: &mut [u8],
@@ -1010,6 +1611,12 @@ fn place_instance(
     }
 }
 
+fn warn_skipped_symbols(skipped: usize) {
+    if skipped != 0 {
+        warn!("JBIG2Decode: skipped {skipped} text region instances with out-of-range symbol IDs");
+    }
+}
+
 /// Arithmetic text-region core (T.88 6.4.5). Decodes `num_instances` placements
 /// off the live MQ stream and returns the region bitmap.
 #[allow(clippy::too_many_arguments)]
@@ -1026,13 +1633,14 @@ fn decode_text_region_arith(
     pixels: &mut PixelLimits,
 ) -> Result<Bitmap> {
     let mut bm = Bitmap::new(width, height, geom.def_pixel)?;
-    pixels.cover(bm.data.len());
+    pixels.cover(bm.pixel_count());
     let strips = geom.strips;
 
     let mut stript =
         -decode_int(mq, ctx.iadt)?.ok_or_else(|| err("unexpected OOB in IADT"))? * strips;
     let mut firsts: i64 = 0;
     let mut inst = 0usize;
+    let mut skipped = 0;
 
     'instances: while inst < num_instances {
         let dt = decode_int(mq, ctx.iadt)?.ok_or_else(|| err("unexpected OOB in IADT"))?;
@@ -1060,15 +1668,17 @@ fn decode_text_region_arith(
             };
             let t = stript + curt;
             let id = decode_iaid(mq, ctx.iaid, sym_code_len)?;
-            let sym = symbols
-                .get(id)
-                .ok_or_else(|| err(format!("symbol id {id} out of range")))?
-                .clone();
+            let sym_opt = symbols.get(id).cloned();
 
-            // Per-instance refinement (T.88 6.4.11).
+            // Per-instance refinement (T.88 6.4.11). Decode IARI before
+            // skipping an out-of-range symbol ID so the MQ stream stays
+            // synchronized when RI == 0 (matching hayro-jbig2 `decode/text.rs`).
             let refined = if geom.sb_refine {
                 let ri = decode_int(mq, ctx.iari)?.ok_or_else(|| err("unexpected OOB in IARI"))?;
                 if ri != 0 {
+                    let sym = sym_opt
+                        .as_ref()
+                        .ok_or_else(|| err(format!("symbol id {id} out of range")))?;
                     let rdw =
                         decode_int(mq, ctx.iardw)?.ok_or_else(|| err("unexpected OOB in IARDW"))?;
                     let rdh =
@@ -1093,7 +1703,7 @@ fn decode_text_region_arith(
                         ctx.cx_gr,
                         nw as usize,
                         nh as usize,
-                        &sym,
+                        sym,
                         &RefinementParams {
                             template: geom.r_template,
                             tpgron: false,
@@ -1110,10 +1720,17 @@ fn decode_text_region_arith(
                 None
             };
 
+            let Some(sym) = sym_opt else {
+                skipped += 1;
+                inst += 1;
+                continue;
+            };
+
             curs += place_instance(&mut bm, &sym, refined, t, curs, geom, pixels)?;
             inst += 1;
         }
     }
+    warn_skipped_symbols(skipped);
     Ok(bm)
 }
 
@@ -1601,6 +2218,155 @@ impl HuffSel<'_> {
     }
 }
 
+/// Text segments supply an ID table. Dictionary aggregates instead use
+/// fixed-width IDs over all imported and declared new symbols (T.88 Table 17).
+enum HuffSymbolIds {
+    Table(HuffTable),
+    Fixed(u32),
+}
+
+impl HuffSymbolIds {
+    fn read(&self, br: &mut BitReader) -> Result<usize> {
+        match self {
+            Self::Fixed(bits) => Ok(br.read_bits(*bits) as usize),
+            Self::Table(table) => table
+                .decode(br)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| err("unexpected OOB in symbol ID")),
+        }
+    }
+}
+
+struct HuffTextTables<'a> {
+    ids: HuffSymbolIds,
+    fs: HuffSel<'a>,
+    ds: HuffSel<'a>,
+    dt: HuffSel<'a>,
+    rdw: HuffSel<'a>,
+    rdh: HuffSel<'a>,
+    rdx: HuffSel<'a>,
+    rdy: HuffSel<'a>,
+    rsize: HuffSel<'a>,
+}
+
+/// A Huffman dictionary still codes refinement bitmaps arithmetically.
+struct HuffRefAgg<'a> {
+    instances: HuffSel<'a>,
+    geom: TextRegionGeom,
+    tables: HuffTextTables<'a>,
+    cx_gr: &'a mut [u8],
+}
+
+impl<'a> HuffTextTables<'a> {
+    fn select(ids: HuffSymbolIds, huff_flags: u16, custom: &'a [HuffTable]) -> Result<Self> {
+        // Resolve in field order so each custom selector consumes the next
+        // referred table (T.88 7.4.4.1.2 Table 32).
+        let mut custom = custom.iter();
+        let mut pick = |selector: u16, standard: &[usize]| {
+            if let Some(&n) = standard.get(usize::from(selector)) {
+                Ok(HuffSel::Std(standard_huff_table(n)))
+            } else {
+                custom
+                    .next()
+                    .map(HuffSel::Custom)
+                    .ok_or_else(|| err("SBHUFF references missing custom table"))
+            }
+        };
+        Ok(Self {
+            ids,
+            fs: pick(huff_flags & 3, &[6, 7])?,
+            ds: pick((huff_flags >> 2) & 3, &[8, 9, 10])?,
+            dt: pick((huff_flags >> 4) & 3, &[11, 12, 13])?,
+            rdw: pick((huff_flags >> 6) & 3, &[14, 15])?,
+            rdh: pick((huff_flags >> 8) & 3, &[14, 15])?,
+            rdx: pick((huff_flags >> 10) & 3, &[14, 15])?,
+            rdy: pick((huff_flags >> 12) & 3, &[14, 15])?,
+            rsize: pick((huff_flags >> 14) & 1, &[1])?,
+        })
+    }
+
+    /// Each RSIZE block starts a fresh MQ decoder, but the GR state belongs
+    /// to the surrounding text region or symbol dictionary.
+    fn refinement(
+        &self,
+        br: &mut BitReader,
+        cx_gr: &mut [u8],
+        geom: &TextRegionGeom,
+        sym: &Bitmap,
+        dictionary_size: Option<(usize, usize)>,
+        pixels: &mut PixelLimits,
+    ) -> Result<Bitmap> {
+        // AGGINST=1 supplies the size directly. Text placements (including
+        // aggregates) code the change in size relative to the reference.
+        let (width, height, rdw, rdh) = if let Some((w, h)) = dictionary_size {
+            (w, h, 0, 0)
+        } else {
+            let rdw = self
+                .rdw
+                .table()
+                .decode(br)
+                .ok_or_else(|| err("unexpected OOB in Huffman RDW"))?;
+            let rdh = self
+                .rdh
+                .table()
+                .decode(br)
+                .ok_or_else(|| err("unexpected OOB in Huffman RDH"))?;
+            let w = sym.width as i64 + rdw;
+            let h = sym.height as i64 + rdh;
+            if w <= 0 || h <= 0 || w > MAX_DIMENSION as i64 || h > MAX_DIMENSION as i64 {
+                return Err(err("implausible refined symbol size"));
+            }
+            (w as usize, h as usize, rdw, rdh)
+        };
+        pixels.check(width, height, "refined symbol")?;
+        let rdx = self
+            .rdx
+            .table()
+            .decode(br)
+            .ok_or_else(|| err("unexpected OOB in Huffman RDX"))?;
+        let rdy = self
+            .rdy
+            .table()
+            .decode(br)
+            .ok_or_else(|| err("unexpected OOB in Huffman RDY"))?;
+        let rsize = self
+            .rsize
+            .table()
+            .decode(br)
+            .ok_or_else(|| err("unexpected OOB in Huffman RSIZE"))?;
+        let rsize = usize::try_from(rsize).map_err(|_| err("negative or invalid Huffman RSIZE"))?;
+        br.byte_align();
+        let start = br.byte_pos();
+        let end = start
+            .checked_add(rsize)
+            .filter(|&e| e <= br.data.len())
+            .ok_or_else(|| err("truncated Huffman refinement payload"))?;
+        br.pos = end
+            .checked_mul(8)
+            .ok_or_else(|| err("Huffman refinement bit offset overflow"))?;
+        // TPGRON is off, so even a very sparse bitmap needs exactly one MQ
+        // decision per pixel. Charge that work before allocating the bitmap.
+        let budget = width * height;
+        pixels.charge_region_work(budget as u64)?;
+        let mut mq = MqDecoder::new(&br.data[start..end], budget);
+        decode_refinement(
+            &mut mq,
+            cx_gr,
+            width,
+            height,
+            sym,
+            &RefinementParams {
+                template: geom.r_template,
+                tpgron: false,
+                at: geom.r_at,
+                dx: ((rdw >> 1) + rdx) as i32,
+                dy: ((rdh >> 1) + rdy) as i32,
+            },
+            budget,
+        )
+    }
+}
+
 /// Read the runtime symbol-ID Huffman table for a Huffman text region
 /// (T.88 7.4.4.1.4). First 35 run-code lengths (4 bits each) build a run-code
 /// table; that table then decodes `n_syms` code lengths, with run codes 32–34
@@ -1836,17 +2602,56 @@ fn parse_region_info(r: &mut Reader, limits: &PixelLimits) -> Result<RegionInfo>
     })
 }
 
-/// Width × height from a region segment's information field, read without
-/// validating the rest of the segment.
-fn declared_region_area(data: &[u8]) -> Option<u64> {
-    let width = u32::from_be_bytes(data.get(0..4)?.try_into().ok()?);
-    let height = u32::from_be_bytes(data.get(4..8)?.try_into().ok()?);
-    Some(u64::from(width) * u64::from(height))
-}
-
 // ---------------------------------------------------------------------------
 // Segment processing and page assembly.
 // ---------------------------------------------------------------------------
+
+/// Scan for the byte length of an immediate generic region segment whose header
+/// declared unknown length `0xFFFF_FFFF` (T.88 7.2.7 & 7.4.6.4).
+///
+/// The data part ends with a 2-byte terminator (`0x00 0x00` for MMR,
+/// `0xFF 0xAC` for arithmetic coding) immediately followed by the 4-byte
+/// big-endian actual row count. Reference: `hayro-jbig2` `src/segment.rs`.
+fn scan_unknown_generic_region_length(rest: &[u8]) -> Result<usize> {
+    if rest.len() < 18 {
+        return Err(err(
+            "unknown-length generic region truncated before flags byte",
+        ));
+    }
+    let flags = rest[17];
+    let mmr = flags & 1 != 0;
+    let template = (flags >> 1) & 3;
+    let ext_template = !mmr && template == 0 && (flags & 0x10 != 0);
+    let at_bytes = if mmr {
+        0
+    } else if ext_template {
+        24
+    } else if template == 0 {
+        8
+    } else {
+        2
+    };
+    let start = 18 + at_bytes;
+    if rest.len() < start + 6 {
+        return Err(err("unknown-length generic region missing end marker"));
+    }
+    let end_marker: [u8; 2] = if mmr { [0x00, 0x00] } else { [0xFF, 0xAC] };
+    for pos in start..=rest.len() - 6 {
+        if rest[pos..pos + 2] == end_marker {
+            return Ok(pos + 6);
+        }
+    }
+    Err(err("unknown-length generic region missing end marker"))
+}
+
+/// Retained arithmetic coding contexts from a symbol dictionary segment with
+/// `SDCTXRETAINED` set (T.88 7.4.2.1.1 & 7.4.2.2).
+struct RetainedSymbolContexts {
+    template: u8,
+    r_template: u8,
+    cx_gb: Vec<u8>,
+    cx_gr: Vec<u8>,
+}
 
 /// A decoded pattern dictionary (T.88 6.7): HDPW×HDPH patterns indexed 0..=HDMAX.
 struct PatternDict {
@@ -1861,6 +2666,9 @@ struct Decoder<'a> {
     /// Exported symbols per symbol-dictionary segment number; `None` records
     /// a dictionary that failed to decode (dependent regions render blank).
     symbol_dicts: HashMap<u32, Option<Vec<Rc<Bitmap>>>>,
+    /// Retained bitmap coding contexts per symbol-dictionary segment number
+    /// when `SDCTXRETAINED` was set (T.88 7.4.2.2).
+    symbol_contexts: HashMap<u32, RetainedSymbolContexts>,
     /// Intermediate region bitmaps keyed by segment number (types 4/20/36/40/42),
     /// with their region geometry, for use as refinement references and for
     /// the (rare) referred-intermediate case.
@@ -1882,6 +2690,7 @@ impl<'a> Decoder<'a> {
             page_auto_height: false,
             page_default_pixel: 0,
             symbol_dicts: HashMap::new(),
+            symbol_contexts: HashMap::new(),
             regions: HashMap::new(),
             pattern_dicts: HashMap::new(),
             huff_tables: HashMap::new(),
@@ -1907,22 +2716,29 @@ impl<'a> Decoder<'a> {
                 return Err(err("segment processing exceeded iteration budget"));
             }
             let h = parse_segment_header(&mut r)?;
-            if h.data_length == 0xFFFF_FFFF {
-                return Err(err(format!(
-                    "segment {} has unknown data length (unsupported)",
-                    h.number
-                )));
-            }
-            let len = h.data_length as usize;
-            let payload = if len <= r.remaining() {
+            let payload = if h.data_length == 0xFFFF_FFFF {
+                // T.88 7.2.7: unknown length is permitted only for immediate
+                // generic region segments (types 38 / 39).
+                if !matches!(h.seg_type, 38 | 39) {
+                    return Err(err(format!(
+                        "segment {} (type {}) has unknown data length (only valid for immediate generic regions)",
+                        h.number, h.seg_type
+                    )));
+                }
+                let len = scan_unknown_generic_region_length(r.rest())?;
                 r.take(len)?
             } else {
-                warn!(
-                    "JBIG2Decode: segment {} declares {len} data bytes but only {} remain",
-                    h.number,
-                    r.remaining()
-                );
-                r.take(r.remaining())?
+                let len = h.data_length as usize;
+                if len <= r.remaining() {
+                    r.take(len)?
+                } else {
+                    warn!(
+                        "JBIG2Decode: segment {} declares {len} data bytes but only {} remain",
+                        h.number,
+                        r.remaining()
+                    );
+                    r.take(r.remaining())?
+                }
             };
             self.process_segment(&h, payload)?;
         }
@@ -1933,30 +2749,34 @@ impl<'a> Decoder<'a> {
     }
 
     fn process_segment(&mut self, h: &SegmentHeader, data: &[u8]) -> Result<()> {
-        // An intermediate region is kept for later segments: refuse it before
-        // decoding (and allocating) when it cannot fit the retention budget.
+        // Only valid intermediate regions can exhaust the retention budget.
+        // Leave malformed headers to the segment-local error handlers below.
         if matches!(h.seg_type, 4 | 20 | 36 | 40) {
-            if let Some(area) = declared_region_area(data) {
-                self.pixels
-                    .reserve(area + RETAINED_BITMAP_OVERHEAD, "intermediate region")?;
+            if let Ok(info) = parse_region_info(&mut Reader::new(data), &self.pixels) {
+                self.pixels.reserve(
+                    Bitmap::retention_bytes(info.width, info.height),
+                    "intermediate region",
+                )?;
             }
         }
         match h.seg_type {
             // Symbol dictionary: a failure poisons only dependent regions.
             0 => {
-                let dict = match self.decode_symbol_dict(h, data) {
-                    Ok(d) => Some(d),
+                let (dict, retained_ctx) = match self.decode_symbol_dict(h, data) {
+                    Ok((d, ctx)) => (Some(d), ctx),
                     Err(e) => {
                         warn!(
                             "JBIG2Decode: symbol dictionary segment {} failed ({e}); \
                              dependent text regions will be blank",
                             h.number
                         );
-                        None
+                        (None, None)
                     }
                 };
-                if let Some(d) = &dict {
-                    self.pixels.retain_shared(d, "symbol dictionary")?;
+                if let Some(ctx) = retained_ctx {
+                    self.symbol_contexts.insert(h.number, ctx);
+                } else {
+                    self.symbol_contexts.remove(&h.number);
                 }
                 self.symbol_dicts.insert(h.number, dict);
             }
@@ -1976,20 +2796,23 @@ impl<'a> Decoder<'a> {
                 ),
             },
             // Generic region: intermediate (36) stored; immediate (38/39) composes.
-            36 | 38 | 39 => match self.decode_generic_region_segment(data) {
-                Ok((info, bm)) => {
-                    if h.seg_type == 36 {
-                        self.pixels.retain_bitmap(&bm, "intermediate region")?;
-                        self.regions.insert(h.number, (info, bm));
-                    } else {
-                        self.compose_to_page(&info, &bm)?;
+            36 | 38 | 39 => {
+                let unknown_length = h.data_length == 0xFFFF_FFFF;
+                match self.decode_generic_region_segment(data, unknown_length) {
+                    Ok((info, bm)) => {
+                        if h.seg_type == 36 {
+                            self.pixels.retain_bitmap(&bm, "intermediate region")?;
+                            self.regions.insert(h.number, (info, bm));
+                        } else {
+                            self.compose_to_page(&info, &bm)?;
+                        }
                     }
+                    Err(e) => warn!(
+                        "JBIG2Decode: generic region segment {} failed ({e}); region left blank",
+                        h.number
+                    ),
                 }
-                Err(e) => warn!(
-                    "JBIG2Decode: generic region segment {} failed ({e}); region left blank",
-                    h.number
-                ),
-            },
+            }
             // Generic refinement region: intermediate (40) stored; immediate
             // (42/43) composes. The reference is a referred intermediate region
             // or, by default, the page area at the region's location.
@@ -2020,10 +2843,6 @@ impl<'a> Decoder<'a> {
                         None
                     }
                 };
-                if let Some(d) = &pd {
-                    self.pixels
-                        .retain_shared(&d.patterns, "pattern dictionary")?;
-                }
                 self.pattern_dicts.insert(h.number, pd);
             }
             // Halftone region: intermediate (20) stored; immediate (22/23) composes.
@@ -2115,9 +2934,7 @@ impl<'a> Decoder<'a> {
             warn!("JBIG2Decode: striped page growth clamped to {new_h} rows");
         }
         if new_h > page.height {
-            page.data
-                .resize(new_h * page.width, self.page_default_pixel);
-            page.height = new_h;
+            page.resize_rows(new_h, self.page_default_pixel);
         }
     }
 
@@ -2141,17 +2958,70 @@ impl<'a> Decoder<'a> {
     }
 
     /// Generic region segment (T.88 7.4.6): MMR or arithmetic coding.
-    fn decode_generic_region_segment(&mut self, data: &[u8]) -> Result<(RegionInfo, Bitmap)> {
-        let mut r = Reader::new(data);
-        let info = parse_region_info(&mut r, &self.pixels)?;
+    fn decode_generic_region_segment(
+        &mut self,
+        data: &[u8],
+        unknown_length: bool,
+    ) -> Result<(RegionInfo, Bitmap)> {
+        let (body, unknown_row_count) = if unknown_length {
+            if data.len() < 22 {
+                return Err(err("unknown-length generic region payload too short"));
+            }
+            let (head, tail) = data.split_at(data.len() - 4);
+            let row_count = u32::from_be_bytes(tail.try_into().unwrap()) as usize;
+            (head, Some(row_count))
+        } else {
+            (data, None)
+        };
+
+        let mut r = Reader::new(body);
+        let info = if let Some(row_count) = unknown_row_count {
+            // T.88 7.4.6.4: row_count must be <= declared region height;
+            // validate actual decoded dimensions against safety limits.
+            let width = r.u32()? as usize;
+            let declared_height = r.u32()? as usize;
+            let x = r.u32()? as usize;
+            let y = r.u32()? as usize;
+            let op = r.u8()? & 7;
+            if row_count > declared_height {
+                return Err(err(format!(
+                    "unknown-length generic region row count {row_count} exceeds declared height {declared_height}"
+                )));
+            }
+            if width > MAX_DIMENSION
+                || row_count > MAX_DIMENSION
+                || x > MAX_DIMENSION
+                || y > MAX_DIMENSION
+            {
+                return Err(err(format!(
+                    "implausible region geometry {width}x{row_count}+{x}+{y}"
+                )));
+            }
+            self.pixels.check(width, row_count, "region")?;
+            RegionInfo {
+                width,
+                height: row_count,
+                x,
+                y,
+                op,
+            }
+        } else {
+            parse_region_info(&mut r, &self.pixels)?
+        };
+
         let flags = r.u8()?;
         let mmr = flags & 1 != 0;
         let template = (flags >> 1) & 3;
         let tpgdon = flags & 8 != 0;
+        // T.88 Table 2 / 7.4.6.2: EXTTEMPLATE applies only when MMR=0 and GBTEMPLATE=0.
+        let ext_template = !mmr && template == 0 && (flags & 0x10 != 0);
 
         self.pixels.charge_region(info.width, info.height)?;
 
         if mmr {
+            if info.height == 0 {
+                return Ok((info.clone(), Bitmap::new(info.width, 0, 0)?));
+            }
             // MMR is T.6 (Group 4) with 1 = black, exactly the CCITT decoder's
             // /BlackIs1 true packing; unpack its rows into the native bitmap.
             let params = crate::ccitt::CcittParams {
@@ -2168,14 +3038,23 @@ impl<'a> Decoder<'a> {
         }
 
         let mut at = [(0i8, 0i8); 4];
-        let n_at = if template == 0 { 4 } else { 1 };
-        for slot in at.iter_mut().take(n_at) {
-            *slot = (r.i8()?, r.i8()?);
-        }
+        let ext_at = if ext_template {
+            let mut pixels = [(0i8, 0i8); 12];
+            for slot in &mut pixels {
+                *slot = validate_at_pixel((r.i8()?, r.i8()?))?;
+            }
+            Some(pixels)
+        } else {
+            let n_at = if template == 0 { 4 } else { 1 };
+            for slot in at.iter_mut().take(n_at) {
+                *slot = (r.i8()?, r.i8()?);
+            }
+            None
+        };
         let payload = r.rest();
         let budget = region_iteration_budget(payload.len(), info.width, info.height);
         let mut mq = MqDecoder::new(payload, budget);
-        let mut cx = vec![0u8; 1 << 16];
+        let mut cx = vec![0u8; 1 << gb_context_bits(template)];
         let bm = decode_generic(
             &mut mq,
             &mut cx,
@@ -2185,6 +3064,7 @@ impl<'a> Decoder<'a> {
                 template,
                 tpgdon,
                 at,
+                ext_at,
             },
             budget,
         )?;
@@ -2304,8 +3184,13 @@ impl<'a> Decoder<'a> {
     }
 
     /// Symbol dictionary segment (T.88 6.5 / 7.4.3). Supports arithmetic and
-    /// Huffman entropy coding, and refinement/aggregate (SDREFAGG) symbols.
-    fn decode_symbol_dict(&mut self, h: &SegmentHeader, data: &[u8]) -> Result<Vec<Rc<Bitmap>>> {
+    /// Huffman entropy coding, refinement/aggregate (SDREFAGG) symbols, and
+    /// retained/imported bitmap coding contexts (`SDCTXUSED` / `SDCTXRETAINED`).
+    fn decode_symbol_dict(
+        &mut self,
+        h: &SegmentHeader,
+        data: &[u8],
+    ) -> Result<(Vec<Rc<Bitmap>>, Option<RetainedSymbolContexts>)> {
         let mut r = Reader::new(data);
         let flags = r.u16()?;
         let sd_huff = flags & 1 != 0;
@@ -2315,11 +3200,39 @@ impl<'a> Decoder<'a> {
         let huff_bm_sel = ((flags >> 6) & 1) as usize;
         let huff_agg_sel = ((flags >> 7) & 1) as usize;
         let ctx_used = flags & 0x100 != 0;
+        let ctx_retained = flags & 0x200 != 0;
         let template = ((flags >> 10) & 3) as u8;
         let r_template = ((flags >> 12) & 1) as u8;
-        if ctx_used {
-            return Err(err("imported bitmap coding contexts are unsupported"));
-        }
+
+        // T.88 7.4.2.2 step 3: when SDCTXUSED=1, clone GB/GR contexts from the
+        // last referred symbol dictionary segment (templates must match).
+        let (init_cx_gb, mut init_cx_gr) = if ctx_used {
+            let Some(prev_num) = h
+                .referred
+                .iter()
+                .rev()
+                .copied()
+                .find(|num| self.symbol_dicts.contains_key(num))
+            else {
+                return Err(err("SDCTXUSED set without a referred symbol dictionary"));
+            };
+            let Some(retained) = self.symbol_contexts.get(&prev_num) else {
+                return Err(err(format!(
+                    "SDCTXUSED refers to symbol dictionary {prev_num} with no retained contexts"
+                )));
+            };
+            if retained.template != template || retained.r_template != r_template {
+                return Err(err(
+                    "SDCTXUSED template mismatch with referred symbol dictionary",
+                ));
+            }
+            (retained.cx_gb.clone(), retained.cx_gr.clone())
+        } else {
+            (
+                vec![0u8; 1 << gb_context_bits(template)],
+                vec![0u8; 1 << gr_context_bits(r_template)],
+            )
+        };
 
         let mut at = [(0i8, 0i8); 4];
         if !sd_huff {
@@ -2347,45 +3260,6 @@ impl<'a> Decoder<'a> {
         // in referral order. Other referred segment types are ignored.
         let input = self.imported_symbols(h, MAX_SYMBOLS)?;
 
-        // Resolve the Huffman tables for SDHUFF (selectors 0/1 = standard,
-        // 3 = next custom table in referral order). DH uses B.4/B.5, DW uses
-        // B.2/B.3, BMSIZE uses B.1, AGGINST uses B.1.
-        let custom = self.referred_huff_tables(h);
-        let mut custom_iter = custom.iter();
-        let mut next_custom = || -> Result<&HuffTable> {
-            custom_iter
-                .next()
-                .ok_or_else(|| err("SDHUFF references missing custom table"))
-        };
-
-        let (dh_tab, dw_tab, bmsize_tab) = if sd_huff {
-            let dh = match huff_dh_sel {
-                0 => HuffSel::Std(standard_huff_table(4)),
-                1 => HuffSel::Std(standard_huff_table(5)),
-                _ => HuffSel::Custom(next_custom()?),
-            };
-            let dw = match huff_dw_sel {
-                0 => HuffSel::Std(standard_huff_table(2)),
-                1 => HuffSel::Std(standard_huff_table(3)),
-                _ => HuffSel::Custom(next_custom()?),
-            };
-            let bmsize = match huff_bm_sel {
-                0 => HuffSel::Std(standard_huff_table(1)),
-                _ => HuffSel::Custom(next_custom()?),
-            };
-            // AGGINST table selection only matters for refinement+aggregation;
-            // consume the selector so subsequent custom tables align.
-            if sd_refagg {
-                let _agg = match huff_agg_sel {
-                    0 => HuffSel::Std(standard_huff_table(1)),
-                    _ => HuffSel::Custom(next_custom()?),
-                };
-            }
-            (Some(dh), Some(dw), Some(bmsize))
-        } else {
-            (None, None, None)
-        };
-
         let total_input_plus_new = input.len() + num_new;
         // T.88 6.5.8.2.3 / A.3: arithmetic IAID uses ceil(log2(n)) bits (0 when
         // there is a single symbol); only Huffman coding clamps to >= 1.
@@ -2403,16 +3277,66 @@ impl<'a> Decoder<'a> {
         }
 
         // Decode the new symbols, then the export flags, off one live stream.
-        let new_syms = if sd_huff {
-            self.decode_symbol_dict_huff(
+        let (exported, retained) = if sd_huff {
+            // Resolve the Huffman tables for SDHUFF (selectors 0/1 = standard,
+            // 3 = next custom table in referral order). DH uses B.4/B.5, DW uses
+            // B.2/B.3, BMSIZE uses B.1, AGGINST uses B.1.
+            let custom = self.referred_huff_tables(h);
+            let mut custom_iter = custom.iter();
+            let mut next_custom = || -> Result<&HuffTable> {
+                custom_iter
+                    .next()
+                    .ok_or_else(|| err("SDHUFF references missing custom table"))
+            };
+            let dh = match huff_dh_sel {
+                0 => HuffSel::Std(standard_huff_table(4)),
+                1 => HuffSel::Std(standard_huff_table(5)),
+                _ => HuffSel::Custom(next_custom()?),
+            };
+            let dw = match huff_dw_sel {
+                0 => HuffSel::Std(standard_huff_table(2)),
+                1 => HuffSel::Std(standard_huff_table(3)),
+                _ => HuffSel::Custom(next_custom()?),
+            };
+            let bmsize = match huff_bm_sel {
+                0 => HuffSel::Std(standard_huff_table(1)),
+                _ => HuffSel::Custom(next_custom()?),
+            };
+            let aggregation = if sd_refagg {
+                let instances = match huff_agg_sel {
+                    0 => HuffSel::Std(standard_huff_table(1)),
+                    _ => HuffSel::Custom(next_custom()?),
+                };
+                // Table 17: B.6/B.8/B.11 for placement, B.15 for all four
+                // refinement deltas and B.1 for RSIZE, with fixed-width IDs.
+                let flags = (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12);
+                let ids = HuffSymbolIds::Fixed(sym_code_len.max(1));
+                Some(HuffRefAgg {
+                    instances,
+                    geom: TextRegionGeom::aggregate(r_template, r_at),
+                    tables: HuffTextTables::select(ids, flags, &[])?,
+                    cx_gr: &mut init_cx_gr,
+                })
+            } else {
+                None
+            };
+            let exported = self.decode_symbol_dict_huff(
                 r.rest(),
                 num_new,
                 num_ex,
-                &input,
-                dh_tab.as_ref().unwrap(),
-                dw_tab.as_ref().unwrap(),
-                bmsize_tab.as_ref().unwrap(),
-            )?
+                input,
+                dh.table(),
+                dw.table(),
+                bmsize.table(),
+                aggregation,
+            )?;
+            let retained = ctx_retained.then_some(RetainedSymbolContexts {
+                template,
+                r_template,
+                cx_gb: init_cx_gb,
+                cx_gr: init_cx_gr,
+            });
+            (exported, retained)
         } else {
             self.decode_symbol_dict_arith(
                 r.rest(),
@@ -2425,14 +3349,25 @@ impl<'a> Decoder<'a> {
                 r_template,
                 r_at,
                 sym_code_len,
+                init_cx_gb,
+                init_cx_gr,
+                ctx_retained,
             )?
         };
-        Ok(new_syms)
+        // Admit the export list and retained coding state together so a
+        // rejected dictionary never charges bitmaps or publishes contexts.
+        let context_bytes = retained
+            .as_ref()
+            .map_or(0, |ctx| (ctx.cx_gb.len() + ctx.cx_gr.len()) as u64);
+        self.pixels
+            .retain_shared(&exported, context_bytes, "symbol dictionary")?;
+        Ok((exported, retained))
     }
 
     /// Arithmetic symbol-dictionary body: decode the new symbols (with optional
     /// refinement/aggregation) then the export flags, all off the live MQ
-    /// stream, returning the exported symbols (T.88 6.5.5–6.5.10).
+    /// stream, returning the exported symbols and optional retained contexts
+    /// (T.88 6.5.5–6.5.10, 7.4.2.2).
     #[allow(clippy::too_many_arguments)]
     fn decode_symbol_dict_arith(
         &mut self,
@@ -2446,11 +3381,12 @@ impl<'a> Decoder<'a> {
         r_template: u8,
         r_at: [(i8, i8); 2],
         sym_code_len: u32,
-    ) -> Result<Vec<Rc<Bitmap>>> {
+        mut cx_gb: Vec<u8>,
+        mut cx_gr: Vec<u8>,
+        ctx_retained: bool,
+    ) -> Result<(Vec<Rc<Bitmap>>, Option<RetainedSymbolContexts>)> {
         let budget = mq_iteration_budget(payload.len());
         let mut mq = MqDecoder::new(payload, budget);
-        let mut cx_gb = vec![0u8; 1 << 16];
-        let mut cx_gr = vec![0u8; 1 << 13];
         let mut iadh = vec![0u8; INT_CTX_SIZE];
         let mut iadw = vec![0u8; INT_CTX_SIZE];
         let mut iaex = vec![0u8; INT_CTX_SIZE];
@@ -2469,6 +3405,7 @@ impl<'a> Decoder<'a> {
             template,
             tpgdon: false,
             at,
+            ext_at: None,
         };
 
         let mut new_syms: Vec<Rc<Bitmap>> = Vec::with_capacity(num_new.min(1024));
@@ -2481,7 +3418,7 @@ impl<'a> Decoder<'a> {
             Vec::new()
         };
         let mut hc_height: i64 = 0;
-        let mut total_area: usize = 0;
+        let mut symbols = SymbolBudget::default();
         let mut iterations = 0usize;
         // Total decode_int budget: each symbol needs ~2 decode_int calls (DH, DW),
         // plus some for export flags. Cap at 10K total IAx calls for tiny payloads.
@@ -2514,15 +3451,7 @@ impl<'a> Decoder<'a> {
                 if new_syms.len() >= num_new {
                     return Err(err("more symbols coded than declared"));
                 }
-                total_area = total_area.saturating_add((sym_width * hc_height) as usize);
-                if total_area > self.pixels.max_pixels {
-                    return Err(err("symbol dictionary exceeds the pixel limit"));
-                }
-                // Every new symbol is alive until the export flags are read.
-                self.pixels.reserve(
-                    total_area as u64 + (new_syms.len() as u64 + 1) * RETAINED_BITMAP_OVERHEAD,
-                    "symbol dictionary",
-                )?;
+                symbols.reserve(&self.pixels, sym_width as usize, hc_height as usize)?;
                 let bm = if sd_refagg {
                     // REFAGG: IAAI counts the aggregate instances (T.88 6.5.8.2).
                     let n_inst = decode_int(&mut mq, &mut iaai)?
@@ -2637,48 +3566,100 @@ impl<'a> Decoder<'a> {
                 exported.len()
             );
         }
-        Ok(exported)
+        let retained = ctx_retained.then_some(RetainedSymbolContexts {
+            template,
+            r_template,
+            cx_gb,
+            cx_gr,
+        });
+        Ok((exported, retained))
     }
 
-    /// Huffman symbol-dictionary body (T.88 6.5.8.2.3 / 6.5.9). Height-class
-    /// collective bitmaps are MMR-coded (size 0) or fixed at BMSIZE bytes, then
-    /// sliced per symbol width. Export flags use the table-B.1 run lengths.
+    /// Decode one SDREFAGG symbol before reading the next width (T.88 6.5.8.2).
+    fn decode_huff_aggregate(
+        &mut self,
+        br: &mut BitReader,
+        size: (usize, usize),
+        symbols: &[Rc<Bitmap>],
+        agg: &mut HuffRefAgg,
+    ) -> Result<Bitmap> {
+        let count = agg
+            .instances
+            .table()
+            .decode(br)
+            .ok_or_else(|| err("unexpected OOB in Huffman AGGINST"))?;
+        if !(1..=MAX_INSTANCES as i64).contains(&count) {
+            return Err(err("implausible aggregate instance count"));
+        }
+        if count == 1 {
+            let id = agg.tables.ids.read(br)?;
+            let sym = symbols
+                .get(id)
+                .ok_or_else(|| err(format!("refinement symbol id {id} out of range")))?;
+            return agg.tables.refinement(
+                br,
+                agg.cx_gr,
+                &agg.geom,
+                sym,
+                Some(size),
+                &mut self.pixels,
+            );
+        }
+        // Each placement needs at least one ID bit and one RI bit. Do not
+        // let the reader's zero padding manufacture arbitrarily many instances.
+        let bits_left = br.data.len().saturating_mul(8).saturating_sub(br.pos);
+        if count as usize > bits_left / 2 {
+            return Err(err("truncated Huffman aggregate"));
+        }
+        self.decode_huff_placements(
+            br,
+            size,
+            &agg.geom,
+            symbols,
+            count as usize,
+            &agg.tables,
+            agg.cx_gr,
+        )
+    }
+
+    /// Huffman symbol dictionaries (T.88 6.5.8.2.3 / 6.5.9) either refine
+    /// each symbol inline or slice a collective bitmap after the height class.
     #[allow(clippy::too_many_arguments)]
     fn decode_symbol_dict_huff(
         &mut self,
         payload: &[u8],
         num_new: usize,
         num_ex: usize,
-        input: &[Rc<Bitmap>],
-        dh_tab: &HuffSel,
-        dw_tab: &HuffSel,
-        bmsize_tab: &HuffSel,
+        mut symbols: Vec<Rc<Bitmap>>,
+        dh_tab: &HuffTable,
+        dw_tab: &HuffTable,
+        bmsize_tab: &HuffTable,
+        mut aggregation: Option<HuffRefAgg>,
     ) -> Result<Vec<Rc<Bitmap>>> {
         let mut br = BitReader::new(payload);
-        let mut new_syms: Vec<Rc<Bitmap>> = Vec::with_capacity(num_new.min(1024));
+        // Previously decoded symbols immediately become valid references.
+        let total = symbols.len() + num_new;
         let mut hc_height: i64 = 0;
-        let mut total_area: usize = 0;
+        let mut symbol_budget = SymbolBudget::default();
         let mut iterations = 0usize;
-        while new_syms.len() < num_new {
+        while symbols.len() < total {
             iterations += 1;
             if iterations > num_new.saturating_mul(2) {
                 return Err(err("symbol dictionary decode exceeded iteration budget"));
             }
             let dh = dh_tab
-                .table()
                 .decode(&mut br)
                 .ok_or_else(|| err("unexpected OOB in Huffman DH"))?;
             hc_height += dh;
             if hc_height <= 0 || hc_height > MAX_DIMENSION as i64 {
                 return Err(err(format!("implausible symbol height {hc_height}")));
             }
-            let class_start = new_syms.len();
             let mut widths: Vec<usize> = Vec::new();
             let mut sym_width: i64 = 0;
             let mut totwidth: i64 = 0;
             let mut width_iterations = 0usize;
             // OOB from DW ends the height class.
-            while let Some(dw) = dw_tab.table().decode(&mut br) {
+            while let Some(dw) = dw_tab.decode(&mut br) {
                 width_iterations += 1;
                 if width_iterations > num_new.saturating_add(1) {
                     return Err(err(
@@ -2689,21 +3670,23 @@ impl<'a> Decoder<'a> {
                 if sym_width <= 0 || sym_width > MAX_DIMENSION as i64 {
                     return Err(err(format!("implausible symbol width {sym_width}")));
                 }
-                if class_start + widths.len() >= num_new {
+                let index = symbols.len() + widths.len();
+                if index >= total {
                     return Err(err("more symbols coded than declared"));
                 }
-                totwidth += sym_width;
-                widths.push(sym_width as usize);
-                total_area = total_area.saturating_add((sym_width * hc_height) as usize);
-                if total_area > self.pixels.max_pixels {
-                    return Err(err("symbol dictionary exceeds the pixel limit"));
+                symbol_budget.reserve(&self.pixels, sym_width as usize, hc_height as usize)?;
+                if let Some(agg) = &mut aggregation {
+                    let bm = self.decode_huff_aggregate(
+                        &mut br,
+                        (sym_width as usize, hc_height as usize),
+                        &symbols,
+                        agg,
+                    )?;
+                    symbols.push(Rc::new(bm));
+                } else {
+                    totwidth += sym_width;
+                    widths.push(sym_width as usize);
                 }
-                // Every new symbol is alive until the export flags are read.
-                self.pixels.reserve(
-                    total_area as u64
-                        + (new_syms.len() + widths.len()) as u64 * RETAINED_BITMAP_OVERHEAD,
-                    "symbol dictionary",
-                )?;
             }
             if totwidth <= 0 {
                 continue;
@@ -2711,7 +3694,6 @@ impl<'a> Decoder<'a> {
             // BMSIZE (T.88 6.5.9): 0 → uncompressed byte-aligned rows of
             // `ch * ceil(cw / 8)` bytes; >0 → MMR-coded in `bmsize` bytes.
             let bmsize = bmsize_tab
-                .table()
                 .decode(&mut br)
                 .ok_or_else(|| err("unexpected OOB in Huffman BMSIZE"))?;
             let bmsize =
@@ -2761,14 +3743,13 @@ impl<'a> Decoder<'a> {
                         }
                     }
                 }
-                new_syms.push(Rc::new(sym));
+                symbols.push(Rc::new(sym));
                 x0 += w;
             }
         }
 
         // Export flags via table B.1 run lengths (T.88 6.5.10).
         let ex_tab = standard_huff_table(1);
-        let total = input.len() + new_syms.len();
         let mut exported: Vec<Rc<Bitmap>> = Vec::with_capacity(num_ex.min(1024));
         let mut idx = 0usize;
         let mut exporting = false;
@@ -2787,13 +3768,7 @@ impl<'a> Decoder<'a> {
                 return Err(err("invalid symbol export run length"));
             }
             if exporting {
-                for i in idx..idx + run as usize {
-                    exported.push(if i < input.len() {
-                        Rc::clone(&input[i])
-                    } else {
-                        Rc::clone(&new_syms[i - input.len()])
-                    });
-                }
+                exported.extend_from_slice(&symbols[idx..idx + run as usize]);
             }
             idx += run as usize;
             exporting = !exporting;
@@ -2938,105 +3913,72 @@ impl<'a> Decoder<'a> {
         num_instances: usize,
     ) -> Result<(RegionInfo, Bitmap)> {
         let custom = self.referred_huff_tables(h);
-        let mut custom_iter = custom.iter();
-        let mut next_custom = || -> Result<&HuffTable> {
-            custom_iter
-                .next()
-                .ok_or_else(|| err("SBHUFF references missing custom table"))
-        };
-
-        // Field-table selectors (T.88 7.4.4.1.2 Table 32).
-        let fs_sel = huff_flags & 3;
-        let ds_sel = (huff_flags >> 2) & 3;
-        let dt_sel = (huff_flags >> 4) & 3;
-        let rdw_sel = (huff_flags >> 6) & 3;
-        let rdh_sel = (huff_flags >> 8) & 3;
-        let rdx_sel = (huff_flags >> 10) & 3;
-        let rdy_sel = (huff_flags >> 12) & 3;
-        let rsize_sel = (huff_flags >> 14) & 1;
-
-        let fs_tab = match fs_sel {
-            0 => HuffSel::Std(standard_huff_table(6)),
-            1 => HuffSel::Std(standard_huff_table(7)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let ds_tab = match ds_sel {
-            0 => HuffSel::Std(standard_huff_table(8)),
-            1 => HuffSel::Std(standard_huff_table(9)),
-            2 => HuffSel::Std(standard_huff_table(10)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let dt_tab = match dt_sel {
-            0 => HuffSel::Std(standard_huff_table(11)),
-            1 => HuffSel::Std(standard_huff_table(12)),
-            2 => HuffSel::Std(standard_huff_table(13)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rdw_tab = match rdw_sel {
-            0 => HuffSel::Std(standard_huff_table(14)),
-            1 => HuffSel::Std(standard_huff_table(15)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rdh_tab = match rdh_sel {
-            0 => HuffSel::Std(standard_huff_table(14)),
-            1 => HuffSel::Std(standard_huff_table(15)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rdx_tab = match rdx_sel {
-            0 => HuffSel::Std(standard_huff_table(14)),
-            1 => HuffSel::Std(standard_huff_table(15)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rdy_tab = match rdy_sel {
-            0 => HuffSel::Std(standard_huff_table(14)),
-            1 => HuffSel::Std(standard_huff_table(15)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-        let rsize_tab = match rsize_sel {
-            0 => HuffSel::Std(standard_huff_table(1)),
-            _ => HuffSel::Custom(next_custom()?),
-        };
-
         let mut br = BitReader::new(payload);
-        // Symbol-ID Huffman table (T.88 7.4.4.1.4): 35 run-code lengths, then
-        // the per-symbol code lengths decoded with those run codes.
-        let id_tab = read_symbol_id_huff_table(&mut br, symbols.len())?;
-
-        let mut bm = Bitmap::new(info.width, info.height, geom.def_pixel)?;
-        self.pixels.cover(bm.data.len());
-        let strips = geom.strips;
+        let ids = HuffSymbolIds::Table(read_symbol_id_huff_table(&mut br, symbols.len())?);
+        let tables = HuffTextTables::select(ids, huff_flags, &custom)?;
         // T.88 6.4.11: refinement arithmetic contexts persist across all
         // refined instances in the same Huffman text region.
         let mut cx_gr = if geom.sb_refine {
-            vec![0u8; 1 << 13]
+            vec![0u8; 1 << gr_context_bits(geom.r_template)]
         } else {
             Vec::new()
         };
+        let bm = self.decode_huff_placements(
+            &mut br,
+            (info.width, info.height),
+            geom,
+            symbols,
+            num_instances,
+            &tables,
+            &mut cx_gr,
+        )?;
+        Ok((info.clone(), bm))
+    }
 
-        let mut stript = -dt_tab
+    /// A dictionary aggregate uses the same placement stream as a Huffman
+    /// text region, starting at the current bit position (T.88 Table 17).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_huff_placements(
+        &mut self,
+        br: &mut BitReader,
+        size: (usize, usize),
+        geom: &TextRegionGeom,
+        symbols: &[Rc<Bitmap>],
+        num_instances: usize,
+        tables: &HuffTextTables,
+        cx_gr: &mut [u8],
+    ) -> Result<Bitmap> {
+        let mut bm = Bitmap::new(size.0, size.1, geom.def_pixel)?;
+        self.pixels.cover(bm.pixel_count());
+        let strips = geom.strips;
+        let mut stript = -tables
+            .dt
             .table()
-            .decode(&mut br)
+            .decode(br)
             .ok_or_else(|| err("unexpected OOB in Huffman DT"))?
             * strips;
         let mut firsts: i64 = 0;
         let mut inst = 0usize;
+        let mut skipped = 0;
 
         'instances: while inst < num_instances {
-            let dt = dt_tab
+            let dt = tables
+                .dt
                 .table()
-                .decode(&mut br)
+                .decode(br)
                 .ok_or_else(|| err("unexpected OOB in Huffman DT"))?;
             stript += dt * strips;
-            let dfs = fs_tab
+            let dfs = tables
+                .fs
                 .table()
-                .decode(&mut br)
+                .decode(br)
                 .ok_or_else(|| err("unexpected OOB in Huffman FS"))?;
             firsts += dfs;
             let mut curs = firsts;
             let mut first = true;
             loop {
                 if !first {
-                    let Some(ids) = ds_tab.table().decode(&mut br) else {
+                    let Some(ids) = tables.ds.table().decode(br) else {
                         break; // OOB ends the strip
                     };
                     curs += ids + geom.ds_offset;
@@ -3051,94 +3993,28 @@ impl<'a> Decoder<'a> {
                     br.read_bits(geom.log_strips) as i64
                 };
                 let t = stript + curt;
-                let id = id_tab
-                    .decode(&mut br)
-                    .ok_or_else(|| err("unexpected OOB in symbol ID"))?
-                    as usize;
-                let sym = symbols
-                    .get(id)
-                    .ok_or_else(|| err(format!("symbol id {id} out of range")))?
-                    .clone();
+                let id = tables.ids.read(br)?;
+                let sym_opt = symbols.get(id);
 
-                let refined = if geom.sb_refine {
-                    let ri = br.read_bit();
-                    if ri != 0 {
-                        let rdw = rdw_tab
-                            .table()
-                            .decode(&mut br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RDW"))?;
-                        let rdh = rdh_tab
-                            .table()
-                            .decode(&mut br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RDH"))?;
-                        let rdx = rdx_tab
-                            .table()
-                            .decode(&mut br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RDX"))?;
-                        let rdy = rdy_tab
-                            .table()
-                            .decode(&mut br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RDY"))?;
-                        let rsize = rsize_tab
-                            .table()
-                            .decode(&mut br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RSIZE"))?;
-                        let rsize = usize::try_from(rsize)
-                            .map_err(|_| err("negative or invalid Huffman RSIZE"))?;
-                        br.byte_align();
-                        let nw = sym.width as i64 + rdw;
-                        let nh = sym.height as i64 + rdh;
-                        if nw <= 0
-                            || nh <= 0
-                            || nw > MAX_DIMENSION as i64
-                            || nh > MAX_DIMENSION as i64
-                        {
-                            return Err(err("implausible refined symbol size"));
-                        }
-                        self.pixels
-                            .check(nw as usize, nh as usize, "refined symbol")?;
-                        let dx = (rdw >> 1) + rdx;
-                        let dy = (rdh >> 1) + rdy;
-                        let start = br.byte_pos();
-                        let end = start
-                            .checked_add(rsize)
-                            .filter(|&e| e <= payload.len())
-                            .ok_or_else(|| err("truncated Huffman refinement payload"))?;
-                        let refine_payload = &payload[start..end];
-                        let refine_budget = mq_iteration_budget(refine_payload.len());
-                        let mut mq = MqDecoder::new(refine_payload, refine_budget);
-                        let refined = decode_refinement(
-                            &mut mq,
-                            &mut cx_gr,
-                            nw as usize,
-                            nh as usize,
-                            &sym,
-                            &RefinementParams {
-                                template: geom.r_template,
-                                tpgron: false,
-                                at: geom.r_at,
-                                dx: dx as i32,
-                                dy: dy as i32,
-                            },
-                            refine_budget,
-                        )?;
-                        // Advance past the refinement MQ data using RSIZE.
-                        br.pos = end
-                            .checked_mul(8)
-                            .ok_or_else(|| err("Huffman refinement bit offset overflow"))?;
-                        Some(refined)
-                    } else {
-                        None
-                    }
+                let refined = if geom.sb_refine && br.read_bit() != 0 {
+                    let sym = sym_opt.ok_or_else(|| err(format!("symbol id {id} out of range")))?;
+                    Some(tables.refinement(br, cx_gr, geom, sym, None, &mut self.pixels)?)
                 } else {
                     None
                 };
 
-                curs += place_instance(&mut bm, &sym, refined, t, curs, geom, &mut self.pixels)?;
+                let Some(sym) = sym_opt else {
+                    skipped += 1;
+                    inst += 1;
+                    continue;
+                };
+
+                curs += place_instance(&mut bm, sym, refined, t, curs, geom, &mut self.pixels)?;
                 inst += 1;
             }
         }
-        Ok((info.clone(), bm))
+        warn_skipped_symbols(skipped);
+        Ok(bm)
     }
 
     /// Pattern dictionary segment (T.88 6.7 / 7.4.4). Decodes one wide generic
@@ -3184,8 +4060,12 @@ impl<'a> Decoder<'a> {
         }
         // The patterns are retained; the collective bitmap they are sliced
         // from is alive alongside them until this returns.
+        let slices = Bitmap::retention_bytes(hdpw, hdph)
+            .saturating_add(std::mem::size_of::<Rc<Bitmap>>() as u64)
+            .saturating_mul(n_patterns as u64);
+        let collective_bytes = Bitmap::retention_bytes(collective_w, hdph);
         self.pixels.reserve(
-            2 * pixels as u64 + n_patterns as u64 * RETAINED_BITMAP_OVERHEAD,
+            slices.saturating_add(collective_bytes),
             "pattern dictionary",
         )?;
 
@@ -3224,6 +4104,7 @@ impl<'a> Decoder<'a> {
                     template,
                     tpgdon: false,
                     at,
+                    ext_at: None,
                 },
                 budget,
             )?
@@ -3243,6 +4124,8 @@ impl<'a> Decoder<'a> {
             }
             patterns.push(Rc::new(p));
         }
+        self.pixels
+            .retain_shared(&patterns, 0, "pattern dictionary")?;
         Ok(PatternDict { patterns })
     }
 
@@ -3377,7 +4260,7 @@ impl<'a> Decoder<'a> {
         self.pixels.charge_region_work(remaining_work)?;
 
         let mut bm = Bitmap::new(info.width, info.height, def_pixel)?;
-        self.pixels.cover(bm.data.len());
+        self.pixels.cover(bm.pixel_count());
         if !mmr && coded_cells == 0 {
             return Ok((info, bm));
         }
@@ -3414,6 +4297,7 @@ impl<'a> Decoder<'a> {
                         template,
                         tpgdon: false,
                         at,
+                        ext_at: None,
                     },
                     skip.as_ref(),
                     budget,
@@ -3433,9 +4317,13 @@ impl<'a> Decoder<'a> {
             // Gray-code combine: the j-th gray bit is plane XOR the (j+1)-th
             // bit, already in `gray` (zero above the top plane). The plane is
             // exactly HGW×HGH, so cell i is its i-th pixel.
-            for (g, &p) in gray.iter_mut().zip(&plane.data) {
-                let bit = p as u32 ^ ((*g >> (j + 1)) & 1);
-                *g |= bit << j;
+            for m in 0..hgh {
+                for n in 0..hgw {
+                    let g = &mut gray[m * hgw + n];
+                    let p = plane.get(n as i64, m as i64) as u32;
+                    let bit = p ^ ((*g >> (j + 1)) & 1);
+                    *g |= bit << j;
+                }
             }
         }
 
@@ -3474,13 +4362,26 @@ impl<'a> Decoder<'a> {
         self.budget.reserve(size as u64)?;
 
         let mut out = vec![0u8; size];
+        let rem_bits = bm.width & 7;
+        let last_byte_mask = if rem_bits == 0 {
+            0xFFu8
+        } else {
+            0xFFu8 << (8 - rem_bits)
+        };
         for y in 0..bm.height {
-            let row = &bm.data[y * bm.width..(y + 1) * bm.width];
             let out_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
-            for (x, &px) in row.iter().enumerate() {
-                if px == 0 {
-                    out_row[x / 8] |= 0x80 >> (x % 8);
-                }
+            let full_words = row_bytes >> 3;
+            let row_words = &bm.words[y * bm.stride..(y + 1) * bm.stride];
+            for (wi, &word) in row_words.iter().take(full_words).enumerate() {
+                let inv = (!word).to_be_bytes();
+                out_row[wi * 8..(wi + 1) * 8].copy_from_slice(&inv);
+            }
+            for (b_idx, out_byte) in out_row.iter_mut().enumerate().skip(full_words * 8) {
+                let byte = bm.get_row_byte(y, b_idx) as u8;
+                *out_byte = !byte;
+            }
+            if row_bytes > 0 {
+                out_row[row_bytes - 1] &= last_byte_mask;
             }
         }
         Ok(out)
@@ -3493,14 +4394,24 @@ impl<'a> Decoder<'a> {
 fn unpack_rows(packed: &[u8], width: usize, height: usize) -> Result<Bitmap> {
     let mut bm = Bitmap::new(width, height, 0)?;
     let row_bytes = width.div_ceil(8);
+    let mask = tail_word_mask(width);
     for y in 0..height {
         let Some(row) = packed.get(y * row_bytes..(y + 1) * row_bytes) else {
             break;
         };
-        for x in 0..width {
-            if (row[x / 8] >> (7 - x % 8)) & 1 == 1 {
-                bm.set(x, y, 1);
-            }
+        let dst_row = &mut bm.words[y * bm.stride..(y + 1) * bm.stride];
+        let full_words = row_bytes >> 3;
+        for (wi, chunk) in row[..full_words * 8].as_chunks::<8>().0.iter().enumerate() {
+            dst_row[wi] = u64::from_be_bytes(*chunk);
+        }
+        if row_bytes > full_words * 8 {
+            let mut buf = [0u8; 8];
+            let tail = &row[full_words * 8..];
+            buf[..tail.len()].copy_from_slice(tail);
+            dst_row[full_words] = u64::from_be_bytes(buf);
+        }
+        if bm.stride > 0 {
+            dst_row[bm.stride - 1] &= mask;
         }
     }
     Ok(bm)
@@ -3726,11 +4637,12 @@ mod tests {
         let ctx_at = context_fn(p.template);
         let tpgd_cx = tpgd_context(p.template);
         let row_eq_prev = |y: usize| {
-            let row = &bm.data[y * bm.width..(y + 1) * bm.width];
+            let s = bm.stride;
+            let row = &bm.words[y * s..(y + 1) * s];
             if y == 0 {
-                row.iter().all(|&px| px == 0)
+                row.iter().all(|&w| w == 0)
             } else {
-                row == &bm.data[(y - 1) * bm.width..y * bm.width]
+                row == &bm.words[(y - 1) * s..y * s]
             }
         };
         let mut ltp = false;
@@ -3747,7 +4659,11 @@ mod tests {
                 if skip.is_some_and(|s| s.get(x as i64, y as i64) != 0) {
                     continue;
                 }
-                let ctx = ctx_at(bm, x as i64, y as i64, &p.at);
+                let ctx = if let Some(ext_at) = &p.ext_at {
+                    context0_ext(bm, x as i64, y as i64, ext_at)
+                } else {
+                    ctx_at(bm, x as i64, y as i64, &p.at)
+                };
                 enc.encode(cx, ctx, bm.get(x as i64, y as i64));
             }
         }
@@ -4000,6 +4916,7 @@ mod tests {
                 template,
                 tpgdon,
                 at,
+                ext_at: None,
             },
         );
         p.extend_from_slice(&enc.finish());
@@ -4014,6 +4931,7 @@ mod tests {
             template: 0,
             tpgdon: false,
             at,
+            ext_at: None,
         };
         let mut p = Vec::new();
         p.extend_from_slice(&0u16.to_be_bytes()); // flags: arithmetic, template 0
@@ -4230,6 +5148,7 @@ mod tests {
                 template,
                 tpgdon: false,
                 at: nominal_at(template),
+                ext_at: None,
             };
             let mut enc = MqEncoder::new();
             let mut cx = vec![0u8; 1 << 16];
@@ -4239,7 +5158,7 @@ mod tests {
             let mut cx = vec![0u8; 1 << 16];
             let out =
                 decode_generic(&mut dec, &mut cx, bm.width, bm.height, &p, usize::MAX).unwrap();
-            assert_eq!(out.data, bm.data, "template {template}");
+            assert_eq!(out, bm, "template {template}");
         }
     }
 
@@ -4254,6 +5173,7 @@ mod tests {
                 template,
                 tpgdon: true,
                 at: nominal_at(template),
+                ext_at: None,
             };
             let mut enc = MqEncoder::new();
             let mut cx = vec![0u8; 1 << 16];
@@ -4263,7 +5183,7 @@ mod tests {
             let mut cx = vec![0u8; 1 << 16];
             let out =
                 decode_generic(&mut dec, &mut cx, bm.width, bm.height, &p, usize::MAX).unwrap();
-            assert_eq!(out.data, bm.data, "template {template}");
+            assert_eq!(out, bm, "template {template}");
         }
     }
 
@@ -4275,6 +5195,7 @@ mod tests {
             template: 0,
             tpgdon: false,
             at: [(-1, -1), (1, -2), (-4, 0), (1, -1)],
+            ext_at: None,
         };
         let mut enc = MqEncoder::new();
         let mut cx = vec![0u8; 1 << 16];
@@ -4283,7 +5204,7 @@ mod tests {
         let mut dec = MqDecoder::new(&data, 1_000_000);
         let mut cx = vec![0u8; 1 << 16];
         let out = decode_generic(&mut dec, &mut cx, bm.width, bm.height, &p, 1_000_000).unwrap();
-        assert_eq!(out.data, bm.data);
+        assert_eq!(out, bm);
     }
 
     // -----------------------------------------------------------------------
@@ -4461,7 +5382,7 @@ mod tests {
         }
         let bm = Bitmap::new(8, 8, 0).unwrap();
         assert!(dec
-            .decode_generic_region_segment(&generic_region_payload(&bm, 0, false))
+            .decode_generic_region_segment(&generic_region_payload(&bm, 0, false), false)
             .is_err());
     }
 
@@ -4833,6 +5754,7 @@ mod tests {
                 template: 0,
                 tpgdon: false,
                 at,
+                ext_at: None,
             },
         );
         payload.extend_from_slice(&enc.finish());
@@ -4885,7 +5807,7 @@ mod tests {
                 usize::MAX,
             )
             .unwrap();
-            assert_eq!(out.data, target.data, "template {template}");
+            assert_eq!(out, target, "template {template}");
         }
     }
 
@@ -4924,10 +5846,7 @@ mod tests {
                     1_000_000,
                 )
                 .unwrap();
-                assert_eq!(
-                    out.data, target.data,
-                    "template {template} offset ({dx},{dy})"
-                );
+                assert_eq!(out, target, "template {template} offset ({dx},{dy})");
             }
         }
     }
@@ -4959,7 +5878,7 @@ mod tests {
             usize::MAX,
         )
         .unwrap();
-        assert_eq!(out.data, refr.data);
+        assert_eq!(out, refr);
     }
 
     /// Immediate generic refinement region segment (type 42) refining the page.
@@ -5310,6 +6229,249 @@ mod tests {
     }
 
     #[test]
+    fn sparse_huff_refinement_uses_the_shared_pixel_budget() {
+        const SIDE: usize = 512;
+        const AREA: u64 = (SIDE * SIDE) as u64;
+        let white = Bitmap::new(SIDE, SIDE, 0).unwrap();
+        let mut target = white.clone();
+        target.set(SIDE - 1, SIDE - 1, 1);
+        let mut enc = MqEncoder::new();
+        let mut cx_gr = vec![0; 1 << gr_context_bits(1)];
+        encode_refinement(
+            &mut enc,
+            &mut cx_gr,
+            &target,
+            &white,
+            &RefinementParams {
+                template: 1,
+                tpgron: false,
+                at: nominal_refine_at(),
+                dx: 0,
+                dy: 0,
+            },
+        );
+        let mq = enc.finish();
+        assert!(mq_iteration_budget(mq.len()) < SIDE * SIDE);
+
+        let mut dict = 0x1203u16.to_be_bytes().to_vec(); // Huffman, REFAGG, retain, GR template 1
+        dict.extend(1u32.to_be_bytes()); // one exported
+        dict.extend(1u32.to_be_bytes()); // one new
+        let mut bits = BitWriter::new();
+        let b1 = standard_huff_table(1);
+        let b2 = standard_huff_table(2);
+        let b15 = standard_huff_table(15);
+        huff_encode(&mut bits, &standard_huff_table(4), Some(SIDE as i64));
+        huff_encode(&mut bits, &b2, Some(SIDE as i64));
+        huff_encode(&mut bits, &b1, Some(1)); // AGGINST
+        bits.write_bit(0); // imported white symbol
+        huff_encode(&mut bits, &b15, Some(0)); // RDX
+        huff_encode(&mut bits, &b15, Some(0)); // RDY
+        huff_encode(&mut bits, &b1, Some(mq.len() as i64));
+        bits.byte_align();
+        bits.out.extend(mq);
+        huff_encode(&mut bits, &b2, None);
+        huff_encode(&mut bits, &b1, Some(1)); // skip white
+        huff_encode(&mut bits, &b1, Some(1)); // export refined
+        dict.extend(bits.finish());
+
+        // MMR vertical-0 reproduces the all-white reference row for each line.
+        let input = huff_symbol_dict_payload(&[SIDE], SIDE, &[0xff; SIDE / 8]);
+        let side = SIDE as u32;
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(side, side, 0));
+        stream.extend(segment(1, 0, &[], 1, &input));
+        stream.extend(segment(2, 0, &[1], 1, &dict));
+        stream.extend(segment(
+            3,
+            6,
+            &[2],
+            1,
+            &text_region_payload(side, side, 1, &[(0, 0)]),
+        ));
+        let mut budget = DecodeBudget::new(u64::MAX);
+        let mut decoder = Decoder::new(&mut budget, AREA);
+        decoder.process_segments(&stream).unwrap();
+        let out = decoder.into_packed_output().unwrap();
+        assert_eq!(out.last(), Some(&0xfe));
+        assert_eq!(decoder.symbol_contexts[&2].cx_gr, cx_gr);
+        assert_matches_hayro_oracle(&stream, &out);
+
+        // Two full bitmap passes fit. Another dictionary gets no fresh budget.
+        assert_eq!(decoder.pixels.region_work, AREA);
+        decoder
+            .process_segments(&segment(4, 0, &[1], 1, &dict))
+            .unwrap();
+        assert_eq!(decoder.pixels.region_work, AREA * 2);
+        let error = decoder
+            .process_segments(&segment(5, 0, &[1], 1, &dict))
+            .unwrap_err();
+        assert!(error.to_string().contains("pixel-work budget"));
+        assert!(!decoder.symbol_contexts.contains_key(&5));
+    }
+
+    #[test]
+    fn huff_refagg_updates_and_reuses_gr_contexts() {
+        let input = bitmap_from(&["####", "#..#", "#..#", "####"]);
+        let first = bitmap_from(&["#..#", ".##.", ".##.", "#..#"]);
+        let second = bitmap_from(&["####", "#.##", "##.#", "####"]);
+        for template in [0, 1] {
+            let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 4, 0));
+            stream.extend(segment(1, 0, &[], 1, &symbol_dict_payload(&[&input])));
+            let mut cx_gr = vec![0; 1 << gr_context_bits(template)];
+            let mut budget = DecodeBudget::new(u64::MAX);
+            let mut decoder = Decoder::new(&mut budget, u64::MAX);
+            decoder.process_segments(&stream).unwrap();
+
+            // First refine one symbol, then reuse its GR state in an aggregate
+            // containing the refined and unrefined versions side by side.
+            for (number, reference, target) in [(2, &input, &first), (3, &first, &second)] {
+                let aggregate = number == 3;
+                let mut flags = 0x0203u16 | (u16::from(template) << 12);
+                if aggregate {
+                    flags |= 0x0100; // SDCTXUSED
+                }
+                let mut dict = flags.to_be_bytes().to_vec();
+                let params = RefinementParams {
+                    template,
+                    tpgron: false,
+                    at: nominal_refine_at(),
+                    dx: 0,
+                    dy: 0,
+                };
+                if template == 0 {
+                    for (x, y) in params.at {
+                        dict.extend([x as u8, y as u8]);
+                    }
+                }
+                dict.extend(1u32.to_be_bytes()); // one exported
+                dict.extend(1u32.to_be_bytes()); // one new
+                let mut bits = BitWriter::new();
+                let b1 = standard_huff_table(1);
+                let b15 = standard_huff_table(15);
+                huff_encode(&mut bits, &standard_huff_table(4), Some(4)); // DH
+                huff_encode(
+                    &mut bits,
+                    &standard_huff_table(2),
+                    Some(if aggregate { 8 } else { 4 }),
+                );
+                huff_encode(&mut bits, &b1, Some(if aggregate { 2 } else { 1 })); // AGGINST
+                if aggregate {
+                    huff_encode(&mut bits, &standard_huff_table(11), Some(1)); // initial DT
+                    huff_encode(&mut bits, &standard_huff_table(11), Some(1)); // DT
+                    huff_encode(&mut bits, &standard_huff_table(6), Some(0)); // FS
+                }
+                bits.write_bit(0); // fixed-width ID of the imported symbol
+                if aggregate {
+                    bits.write_bit(1); // RI
+                    huff_encode(&mut bits, &b15, Some(0)); // RDW
+                    huff_encode(&mut bits, &b15, Some(0)); // RDH
+                }
+                huff_encode(&mut bits, &b15, Some(0)); // RDX
+                huff_encode(&mut bits, &b15, Some(0)); // RDY
+                let mut mq = MqEncoder::new();
+                encode_refinement(&mut mq, &mut cx_gr, target, reference, &params);
+                let payload = mq.finish();
+                huff_encode(&mut bits, &b1, Some(payload.len() as i64));
+                bits.byte_align();
+                bits.out.extend(payload);
+                if aggregate {
+                    huff_encode(&mut bits, &standard_huff_table(8), Some(1)); // DS
+                    bits.write_bit(0); // ID
+                    bits.write_bit(0); // RI
+                    huff_encode(&mut bits, &standard_huff_table(8), None); // end strip
+                }
+                huff_encode(&mut bits, &standard_huff_table(2), None); // end class
+                huff_encode(&mut bits, &b1, Some(1)); // skip imported symbol
+                huff_encode(&mut bits, &b1, Some(1)); // export new symbol
+                dict.extend(bits.finish());
+                let encoded = segment(number, 0, &[number - 1], 1, &dict);
+                decoder.process_segments(&encoded).unwrap();
+                let retained = decoder
+                    .symbol_contexts
+                    .get(&number)
+                    .expect("retained GR state");
+                assert_eq!(retained.cx_gr, cx_gr);
+                stream.extend(encoded);
+            }
+            // Only the two 4x4 refinements consume MQ work. The second
+            // placement of the aggregate reuses a symbol without refinement.
+            assert_eq!(decoder.pixels.region_work, 2 * 4 * 4);
+            stream.extend(segment(
+                4,
+                6,
+                &[3],
+                1,
+                &text_region_payload(8, 4, 1, &[(0, 0)]),
+            ));
+            let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+            assert_eq!(
+                out,
+                packed_from(&["#####..#", "#.##.##.", "##.#.##.", "#####..#"])
+            );
+            assert_matches_hayro_oracle(&stream, &out);
+        }
+    }
+
+    #[test]
+    fn huff_refagg_can_reference_new_symbols_but_never_retains_a_failed_dictionary() {
+        let input = bitmap_from(&["####", "#..#", "#..#", "####"]);
+        let first = bitmap_from(&["#..#", ".##.", ".##.", "#..#"]);
+        let second = bitmap_from(&["####", "#.##", "##.#", "####"]);
+        let mut budget = DecodeBudget::new(u64::MAX);
+        let mut decoder = Decoder::new(&mut budget, u64::MAX);
+        decoder
+            .process_segments(&segment(1, 0, &[], 1, &symbol_dict_payload(&[&input])))
+            .unwrap();
+
+        let mut dict = 0x1203u16.to_be_bytes().to_vec(); // Huffman, REFAGG, retain, GR template 1
+        dict.extend(1u32.to_be_bytes()); // export the last symbol
+        dict.extend(2u32.to_be_bytes());
+        let mut bits = BitWriter::new();
+        let mut cx_gr = vec![0; 1 << gr_context_bits(1)];
+        let params = RefinementParams {
+            template: 1,
+            tpgron: false,
+            at: nominal_refine_at(),
+            dx: 1,
+            dy: -1,
+        };
+        let b1 = standard_huff_table(1);
+        let b2 = standard_huff_table(2);
+        let b15 = standard_huff_table(15);
+        huff_encode(&mut bits, &standard_huff_table(4), Some(4));
+        for (id, reference, target) in [(0, &input, &first), (1, &first, &second)] {
+            huff_encode(&mut bits, &b2, Some(if id == 0 { 4 } else { 0 }));
+            huff_encode(&mut bits, &b1, Some(1));
+            bits.write_bits(id, 2); // one input + two new symbols
+            huff_encode(&mut bits, &b15, Some(1));
+            huff_encode(&mut bits, &b15, Some(-1));
+            let mut mq = MqEncoder::new();
+            encode_refinement(&mut mq, &mut cx_gr, target, reference, &params);
+            let payload = mq.finish();
+            huff_encode(&mut bits, &b1, Some(payload.len() as i64));
+            bits.byte_align();
+            bits.out.extend(payload);
+        }
+        let truncated = dict.len() + bits.out.len() - 1;
+        huff_encode(&mut bits, &b2, None);
+        huff_encode(&mut bits, &b1, Some(2));
+        huff_encode(&mut bits, &b1, Some(1));
+        dict.extend(bits.finish());
+
+        decoder
+            .process_segments(&segment(2, 0, &[1], 1, &dict[..truncated]))
+            .unwrap();
+        assert!(decoder.symbol_dicts[&2].is_none());
+        assert!(!decoder.symbol_contexts.contains_key(&2));
+        decoder
+            .process_segments(&segment(3, 0, &[1], 1, &dict))
+            .unwrap();
+        let exported = decoder.symbol_dicts[&3].as_ref().unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].as_ref(), &second);
+        assert_eq!(decoder.symbol_contexts[&3].cx_gr, cx_gr);
+    }
+
+    #[test]
     fn huff_symbol_dict_rejects_bmsize_past_segment_end() {
         // Positive BMSIZE values extending past the segment payload — including
         // values large enough to saturate `usize::MAX` on 32-bit/WASM targets
@@ -5473,6 +6635,7 @@ mod tests {
                 template: 0,
                 tpgdon: false,
                 at,
+                ext_at: None,
             },
         );
         pd.extend_from_slice(&enc.finish());
@@ -5514,6 +6677,7 @@ mod tests {
                     template: 0,
                     tpgdon: false,
                     at: at2,
+                    ext_at: None,
                 },
             );
         }
@@ -5653,6 +6817,7 @@ mod tests {
                 template: 0,
                 tpgdon: false,
                 at,
+                ext_at: None,
             },
         );
         pd.extend_from_slice(&enc.finish());
@@ -5830,6 +6995,7 @@ mod tests {
                     template: 0,
                     tpgdon: false,
                     at,
+                    ext_at: None,
                 },
                 Some(&skip),
             );
@@ -6124,8 +7290,10 @@ mod tests {
         };
         let random_bitmap = |w: usize, h: usize, next: &mut dyn FnMut(u64) -> u64| {
             let mut bm = Bitmap::new(w, h, 0).unwrap();
-            for p in bm.data.iter_mut() {
-                *p = next(2) as u8;
+            for y in 0..h {
+                for x in 0..w {
+                    bm.set(x, y, next(2) as u8);
+                }
             }
             bm
         };
@@ -6145,24 +7313,22 @@ mod tests {
                     if px < 0 || py < 0 || px >= dw as i64 || py >= dh as i64 {
                         continue;
                     }
-                    let s = src.data[sy as usize * sw + sx as usize];
-                    let d = &mut want.data[py as usize * dw + px as usize];
-                    *d = match op {
-                        0 => *d | s,
-                        1 => *d & s,
-                        2 => *d ^ s,
-                        3 => 1 ^ (*d ^ s),
+                    let s = src.get(sx, sy);
+                    let d = want.get(px, py);
+                    let v = match op {
+                        0 => d | s,
+                        1 => d & s,
+                        2 => d ^ s,
+                        3 => 1 ^ (d ^ s),
                         _ => s,
                     };
+                    want.set(px as usize, py as usize, v);
                 }
             }
             let mut got = dst.clone();
             let mut pixels = PixelLimits::new(u64::MAX);
             draw_clipped(&mut got, &src, x0, y0, op, &mut pixels).unwrap();
-            assert_eq!(
-                got.data, want.data,
-                "{sw}x{sh} at ({x0},{y0}) on {dw}x{dh}, op {op}"
-            );
+            assert_eq!(got, want, "{sw}x{sh} at ({x0},{y0}) on {dw}x{dh}, op {op}");
             let overlap = |a: i64, len: usize, max: usize| {
                 (a + len as i64)
                     .min(max as i64)
@@ -6246,9 +7412,11 @@ mod tests {
         let mut patterns = Vec::new();
         for _ in 0..2 {
             let mut p = Bitmap::new(128, 6, 0).unwrap();
-            for px in p.data.iter_mut() {
-                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                *px = ((seed >> 16) & 1) as u8;
+            for y in 0..6 {
+                for x in 0..128 {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    p.set(x, y, ((seed >> 16) & 1) as u8);
+                }
             }
             patterns.push(p);
         }
@@ -6259,7 +7427,7 @@ mod tests {
         let pd = dec.decode_pattern_dict(&payload).unwrap();
         assert_eq!(pd.patterns.len(), 2);
         for (got, want) in pd.patterns.iter().zip(&patterns) {
-            assert_eq!(got.data, want.data);
+            assert_eq!(got.as_ref(), want);
         }
     }
 
@@ -6398,18 +7566,156 @@ mod tests {
         assert!(e.to_string().contains("budget"), "{e}");
     }
 
+    #[test]
+    fn malformed_intermediate_geometry_preserves_later_regions() {
+        let art = ["#...##.."];
+        let valid = generic_region_payload(&bitmap_from(&art), 0, false);
+        for kind in [4, 20, 36, 40] {
+            let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 1, 0));
+            // The padded height would cost 800 MB, but the geometry is invalid.
+            let invalid = region_info(1, 100_000_000, 0, 0, 0);
+            stream.extend(segment(1, kind, &[], 1, &invalid));
+            stream.extend(segment(2, 38, &[], 1, &valid));
+
+            let mut budget = DecodeBudget::new(u64::MAX);
+            let mut dec = Decoder::new(&mut budget, 100_000_000);
+            dec.process_segments(&stream).unwrap();
+            assert_eq!(dec.pixels.retained, 0);
+            assert_eq!(
+                dec.into_packed_output().unwrap(),
+                packed_from(&art),
+                "type {kind}"
+            );
+        }
+    }
+
     /// The budget is checked before a stored region is decoded: a segment
     /// that cannot fit is refused even if its body would not decode at all.
     #[test]
     fn intermediate_region_is_refused_before_allocation() {
         let mut payload = region_info(64, 64, 0, 0, 0);
         payload.push(0); // flags; the rest of the body is missing
-        let stream = segment(1, 36, &[], 1, &payload);
+        for kind in [4, 20, 36, 40] {
+            let stream = segment(1, kind, &[], 1, &payload);
+            let mut budget = DecodeBudget::new(u64::MAX);
+            let mut dec = Decoder::new(&mut budget, 1 << 20);
+            dec.pixels.retained_limit = 1024;
+            let e = dec.process_segments(&stream).unwrap_err();
+            assert!(e.to_string().contains("would exceed"), "type {kind}: {e}");
+            assert_eq!(dec.pixels.region_work, 0);
+        }
+    }
+
+    #[test]
+    fn narrow_intermediate_region_reserves_and_retains_padded_rows() {
+        let bm = checker_bitmap(1, 1024);
+        let stream = segment(1, 36, &[], 1, &generic_region_payload(&bm, 0, false));
         let mut budget = crate::filters::DecodeBudget::new(u64::MAX);
-        let mut dec = Decoder::new(&mut budget, 1 << 20);
-        dec.pixels.retained_limit = 1024;
+        let mut dec = Decoder::new(&mut budget, 1024);
+
+        dec.pixels.retained_limit = 2048;
         let e = dec.process_segments(&stream).unwrap_err();
-        assert!(e.to_string().contains("would exceed"), "{e}");
+        assert!(
+            e.to_string().contains("retained intermediate region"),
+            "{e}"
+        );
+        assert_eq!(dec.pixels.region_work, 0);
+
+        dec.pixels.retained_limit = 8192 + RETAINED_BITMAP_OVERHEAD;
+        dec.process_segments(&stream).unwrap();
+        assert_eq!(dec.pixels.retained, dec.pixels.retained_limit);
+        assert_eq!(dec.pixels.region_work, 1024 + 1024); // pixels + rows
+    }
+
+    #[test]
+    fn narrow_symbols_reserve_each_padded_bitmap_before_export() {
+        let sym = checker_bitmap(1, 128);
+        let cost = 2 * (128 * 8 + RETAINED_BITMAP_OVERHEAD);
+        let slots = 2 * std::mem::size_of::<Rc<Bitmap>>() as u64;
+        for payload in [
+            symbol_dict_payload(&[&sym, &sym]),
+            huff_symbol_dict_payload(&[1, 1], 128, &[0xff; 16]), // 128 white MMR rows
+        ] {
+            let stream = segment(1, 0, &[], 1, &payload);
+            let mut budget = crate::filters::DecodeBudget::new(u64::MAX);
+            let mut dec = Decoder::new(&mut budget, 256);
+            // Refuse the dictionary locally if either the bitmaps or the
+            // exported pointer slots do not fit. A retry must pay in full.
+            for limit in [cost - 1, cost, cost + slots - 1] {
+                dec.pixels.retained_limit = limit;
+                dec.process_segments(&stream).unwrap();
+                assert!(dec.symbol_dicts[&1].is_none());
+                assert_eq!(dec.pixels.retained, 0);
+                assert!(dec.pixels.charged.is_empty());
+            }
+
+            dec.pixels.retained_limit = cost + slots;
+            dec.process_segments(&stream).unwrap();
+            assert_eq!(dec.pixels.retained, cost + slots);
+        }
+    }
+
+    #[test]
+    fn narrow_symbol_and_retained_contexts_are_admitted_together() {
+        let sym = checker_bitmap(1, 128);
+        let mut payload = symbol_dict_payload(&[&sym]);
+        payload[..2].copy_from_slice(&0x200u16.to_be_bytes()); // SDCTXRETAINED
+        let stream = segment(1, 0, &[], 1, &payload);
+        let mut budget = crate::filters::DecodeBudget::new(u64::MAX);
+        let mut dec = Decoder::new(&mut budget, 256);
+        let bitmap = 128 * 8 + RETAINED_BITMAP_OVERHEAD;
+        let contexts = (1 << gb_context_bits(0)) + (1 << gr_context_bits(0));
+        let cost = bitmap + std::mem::size_of::<Rc<Bitmap>>() as u64 + contexts;
+
+        dec.pixels.retained_limit = cost - 1;
+        dec.process_segments(&stream).unwrap();
+        assert!(dec.symbol_dicts[&1].is_none());
+        assert!(!dec.symbol_contexts.contains_key(&1));
+        assert_eq!(dec.pixels.retained, 0);
+        assert!(dec.pixels.charged.is_empty());
+
+        dec.pixels.retained_limit = cost;
+        dec.process_segments(&stream).unwrap();
+        assert_eq!(dec.symbol_dicts[&1].as_ref().unwrap()[0].as_ref(), &sym);
+        assert!(dec.symbol_contexts.contains_key(&1));
+        assert_eq!(dec.pixels.retained, cost);
+    }
+
+    #[test]
+    fn narrow_patterns_reserve_both_slices_and_collective_bitmap() {
+        let pat = checker_bitmap(1, 128);
+        let stream = segment(1, 16, &[], 1, &pattern_dict_payload(&[&pat, &pat]));
+        let mut budget = crate::filters::DecodeBudget::new(u64::MAX);
+        let mut dec = Decoder::new(&mut budget, 256);
+        // Both 1-pixel slices and the 2-pixel collective use one word per row.
+        let cost = 128 * 8 + RETAINED_BITMAP_OVERHEAD;
+        let slots = 2 * std::mem::size_of::<Rc<Bitmap>>() as u64;
+        dec.pixels.retained_limit = 3 * cost + slots - 1;
+        dec.process_segments(&stream).unwrap();
+        assert!(dec.pattern_dicts[&1].is_none());
+        assert_eq!(dec.pixels.retained, 0);
+
+        dec.pixels.retained_limit = 3 * cost + slots;
+        dec.process_segments(&stream).unwrap();
+        assert_eq!(dec.pixels.retained, 2 * cost + slots);
+    }
+
+    #[test]
+    fn pattern_slots_over_budget_do_not_abort_the_page() {
+        let pat = checker_bitmap(1, 1);
+        let art = ["#.##...."];
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 1, 0));
+        stream.extend(segment(1, 16, &[], 1, &pattern_dict_payload(&[&pat; 64])));
+        let valid = generic_region_payload(&bitmap_from(&art), 0, false);
+        stream.extend(segment(2, 38, &[], 1, &valid));
+        let mut budget = DecodeBudget::new(u64::MAX);
+        let mut dec = Decoder::new(&mut budget, 256);
+        dec.pixels.retained_limit = 4800;
+        dec.process_segments(&stream).unwrap();
+        assert!(dec.pattern_dicts[&1].is_none());
+        assert_eq!(dec.pixels.retained, 0);
+        assert!(dec.pixels.charged.is_empty());
+        assert_eq!(dec.into_packed_output().unwrap(), packed_from(&art));
     }
 
     /// Arithmetic symbol dictionary that imports `n` symbols and re-exports
@@ -6458,6 +7764,20 @@ mod tests {
         assert!(Rc::ptr_eq(&imported[0], &first));
         assert!(Rc::ptr_eq(&imported[1], &second));
         assert!(Rc::ptr_eq(&imported[2], &first));
+    }
+
+    #[test]
+    fn shared_bitmap_slots_are_charged_per_occurrence() {
+        let bm = Rc::new(checker_bitmap(1, 1));
+        let entries = [Rc::clone(&bm), bm];
+        let slots = std::mem::size_of_val(&entries) as u64;
+        let mut limits = PixelLimits::new(1);
+        limits.retained_limit = 8 + RETAINED_BITMAP_OVERHEAD + slots;
+        limits
+            .retain_shared(&entries, 0, "symbol dictionary")
+            .unwrap();
+        assert_eq!(limits.retained, limits.retained_limit);
+        assert_eq!(limits.charged.len(), 1);
     }
 
     /// A symbol re-exported by a second dictionary shares the first one's
@@ -6620,5 +7940,532 @@ mod tests {
         assert!(px.charge(1 << 28).is_ok());
         assert!(px.charge(1).is_err());
         assert!(px.charge(0).is_err(), "a spent budget stays spent");
+    }
+
+    /// Cross-check a synthetic JBIG2 stream against `hayro-jbig2` (non-strict)
+    /// and verify byte-identical packed PDF-polarity output with `zpdf`.
+    fn assert_matches_hayro_oracle(stream: &[u8], zpdf_out: &[u8]) {
+        struct Collector {
+            width: usize,
+            rows: Vec<u8>,
+        }
+        impl hayro_jbig2::Decoder for Collector {
+            fn push_pixel(&mut self, black: bool) {
+                self.rows.push(u8::from(black));
+            }
+            fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
+                let count = (chunk_count as usize) * 8;
+                self.rows
+                    .extend(std::iter::repeat_n(u8::from(black), count));
+            }
+            fn next_line(&mut self) {
+                let rem = self.rows.len() % self.width;
+                if rem != 0 {
+                    self.rows.extend(std::iter::repeat_n(0u8, self.width - rem));
+                }
+            }
+        }
+        let settings = hayro_jbig2::DecodeSettings { strict: false };
+        let page = hayro_jbig2::Page::new_embedded(stream, None, &settings)
+            .expect("hayro-jbig2 should parse synthetic stream");
+        let width = page.width() as usize;
+        let height = page.height() as usize;
+        let mut collector = Collector {
+            width,
+            rows: Vec::with_capacity(width * height),
+        };
+        page.decode(&mut collector)
+            .expect("hayro-jbig2 should decode synthetic stream");
+        let stride = width.div_ceil(8);
+        let mut hayro_packed = vec![0xFFu8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                if collector.rows[y * width + x] != 0 {
+                    // PDF 1-bpc polarity: black = 0 bit.
+                    hayro_packed[y * stride + x / 8] &= !(1 << (7 - (x % 8)));
+                }
+            }
+        }
+        assert_eq!(
+            zpdf_out, hayro_packed,
+            "zpdf output diverged from hayro-jbig2 oracle"
+        );
+    }
+
+    #[test]
+    fn unknown_length_immediate_generic_region_arith_and_mmr() {
+        // Issue #171 item 1: immediate generic region (type 38) with data_length = 0xFFFFFFFF
+        // (T.88 7.2.7 & 7.4.6.4), terminated by 0xFF 0xAC (arithmetic) or 0x00 0x00 (MMR)
+        // plus a 4-byte actual row count, followed by another segment on the same page.
+        let top = bitmap_from(&["##..##..", ".##..##.", "..##..##", "#..##..#"]);
+        let bot = bitmap_from(&["........", "########"]);
+
+        // Build arithmetic immediate generic region declaring height 10, actual row_count = 4.
+        let mut payload = region_info(8, 10, 0, 0, 0);
+        payload.push(0x00); // arithmetic, template 0
+        let at = nominal_at(0);
+        for &(ax, ay) in &at {
+            payload.push(ax as u8);
+            payload.push(ay as u8);
+        }
+        let mut enc = MqEncoder::new();
+        let mut cx = vec![0u8; 1 << 16];
+        encode_generic(
+            &mut enc,
+            &mut cx,
+            &top,
+            &GenericParams {
+                template: 0,
+                tpgdon: false,
+                at,
+                ext_at: None,
+            },
+        );
+        payload.extend_from_slice(&enc.finish()); // already ends with 0xFF 0xAC
+        payload.extend_from_slice(&4u32.to_be_bytes()); // actual row count
+
+        // Build segment header with 0xFFFFFFFF data length + raw payload.
+        let mut seg1 = segment(1, 38, &[], 1, &[]);
+        let hdr_len = seg1.len();
+        seg1[hdr_len - 4..].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        seg1.extend_from_slice(&payload);
+
+        // Trailing known-length generic region at y=4 proves the scanner consumed exact bytes.
+        let mut payload2 = region_info(8, 2, 0, 4, 0);
+        payload2.push(0x00);
+        for &(ax, ay) in &at {
+            payload2.push(ax as u8);
+            payload2.push(ay as u8);
+        }
+        let mut enc2 = MqEncoder::new();
+        let mut cx2 = vec![0u8; 1 << 16];
+        encode_generic(
+            &mut enc2,
+            &mut cx2,
+            &bot,
+            &GenericParams {
+                template: 0,
+                tpgdon: false,
+                at,
+                ext_at: None,
+            },
+        );
+        payload2.extend_from_slice(&enc2.finish());
+
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 6, 0));
+        stream.extend_from_slice(&seg1);
+        stream.extend_from_slice(&segment(2, 38, &[], 1, &payload2));
+        let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(
+            out,
+            packed_from(&["##..##..", ".##..##.", "..##..##", "#..##..#", "........", "########",])
+        );
+        assert_matches_hayro_oracle(&stream, &out);
+
+        // MMR unknown-length immediate generic region: all-white 2 rows encoded as V(0), V(0)
+        // (bits 1, 1 -> 0xC0) followed by EOFB (0x00 0x10 0x01? No: 000000000001 x2) and 0x00 0x00 + row_count.
+        // Simpler: two all-black rows via horizontal mode or V(0) after first row:
+        // Row 0: H(0 white, 8 black) = 001 + 00110101 + 000101 = 00100110 10100010 1...
+        // Row 1: V(0) = 1
+        // Followed by 0x00 0x00 terminator + row_count = 2.
+        let mut mmr_payload = region_info(8, 8, 0, 0, 0);
+        mmr_payload.push(0x01); // MMR=1
+                                // Row 0: H(0W, 8B) = 001 (3) + 00110101 (8) + 000101 (6) = 17 bits.
+                                // Row 1: V(0) at col 0 (`1`) + V(0) at col 8 (`1`) = 19 bits total.
+                                // 00100110_10100010_11100000 = [0x26, 0xA2, 0xE0].
+        mmr_payload.extend_from_slice(&[0x26, 0xA2, 0xE0, 0x00, 0x00]);
+        mmr_payload.extend_from_slice(&2u32.to_be_bytes());
+        let mut mmr_seg = segment(1, 38, &[], 1, &[]);
+        let mlen = mmr_seg.len();
+        mmr_seg[mlen - 4..].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        mmr_seg.extend_from_slice(&mmr_payload);
+        let mut mmr_stream = segment(0, 48, &[], 1, &page_info_payload(8, 3, 0));
+        mmr_stream.extend_from_slice(&mmr_seg);
+        let mmr_out = decode_test(&mmr_stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(mmr_out, packed_from(&["########", "########", "........"]));
+        assert_matches_hayro_oracle(&mmr_stream, &mmr_out);
+
+        // Non-immediate-generic segment with 0xFFFFFFFF must still be rejected.
+        let mut bad_stream = segment(0, 48, &[], 1, &page_info_payload(8, 2, 0));
+        let mut bad_seg = segment(1, 0, &[], 1, &[]);
+        let blen = bad_seg.len();
+        bad_seg[blen - 4..].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        bad_stream.extend_from_slice(&bad_seg);
+        assert!(decode_test(&bad_stream, &Jbig2Params { globals: None }).is_err());
+    }
+
+    #[test]
+    fn extended_template_12_at_pixels_decodes_generic_region() {
+        // Issue #171 item 2: EXTTEMPLATE (flags bit 4 = 0x10) with GBTEMPLATE=0
+        // supplies 12 AT pixels (24 bytes) before MQ data (T.88 7.4.6.2 / 7.4.6.3).
+        let img = bitmap_from(&[
+            "#.#.##.#", ".##.#.#.", "##..##..",
+            "##..##..", // repeated row exercises TPGDON alongside EXTTEMPLATE
+            "..####.#", "#....###",
+        ]);
+        // Non-nominal causal AT offsets (distinct from nominal Figure 3(b) so
+        // using regular template 0 would diverge immediately).
+        let ext_at: [(i8, i8); 12] = [
+            (-2, 0),
+            (0, -3),
+            (-2, -1),
+            (-1, -2),
+            (2, -3),
+            (2, -1),
+            (-3, 0),
+            (-5, 0),
+            (1, -2),
+            (4, -1),
+            (-3, -2),
+            (-4, -1),
+        ];
+
+        let mut payload = region_info(8, 6, 0, 0, 0);
+        payload.push(0x18); // MMR=0, GBTEMPLATE=0, TPGDON=1 (0x08), EXTTEMPLATE=1 (0x10)
+        for &(ax, ay) in &ext_at {
+            payload.push(ax as u8);
+            payload.push(ay as u8);
+        }
+        let mut enc = MqEncoder::new();
+        let mut cx = vec![0u8; 1 << 16];
+        encode_generic(
+            &mut enc,
+            &mut cx,
+            &img,
+            &GenericParams {
+                template: 0,
+                tpgdon: true,
+                at: [(0, 0); 4],
+                ext_at: Some(ext_at),
+            },
+        );
+        payload.extend_from_slice(&enc.finish());
+
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 6, 0));
+        stream.extend_from_slice(&segment(1, 38, &[], 1, &payload));
+        let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(
+            out,
+            packed_from(&["#.#.##.#", ".##.#.#.", "##..##..", "##..##..", "..####.#", "#....###",])
+        );
+        assert_matches_hayro_oracle(&stream, &out);
+
+        // Non-causal AT pixel (0, 0) in EXTTEMPLATE fails the region cleanly (page stays white).
+        let mut bad_payload = region_info(8, 2, 0, 0, 0);
+        bad_payload.push(0x10); // EXTTEMPLATE=1
+        bad_payload.extend_from_slice(&[0u8; 24]); // (0, 0) is non-causal
+        bad_payload.extend_from_slice(&[0xFF, 0xAC]);
+        let mut bad_stream = segment(0, 48, &[], 1, &page_info_payload(8, 2, 0));
+        bad_stream.extend_from_slice(&segment(1, 38, &[], 1, &bad_payload));
+        let bad_out = decode_test(&bad_stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(bad_out, vec![0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn symbol_dictionary_context_retained_and_used_across_segments() {
+        // Issue #171 item 3: SDCTXRETAINED (bit 9 = 0x0200) retains GB/GR coding
+        // contexts for a subsequent symbol dictionary with SDCTXUSED (bit 8 = 0x0100)
+        // (T.88 7.4.2.1.1 & 7.4.2.2).
+        let sym_a = bitmap_from(&["####", "#..#", "#..#", "####"]);
+        let sym_b = bitmap_from(&["#..#", ".##.", ".##.", "#..#"]);
+        let sym_c = bitmap_from(&["####", ".##.", ".##.", "####"]);
+        let at = nominal_at(0);
+        let gp = GenericParams {
+            template: 0,
+            tpgdon: false,
+            at,
+            ext_at: None,
+        };
+
+        // Dict 1: SDCTXRETAINED=1 (0x0200), encodes sym_a and sym_b, retains cx_gb.
+        let mut cx_gb = vec![0u8; 1 << 16];
+        let dict1_payload = {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x0200u16.to_be_bytes()); // SDCTXRETAINED=1, template=0
+            for &(ax, ay) in &at {
+                p.push(ax as u8);
+                p.push(ay as u8);
+            }
+            p.extend_from_slice(&2u32.to_be_bytes()); // SDNUMEXSYMS
+            p.extend_from_slice(&2u32.to_be_bytes()); // SDNUMNEWSYMS
+            let mut enc = MqEncoder::new();
+            let mut iadh = vec![0u8; INT_CTX_SIZE];
+            let mut iadw = vec![0u8; INT_CTX_SIZE];
+            let mut iaex = vec![0u8; INT_CTX_SIZE];
+            encode_int(&mut enc, &mut iadh, Some(4)); // height 4
+            encode_int(&mut enc, &mut iadw, Some(4)); // width 4
+            encode_generic(&mut enc, &mut cx_gb, &sym_a, &gp);
+            encode_int(&mut enc, &mut iadw, Some(0)); // width 4
+            encode_generic(&mut enc, &mut cx_gb, &sym_b, &gp);
+            encode_int(&mut enc, &mut iadw, None); // end height class
+            encode_int(&mut enc, &mut iaex, Some(0)); // skip 0
+            encode_int(&mut enc, &mut iaex, Some(2)); // export 2
+            p.extend_from_slice(&enc.finish());
+            p
+        };
+
+        // Dict 2: SDCTXUSED=1 (0x0100), refers to Dict 1, encodes sym_c using
+        // Dict 1's mutated `cx_gb` directly! Exports sym_a (input 0) and sym_c (new 0).
+        let dict2_payload = {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x0100u16.to_be_bytes()); // SDCTXUSED=1, template=0
+            for &(ax, ay) in &at {
+                p.push(ax as u8);
+                p.push(ay as u8);
+            }
+            p.extend_from_slice(&2u32.to_be_bytes()); // SDNUMEXSYMS
+            p.extend_from_slice(&1u32.to_be_bytes()); // SDNUMNEWSYMS
+            let mut enc = MqEncoder::new();
+            let mut iadh = vec![0u8; INT_CTX_SIZE];
+            let mut iadw = vec![0u8; INT_CTX_SIZE];
+            let mut iaex = vec![0u8; INT_CTX_SIZE];
+            encode_int(&mut enc, &mut iadh, Some(4));
+            encode_int(&mut enc, &mut iadw, Some(4));
+            encode_generic(&mut enc, &mut cx_gb, &sym_c, &gp);
+            encode_int(&mut enc, &mut iadw, None);
+            // Export input[0] (sym_a), skip input[1] (sym_b), export new[0] (sym_c).
+            encode_int(&mut enc, &mut iaex, Some(0));
+            encode_int(&mut enc, &mut iaex, Some(1));
+            encode_int(&mut enc, &mut iaex, Some(1));
+            encode_int(&mut enc, &mut iaex, Some(1));
+            p.extend_from_slice(&enc.finish());
+            p
+        };
+
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 4, 0));
+        stream.extend_from_slice(&segment(1, 0, &[], 1, &dict1_payload));
+        stream.extend_from_slice(&segment(2, 0, &[1], 1, &dict2_payload));
+        stream.extend_from_slice(&segment(
+            3,
+            6,
+            &[2],
+            1,
+            &text_region_payload(8, 4, 2, &[(0, 0), (1, 1)]),
+        ));
+        let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(
+            out,
+            packed_from(&["########", "#..#.##.", "#..#.##.", "########",])
+        );
+        assert_matches_hayro_oracle(&stream, &out);
+
+        // Template mismatch on SDCTXUSED (template=1 vs retained template=0) poisons Dict 2.
+        let mut mismatch_payload = Vec::new();
+        mismatch_payload.extend_from_slice(&((1u16 << 10) | 0x0100).to_be_bytes());
+        mismatch_payload.extend_from_slice(&[3u8, (-1i8) as u8]); // 1 AT pixel for template 1
+        mismatch_payload.extend_from_slice(&1u32.to_be_bytes());
+        mismatch_payload.extend_from_slice(&0u32.to_be_bytes());
+        let mut bad_stream = segment(0, 48, &[], 1, &page_info_payload(8, 4, 0));
+        bad_stream.extend_from_slice(&segment(1, 0, &[], 1, &dict1_payload));
+        bad_stream.extend_from_slice(&segment(2, 0, &[1], 1, &mismatch_payload));
+        bad_stream.extend_from_slice(&segment(
+            3,
+            6,
+            &[2],
+            1,
+            &text_region_payload(8, 4, 1, &[(0, 0)]),
+        ));
+        let bad_out = decode_test(&bad_stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(bad_out, vec![0xFF; 4]); // dependent text region stays white
+    }
+
+    #[test]
+    fn repeated_bad_symbol_ids_warn_once_per_region() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tracing::{span, Event, Metadata, Subscriber};
+
+        struct Warnings(Arc<AtomicUsize>);
+        impl Subscriber for Warnings {
+            fn enabled(&self, meta: &Metadata<'_>) -> bool {
+                *meta.level() == tracing::Level::WARN
+            }
+            fn event(&self, _: &Event<'_>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let symbol = bitmap_from(&["##"]);
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 1, 0));
+        stream.extend(segment(1, 0, &[], 1, &symbol_dict_payload(&[&symbol; 3])));
+        let mut ids = vec![(3, 0); 64];
+        ids.push((1, 2));
+        let region = text_region_payload(8, 1, 3, &ids);
+        stream.extend(segment(2, 6, &[1], 1, &region));
+        stream.extend(segment(3, 6, &[1], 1, &region));
+        let warnings = Arc::new(AtomicUsize::new(0));
+        // Keep both dispatchers registered so tracing considers our scoped
+        // subscriber even if another test first hits this callsite in parallel.
+        let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let out = tracing::subscriber::with_default(Warnings(warnings.clone()), || {
+            decode_test(&stream, &Jbig2Params { globals: None }).unwrap()
+        });
+        assert_eq!(out, packed_from(&["..##...."]));
+        assert_eq!(warnings.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn out_of_range_symbol_id_skips_only_that_instance() {
+        // Issue #171 item 4: an out-of-range symbol ID in a text region skips
+        // only that instance instead of discarding the whole region.
+        let left = bitmap_from(&["##", "##"]);
+        let right = bitmap_from(&["#.", ".#"]);
+
+        // Arithmetic text region with 3 symbols exported? Use 3 symbols vs 2:
+        // With 3 exported symbols, ceil(log2(3)) = 2 bits, so ID 3 is out of range!
+        let mid = bitmap_from(&["..", ".."]);
+        let mut payload = region_info(8, 2, 0, 0, 0);
+        // flags: SBHUFF=0, SBREFINE=1 (bit 1 = 0x0002), LOGSBSTRIPS=0, REFCORNER=TOPLEFT (1<<4)
+        payload.extend_from_slice(&((1u16 << 4) | 0x0002).to_be_bytes());
+        // Refinement AT pixels (r_template=0 -> 2 AT pixels = 4 bytes).
+        payload.extend_from_slice(&[(-1i8) as u8, (-1i8) as u8, (-1i8) as u8, (-1i8) as u8]);
+        payload.extend_from_slice(&3u32.to_be_bytes()); // 3 instances: valid 0, bad 3, valid 1
+
+        let mut enc = MqEncoder::new();
+        let mut iadt = vec![0u8; INT_CTX_SIZE];
+        let mut iafs = vec![0u8; INT_CTX_SIZE];
+        let mut iads = vec![0u8; INT_CTX_SIZE];
+        let mut iari = vec![0u8; INT_CTX_SIZE];
+        let mut iaid = vec![0u8; 1 << 3]; // sym_code_len = 2
+
+        encode_int(&mut enc, &mut iadt, Some(0)); // STRIPT = 0
+        encode_int(&mut enc, &mut iadt, Some(0)); // strip DT = 0
+        encode_int(&mut enc, &mut iafs, Some(0)); // first S = 0
+                                                  // Instance 0: valid symbol 0 at S = 0 (width 2 -> curs becomes 1), RI = 0.
+        encode_iaid(&mut enc, &mut iaid, 2, 0);
+        encode_int(&mut enc, &mut iari, Some(0));
+        // Instance 1: out-of-range symbol ID 3 (skipped, curs stays 1 + 1 = 2), RI = 0.
+        encode_int(&mut enc, &mut iads, Some(1));
+        encode_iaid(&mut enc, &mut iaid, 2, 3);
+        encode_int(&mut enc, &mut iari, Some(0));
+        // Instance 2: valid symbol 1 at S = 2 + 2 = 4, RI = 0.
+        encode_int(&mut enc, &mut iads, Some(2));
+        encode_iaid(&mut enc, &mut iaid, 2, 1);
+        encode_int(&mut enc, &mut iari, Some(0));
+        encode_int(&mut enc, &mut iads, None); // end strip
+        payload.extend_from_slice(&enc.finish());
+
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 2, 0));
+        stream.extend_from_slice(&segment(
+            1,
+            0,
+            &[],
+            1,
+            &symbol_dict_payload(&[&left, &right, &mid]),
+        ));
+        stream.extend_from_slice(&segment(2, 6, &[1], 1, &payload));
+        let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(out, packed_from(&["##..#...", "##...#.."]));
+        assert_matches_hayro_oracle(&stream, &out);
+    }
+
+    #[test]
+    fn generic_region_fast_path_matches_across_word_boundaries_and_mps_runs() {
+        // Exercise widths spanning 1..4 64-bit words (including odd tails) with
+        // long all-white runs, long all-black runs, and transitions across word
+        // and byte boundaries for all 4 nominal templates.
+        for width in [63usize, 64, 65, 127, 128, 129, 257] {
+            let height = 10usize;
+            let mut bm = Bitmap::new(width, height, 0).unwrap();
+            for y in 0..height {
+                for x in 0..width {
+                    let black = match y {
+                        0..=2 => false, // all-white MPS runs
+                        3..=5 => true,  // all-black MPS runs
+                        6 => (70..width - 5).contains(&x) || x == 0,
+                        7 => (x % 17) < 3,            // dense transitions
+                        8 => (60..=132).contains(&x), // straddles word 0/1/2
+                        _ => (x % 2) == 1,            // alternating pixels
+                    };
+                    if black {
+                        bm.set(x, y, 1);
+                    }
+                }
+            }
+            for template in 0..4u8 {
+                for tpgdon in [false, true] {
+                    let p = GenericParams {
+                        template,
+                        tpgdon,
+                        at: nominal_at(template),
+                        ext_at: None,
+                    };
+                    let mut enc = MqEncoder::new();
+                    let mut cx = vec![0u8; 1 << 16];
+                    encode_generic(&mut enc, &mut cx, &bm, &p);
+                    let data = enc.finish();
+                    let mut dec = MqDecoder::new(&data, 1_000_000);
+                    let mut cx = vec![0u8; 1 << 16];
+                    let out =
+                        decode_generic(&mut dec, &mut cx, width, height, &p, 1_000_000).unwrap();
+                    assert_eq!(
+                        out, bm,
+                        "mismatch for width={width} template={template} tpgdon={tpgdon}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_bitmap_compose_and_draw_clipped_across_word_boundaries() {
+        let mut seed = 0xCAFE_BABEu64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut dst = Bitmap::new(200, 12, 0).unwrap();
+        let mut src = Bitmap::new(137, 9, 0).unwrap();
+        for y in 0..dst.height {
+            for x in 0..dst.width {
+                dst.set(x, y, next(2) as u8);
+            }
+        }
+        for y in 0..src.height {
+            for x in 0..src.width {
+                src.set(x, y, next(2) as u8);
+            }
+        }
+        for x0 in [-70i64, -1, 0, 1, 7, 31, 63, 64, 65, 128, 130] {
+            for op in 0..5u8 {
+                let mut want = dst.clone();
+                for sy in 0..src.height as i64 {
+                    for sx in 0..src.width as i64 {
+                        let (px, py) = (x0 + sx, 2 + sy);
+                        if px < 0 || py < 0 || px >= dst.width as i64 || py >= dst.height as i64 {
+                            continue;
+                        }
+                        let s = src.get(sx, sy);
+                        let d = want.get(px, py);
+                        let v = match op {
+                            0 => d | s,
+                            1 => d & s,
+                            2 => d ^ s,
+                            3 => 1 ^ (d ^ s),
+                            _ => s,
+                        };
+                        want.set(px as usize, py as usize, v);
+                    }
+                }
+                let mut got = dst.clone();
+                let mut limits = PixelLimits::new(u64::MAX);
+                draw_clipped(&mut got, &src, x0, 2, op, &mut limits).unwrap();
+                assert_eq!(got, want, "draw_clipped x0={x0} op={op}");
+                if x0 >= 0 {
+                    let mut got_c = dst.clone();
+                    compose_bitmap(&mut got_c, &src, x0 as usize, 2, op);
+                    assert_eq!(got_c, want, "compose_bitmap x0={x0} op={op}");
+                }
+            }
+        }
     }
 }

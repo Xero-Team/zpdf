@@ -48,6 +48,15 @@ const MAX_CONTENT_NAME_BYTES: usize = 64 * 1024;
 const MAX_CONTENT_OPERATOR_BYTES: usize = 256;
 const MAX_CONTENT_STRING_BYTES: usize = 16 * 1024 * 1024;
 
+/// Exact powers of 10 in IEEE-754 `f64` (`10^0` through `10^22`, since
+/// `5^22 < 2^53`). Used by `ContentTokenizer::read_number` for a 0-ULP
+/// allocation-free fast path.
+#[rustfmt::skip]
+const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
 /// Tokenizer for PDF content streams.
 /// Content streams contain sequences of: operand* operator
 pub struct ContentTokenizer<'a> {
@@ -208,30 +217,112 @@ impl<'a> ContentTokenizer<'a> {
 
     fn read_number(&mut self) -> PdfObject {
         let start = self.pos;
+        let bytes = self.data;
+        let len = bytes.len();
+        let mut pos = start;
+
+        let negative = if pos < len {
+            match bytes[pos] {
+                b'-' => {
+                    pos += 1;
+                    true
+                }
+                b'+' => {
+                    pos += 1;
+                    false
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        let mut mantissa: u64 = 0;
+        let mut sig_digits: u32 = 0;
+        let mut frac_digits: u32 = 0;
+        let mut any_digit = false;
         let mut has_dot = false;
         let mut stray_minus = false;
-        if matches!(self.peek(), Some(b'+' | b'-')) {
-            self.pos += 1;
-        }
-        while let Some(b) = self.peek() {
-            match b {
-                b'0'..=b'9' => self.pos += 1,
-                b'.' if !has_dot => {
-                    has_dot = true;
-                    self.pos += 1;
+        let mut u64_overflow = false;
+
+        while pos < len {
+            let b = bytes[pos];
+            if b.is_ascii_digit() {
+                any_digit = true;
+                if has_dot {
+                    frac_digits = frac_digits.saturating_add(1);
                 }
+                let d = (b - b'0') as u64;
+                if sig_digits != 0 || d != 0 {
+                    if sig_digits < 19 {
+                        mantissa = mantissa * 10 + d;
+                        sig_digits += 1;
+                    } else if !u64_overflow {
+                        match mantissa.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                            Some(v) => {
+                                mantissa = v;
+                                sig_digits += 1;
+                            }
+                            None => u64_overflow = true,
+                        }
+                    }
+                }
+                pos += 1;
+            } else if b == b'.' && !has_dot {
+                has_dot = true;
+                pos += 1;
+            } else if b == b'-' {
                 // A minus sign inside a number (`12.5-`) is ignored, as Adobe
                 // Reader and pdf.js do, rather than starting a new operand.
-                b'-' => {
-                    stray_minus = true;
-                    self.pos += 1;
-                }
-                _ => break,
+                stray_minus = true;
+                pos += 1;
+            } else {
+                break;
             }
         }
-        let raw = &self.data[start..self.pos];
-        let raw: std::borrow::Cow<[u8]> = if stray_minus {
+
+        self.pos = pos;
+        if stray_minus {
             self.malformed();
+        }
+        if !any_digit {
+            self.malformed();
+            return if has_dot {
+                PdfObject::Real(0.0)
+            } else {
+                PdfObject::Integer(0)
+            };
+        }
+
+        if !has_dot {
+            if !u64_overflow {
+                if !negative && mantissa <= i64::MAX as u64 {
+                    return PdfObject::Integer(mantissa as i64);
+                }
+                if negative && mantissa <= i64::MIN.unsigned_abs() {
+                    return PdfObject::Integer(mantissa.wrapping_neg() as i64);
+                }
+            }
+            // Integer overflow falls back to f64 (ISO 32000-1 §7.3.3).
+            return self.parse_real_fallback(&bytes[start..pos], stray_minus);
+        }
+
+        // Exact IEEE-754 fast path: every <= 15-digit mantissa (< 2^53) and
+        // every power of ten up to 10^22 are exact in f64, so a single division
+        // produces the exact correctly rounded f64 bit-for-bit identical to
+        // `str::parse::<f64>()` (covers <= 9 fractional digits and beyond).
+        if !u64_overflow && sig_digits <= 15 && (frac_digits as usize) < POW10_F64.len() {
+            let v = (mantissa as f64) / POW10_F64[frac_digits as usize];
+            return PdfObject::Real(if negative { -v } else { v });
+        }
+
+        self.parse_real_fallback(&bytes[start..pos], stray_minus)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_real_fallback(&mut self, raw: &[u8], stray_minus: bool) -> PdfObject {
+        let filtered: std::borrow::Cow<[u8]> = if stray_minus {
             let (sign, digits) = raw.split_at(1);
             let digits = digits.iter().filter(|&&b| b != b'-');
             sign.iter()
@@ -242,23 +333,16 @@ impl<'a> ContentTokenizer<'a> {
         } else {
             raw.into()
         };
-        let s = std::str::from_utf8(&raw).unwrap_or("0");
-        if has_dot {
-            PdfObject::Real(
-                s.parse::<f64>()
-                    .ok()
-                    .filter(|n| n.is_finite())
-                    .unwrap_or_else(|| {
-                        self.malformed();
-                        0.0
-                    }),
-            )
-        } else {
-            PdfObject::Integer(s.parse().unwrap_or_else(|_| {
-                self.malformed();
-                0
-            }))
-        }
+        let s = std::str::from_utf8(&filtered).unwrap_or("0");
+        PdfObject::Real(
+            s.parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .unwrap_or_else(|| {
+                    self.malformed();
+                    0.0
+                }),
+        )
     }
 
     fn read_name(&mut self) -> PdfName {
@@ -897,5 +981,192 @@ mod tests {
             panic!("expected array operand");
         };
         assert_eq!(items.len(), MAX_RETAINED_OBJECTS);
+    }
+
+    #[test]
+    fn fast_number_parsing_matches_str_parse_across_edge_cases_and_property_samples() {
+        // Explicit edge cases: integers (including i64::MIN/MAX and overflow
+        // fallback to f64), reals (including -0.0, leading zeros, trailing dot,
+        // leading dot, >15 significant digits, >22 fractional digits), and
+        // degenerate sign/dot inputs.
+        let int_cases = [
+            "0",
+            "+0",
+            "-0",
+            "1",
+            "-1",
+            "+42",
+            "0000000000000000000000123",
+            "-0000000000000000000000123",
+            "9223372036854775807",  // i64::MAX
+            "-9223372036854775808", // i64::MIN
+            "999999999999999999",   // 18 nines
+        ];
+        for s in int_cases {
+            let mut tok = ContentTokenizer::new(s.as_bytes());
+            let obj = tok.next().unwrap();
+            assert_eq!(tok.diagnostics().malformed_content, 0, "input {s}");
+            let expected: i64 = s.parse().unwrap();
+            assert!(
+                matches!(obj, ContentToken::Operand(PdfObject::Integer(v)) if v == expected),
+                "input {s}: got {obj:?}, expected Integer({expected})"
+            );
+        }
+
+        // Integer overflow promotes to Real(f64) without malformed diagnostic
+        // when finite, and degrades to Real(0.0) + malformed when infinite.
+        for s in [
+            "9223372036854775808",
+            "-9223372036854775809",
+            "99999999999999999999",
+        ] {
+            let mut tok = ContentTokenizer::new(s.as_bytes());
+            let obj = tok.next().unwrap();
+            assert_eq!(tok.diagnostics().malformed_content, 0, "input {s}");
+            let expected: f64 = s.parse().unwrap();
+            assert!(
+                matches!(obj, ContentToken::Operand(PdfObject::Real(v)) if v.to_bits() == expected.to_bits()),
+                "input {s}: got {obj:?}, expected Real({expected})"
+            );
+        }
+        let huge_int = "9".repeat(400);
+        let mut tok = ContentTokenizer::new(huge_int.as_bytes());
+        assert!(matches!(
+            tok.next(),
+            Some(ContentToken::Operand(PdfObject::Real(v))) if v == 0.0
+        ));
+        assert_eq!(tok.diagnostics().malformed_content, 1);
+
+        // Degenerate sign/dot tokens record malformed and produce zero.
+        for (s, expect_real) in [
+            ("+", false),
+            ("-", false),
+            (".", true),
+            ("+.", true),
+            ("-.", true),
+        ] {
+            let mut tok = ContentTokenizer::new(s.as_bytes());
+            let obj = tok.next().unwrap();
+            assert_eq!(tok.diagnostics().malformed_content, 1, "input {s}");
+            if expect_real {
+                assert!(matches!(obj, ContentToken::Operand(PdfObject::Real(v)) if v == 0.0));
+            } else {
+                assert!(matches!(obj, ContentToken::Operand(PdfObject::Integer(0))));
+            }
+        }
+
+        // Exact bit-for-bit f64 equality on curated real edge cases.
+        let real_cases = [
+            "0.0",
+            "-0.0",
+            "+0.0",
+            ".0",
+            "-.0",
+            "0.",
+            "-0.",
+            ".5",
+            "-.5",
+            "123.",
+            "-123.456789",
+            "0.000000001",
+            "0.0000000000000000000001",
+            "0.000000000000000000000000001",
+            "00000000000000000000.125",
+            "99999999999999.9",
+            "999999999999999.9",
+            "123456789012345.6789",
+            "1.0000000000000002",
+            "3.14159265358979323846",
+        ];
+        for s in real_cases {
+            let mut tok = ContentTokenizer::new(s.as_bytes());
+            let obj = tok.next().unwrap();
+            assert_eq!(tok.diagnostics().malformed_content, 0, "input {s}");
+            let expected: f64 = s.parse().unwrap();
+            assert!(
+                matches!(obj, ContentToken::Operand(PdfObject::Real(v)) if v.to_bits() == expected.to_bits()),
+                "input {s}: got {obj:?}, expected Real({expected:?})"
+            );
+        }
+
+        // Deterministic property test: 5,000 generated integers and reals across
+        // signs, widths, leading zeros, and 0..=24 fractional digits compared
+        // bit-for-bit against `str::parse`.
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..5000 {
+            let sign = match next() % 3 {
+                0 => "",
+                1 => "-",
+                _ => "+",
+            };
+            let is_real = (next() & 1) == 0;
+            if is_real {
+                let int_len = (next() % 18) as usize;
+                let frac_len = (next() % 25) as usize;
+                if int_len == 0 && frac_len == 0 {
+                    continue;
+                }
+                let mut s = String::from(sign);
+                for _ in 0..int_len {
+                    s.push((b'0' + (next() % 10) as u8) as char);
+                }
+                s.push('.');
+                for _ in 0..frac_len {
+                    s.push((b'0' + (next() % 10) as u8) as char);
+                }
+                let expected: f64 = s.parse().unwrap();
+                let mut tok = ContentTokenizer::new(s.as_bytes());
+                let obj = tok.next().unwrap();
+                assert_eq!(tok.diagnostics().malformed_content, 0, "real {s}");
+                match obj {
+                    ContentToken::Operand(PdfObject::Real(v)) => {
+                        assert_eq!(
+                            v.to_bits(),
+                            expected.to_bits(),
+                            "real {s}: fast={v:?} vs std={expected:?}"
+                        );
+                    }
+                    other => panic!("real {s}: expected Real, got {other:?}"),
+                }
+            } else {
+                let int_len = 1 + (next() % 22) as usize;
+                let mut s = String::from(sign);
+                for _ in 0..int_len {
+                    s.push((b'0' + (next() % 10) as u8) as char);
+                }
+                let mut tok = ContentTokenizer::new(s.as_bytes());
+                let obj = tok.next().unwrap();
+                assert_eq!(tok.diagnostics().malformed_content, 0, "int {s}");
+                match s.parse::<i64>() {
+                    Ok(expected) => match obj {
+                        ContentToken::Operand(PdfObject::Integer(v)) => {
+                            assert_eq!(v, expected, "int {s}");
+                        }
+                        other => panic!("int {s}: expected Integer({expected}), got {other:?}"),
+                    },
+                    Err(_) => {
+                        let expected: f64 = s.parse().unwrap();
+                        match obj {
+                            ContentToken::Operand(PdfObject::Real(v)) => {
+                                assert_eq!(
+                                    v.to_bits(),
+                                    expected.to_bits(),
+                                    "overflow int {s}: fast={v:?} vs std={expected:?}"
+                                );
+                            }
+                            other => {
+                                panic!("overflow int {s}: expected Real({expected}), got {other:?}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -16,3 +16,6 @@ zpdf-core.workspace = true
 tracing.workspace = true
 ttf-parser.workspace = true
 flate2.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
