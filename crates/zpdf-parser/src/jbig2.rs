@@ -1749,9 +1749,32 @@ impl<'a> HuffTextTables<'a> {
         cx_gr: &mut [u8],
         geom: &TextRegionGeom,
         sym: &Bitmap,
-        (width, height): (usize, usize),
-        (rdw, rdh): (i64, i64),
+        dictionary_size: Option<(usize, usize)>,
+        pixels: &mut PixelLimits,
     ) -> Result<Bitmap> {
+        // AGGINST=1 supplies the size directly. Text placements (including
+        // aggregates) code the change in size relative to the reference.
+        let (width, height, rdw, rdh) = if let Some((w, h)) = dictionary_size {
+            (w, h, 0, 0)
+        } else {
+            let rdw = self
+                .rdw
+                .table()
+                .decode(br)
+                .ok_or_else(|| err("unexpected OOB in Huffman RDW"))?;
+            let rdh = self
+                .rdh
+                .table()
+                .decode(br)
+                .ok_or_else(|| err("unexpected OOB in Huffman RDH"))?;
+            let w = sym.width as i64 + rdw;
+            let h = sym.height as i64 + rdh;
+            if w <= 0 || h <= 0 || w > MAX_DIMENSION as i64 || h > MAX_DIMENSION as i64 {
+                return Err(err("implausible refined symbol size"));
+            }
+            (w as usize, h as usize, rdw, rdh)
+        };
+        pixels.check(width, height, "refined symbol")?;
         let rdx = self
             .rdx
             .table()
@@ -1777,7 +1800,10 @@ impl<'a> HuffTextTables<'a> {
         br.pos = end
             .checked_mul(8)
             .ok_or_else(|| err("Huffman refinement bit offset overflow"))?;
-        let budget = mq_iteration_budget(rsize);
+        // TPGRON is off, so even a very sparse bitmap needs exactly one MQ
+        // decision per pixel. Charge that work before allocating the bitmap.
+        let budget = width * height;
+        pixels.charge_region_work(budget as u64)?;
         let mut mq = MqDecoder::new(&br.data[start..end], budget);
         decode_refinement(
             &mut mq,
@@ -3040,9 +3066,14 @@ impl<'a> Decoder<'a> {
             let sym = symbols
                 .get(id)
                 .ok_or_else(|| err(format!("refinement symbol id {id} out of range")))?;
-            return agg
-                .tables
-                .refinement(br, agg.cx_gr, &agg.geom, sym, size, (0, 0));
+            return agg.tables.refinement(
+                br,
+                agg.cx_gr,
+                &agg.geom,
+                sym,
+                Some(size),
+                &mut self.pixels,
+            );
         }
         // Each placement needs at least one ID bit and one RI bit. Do not
         // let the reader's zero padding manufacture arbitrarily many instances.
@@ -3441,43 +3472,9 @@ impl<'a> Decoder<'a> {
                 let id = tables.ids.read(br)?;
                 let sym_opt = symbols.get(id);
 
-                let refined = if geom.sb_refine {
-                    let ri = br.read_bit();
-                    if ri != 0 {
-                        let sym =
-                            sym_opt.ok_or_else(|| err(format!("symbol id {id} out of range")))?;
-                        let rdw = tables
-                            .rdw
-                            .table()
-                            .decode(br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RDW"))?;
-                        let rdh = tables
-                            .rdh
-                            .table()
-                            .decode(br)
-                            .ok_or_else(|| err("unexpected OOB in Huffman RDH"))?;
-                        let nw = sym.width as i64 + rdw;
-                        let nh = sym.height as i64 + rdh;
-                        if nw <= 0
-                            || nh <= 0
-                            || nw > MAX_DIMENSION as i64
-                            || nh > MAX_DIMENSION as i64
-                        {
-                            return Err(err("implausible refined symbol size"));
-                        }
-                        self.pixels
-                            .check(nw as usize, nh as usize, "refined symbol")?;
-                        Some(tables.refinement(
-                            br,
-                            cx_gr,
-                            geom,
-                            sym,
-                            (nw as usize, nh as usize),
-                            (rdw, rdh),
-                        )?)
-                    } else {
-                        None
-                    }
+                let refined = if geom.sb_refine && br.read_bit() != 0 {
+                    let sym = sym_opt.ok_or_else(|| err(format!("symbol id {id} out of range")))?;
+                    Some(tables.refinement(br, cx_gr, geom, sym, None, &mut self.pixels)?)
                 } else {
                     None
                 };
@@ -5675,6 +5672,86 @@ mod tests {
     }
 
     #[test]
+    fn sparse_huff_refinement_uses_the_shared_pixel_budget() {
+        const SIDE: usize = 512;
+        const AREA: u64 = (SIDE * SIDE) as u64;
+        let white = Bitmap::new(SIDE, SIDE, 0).unwrap();
+        let mut target = white.clone();
+        target.set(SIDE - 1, SIDE - 1, 1);
+        let mut enc = MqEncoder::new();
+        let mut cx_gr = vec![0; 1 << gr_context_bits(1)];
+        encode_refinement(
+            &mut enc,
+            &mut cx_gr,
+            &target,
+            &white,
+            &RefinementParams {
+                template: 1,
+                tpgron: false,
+                at: nominal_refine_at(),
+                dx: 0,
+                dy: 0,
+            },
+        );
+        let mq = enc.finish();
+        assert!(mq_iteration_budget(mq.len()) < SIDE * SIDE);
+
+        let mut dict = 0x1203u16.to_be_bytes().to_vec(); // Huffman, REFAGG, retain, GR template 1
+        dict.extend(1u32.to_be_bytes()); // one exported
+        dict.extend(1u32.to_be_bytes()); // one new
+        let mut bits = BitWriter::new();
+        let b1 = standard_huff_table(1);
+        let b2 = standard_huff_table(2);
+        let b15 = standard_huff_table(15);
+        huff_encode(&mut bits, &standard_huff_table(4), Some(SIDE as i64));
+        huff_encode(&mut bits, &b2, Some(SIDE as i64));
+        huff_encode(&mut bits, &b1, Some(1)); // AGGINST
+        bits.write_bit(0); // imported white symbol
+        huff_encode(&mut bits, &b15, Some(0)); // RDX
+        huff_encode(&mut bits, &b15, Some(0)); // RDY
+        huff_encode(&mut bits, &b1, Some(mq.len() as i64));
+        bits.byte_align();
+        bits.out.extend(mq);
+        huff_encode(&mut bits, &b2, None);
+        huff_encode(&mut bits, &b1, Some(1)); // skip white
+        huff_encode(&mut bits, &b1, Some(1)); // export refined
+        dict.extend(bits.finish());
+
+        // MMR vertical-0 reproduces the all-white reference row for each line.
+        let input = huff_symbol_dict_payload(&[SIDE], SIDE, &[0xff; SIDE / 8]);
+        let side = SIDE as u32;
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(side, side, 0));
+        stream.extend(segment(1, 0, &[], 1, &input));
+        stream.extend(segment(2, 0, &[1], 1, &dict));
+        stream.extend(segment(
+            3,
+            6,
+            &[2],
+            1,
+            &text_region_payload(side, side, 1, &[(0, 0)]),
+        ));
+        let mut budget = DecodeBudget::new(u64::MAX);
+        let mut decoder = Decoder::new(&mut budget, AREA);
+        decoder.process_segments(&stream).unwrap();
+        let out = decoder.into_packed_output().unwrap();
+        assert_eq!(out.last(), Some(&0xfe));
+        assert_eq!(decoder.symbol_contexts[&2].cx_gr, cx_gr);
+        assert_matches_hayro_oracle(&stream, &out);
+
+        // Two full bitmap passes fit. Another dictionary gets no fresh budget.
+        assert_eq!(decoder.pixels.region_work, AREA);
+        decoder
+            .process_segments(&segment(4, 0, &[1], 1, &dict))
+            .unwrap();
+        assert_eq!(decoder.pixels.region_work, AREA * 2);
+        let error = decoder
+            .process_segments(&segment(5, 0, &[1], 1, &dict))
+            .unwrap_err();
+        assert!(error.to_string().contains("pixel-work budget"));
+        assert!(!decoder.symbol_contexts.contains_key(&5));
+    }
+
+    #[test]
     fn huff_refagg_updates_and_reuses_gr_contexts() {
         let input = bitmap_from(&["####", "#..#", "#..#", "####"]);
         let first = bitmap_from(&["#..#", ".##.", ".##.", "#..#"]);
@@ -5758,6 +5835,9 @@ mod tests {
                 assert_eq!(retained.cx_gr, cx_gr);
                 stream.extend(encoded);
             }
+            // Only the two 4x4 refinements consume MQ work. The second
+            // placement of the aggregate reuses a symbol without refinement.
+            assert_eq!(decoder.pixels.region_work, 2 * 4 * 4);
             stream.extend(segment(
                 4,
                 6,
