@@ -14,6 +14,9 @@ and triage montages.
 cargo build --release --manifest-path tools/diff-hayro/Cargo.toml
 ```
 
+The corpus driver's `--build` option uses the executable path reported by
+Cargo, including when `CARGO_TARGET_DIR` points to a shared directory.
+
 ## Subcommands
 
 ### `render`
@@ -30,6 +33,13 @@ Prints a single machine-readable summary line:
 ```text
 engine=zpdf page=1 complete=true width=612 height=792 ms=4.120
 ```
+
+For zpdf, `complete=true` requires complete interpretation and no paint
+skipped due to the CPU renderer's time budget. A partial PNG remains
+available for comparison and is excluded from the complete-page count.
+If the page would exceed zpdf's pixel limit at the requested DPI, the
+render fails and the driver skips the comparison. Lower `--dpi` for both
+engines and retry.
 
 ### `diff`
 

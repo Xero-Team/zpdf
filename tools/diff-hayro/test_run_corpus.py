@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -43,7 +44,8 @@ if subcmd == "render":
         print("thread 'main' panicked at 'boom'", file=sys.stderr)
         sys.exit(101)
     pathlib.Path(out_png).write_bytes(f"{engine}:{pdf}:{page}:{dpi}".encode())
-    print(f"engine={engine} page={page} complete=true width=100 height=200 ms=1.250")
+    complete = "false" if engine == "zpdf" and name == "partial.pdf" else "true"
+    print(f"engine={engine} page={page} complete={complete} width=100 height=200 ms=1.250")
 elif subcmd == "diff":
     a_path, b_path = sys.argv[2:4]
     a_data = pathlib.Path(a_path).read_text()
@@ -214,6 +216,34 @@ class RunCorpusTests(unittest.TestCase):
         rows, summary = self.corpus(self.pdf("diverge.pdf"), "--montage-threshold", 0.125)
         self.assertEqual(rows[0]["montage"], "")
         self.assertIn("1 compared, 0 diverging", summary)
+
+    def test_partial_zpdf_render_is_comparable_but_not_complete(self):
+        rows, summary = self.corpus(self.pdf("partial.pdf"))
+        self.assertEqual(rows[0]["zpdf_status"], "ok")
+        self.assertEqual(rows[0]["zpdf_complete"], "false")
+        self.assertEqual(rows[0]["diff_status"], "ok")
+        self.assertIn("1 ok (0 complete)", summary)
+
+    def test_build_uses_cargo_executable_even_with_a_stale_local_release(self):
+        stale = self.root / "target/release/diff-hayro"
+        stale.parent.mkdir(parents=True)
+        stale.touch()
+        shared = self.root / "shared target"
+        built = shared / "release/diff-hayro"
+        built.parent.mkdir(parents=True)
+        shutil.copy(self.binary, built)
+        messages = [
+            {"reason": "compiler-artifact", "target": {"name": "dependency"}, "executable": None},
+            {"reason": "compiler-artifact", "target": {"name": "diff-hayro", "kind": ["bin"]},
+             "executable": str(built)},
+            {"reason": "build-finished", "success": True},
+        ]
+        with mock.patch.object(run_corpus, "SCRIPT_DIR", self.root), \
+                mock.patch.dict(os.environ, CARGO_TARGET_DIR=str(shared)), \
+                mock.patch.object(run_corpus.subprocess, "run") as cargo:
+            cargo.return_value.stdout = "\n".join(map(json.dumps, messages))
+            self.assertEqual(run_corpus.resolve_binary(None, build=True), built)
+            self.assertIn("--message-format=json-render-diagnostics", cargo.call_args.args[0])
 
     def test_parse_kv_output_and_slug_uniqueness(self) -> None:
         kv = run_corpus.parse_kv_output(

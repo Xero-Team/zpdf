@@ -9,9 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::{Rgb, RgbImage, Rgba, RgbaImage};
+use zpdf::cpu::DEFAULT_RENDER_BUDGET;
 
 const DEFAULT_DIFF_THRESHOLD: u8 = 48;
 const MONTAGE_DIVIDER_PX: u32 = 2;
@@ -232,6 +233,7 @@ fn render_zpdf(
     out_path: &Path,
     dpi: f32,
     page: usize,
+    render_budget: Duration,
 ) -> Result<RenderMetrics, String> {
     use zpdf::RenderBackend;
 
@@ -257,6 +259,13 @@ fn render_zpdf(
     let raster_scale = zpdf::cpu::CpuRenderer::new()
         .with_limits(doc.file().limits())
         .raster_scale(page_box, scale);
+    // Hayro keeps the requested scale. Padding a downscaled zpdf page would
+    // turn the difference in resolution into a misleading pixel difference.
+    if raster_scale != Some(scale) {
+        return Err(format!(
+            "zpdf page {page} cannot fit {dpi} DPI within its raster limits. Lower the DPI for both engines."
+        ));
+    }
 
     let mut options = zpdf::PageInterpretOptions::default();
     options.image_downscale = raster_scale;
@@ -264,15 +273,17 @@ fn render_zpdf(
 
     let interpreted = zpdf::interpret_page(&doc, page_index, options)
         .map_err(|e| format!("zpdf interpret page {page}: {e}"))?;
-    let complete = interpreted.is_complete();
 
     let mut renderer = zpdf::cpu::CpuRenderer::new()
         .with_limits(doc.file().limits())
+        .with_render_budget(Some(render_budget))
         .with_fonts(&interpreted.fonts)
         .with_images(&interpreted.images);
     let rendered = renderer
         .render_display_list(&interpreted.display_list, scale)
         .map_err(|e| format!("zpdf render page {page}: {e}"))?;
+    // The CPU backend returns a partial image when it skips paint after its deadline.
+    let complete = interpreted.is_complete() && !renderer.is_over_budget();
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     let img =
@@ -526,7 +537,7 @@ fn run() -> Result<(), String> {
             page,
         } => {
             let metrics = match engine {
-                Engine::Zpdf => render_zpdf(&pdf, &out, dpi, page)?,
+                Engine::Zpdf => render_zpdf(&pdf, &out, dpi, page, DEFAULT_RENDER_BUDGET)?,
                 Engine::Hayro => render_hayro(&pdf, &out, dpi, page)?,
             };
             println!(
@@ -737,6 +748,36 @@ mod tests {
     }
 
     #[test]
+    fn zpdf_rejects_a_reduced_raster_scale_before_writing_a_png() {
+        let pdf_path = temp_path("scale", "pdf");
+        let png = temp_path("scale", "png");
+        fs::write(&pdf_path, build_minimal_red_square_pdf()).unwrap();
+
+        // A 60 pt square at 10,800 DPI requests 9,000 × 9,000 pixels.
+        let result = render_zpdf(&pdf_path, &png, 10_800.0, 1, DEFAULT_RENDER_BUDGET);
+        let _ = fs::remove_file(pdf_path);
+        let err = result.unwrap_err();
+        assert!(err.contains("10800 DPI"), "{err}");
+        assert!(!png.exists());
+    }
+
+    #[test]
+    fn zpdf_reports_incomplete_when_the_renderer_skips_paint() {
+        let pdf_path = temp_path("budget", "pdf");
+        let png = temp_path("budget", "png");
+        fs::write(&pdf_path, build_minimal_red_square_pdf()).unwrap();
+
+        let metrics = render_zpdf(&pdf_path, &png, 72.0, 1, Duration::ZERO).unwrap();
+        let image = image::open(&png).unwrap().to_rgb8();
+        let _ = fs::remove_file(pdf_path);
+        let _ = fs::remove_file(png);
+
+        // The red square was interpreted, but the deadline expired before painting.
+        assert_eq!(*image.get_pixel(30, 30), Rgb([255, 255, 255]));
+        assert!(!metrics.complete);
+    }
+
+    #[test]
     fn end_to_end_zpdf_and_hayro_agree_on_minimal_pdf() {
         let pdf_path = temp_path("sample", "pdf");
         let zpdf_png = temp_path("zpdf", "png");
@@ -745,7 +786,7 @@ mod tests {
 
         fs::write(&pdf_path, build_minimal_red_square_pdf()).unwrap();
 
-        let zm = render_zpdf(&pdf_path, &zpdf_png, 72.0, 1).unwrap();
+        let zm = render_zpdf(&pdf_path, &zpdf_png, 72.0, 1, DEFAULT_RENDER_BUDGET).unwrap();
         let hm = render_hayro(&pdf_path, &hayro_png, 72.0, 1).unwrap();
         assert!(zm.complete);
         assert_eq!((zm.width, zm.height), (60, 60));

@@ -452,17 +452,28 @@ def resolve_binary(explicit: Path | None, build: bool) -> Path:
     release = SCRIPT_DIR / "target" / "release" / f"diff-hayro{exe_suffix}"
     debug = SCRIPT_DIR / "target" / "debug" / f"diff-hayro{exe_suffix}"
     if build or (not release.is_file() and not debug.is_file()):
-        subprocess.run(
+        result = subprocess.run(
             [
                 "cargo",
                 "build",
                 "--release",
+                "--message-format=json-render-diagnostics",
                 "--manifest-path",
                 str(SCRIPT_DIR / "Cargo.toml"),
             ],
             check=True,
+            stdout=subprocess.PIPE,
+            text=True,
         )
-        return release
+        # Cargo may use a shared target directory or a target-specific subdirectory.
+        for line in result.stdout.splitlines():
+            message = json.loads(line)
+            if message.get("reason") != "compiler-artifact":
+                continue
+            target = message["target"]
+            if target["name"] == "diff-hayro" and "bin" in target["kind"] and message.get("executable"):
+                return Path(message["executable"])
+        raise FileNotFoundError("Cargo did not report the diff-hayro executable")
     return release if release.is_file() else debug
 
 
@@ -619,7 +630,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("No PDF files found.", file=sys.stderr)
         return 1
 
-    binary = resolve_binary(args.bin, args.build)
+    try:
+        binary = resolve_binary(args.bin, args.build)
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+        print(f"error: cannot locate or build diff-hayro: {exc}", file=sys.stderr)
+        return 1
     if not binary.is_file() and shutil.which(str(binary)) is None:
         print(f"error: diff-hayro binary not found at {binary}", file=sys.stderr)
         return 1
