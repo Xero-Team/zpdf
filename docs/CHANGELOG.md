@@ -12,6 +12,22 @@
 - **Breaking:** constructors of `zpdf_pptx_export::SlideElement::TextBox`
   must set `fit_to_ink: false` for ordinary auto-fitting text. Exhaustive
   patterns must include the new field or use `..`. (#159)
+- Exhaustive matches on `zpdf_content::shading::ShadingKind` must handle
+  the new `Function` variant for Type 1 shadings. (#161)
+
+### Content and rendering (`zpdf-content`)
+
+- Support function-based (Type 1) shadings per ISO 32000-1 §8.7.4.5.2 (both
+  via `sh` and `PatternType 2` shading patterns, as well as Type 3 glyph
+  streams). Samples 2-input PDF functions (single n-output function or array of
+  n 1-output functions) over `/Domain` mapped through `/Matrix` and the active
+  CTM/pattern matrix into the shading raster. Outside `/Domain`, shading
+  patterns use their optional `/Background` and direct `sh` leaves the page
+  unchanged. The foreground uses its own sample grid within the configured
+  image pixel and function evaluation limits. Pattern strokes use stroking
+  opacity. Type 3 glyphs retain stream-backed tint transforms, including
+  stitching functions, for standalone replay. Separation and
+  DeviceN spaces with only `/None` colorants produce no marks. (#161)
 
 ### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
 
