@@ -3334,12 +3334,12 @@ impl<'a> ContentInterpreter<'a> {
             None
         };
 
-        let resolved;
+        let resolved: std::sync::Arc<PdfObject>;
         let obj = if let PdfObject::Ref(r) = obj {
-            match self.file.map(|f| f.resolve(*r)) {
+            match self.file.map(|f| f.resolve_shared(*r)) {
                 Some(Ok(o)) => {
                     resolved = o;
-                    &resolved
+                    &*resolved
                 }
                 _ => return ActiveColorSpace::DeviceGray,
             }
@@ -3627,14 +3627,19 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Dict view of an object that may be a dict, a stream, or a ref to either.
     fn resolve_dict_of(&self, obj: &PdfObject) -> Option<zpdf_core::PdfDict> {
-        let o = self.resolve_plain(obj);
-        if let Ok(d) = o.as_dict() {
-            return Some(d.clone());
+        match obj {
+            PdfObject::Dict(d) => Some(d.clone()),
+            PdfObject::Stream(s) => Some(s.dict.clone()),
+            PdfObject::Ref(r) => {
+                let o = self.file?.resolve_shared(*r).ok()?;
+                match &*o {
+                    PdfObject::Dict(d) => Some(d.clone()),
+                    PdfObject::Stream(s) => Some(s.dict.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
-        if let Ok(s) = o.as_stream() {
-            return Some(s.dict.clone());
-        }
-        None
     }
 
     /// Parse a PDF function object (with stream data when applicable).
@@ -3642,14 +3647,14 @@ impl<'a> ContentInterpreter<'a> {
         let mut resolve = |id: zpdf_core::ObjectId| {
             // Detached Type 3 glyphs retain inline tint transforms.
             let file = self.file?;
-            let o = file.resolve(id).ok()?;
+            let o = file.resolve_shared(id).ok()?;
             let data = if o.as_stream().is_ok() {
                 file.resolve_stream_data(id).ok()
             } else {
                 None
             };
             // Streams must hand back their dict, not the stream object.
-            let obj = match &o {
+            let obj = match &*o {
                 PdfObject::Stream(s) => PdfObject::Dict(s.dict.clone()),
                 other => other.clone(),
             };
@@ -4098,10 +4103,10 @@ impl<'a> ContentInterpreter<'a> {
         if let Some(built) = self.shading_pattern_cache.get(&shading_key).cloned() {
             return self.activate_shading_pattern(shading_key, built, true);
         }
-        let Ok(obj) = file.resolve(pat_id) else {
+        let Ok(obj) = file.resolve_shared(pat_id) else {
             return (None, Color::gray(0.5));
         };
-        let dict = match &obj {
+        let dict = match &*obj {
             PdfObject::Stream(s) => &s.dict,
             PdfObject::Dict(d) => d,
             _ => return (None, Color::gray(0.5)),
@@ -5677,8 +5682,9 @@ impl<'a> ContentInterpreter<'a> {
         if self.text_sink.is_none() || self.active_actual_text.is_some() || self.oc_suppressed() {
             return None;
         }
-        let dict = self.resolve_property_dict(props)?;
-        let value = self.resolve_plain(dict.get("ActualText")?);
+        let value = self.with_property_dict(props, |dict| {
+            Some(self.resolve_plain(dict.get("ActualText")?))
+        })?;
         let PdfObject::String(value) = value else {
             return None;
         };
@@ -5754,25 +5760,34 @@ impl<'a> ContentInterpreter<'a> {
     /// resolved through the `/Properties` resource), validated to a non-negative
     /// `i32`. `None` when the sequence declares no usable marked-content id.
     fn marked_content_id(&self, props: &PdfObject) -> Option<i32> {
-        let dict = self.resolve_property_dict(props)?;
-        match dict.get("MCID") {
+        self.with_property_dict(props, |dict| match dict.get("MCID") {
             Some(PdfObject::Integer(n)) => i32::try_from(*n).ok().filter(|&m| m >= 0),
             _ => None,
-        }
+        })
     }
 
-    /// Resolve a `BDC` properties operand to its dictionary: an inline dict, a
-    /// name looked up in the `/Properties` resource (inline or by reference), or
-    /// a direct reference. Mirrors [`Self::oc_properties_visible`]'s resolution.
-    fn resolve_property_dict(&self, props: &PdfObject) -> Option<PdfDict> {
+    /// Borrow a `BDC` properties operand's dictionary without deep-cloning
+    /// cached indirect dicts: handles an inline dict, a name looked up in
+    /// `/Properties` (inline or by reference), or a direct reference.
+    fn with_property_dict<R>(
+        &self,
+        props: &PdfObject,
+        f: impl FnOnce(&PdfDict) -> Option<R>,
+    ) -> Option<R> {
         match props {
-            PdfObject::Dict(d) => Some(d.clone()),
+            PdfObject::Dict(d) => f(d),
             PdfObject::Name(n) => match self.lookup_property_resource(n.as_str())? {
-                PdfObject::Dict(d) => Some(d),
-                PdfObject::Ref(id) => self.file?.resolve(id).ok()?.as_dict().ok().cloned(),
+                PdfObject::Dict(d) => f(&d),
+                PdfObject::Ref(id) => {
+                    let obj = self.file?.resolve_shared(id).ok()?;
+                    f(obj.as_dict().ok()?)
+                }
                 _ => None,
             },
-            PdfObject::Ref(r) => self.file?.resolve(*r).ok()?.as_dict().ok().cloned(),
+            PdfObject::Ref(r) => {
+                let obj = self.file?.resolve_shared(*r).ok()?;
+                f(obj.as_dict().ok()?)
+            }
             _ => None,
         }
     }
@@ -5787,14 +5802,18 @@ impl<'a> ContentInterpreter<'a> {
             return true;
         };
         // Track the id so direct OCG refs use set membership.
-        let (id, resolved) = match obj {
-            PdfObject::Ref(r) => match self.file.map(|f| f.resolve(*r)) {
-                Some(Ok(o)) => (Some(*r), o),
+        let resolved: std::sync::Arc<PdfObject>;
+        let (id, target) = match obj {
+            PdfObject::Ref(r) => match self.file.map(|f| f.resolve_shared(*r)) {
+                Some(Ok(o)) => {
+                    resolved = o;
+                    (Some(*r), &*resolved)
+                }
                 _ => return true,
             },
-            other => (None, other.clone()),
+            other => (None, other),
         };
-        let Ok(dict) = resolved.as_dict() else {
+        let Ok(dict) = target.as_dict() else {
             return true;
         };
 
@@ -5837,9 +5856,19 @@ impl<'a> ContentInterpreter<'a> {
         if depth > 8 {
             return true;
         }
-        let arr = match &self.resolve_plain(ve) {
-            PdfObject::Array(a) => a.clone(),
-            _ => return true,
+        let resolved: std::sync::Arc<PdfObject>;
+        let target = match ve {
+            PdfObject::Ref(r) => match self.file.map(|f| f.resolve_shared(*r)) {
+                Some(Ok(o)) => {
+                    resolved = o;
+                    &*resolved
+                }
+                _ => return true,
+            },
+            other => other,
+        };
+        let PdfObject::Array(arr) = target else {
+            return true;
         };
         let Some(PdfObject::Name(op)) = arr.first() else {
             return true;
@@ -5879,17 +5908,27 @@ impl<'a> ContentInterpreter<'a> {
             // A generated form-field appearance takes precedence over a stored
             // /AP stream. A synthetic stream has no object id (`None`), so the
             // form emitter decodes its bytes directly instead of an xref lookup.
-            let (stream, paint_id) = if let Some(gen) = &a.generated {
-                (synthetic_form_stream(gen), None)
-            } else {
-                let Some(ap_id) = a.appearance else { continue };
-                let Ok(PdfObject::Stream(s)) = file.resolve(ap_id) else {
-                    self.stats.diagnostics.missing_resources =
-                        self.stats.diagnostics.missing_resources.saturating_add(1);
-                    continue;
+            let owned_stream: zpdf_core::PdfStream;
+            let shared_obj: std::sync::Arc<PdfObject>;
+            let (stream, paint_id): (&zpdf_core::PdfStream, Option<ObjectId>) =
+                if let Some(gen) = &a.generated {
+                    owned_stream = synthetic_form_stream(gen);
+                    (&owned_stream, None)
+                } else {
+                    let Some(ap_id) = a.appearance else { continue };
+                    let Ok(obj) = file.resolve_shared(ap_id) else {
+                        self.stats.diagnostics.missing_resources =
+                            self.stats.diagnostics.missing_resources.saturating_add(1);
+                        continue;
+                    };
+                    shared_obj = obj;
+                    let PdfObject::Stream(s) = &*shared_obj else {
+                        self.stats.diagnostics.missing_resources =
+                            self.stats.diagnostics.missing_resources.saturating_add(1);
+                        continue;
+                    };
+                    (s, Some(ap_id))
                 };
-                (s, Some(ap_id))
-            };
 
             // Form /BBox, transformed by the form /Matrix, mapped onto /Rect.
             let bbox = stream.dict.get_array("BBox").ok().and_then(|arr| {
@@ -5949,7 +5988,7 @@ impl<'a> ContentInterpreter<'a> {
 
             let saved_ctm = self.current.ctm;
             self.current.ctm = self.base_ctm.concat(&a_mat);
-            self.do_form_xobject(paint_id, &stream, file);
+            self.do_form_xobject(paint_id, stream, file);
             self.current.ctm = saved_ctm;
         }
     }
@@ -6267,8 +6306,8 @@ impl<'a> ContentInterpreter<'a> {
             _ => SoftMaskKind::Luminosity,
         };
         let g_ref = sm.get_ref("G").ok()?;
-        let g_obj = file.resolve(g_ref).ok()?;
-        let PdfObject::Stream(g_stream) = g_obj else {
+        let g_obj = file.resolve_shared(g_ref).ok()?;
+        let PdfObject::Stream(g_stream) = &*g_obj else {
             tracing::debug!("/SMask /G is not a stream");
             return None;
         };
@@ -6302,7 +6341,7 @@ impl<'a> ContentInterpreter<'a> {
         // list — attributed as form work, which is where a mask-heavy page's
         // interpret time will show up.
         let work = self.start_work(Some(Work::Form));
-        self.do_form_xobject(Some(g_ref), &g_stream, file);
+        self.do_form_xobject(Some(g_ref), g_stream, file);
         self.tock_work(work);
         self.type3_glyph = saved_type3_glyph;
         self.suppress_color_ops = saved_suppress_color_ops;
@@ -8038,21 +8077,28 @@ impl<'a> ContentInterpreter<'a> {
         form_id: Option<ObjectId>,
         file: &PdfFile,
     ) {
-        let (res_dict, owner) = match form_dict.get("Resources") {
+        match form_dict.get("Resources") {
             Some(PdfObject::Dict(res)) => {
-                (Some(res.clone()), form_id.map(InlineFontOwner::Container))
+                self.load_fonts_from_resources_dict(
+                    res,
+                    form_id.map(InlineFontOwner::Container),
+                    file,
+                );
             }
-            Some(PdfObject::Ref(r)) => (
-                file.resolve(*r)
-                    .ok()
-                    .and_then(|o| o.as_dict().ok().cloned()),
-                Some(InlineFontOwner::ResourcesDict(*r)),
-            ),
-            _ => (None, None),
-        };
-        match res_dict {
-            Some(res) => self.load_fonts_from_resources_dict(&res, owner, file),
-            None => self.form_font_overrides.push(HashMap::new()),
+            Some(PdfObject::Ref(r)) => {
+                if let Ok(obj) = file.resolve_shared(*r) {
+                    if let Ok(res) = obj.as_dict() {
+                        self.load_fonts_from_resources_dict(
+                            res,
+                            Some(InlineFontOwner::ResourcesDict(*r)),
+                            file,
+                        );
+                        return;
+                    }
+                }
+                self.form_font_overrides.push(HashMap::new());
+            }
+            _ => self.form_font_overrides.push(HashMap::new()),
         }
     }
 
@@ -8075,17 +8121,20 @@ impl<'a> ContentInterpreter<'a> {
         owner: Option<InlineFontOwner>,
         file: &PdfFile,
     ) -> Vec<CachedFontBinding> {
-        let fonts_dict = match res_dict.get("Font") {
-            Some(PdfObject::Dict(f)) => Some(f.clone()),
-            Some(PdfObject::Ref(r)) => file
-                .resolve(*r)
-                .ok()
-                .and_then(|o| o.as_dict().ok().cloned()),
-            _ => None,
-        };
-
-        let Some(fonts) = fonts_dict else {
-            return Vec::new();
+        let shared_fonts: std::sync::Arc<PdfObject>;
+        let fonts = match res_dict.get("Font") {
+            Some(PdfObject::Dict(f)) => f,
+            Some(PdfObject::Ref(r)) => {
+                let Ok(obj) = file.resolve_shared(*r) else {
+                    return Vec::new();
+                };
+                shared_fonts = obj;
+                let Ok(f) = shared_fonts.as_dict() else {
+                    return Vec::new();
+                };
+                f
+            }
+            _ => return Vec::new(),
         };
 
         // Build page font ObjectId mapping for collision detection
@@ -10661,7 +10710,7 @@ impl<'a> ContentInterpreter<'a> {
         let fonts_dict = self.resolve_dict_of(res_dict.get("Font")?)?;
         match fonts_dict.get(font_name)? {
             PdfObject::Dict(d) => Some(d.clone()),
-            PdfObject::Ref(r) => file.resolve(*r).ok()?.as_dict().ok().cloned(),
+            PdfObject::Ref(r) => file.resolve_shared(*r).ok()?.as_dict().ok().cloned(),
             _ => None,
         }
     }
@@ -10679,7 +10728,7 @@ impl<'a> ContentInterpreter<'a> {
         let fonts_dict = self.resolve_dict_of(res_dict.get("Font")?)?;
         match fonts_dict.get(font_name)? {
             PdfObject::Dict(d) => Some(d.clone()),
-            PdfObject::Ref(r) => file.resolve(*r).ok()?.as_dict().ok().cloned(),
+            PdfObject::Ref(r) => file.resolve_shared(*r).ok()?.as_dict().ok().cloned(),
             _ => None,
         }
     }
@@ -10782,7 +10831,7 @@ impl<'a> ContentInterpreter<'a> {
                 .cloned();
             let (font_dict, owner_id) = match source {
                 Some(zpdf_font::Type3Source::Object(id)) => (
-                    file.resolve(id)
+                    file.resolve_shared(id)
                         .ok()
                         .and_then(|o| o.as_dict().ok().cloned()),
                     Some(id),
@@ -13311,11 +13360,11 @@ fn resolve_image_colorspace(
     if depth > 4 {
         return None;
     }
-    let resolved;
+    let resolved: std::sync::Arc<PdfObject>;
     let cs = match cs? {
         PdfObject::Ref(r) => {
-            resolved = file?.resolve(*r).ok()?;
-            &resolved
+            resolved = file?.resolve_shared(*r).ok()?;
+            &*resolved
         }
         other => other,
     };
@@ -13329,11 +13378,11 @@ fn resolve_image_colorspace(
             match head {
                 "ICCBased" => {
                     let elem = arr.get(1)?;
-                    let profile;
+                    let profile: std::sync::Arc<PdfObject>;
                     let (stream_ref, stream_obj) = match elem {
                         PdfObject::Ref(r) => {
-                            profile = file?.resolve(*r).ok()?;
-                            (Some(*r), &profile)
+                            profile = file?.resolve_shared(*r).ok()?;
+                            (Some(*r), &*profile)
                         }
                         other => (None, other),
                     };
@@ -13402,9 +13451,13 @@ fn resolve_image_colorspace(
                     let n = if head == "Separation" {
                         1
                     } else {
+                        let resolved_names: std::sync::Arc<PdfObject>;
                         let names = match arr.get(1)? {
-                            PdfObject::Ref(r) => file?.resolve(*r).ok()?,
-                            other => other.clone(),
+                            PdfObject::Ref(r) => {
+                                resolved_names = file?.resolve_shared(*r).ok()?;
+                                &*resolved_names
+                            }
+                            other => other,
                         };
                         names.as_array().ok()?.len()
                     };
@@ -13427,9 +13480,13 @@ fn resolve_image_colorspace(
                     })
                 }
                 "CalGray" | "CalRGB" => {
+                    let resolved_params: std::sync::Arc<PdfObject>;
                     let params = match arr.get(1)? {
-                        PdfObject::Ref(r) => file?.resolve(*r).ok()?,
-                        other => other.clone(),
+                        PdfObject::Ref(r) => {
+                            resolved_params = file?.resolve_shared(*r).ok()?;
+                            &*resolved_params
+                        }
+                        other => other,
                     };
                     let params = params.as_dict().ok()?;
                     let mut resolve = |id| file.and_then(|f| f.resolve(id).ok());
@@ -13446,9 +13503,13 @@ fn resolve_image_colorspace(
                     })
                 }
                 "Lab" => {
+                    let resolved_params: std::sync::Arc<PdfObject>;
                     let params = match arr.get(1)? {
-                        PdfObject::Ref(r) => file?.resolve(*r).ok()?,
-                        other => other.clone(),
+                        PdfObject::Ref(r) => {
+                            resolved_params = file?.resolve_shared(*r).ok()?;
+                            &*resolved_params
+                        }
+                        other => other,
                     };
                     Some(zpdf_image::lab_colorspace(params.as_dict().ok()?))
                 }
@@ -13468,14 +13529,14 @@ fn parse_image_function(
 ) -> Option<zpdf_color::PdfFunction> {
     let mut resolve = |id: zpdf_core::ObjectId| {
         let file = file?;
-        let o = file.resolve(id).ok()?;
+        let o = file.resolve_shared(id).ok()?;
         let data = if o.as_stream().is_ok() {
             file.resolve_stream_data(id).ok()
         } else {
             None
         };
         // Streams must hand back their dict, not the stream object.
-        let obj = match &o {
+        let obj = match &*o {
             PdfObject::Stream(s) => PdfObject::Dict(s.dict.clone()),
             other => other.clone(),
         };

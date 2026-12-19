@@ -68,6 +68,15 @@
     with a rectangular text warp where possible and rasterizes mixed scales
     and clipped artwork using the scaled outlines.
 
+### Document and content (`zpdf-document`, `zpdf-content`)
+
+- Move hot per-operator, per-image, per-font, and per-page indirect object
+  lookups from `PdfFile::resolve` to `PdfFile::resolve_shared` to avoid
+  deep-cloning cached dictionaries, arrays, and streams (including ICC profile
+  streams, soft-mask `/G` groups, annotation `/AP` streams, pattern streams,
+  marked-content `/Properties` and `/OC` dicts, page `/Contents` and
+  `/Resources` subdictionaries, and font/encoding descriptors). (#177)
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new
