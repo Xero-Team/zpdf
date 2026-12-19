@@ -18821,6 +18821,30 @@ mod tests {
     }
 
     #[test]
+    fn inline_ascii_image_end_preserves_unsupported_operator_and_following_paint() {
+        for (filter, black, white) in [("/AHx", "00>", "FF>"), ("/A85", "!!~>", "rr~>")] {
+            let stream = format!(
+                "BI /W 1 /H 1 /CS /G /BPC 8 /F {filter} ID {black} EI \
+                 vendor_operator 10 10 5 5 re f \
+                 BI /W 1 /H 1 /CS /G /BPC 8 /F {filter} ID {white} EI"
+            );
+            let mut images = ImageCache::new();
+            let (dl, stats) = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+                .with_images(&mut images)
+                .interpret_with_stats(stream.as_bytes());
+            assert_eq!(stats.diagnostics.unsupported_features, 1, "{filter}");
+            assert_eq!(stats.diagnostics.malformed_content, 0);
+            let [RenderCommand::DrawImage(first), RenderCommand::FillPath { .. }, RenderCommand::DrawImage(second)] =
+                dl.commands.as_slice()
+            else {
+                panic!("expected both {filter} images and the intervening rectangle");
+            };
+            assert_eq!(images.get(first.image_id).unwrap().data[0], 0);
+            assert_eq!(images.get(second.image_id).unwrap().data[0], 255);
+        }
+    }
+
+    #[test]
     fn filtered_flate_inline_image_containing_ei_decodes_complete_pixels() {
         // Issue #178: a valid zlib stored block encoding the 4 grayscale pixels
         // [0x20, 0x45, 0x49, 0x20] (" EI ") embeds literal ` EI ` inside the

@@ -588,10 +588,13 @@ impl<'a> ContentTokenizer<'a> {
 
     /// Determine where the inline-image sample data ends. For uncompressed data
     /// the exact byte length is computed from W·H·components·bpc (robust against
-    /// `EI` byte collisions); otherwise we scan for a whitespace-delimited `EI`.
+    /// `EI` byte collisions). Prefer explicit ASCII filter ends to a heuristic scan.
     fn inline_image_data_end(&self, dict: &zpdf_core::PdfDict, start: usize) -> usize {
-        let has_filter = dict.get("Filter").or_else(|| dict.get("F")).is_some();
-        if !has_filter {
+        if let Some(filter) = dict.get("Filter").or_else(|| dict.get("F")) {
+            if let Some(end) = ascii_inline_image_end(&self.data[start..], filter) {
+                return start + end;
+            }
+        } else {
             let w = dict.get_i64("Width").or_else(|_| dict.get_i64("W"));
             let h = dict.get_i64("Height").or_else(|_| dict.get_i64("H"));
             if let (Ok(w), Ok(h), Some(comps)) = (w, h, inline_image_components(dict)) {
@@ -651,11 +654,17 @@ impl<'a> ContentTokenizer<'a> {
                     // filtered inline-image payload (Issue #178; reference:
                     // hayro-syntax `src/content/mod.rs`).
                     let tail = &data[i + 2..];
-                    if starts_literal(tail) {
-                        if deferred_literal.is_some_and(|(_, next)| i < next) {
-                            i += 2;
-                            continue;
-                        }
+                    let opens_literal = starts_literal(tail);
+                    // Any intervening EI can be text inside the deferred
+                    // literal, even when followed by a comment or operator.
+                    // At true EOF no opener can close, so only skip openers.
+                    if deferred_literal
+                        .is_some_and(|(_, next)| i < next && (next < data.len() || opens_literal))
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if opens_literal {
                         if let Some(offset) = deferred_literal_range(tail) {
                             let first = deferred_literal.map_or(end, |(first, _)| first);
                             deferred_literal = Some((first, i + 2 + offset));
@@ -679,6 +688,58 @@ impl<'a> ContentTokenizer<'a> {
         }
         fallback.unwrap_or(data.len())
     }
+}
+
+/// ASCIIHex and ASCII85 delimit the encoded bytes themselves (ISO 32000-1
+/// §7.4.2–3). Only the first decoding filter describes the bytes after ID.
+fn ascii_inline_image_end(data: &[u8], filter: &PdfObject) -> Option<usize> {
+    let outer = match filter {
+        PdfObject::Array(filters) => filters.first()?,
+        other => other,
+    };
+    let ascii85 = match outer.as_name().ok()? {
+        "ASCIIHexDecode" | "AHx" => false,
+        "ASCII85Decode" | "A85" => true,
+        _ => return None,
+    };
+
+    let mut scan = ContentTokenizer::new(data);
+    let mut saw_ei = false;
+    while let Some(b) = scan.peek() {
+        if (!ascii85 && b == b'>') || (ascii85 && data[scan.pos..].starts_with(b"~>")) {
+            let end = scan.pos + if ascii85 { 2 } else { 1 };
+            scan.pos = end;
+            // Only consume separator bytes here. A comment could span
+            // subsequent images in a malformed stream.
+            while scan.peek().is_some_and(is_whitespace) {
+                scan.pos += 1;
+            }
+            return (scan.pos > end && scan.starts_keyword(b"EI")).then_some(end);
+        }
+        // EI can itself be ASCII85 data. If the marker is missing, do
+        // not borrow one from a subsequent inline image.
+        if ascii85 && (scan.pos == 0 || is_whitespace(data[scan.pos - 1])) {
+            if b == b'E' && scan.starts_keyword(b"EI") {
+                saw_ei = true;
+            } else if saw_ei && b == b'B' {
+                let tail = &data[scan.pos..];
+                let window = &tail[..tail.len().min(EI_TOKEN_BYTES)];
+                if looks_like_inline_image_start(window, 0, window.len() < tail.len()) {
+                    return None;
+                }
+            }
+        }
+        let encoded = if ascii85 {
+            matches!(b, b'!'..=b'u' | b'z')
+        } else {
+            b.is_ascii_hexdigit()
+        };
+        if !encoded && !is_whitespace(b) {
+            return None;
+        }
+        scan.pos += 1;
+    }
+    None
 }
 
 fn starts_literal(tail: &[u8]) -> bool {
@@ -1316,13 +1377,21 @@ mod tests {
 
     #[test]
     fn ei_before_a_long_literal_preserves_the_next_image() {
-        for size in [EI_TOKEN_BYTES, EI_BINARY_BYTES + 1] {
-            let mut stream = b"BI /F /AHx ID 00> EI ( EI \xff EI (".to_vec();
+        for (size, byte) in [
+            (EI_TOKEN_BYTES, 0xff),
+            (EI_BINARY_BYTES + 1, 0xff),
+            (EI_BINARY_BYTES + 1, b'%'),
+        ] {
+            // Use a filter without an ASCII end marker to exercise the probe.
+            let mut stream = b"BI /F /Fl ID bytes EI ( EI ".to_vec();
+            stream.push(byte);
+            stream.extend_from_slice(b" EI (");
             stream.extend_from_slice(&vec![b'x'; size]);
             stream.extend_from_slice(b")) Tj BI /F /AHx ID FF> EI Q");
             let mut tok = ContentTokenizer::new(&stream);
             assert!(
-                matches!(tok.next(), Some(ContentToken::InlineImage { data, .. }) if data == b"00>")
+                matches!(tok.next(), Some(ContentToken::InlineImage { data, .. }) if data == b"bytes"),
+                "literal size {size}, byte {byte}"
             );
             assert!(
                 matches!(tok.next(), Some(ContentToken::Operand(PdfObject::String(s)))
@@ -1337,9 +1406,63 @@ mod tests {
     }
 
     #[test]
+    fn ei_after_an_outer_ascii_filter_marker_takes_priority_over_the_tail_probe() {
+        for (filter, payload) in [
+            ("/Filter /ASCIIHexDecode", "00>"),
+            ("/F [/AHx /Fl]", "00>"),
+            ("/Filter [/ASCII85Decode /FlateDecode]", "!!~>"),
+            ("/F /A85", "!> EI %~>"),
+            ("/F /A85", "! EI BI ~>"),
+        ] {
+            let stream = format!(
+                "BI {filter} ID {payload}\r\n  EI/Name vendor_operator BI /F /AHx ID 11> EI"
+            );
+            let mut tok = ContentTokenizer::new(stream.as_bytes());
+            assert!(
+                matches!(tok.next(), Some(ContentToken::InlineImage { data, .. }) if data == payload.as_bytes()),
+                "{filter}"
+            );
+            assert!(
+                matches!(tok.next(), Some(ContentToken::Operand(PdfObject::Name(n))) if n.as_str() == "Name")
+            );
+            assert!(
+                matches!(tok.next(), Some(ContentToken::Operator(op)) if op == "vendor_operator")
+            );
+            assert!(
+                matches!(tok.next(), Some(ContentToken::InlineImage { data, .. }) if data == b"11>")
+            );
+            assert_eq!(tok.diagnostics().malformed_content, 0);
+        }
+    }
+
+    #[test]
+    fn ei_heuristic_survives_missing_markers_and_unclosed_payload_literals() {
+        for (filter, payload) in [
+            ("/AHx", "00"),
+            ("/A85", "!!"),
+            ("/Fl", "x EI ("),
+            ("[/Fl /AHx]", "x> EI bad"),
+            ("/AHx", "00> EIextra"),
+        ] {
+            let stream = format!("BI /F {filter} ID {payload} EI BI /F /A85 ID !!~> EI Q");
+            let mut tok = ContentTokenizer::new(stream.as_bytes());
+            assert!(
+                matches!(tok.next(), Some(ContentToken::InlineImage { data, .. }) if data == payload.as_bytes()),
+                "{filter}, {payload}"
+            );
+            assert!(
+                matches!(tok.next(), Some(ContentToken::InlineImage { data, .. }) if data == b"!!~>")
+            );
+            assert!(matches!(tok.next(), Some(ContentToken::Operator(op)) if op == "Q"));
+        }
+    }
+
+    #[test]
     fn filtered_inline_images_keep_the_enclosing_compatibility_depth() {
         for (prefix, between) in [("BX", "EX"), ("BX BX", "PrivateOp EX AnotherOp EX")] {
-            let input = format!("{prefix} BI /F /AHx ID 11> EI {between} BI /F /AHx ID 22> EI Q");
+            // Leave the first image on the heuristic path to exercise the
+            // compatibility depth inherited by its content probe.
+            let input = format!("{prefix} BI /F /Fl ID abc EI {between} BI /F /AHx ID 22> EI Q");
             let mut tok = ContentTokenizer::new(input.as_bytes());
             let tokens: Vec<_> = tok.by_ref().collect();
             let images: Vec<_> = tokens
@@ -1349,7 +1472,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(images, [b"11>", b"22>"]);
+            assert_eq!(images, [b"abc", b"22>"]);
             assert!(matches!(tokens.last(), Some(ContentToken::Operator(op)) if op == "Q"));
             assert_eq!(tok.diagnostics().malformed_content, 0);
             assert_eq!(tok.compatibility_depth, 0);
