@@ -37,13 +37,25 @@ fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
 }
 
 fn jpx_page_pdf(media_box: &str, content: &[u8]) -> Vec<u8> {
-    jpx_pdf(media_box, content, "/Width 1024 /Height 1024", None)
+    jpx_pdf(
+        media_box,
+        content,
+        LARGE_RGB_JP2,
+        "/Width 1024 /Height 1024",
+        None,
+    )
 }
 
-fn jpx_pdf(media_box: &str, content: &[u8], metadata: &str, mask: Option<Vec<u8>>) -> Vec<u8> {
+fn jpx_pdf(
+    media_box: &str,
+    content: &[u8],
+    image: &[u8],
+    metadata: &str,
+    mask: Option<Vec<u8>>,
+) -> Vec<u8> {
     let img_obj = stream_obj(
         &format!("/Type /XObject /Subtype /Image {metadata} /Filter /JPXDecode"),
-        LARGE_RGB_JP2,
+        image,
     );
     let mut objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -92,6 +104,7 @@ fn stale_jpx_dictionary_does_not_make_the_thumbnail_permanent() {
     let pdf = jpx_pdf(
         "0 0 1024 1024",
         b"q 128 0 0 128 0 0 cm /Im0 Do Q q 1024 0 0 1024 0 0 cm /Im0 Do Q",
+        LARGE_RGB_JP2,
         "/Width 1 /Height 1",
         None,
     );
@@ -110,6 +123,7 @@ fn jpx_external_smask_preserves_full_size_colour_detail() {
     let pdf = jpx_pdf(
         "0 0 1024 1024",
         b"q 512 0 0 512 0 0 cm /Im0 Do Q q 1024 0 0 1024 0 0 cm /Im0 Do Q",
+        LARGE_RGB_JP2,
         "/Width 1024 /Height 1024 /SMask 6 0 R",
         Some(mask),
     );
@@ -127,6 +141,45 @@ fn jpx_external_smask_preserves_full_size_colour_detail() {
         got.data == reference.data,
         "the mask must not promote blurred colours to a full-resolution source"
     );
+}
+
+#[test]
+fn jpx_with_a_finer_mask_reuses_the_capped_copy_after_promotion() {
+    let mask = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 128 /Height 96 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &[128; 128 * 96],
+    );
+    let pdf = jpx_pdf(
+        "0 0 128 96",
+        b"q 16 0 0 12 0 0 cm /Im0 Do Q q 128 0 0 96 0 0 cm /Im0 Do Q q 16 0 0 12 0 0 cm /Im0 Do Q",
+        include_bytes!("../../zpdf-image/tests/fixtures/rgb.jp2"),
+        "/Width 32 /Height 24 /SMask 6 0 R",
+        Some(mask),
+    );
+    let doc = PdfDocument::open(pdf).unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.image_downscale = Some(1.0);
+    opts.mask_upsample_scale = Some(1.0);
+    let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+    page.ensure_complete().unwrap();
+    // At half scale preserve the native JPX colours while limiting the mask.
+    assert_eq!(dimensions(&page), [(32, 24), (128, 96), (32, 24)]);
+    let images: Vec<_> = drawn_images(&page).collect();
+    assert!(std::ptr::eq(images[0], images[2]));
+    let rgb = include_bytes!("../../zpdf-image/tests/fixtures/rgb_ref.raw");
+    for (pixel, sample) in images[0]
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgb.as_chunks::<3>().0)
+    {
+        assert_eq!(pixel[3], 128);
+        assert_eq!(
+            pixel[..3],
+            sample.map(|c| ((u16::from(c) * 128 + 127) / 255) as u8)
+        );
+    }
 }
 
 #[test]

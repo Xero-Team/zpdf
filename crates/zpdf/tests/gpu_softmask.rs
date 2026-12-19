@@ -8,8 +8,8 @@
 //!   * a transparency group **nested inside** the mask group — composited through
 //!     the layered path rather than dropping the mask.
 //!
-//! Gated on `gpu-render`; skips gracefully when no GPU adapter is available.
-#![cfg(feature = "gpu-render")]
+//! Requires both renderers. Skips gracefully when no GPU adapter is available.
+#![cfg(all(feature = "cpu-render", feature = "gpu-render"))]
 
 use std::sync::Arc;
 use zpdf::display_list::{
