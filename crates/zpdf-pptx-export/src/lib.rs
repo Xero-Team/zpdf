@@ -49,6 +49,9 @@ pub enum SlideElement {
     },
     TextBox {
         text: String,
+        /// Fit editable text to the measured glyph ink rectangle using
+        /// DrawingML's rectangular text warp. Ordinary text uses auto-fit.
+        fit_to_ink: bool,
         x_emu: i64,
         y_emu: i64,
         width_emu: i64,
@@ -994,6 +997,11 @@ enum ActiveClip {
 impl<'a> SlideConverter<'a> {
     fn convert_display_list(&mut self, display_list: &'a DisplayList) -> Result<()> {
         let commands = &display_list.commands;
+        // ET emits a single clip for all the contributing shows. Until the
+        // last possible text clip, keep scaled fills on the same outlines.
+        let last_clip = commands
+            .iter()
+            .rposition(|cmd| matches!(cmd, RenderCommand::PushClip { .. }));
         let expanded = display_list.expanded_glyph_runs();
         self.native_only_texts.enabled = commands.iter().any(|c| {
             matches!(
@@ -1365,7 +1373,12 @@ impl<'a> SlideConverter<'a> {
             let in_artwork_range = cmd_idx < fallback_artwork_end
                 || display_list.is_in_type3_glyph_range(cmd_idx)
                 || display_list.is_in_pattern_range(cmd_idx);
-            self.convert_command(commands, cmd_idx, in_artwork_range)?;
+            self.convert_command(
+                commands,
+                cmd_idx,
+                in_artwork_range,
+                last_clip.is_some_and(|i| cmd_idx < i),
+            )?;
             cmd_idx += 1;
         }
         self.flush_pending_tiled_snapshots(commands)?;
@@ -3689,6 +3702,7 @@ impl<'a> SlideConverter<'a> {
         all_commands: &[RenderCommand],
         cmd_idx: usize,
         in_artwork_range: bool,
+        may_contribute_to_clip: bool,
     ) -> Result<()> {
         let cmd = &all_commands[cmd_idx];
         match cmd {
@@ -3708,7 +3722,20 @@ impl<'a> SlideConverter<'a> {
                     self.font_cache,
                     &mut self.tiling_backdrop_cache,
                 );
-                if has_outlines && (is_tiling || in_artwork_range || overprint_backdrop) {
+                let needs_raster = is_tiling
+                    || in_artwork_range
+                    || overprint_backdrop
+                    || self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
+                let scaled = has_scaled_glyphs(glyph_run);
+                if has_outlines
+                    && scaled
+                    && !needs_raster
+                    && !may_contribute_to_clip
+                    && self.try_fitted_text(cmd, glyph_run)?
+                {
+                    return Ok(());
+                }
+                if has_outlines && (needs_raster || scaled) {
                     let backdrop = (overprint_backdrop || tiling_backdrop).then_some((
                         all_commands,
                         cmd_idx,
@@ -3774,8 +3801,8 @@ impl<'a> SlideConverter<'a> {
                     self.font_cache,
                     &mut self.tiling_backdrop_cache,
                 );
-                let clipped_artwork = in_artwork_range
-                    && self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
+                let clipped_artwork =
+                    self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
                 let raster_artwork = is_tiling
                     || overprint_backdrop
                     || (in_artwork_range
@@ -3844,8 +3871,8 @@ impl<'a> SlideConverter<'a> {
                     self.font_cache,
                     &mut self.tiling_backdrop_cache,
                 );
-                let clipped_artwork = in_artwork_range
-                    && self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
+                let clipped_artwork =
+                    self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
                 let raster_artwork = is_tiling
                     || overprint_backdrop
                     || (in_artwork_range
@@ -3887,8 +3914,7 @@ impl<'a> SlideConverter<'a> {
                         "non-finite PPTX image transform".into(),
                     ));
                 }
-                if (in_artwork_range
-                    && self.clip_stack_constrains_commands(std::slice::from_ref(cmd)))
+                if self.clip_stack_constrains_commands(std::slice::from_ref(cmd))
                     || matrix_has_shear(&image_draw.transform)
                 {
                     let image = self
@@ -3931,8 +3957,7 @@ impl<'a> SlideConverter<'a> {
                     image_draw.image.height,
                     &image_draw.image.data,
                 )?;
-                if (in_artwork_range
-                    && self.clip_stack_constrains_commands(std::slice::from_ref(cmd)))
+                if self.clip_stack_constrains_commands(std::slice::from_ref(cmd))
                     || matrix_has_shear(&image_draw.transform)
                 {
                     self.flatten_commands_group(
@@ -3962,11 +3987,56 @@ impl<'a> SlideConverter<'a> {
         Ok(())
     }
 
+    /// A single rectangular text warp can preserve an editable, uniformly
+    /// scaled line. Mixed scales or individually positioned glyphs need the
+    /// actual outlines, as do rotations and reflections of the ink rectangle.
+    fn try_fitted_text(
+        &mut self,
+        cmd: &RenderCommand,
+        run: &zpdf_display_list::GlyphRun,
+    ) -> Result<bool> {
+        let m = run.transform;
+        if m.a <= 0.0
+            || m.d <= 0.0
+            || m.b != 0.0
+            || m.c != 0.0
+            || run.h_scale <= 0.0
+            || run.font_size <= 0.0
+            || run.glyphs.windows(2).any(|pair| {
+                pair[0].effective_x_scale() != pair[1].effective_x_scale()
+                    || pair[0].y != pair[1].y
+                    || pair[0].x + pair[0].advance != pair[1].x
+            })
+        {
+            return Ok(false);
+        }
+        let CommandBounds::Known(ink) =
+            compute_commands_bounds(std::slice::from_ref(cmd), (0.0, 0.0), self.font_cache)
+        else {
+            return Ok(false);
+        };
+        if ink.width() <= 0.0 || ink.height() <= 0.0 {
+            return Ok(false);
+        }
+        let Some(element) = self.prepare_glyph_run(run, false, None, Some(ink))? else {
+            return Ok(false);
+        };
+        self.note_paint_over_native_texts(
+            Some(ink),
+            None,
+            glyph_run_is_opaque_black(run),
+            glyph_run_is_opaque_white(run),
+        );
+        self.elements.push(element);
+        Ok(true)
+    }
+
     fn prepare_glyph_run(
         &self,
         glyph_run: &zpdf_display_list::GlyphRun,
         require_verified_all: bool,
         resolved_paint_override: Option<((u8, u8, u8), f32)>,
+        fitted_ink: Option<Rect>,
     ) -> Result<Option<SlideElement>> {
         use zpdf_display_list::Paint;
 
@@ -3981,12 +4051,7 @@ impl<'a> SlideConverter<'a> {
         if glyph_run.glyphs.is_empty() {
             return Ok(None);
         }
-        if require_verified_all
-            && glyph_run
-                .glyphs
-                .iter()
-                .any(|g| (g.effective_x_scale() - 1.0).abs() >= 1e-3)
-        {
+        if require_verified_all && has_scaled_glyphs(glyph_run) {
             return Ok(None);
         }
         let effective_alpha = resolved_paint_override
@@ -4006,7 +4071,7 @@ impl<'a> SlideConverter<'a> {
         let mut max_y = f32::NEG_INFINITY;
 
         for glyph in &glyph_run.glyphs {
-            if require_verified_all {
+            if require_verified_all || fitted_ink.is_some() {
                 // When deciding whether to replace expanded CharProc geometry
                 // with an editable TextBox, every glyph in the range must have
                 // an explicit Unicode mapping (`/ToUnicode` or a recognized
@@ -4071,7 +4136,17 @@ impl<'a> SlideConverter<'a> {
         let (center_x, center_y) = self.pdf_to_ppt_coords(center.x, center.y);
         let width = (max_x - min_x) as f64 * scale_x;
         let height = (max_y - min_y) as f64 * scale_y;
-        let (x_ppt, y_ppt) = (center_x - width / 2.0, center_y - height / 2.0);
+        let (x_ppt, y_ppt, width, height) = if let Some(ink) = fitted_ink {
+            let (x, y) = self.pdf_to_ppt_coords(ink.x0, ink.y1);
+            (x, y, ink.width(), ink.height())
+        } else {
+            (
+                center_x - width / 2.0,
+                center_y - height / 2.0,
+                width,
+                height,
+            )
+        };
 
         // Extract font family name from base_font
         let font_family = font
@@ -4087,6 +4162,7 @@ impl<'a> SlideConverter<'a> {
 
         let element = SlideElement::TextBox {
             text,
+            fit_to_ink: fitted_ink.is_some(),
             x_emu: pt_to_emu(x_ppt),
             y_emu: pt_to_emu(y_ppt),
             width_emu: pt_to_emu(width),
@@ -4117,8 +4193,12 @@ impl<'a> SlideConverter<'a> {
         require_verified_all: bool,
         resolved_paint_override: Option<((u8, u8, u8), f32)>,
     ) -> Result<bool> {
-        let Some(element) =
-            self.prepare_glyph_run(glyph_run, require_verified_all, resolved_paint_override)?
+        let Some(element) = self.prepare_glyph_run(
+            glyph_run,
+            require_verified_all,
+            resolved_paint_override,
+            None,
+        )?
         else {
             return Ok(false);
         };
@@ -6577,6 +6657,10 @@ fn has_stacked_translucent_rect_overlap(rects: &[(Rect, bool)], visits: &mut usi
         }
     }
     false
+}
+
+fn has_scaled_glyphs(run: &zpdf_display_list::GlyphRun) -> bool {
+    run.glyphs.iter().any(|g| g.effective_x_scale() != 1.0)
 }
 
 fn native_text_ink_bounds(
@@ -22957,6 +23041,127 @@ mod export_tests {
             px[0] < 15 && px[1] < 15 && px[2] > 240 && px[3] > 240,
             "flattened PPTX image at x=80% (glyph x=2000) must preserve extended blue, got {px:?}"
         );
+    }
+
+    fn scaled_substitute_slide(content: &[u8]) -> PptxSlide {
+        let mut widths = zpdf_font::CidWidths::new(1000.0);
+        widths.set(65, 2000.0);
+        widths.set(66, 500.0);
+        let mut font = LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf")
+                .as_slice()
+                .into(),
+            0,
+            widths,
+        )
+        .unwrap();
+        font.encoding = Some(zpdf_font::encoding::Encoding::win_ansi());
+        let mut fonts = FontCache::new();
+        fonts.insert("F1".into(), font);
+        let dl =
+            zpdf_content::interpreter::ContentInterpreter::new(Rect::new(0.0, 0.0, 200.0, 100.0))
+                .with_fonts(&mut fonts)
+                .interpret(content);
+        display_list_to_slide(
+            &dl,
+            0,
+            &fonts,
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn uniform_substitute_warp_fits_ink_and_preserves_editable_slide_xml() {
+        let slide = scaled_substitute_slide(b"BT /F1 40 Tf 20 40 Td (A) Tj (C) Tj ET");
+        // The ink spans 200 units in a 1000-unit em, stretched by 2 at 40pt.
+        let SlideElement::TextBox {
+            x_emu,
+            width_emu,
+            fit_to_ink: true,
+            ..
+        } = &slide.elements[0]
+        else {
+            panic!("uniform stretch should keep editable text");
+        };
+        assert!(x_emu.abs_diff(pt_to_emu(23.2)) <= 1);
+        assert!(width_emu.abs_diff(pt_to_emu(16.0)) <= 1);
+        let presentation = PptxPresentation {
+            slides: vec![slide],
+            width_emu: pt_to_emu(200.0),
+            height_emu: pt_to_emu(100.0),
+        };
+        let bytes = PptxWriter::new(presentation).write_to_bytes().unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let xml = String::from_utf8(zip_entry(&mut zip, "ppt/slides/slide1.xml")).unwrap();
+        let mut shapes = xml.split("<p:sp>").skip(1);
+        let scaled = shapes.next().unwrap();
+        assert!(scaled.contains(r#"<a:prstTxWarp prst="textPlain">"#));
+        assert!(scaled.contains("<a:noAutofit/>"));
+        assert!(scaled.contains("<a:t>A</a:t>"));
+        let native = shapes.next().unwrap();
+        assert!(native.contains("<a:spAutoFit/>"));
+        assert!(native.contains("<a:t>C</a:t>"));
+    }
+
+    #[test]
+    fn solid_substitute_text_and_its_clip_preserve_each_glyph_width() {
+        for (mode, shows, fills) in [
+            (0, "(AB) Tj", 1),
+            (4, "(AB) Tj", 1),
+            (4, "(A) Tj (B) Tj", 2),
+        ] {
+            let tail = if mode == 4 {
+                "1 0 0 rg 0 0 200 100 re f"
+            } else {
+                ""
+            };
+            let content = format!("q BT /F1 40 Tf {mode} Tr 20 40 Td {shows} ET {tail} Q");
+            let slide = scaled_substitute_slide(content.as_bytes());
+            let clipped = usize::from(mode == 4);
+            assert_eq!(slide.elements.len(), fills + clipped);
+            let mut layers = [[(f64::INFINITY, f64::NEG_INFINITY); 2]; 2];
+            for (index, element) in slide.elements.iter().enumerate() {
+                let SlideElement::Image {
+                    x_emu,
+                    width_emu,
+                    image_data,
+                    ..
+                } = element
+                else {
+                    panic!("{mode} Tr must preserve the two scaled outlines, got {element:?}")
+                };
+                let img = image::load_from_memory(image_data).unwrap().to_rgba8();
+                let layer = usize::from(index >= fills);
+                for x in 0..img.width() {
+                    let pixel = img.get_pixel(x, img.height() / 2);
+                    if pixel[3] >= 128 {
+                        assert_eq!(pixel[0], if layer == 0 { 0 } else { 255 });
+                        let pt = (*x_emu as f64
+                            + (x as f64 + 0.5) * *width_emu as f64 / img.width() as f64)
+                            / pt_to_emu(1.0) as f64;
+                        let span = &mut layers[layer][usize::from(pt > 70.0)];
+                        span.0 = span.0.min(pt);
+                        span.1 = span.1.max(pt);
+                    }
+                }
+            }
+            // Fixture A and B are rectangles with x bounds 40..240 and
+            // 40..263 in a 1000-unit em, drawn at x=20 and x=100.
+            for spans in layers.into_iter().take(1 + clipped) {
+                for ((left, right), (x0, x1)) in
+                    spans.into_iter().zip([(23.2, 39.2), (100.8, 105.26)])
+                {
+                    assert!(
+                        (left - x0).abs() < 0.75 && (right - x1).abs() < 0.75,
+                        "{mode} Tr {shows}: {spans:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

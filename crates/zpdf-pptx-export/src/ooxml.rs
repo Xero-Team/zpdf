@@ -256,6 +256,7 @@ impl PptxWriter {
             }
             SlideElement::TextBox {
                 text,
+                fit_to_ink,
                 x_emu,
                 y_emu,
                 width_emu,
@@ -270,6 +271,11 @@ impl PptxWriter {
                 let font_size_hpt = (font_size_pt * 100.0) as i64; // hundredths of a point
                 let bold_attr = if *bold { r#" b="1""# } else { "" };
                 let italic_attr = if *italic { r#" i="1""# } else { "" };
+                let fit = if *fit_to_ink {
+                    r#"<a:prstTxWarp prst="textPlain"><a:avLst/></a:prstTxWarp><a:noAutofit/>"#
+                } else {
+                    "<a:spAutoFit/>"
+                };
 
                 format!(
                     r#"      <p:sp>
@@ -290,7 +296,7 @@ impl PptxWriter {
         </p:spPr>
         <p:txBody>
           <a:bodyPr wrap="none" rtlCol="0" lIns="0" rIns="0" tIns="0" bIns="0">
-            <a:spAutoFit/>
+            {fit}
           </a:bodyPr>
           <a:lstStyle/>
           <a:p>

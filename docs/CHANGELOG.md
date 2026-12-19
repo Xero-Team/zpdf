@@ -9,6 +9,9 @@
   initializes `x_scale` to `1.0`, and `PositionedGlyph::effective_x_scale()`
   normalizes non-positive/non-finite values to `1.0`. Struct size changes from
   20 to 24 bytes. (#159)
+- **Breaking:** constructors of `zpdf_pptx_export::SlideElement::TextBox`
+  must set `fit_to_ink: false` for ordinary auto-fitting text. Exhaustive
+  patterns must include the new field or use `..`. (#159)
 
 ### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
 
@@ -24,9 +27,14 @@
     `FontProvider` fallback faces (horizontal writing mode only; embedded and
     Type 3 fonts remain unstretched at `1.0`), and apply it to text clipping
     and stroked text (`build_glyph_clip_path`).
+  - Resolve synthesized Standard 14 metrics by glyph name after applying
+    `/Encoding` and `/Differences`. Reuse one advance lookup per drawing
+    font within a show, including alternating fallback faces.
   - Honour `PositionedGlyph::effective_x_scale()` consistently across CPU
     rendering, wgpu GPU rendering (including independent x/y glyph atlas keys),
-    SVG export, and PPTX export.
+    SVG export, and PPTX export. PPTX keeps uniformly scaled text editable
+    with a rectangular text warp where possible and rasterizes mixed scales
+    and clipped artwork using the scaled outlines.
 
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)
 
