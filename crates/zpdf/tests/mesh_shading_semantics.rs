@@ -1,0 +1,201 @@
+//! Regression tests for Issue #162:
+//! - Mesh shadings interpolate `/Function` parameter `t` per pixel instead of
+//!   interpolating vertex RGB (ISO 32000-1 §8.7.4.5.5–§8.7.4.5.8).
+//! - `/BBox` clips the shading in target shading space (ISO 32000-1 Table 78).
+//! - `/Background` fills unpainted areas for shading patterns (`PatternType 2`),
+//!   but is ignored by direct `sh` (ISO 32000-1 Table 78 Note 1).
+
+#![cfg(feature = "cpu-render")]
+
+use zpdf::cpu::CpuRenderer;
+use zpdf::{ContentInterpreter, ImageCache, PdfDocument, RenderBackend};
+
+fn assemble_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let startxref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{startxref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn render_pdf(pdf_bytes: &[u8]) -> zpdf::cpu::RenderedPage {
+    let doc = PdfDocument::open(pdf_bytes).expect("open pdf");
+    let page = doc.page(0).expect("page 0");
+    let content = doc.page_content_bytes(&page).expect("content bytes");
+    let mut images = ImageCache::new();
+    let dl = ContentInterpreter::new(page.media_box)
+        .with_document(doc.file(), &page.resources)
+        .with_images(&mut images)
+        .interpret(&content);
+    CpuRenderer::new()
+        .with_images(&images)
+        .render_display_list(&dl, 1.0)
+        .expect("cpu render")
+}
+
+fn pixel(img: &zpdf::cpu::RenderedPage, x: u32, y: u32) -> [u8; 4] {
+    let o = ((y * img.width + x) * 4) as usize;
+    [
+        img.data[o],
+        img.data[o + 1],
+        img.data[o + 2],
+        img.data[o + 3],
+    ]
+}
+
+#[test]
+fn mesh_shading_interpolates_function_parameter_preserving_stitched_green_band() {
+    // Type 4 free-form Gouraud triangle mesh with a Type 3 stitching function:
+    //   t = 0.0 -> red   (1, 0, 0)
+    //   t = 0.5 -> green (0, 1, 0)
+    //   t = 1.0 -> blue  (0, 0, 1)
+    // Triangle vertices:
+    //   v0 = (0, 0),    t = 0.0
+    //   v1 = (100, 0),  t = 1.0
+    //   v2 = (0, 100),  t = 0.0
+    // Along y = 10, x = 50 has t ≈ 0.5 -> MUST be green (not purple from
+    // interpolating red and blue vertex RGBs!).
+    // Each vertex record (BitsPerFlag=8, BitsPerCoordinate=8, BitsPerComponent=8):
+    //   [flag, x_raw, y_raw, t_raw]
+    let mesh_bytes: [u8; 12] = [
+        0, 0, 0, 0, // v0: (0, 0), t = 0.0
+        0, 255, 0, 255, // v1: (100, 0), t = 1.0
+        0, 0, 255, 0, // v2: (0, 100), t = 0.0
+    ];
+
+    let content = b"/Sh1 sh";
+    let mut sh_obj = format!(
+        "<< /ShadingType 4 /ColorSpace /DeviceRGB \
+            /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 \
+            /Decode [0 100 0 100 0 1] /Function 6 0 R /Length {} >>\nstream\n",
+        mesh_bytes.len()
+    )
+    .into_bytes();
+    sh_obj.extend_from_slice(&mesh_bytes);
+    sh_obj.extend_from_slice(b"\nendstream");
+
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), std::str::from_utf8(content).unwrap()).into_bytes(),
+        sh_obj,
+        // Stitching function: [0, 0.5] red->green, [0.5, 1] green->blue.
+        b"<< /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] /Functions [7 0 R 8 0 R] >>".to_vec(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 1 0] /N 1 >>".to_vec(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 0 1] /N 1 >>".to_vec(),
+    ];
+
+    let img = render_pdf(&assemble_pdf(&objects));
+
+    // Near v0 (page (4, 4) -> pixel (4, 96)): red.
+    let p_red = pixel(&img, 4, 96);
+    assert!(
+        p_red[0] > 200 && p_red[1] < 40 && p_red[2] < 20,
+        "near t=0 vertex should be red, got {p_red:?}"
+    );
+    // Midpoint x=50, y=5 (page (50, 5) -> pixel (50, 95)): t ≈ 0.5 -> green!
+    let p_green = pixel(&img, 50, 95);
+    assert!(
+        p_green[1] > 220 && p_green[0] < 40 && p_green[2] < 40,
+        "midpoint t=0.5 must evaluate stitched function to green (not purple), got {p_green:?}"
+    );
+    // Near v1 (page (94, 2) -> pixel (94, 98)): blue.
+    let p_blue = pixel(&img, 94, 98);
+    assert!(
+        p_blue[2] > 200 && p_blue[0] < 20 && p_blue[1] < 40,
+        "near t=1 vertex should be blue, got {p_blue:?}"
+    );
+}
+
+#[test]
+fn shading_bbox_clips_and_background_applies_only_to_pattern_not_sh() {
+    // Axial shading from x=20 to x=60 (red -> blue, Extend=[false false]),
+    // with /BBox [10 10 80 80] and /Background [0 1 0] (pure green).
+    // 1. Painted directly via `sh`:
+    //    - Inside shading [20..60] x [10..80]: red->blue gradient.
+    //    - Outside shading [65..75] (inside BBox) AND [5..8] (outside BBox):
+    //      MUST stay white page background (NOT green: `sh` ignores /Background).
+    // 2. Painted as a PatternType 2 fill over [0..100] x [0..100]:
+    //    - Inside shading [20..60] x [10..80]: red->blue gradient.
+    //    - Inside BBox but outside unextended shading (x=70, y=50): green (/Background).
+    //    - Outside BBox (x=5, y=50 and x=90, y=50): green (/Background).
+    let make_pdf = |content: &str| -> Vec<u8> {
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh1 5 0 R >> /Pattern << /P1 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+            b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [20 50 60 50] /Extend [false false] /BBox [10 10 80 80] /Background [0 1 0] /Function 7 0 R >>".to_vec(),
+            b"<< /Type /Pattern /PatternType 2 /Shading 5 0 R >>".to_vec(),
+            b"<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>".to_vec(),
+        ];
+        assemble_pdf(&objects)
+    };
+
+    // Case 1: `sh` operator (ignores /Background, clips to /BBox).
+    let img_sh = render_pdf(&make_pdf("/Sh1 sh"));
+    // Inside shading + inside BBox (x=25, y=50): mostly red.
+    let sh_in = pixel(&img_sh, 25, 50);
+    assert!(
+        sh_in[0] > 180 && sh_in[1] < 20,
+        "sh inside shading should be red-ish, got {sh_in:?}"
+    );
+    // Inside shading X [20..60], but outside /BBox Y [10..80] (page y=5 -> pixel y=95): white!
+    assert_eq!(
+        pixel(&img_sh, 40, 95),
+        [255, 255, 255, 255],
+        "sh must clip to /BBox and leave outside white"
+    );
+    // Inside BBox, outside unextended axial shading (x=70, y=50): white (NOT green!).
+    assert_eq!(
+        pixel(&img_sh, 70, 50),
+        [255, 255, 255, 255],
+        "sh must ignore /Background"
+    );
+
+    // Case 2: Shading pattern fill over [0..100] x [0..100] (applies /Background + /BBox).
+    let img_pat = render_pdf(&make_pdf("/Pattern cs /P1 scn 0 0 100 100 re f"));
+    // Inside shading + inside BBox (x=25, y=50): mostly red.
+    let pat_in = pixel(&img_pat, 25, 50);
+    assert!(
+        pat_in[0] > 180 && pat_in[1] < 20,
+        "pattern inside shading should be red-ish, got {pat_in:?}"
+    );
+    // Inside BBox, outside unextended shading (x=70, y=50): green (/Background)!
+    assert_eq!(
+        pixel(&img_pat, 70, 50),
+        [0, 255, 0, 255],
+        "pattern fill outside unextended shading must paint /Background green"
+    );
+    // Outside /BBox Y [10..80] (x=40, pixel y=95): green (/Background), NOT the shading!
+    assert_eq!(
+        pixel(&img_pat, 40, 95),
+        [0, 255, 0, 255],
+        "pattern fill outside /BBox must clip shading and paint /Background green"
+    );
+    // Outside /BBox X [10..80] (x=5, y=50): green (/Background)!
+    assert_eq!(
+        pixel(&img_pat, 5, 50),
+        [0, 255, 0, 255],
+        "pattern fill at x=5 outside /BBox must paint /Background green"
+    );
+}

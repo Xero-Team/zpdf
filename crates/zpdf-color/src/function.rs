@@ -443,6 +443,138 @@ impl PdfFunction {
         }
         Some(out)
     }
+
+    /// Approximate heap bytes owned by this function (including sampled lookup
+    /// buffers, PostScript opcodes, and deduplicated shared stitching
+    /// sub-functions). Used by content caches to enforce memory budgets.
+    pub fn heap_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        self.heap_bytes_inner(&mut seen)
+    }
+
+    fn heap_bytes_inner(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        let mut bytes = self
+            .domain
+            .len()
+            .saturating_mul(std::mem::size_of::<[f64; 2]>())
+            .saturating_add(self.range.as_ref().map_or(0, |r| {
+                r.len().saturating_mul(std::mem::size_of::<[f64; 2]>())
+            }));
+        match &self.kind {
+            FunctionKind::Sampled {
+                size,
+                encode,
+                decode,
+                samples,
+                ..
+            } => {
+                bytes = bytes
+                    .saturating_add(size.len().saturating_mul(std::mem::size_of::<u32>()))
+                    .saturating_add(encode.len().saturating_mul(std::mem::size_of::<[f64; 2]>()))
+                    .saturating_add(decode.len().saturating_mul(std::mem::size_of::<[f64; 2]>()))
+                    .saturating_add(samples.len());
+            }
+            FunctionKind::Exponential { c0, c1, .. } => {
+                bytes = bytes.saturating_add(
+                    c0.len()
+                        .saturating_add(c1.len())
+                        .saturating_mul(std::mem::size_of::<f64>()),
+                );
+            }
+            FunctionKind::Stitching {
+                functions,
+                bounds,
+                encode,
+            } => {
+                bytes = bytes
+                    .saturating_add(bounds.len().saturating_mul(std::mem::size_of::<f64>()))
+                    .saturating_add(encode.len().saturating_mul(std::mem::size_of::<[f64; 2]>()))
+                    .saturating_add(
+                        functions
+                            .len()
+                            .saturating_mul(std::mem::size_of::<Arc<PdfFunction>>()),
+                    );
+                for sub in functions {
+                    let ptr = Arc::as_ptr(sub) as usize;
+                    if seen.insert(ptr) {
+                        bytes = bytes
+                            .saturating_add(std::mem::size_of::<PdfFunction>())
+                            .saturating_add(sub.heap_bytes_inner(seen));
+                    }
+                }
+            }
+            FunctionKind::PostScript { program } => {
+                bytes = bytes.saturating_add(ps_ops_heap_bytes(program));
+            }
+        }
+        bytes
+    }
+
+    /// Rough upper-bound work units for one [`Self::eval`] call, used by
+    /// per-pixel shading rasterizers to enforce an aggregate CPU budget.
+    pub fn eval_work_estimate(&self) -> u64 {
+        let mut memo = HashMap::new();
+        self.eval_work_inner(&mut memo)
+    }
+
+    fn eval_work_inner(&self, memo: &mut HashMap<usize, u64>) -> u64 {
+        match &self.kind {
+            FunctionKind::Exponential { c0, .. } => (c0.len().max(1)) as u64,
+            FunctionKind::Sampled { n_outputs, .. } => {
+                let corners = 1u64 << self.domain.len().min(MAX_SAMPLED_INPUTS);
+                corners.saturating_mul((*n_outputs).max(1) as u64).max(1)
+            }
+            FunctionKind::Stitching { functions, .. } => {
+                let mut worst = 1u64;
+                for sub in functions {
+                    let ptr = Arc::as_ptr(sub) as usize;
+                    let sub_cost = if let Some(&c) = memo.get(&ptr) {
+                        c
+                    } else {
+                        let c = sub.eval_work_inner(memo);
+                        memo.insert(ptr, c);
+                        c
+                    };
+                    worst = worst.max(sub_cost);
+                }
+                worst.saturating_add(1)
+            }
+            FunctionKind::PostScript { program } => {
+                ps_ops_work(program).clamp(1, MAX_PS_STEPS as u64)
+            }
+        }
+    }
+}
+
+fn ps_ops_heap_bytes(ops: &[PsOp]) -> usize {
+    let mut total = ops.len().saturating_mul(std::mem::size_of::<PsOp>());
+    for op in ops {
+        match op {
+            PsOp::If(body) => total = total.saturating_add(ps_ops_heap_bytes(body)),
+            PsOp::IfElse(then_b, else_b) => {
+                total = total
+                    .saturating_add(ps_ops_heap_bytes(then_b))
+                    .saturating_add(ps_ops_heap_bytes(else_b));
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn ps_ops_work(ops: &[PsOp]) -> u64 {
+    let mut total = 0u64;
+    for op in ops {
+        total = total.saturating_add(1);
+        match op {
+            PsOp::If(body) => total = total.saturating_add(ps_ops_work(body)),
+            PsOp::IfElse(then_b, else_b) => {
+                total = total.saturating_add(ps_ops_work(then_b).max(ps_ops_work(else_b)));
+            }
+            _ => {}
+        }
+    }
+    total
 }
 
 // ---------------------------------------------------------------------------

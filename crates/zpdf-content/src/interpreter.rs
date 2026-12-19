@@ -3594,6 +3594,30 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Convert component values in `cs` to an RGB display color.
     fn components_to_rgb(&self, cs: &ActiveColorSpace, vals: &[f64]) -> Color {
+        Self::components_to_rgb_with_cmyk(cs, vals, &mut |c, m, y, k| {
+            self.cmyk_to_display(c, m, y, k)
+        })
+    }
+
+    /// Standalone variant of [`Self::components_to_rgb`] using an optional
+    /// output-intent CMYK profile (used by closures such as per-pixel mesh
+    /// shading `/Function` evaluators).
+    fn components_to_rgb_with_intent(
+        cs: &ActiveColorSpace,
+        vals: &[f64],
+        output_intent_cmyk: Option<&zpdf_color::IccTransform>,
+    ) -> Color {
+        Self::components_to_rgb_with_cmyk(cs, vals, &mut |c, m, y, k| match output_intent_cmyk {
+            Some(t) => t.color_to_rgb(&[c, m, y, k]),
+            None => zpdf_color::cmyk_to_rgb(c, m, y, k),
+        })
+    }
+
+    fn components_to_rgb_with_cmyk(
+        cs: &ActiveColorSpace,
+        vals: &[f64],
+        cmyk_to_rgb: &mut impl FnMut(f64, f64, f64, f64) -> (f64, f64, f64),
+    ) -> Color {
         let get = |i: usize| vals.get(i).copied().unwrap_or(0.0);
         match cs {
             ActiveColorSpace::CalGray(params) => {
@@ -3611,7 +3635,7 @@ impl<'a> ContentInterpreter<'a> {
                 Color::rgb(get(0) as f32, get(1) as f32, get(2) as f32)
             }
             ActiveColorSpace::DeviceCMYK | ActiveColorSpace::ICCBased(4) => {
-                let (r, g, b) = self.cmyk_to_display(get(0), get(1), get(2), get(3));
+                let (r, g, b) = cmyk_to_rgb(get(0), get(1), get(2), get(3));
                 Color::rgb(r as f32, g as f32, b as f32)
             }
             ActiveColorSpace::ICCBased(_) => Color::gray(get(0) as f32),
@@ -3651,7 +3675,7 @@ impl<'a> ContentInterpreter<'a> {
                         _ => v,
                     });
                 }
-                self.components_to_rgb(base, &comps)
+                Self::components_to_rgb_with_cmyk(base, &comps, cmyk_to_rgb)
             }
             ActiveColorSpace::Tint {
                 n,
@@ -3661,7 +3685,7 @@ impl<'a> ContentInterpreter<'a> {
             } => {
                 if let Some(f) = transform {
                     if let Some(out) = f.eval(vals) {
-                        return self.components_to_rgb(alternate, &out);
+                        return Self::components_to_rgb_with_cmyk(alternate, &out, cmyk_to_rgb);
                     }
                 }
                 // No usable transform: dark-for-full-tint approximation.
@@ -4035,6 +4059,7 @@ impl<'a> ContentInterpreter<'a> {
             .get("BBox")
             .map(|o| self.resolve_plain(o))
             .and_then(|o| o.as_array().ok().and_then(Self::parse_shading_bbox_array));
+        let background = self.parse_shading_background(&dict, &cs);
 
         Some(ShadingDef {
             kind,
@@ -4043,7 +4068,24 @@ impl<'a> ContentInterpreter<'a> {
             extend_end,
             to_page,
             bbox,
+            background,
         })
+    }
+
+    fn parse_shading_background(
+        &self,
+        dict: &zpdf_core::PdfDict,
+        cs: &ActiveColorSpace,
+    ) -> Option<[f32; 3]> {
+        let obj = self.resolve_plain(dict.get("Background")?);
+        let arr = obj.as_array().ok()?;
+        let comps: Vec<f64> = arr.iter().filter_map(|o| o.as_f64().ok()).collect();
+        let need = cs.components();
+        if need == 0 || comps.len() < need || !comps.iter().take(need).all(|v| v.is_finite()) {
+            return None;
+        }
+        let c = self.components_to_rgb(cs, &comps[..need]);
+        Some([c.r, c.g, c.b])
     }
 
     fn parse_shading_bbox_array(arr: &[PdfObject]) -> Option<Rect> {
@@ -4145,6 +4187,7 @@ impl<'a> ContentInterpreter<'a> {
             .get("BBox")
             .map(|o| self.resolve_plain(o))
             .and_then(|o| o.as_array().ok().and_then(Self::parse_shading_bbox_array));
+        let background = self.parse_shading_background(dict, &cs);
 
         Some(ShadingDef {
             kind,
@@ -4153,6 +4196,7 @@ impl<'a> ContentInterpreter<'a> {
             extend_end,
             to_page,
             bbox,
+            background,
         })
     }
 
@@ -4201,7 +4245,9 @@ impl<'a> ContentInterpreter<'a> {
         shading_type: i64,
         to_page: Matrix,
     ) -> Option<crate::shading::ShadingDef> {
-        use crate::shading::{MeshTriangle, MeshVertex, ShadingDef, ShadingKind};
+        use crate::shading::{
+            MeshParametricEval, MeshTriangle, MeshVertex, ShadingDef, ShadingKind,
+        };
 
         let bits_coord = dict.get_i64("BitsPerCoordinate").ok()? as u32;
         let bits_comp = dict.get_i64("BitsPerComponent").ok()? as u32;
@@ -4240,27 +4286,54 @@ impl<'a> ContentInterpreter<'a> {
             vertices_per_row,
         };
 
-        // Resolve raw vertex components → device RGB. `this` is an immutable
-        // reborrow so the closure can call `components_to_rgb` while the decoder
-        // owns the only mutable path.
+        // ISO 32000-1 §8.7.4.5.5–§8.7.4.5.8: when `/Function` is present,
+        // vertices carry a scalar parameter `t` that must be interpolated across
+        // each triangle/patch BEFORE evaluating `/Function` at every pixel.
+        // Without `/Function`, vertices carry colour components directly and are
+        // Gouraud-interpolated in RGB.
+        let has_funcs = !funcs.is_empty();
+        let parametric = has_funcs.then(|| {
+            let owned_funcs = funcs.to_vec();
+            let owned_cs = cs.clone();
+            let owned_oi = self.output_intent_cmyk.clone();
+            let heap_bytes: usize = owned_funcs
+                .iter()
+                .map(|f| {
+                    std::mem::size_of::<zpdf_color::PdfFunction>().saturating_add(f.heap_bytes())
+                })
+                .fold(0usize, usize::saturating_add);
+            let work_per_eval: u64 = owned_funcs
+                .iter()
+                .map(zpdf_color::PdfFunction::eval_work_estimate)
+                .fold(0u64, u64::saturating_add)
+                .max(1);
+            MeshParametricEval::with_accounting(
+                move |t: f64| {
+                    let out: Vec<f64> = if owned_funcs.len() == 1 {
+                        owned_funcs[0].eval(&[t]).unwrap_or_default()
+                    } else {
+                        owned_funcs
+                            .iter()
+                            .map(|f| f.eval(&[t]).and_then(|v| v.first().copied()).unwrap_or(0.0))
+                            .collect()
+                    };
+                    let c =
+                        Self::components_to_rgb_with_intent(&owned_cs, &out, owned_oi.as_deref());
+                    [c.r, c.g, c.b]
+                },
+                heap_bytes,
+                work_per_eval,
+            )
+        });
+
         let this: &Self = &*self;
         let mut resolve = |comps: &[f64]| -> [f32; 3] {
-            let out: Vec<f64> = if funcs.is_empty() {
-                comps.to_vec()
-            } else if funcs.len() == 1 {
-                funcs[0].eval(&[comps[0]]).unwrap_or_default()
+            if has_funcs {
+                [comps.first().copied().unwrap_or(0.0) as f32, 0.0, 0.0]
             } else {
-                funcs
-                    .iter()
-                    .map(|f| {
-                        f.eval(&[comps[0]])
-                            .and_then(|v| v.first().copied())
-                            .unwrap_or(0.0)
-                    })
-                    .collect()
-            };
-            let c = this.components_to_rgb(&cs, &out);
-            [c.r, c.g, c.b]
+                let c = this.components_to_rgb(&cs, comps);
+                [c.r, c.g, c.b]
+            }
         };
 
         let tris = crate::mesh::decode_mesh(shading_type, data, &params, &mut resolve);
@@ -4286,9 +4359,13 @@ impl<'a> ContentInterpreter<'a> {
                     y: p.y as f32,
                     rgb,
                 };
-                acc[0] += rgb[0] as f64;
-                acc[1] += rgb[1] as f64;
-                acc[2] += rgb[2] as f64;
+                let display_rgb = match &parametric {
+                    Some(eval) => eval.eval(rgb[0] as f64),
+                    None => rgb,
+                };
+                acc[0] += display_rgb[0] as f64;
+                acc[1] += display_rgb[1] as f64;
+                acc[2] += display_rgb[2] as f64;
             }
             triangles.push(MeshTriangle { v });
         }
@@ -4302,14 +4379,19 @@ impl<'a> ContentInterpreter<'a> {
             .get("BBox")
             .map(|o| self.resolve_plain(o))
             .and_then(|o| o.as_array().ok().and_then(Self::parse_shading_bbox_array));
+        let background = self.parse_shading_background(dict, &cs);
 
         Some(ShadingDef {
-            kind: ShadingKind::Mesh { triangles },
+            kind: ShadingKind::Mesh {
+                triangles,
+                parametric,
+            },
             lut: vec![mean],
             extend_start: false,
             extend_end: false,
             to_page,
             bbox,
+            background,
         })
     }
 
@@ -4747,7 +4829,15 @@ impl<'a> ContentInterpreter<'a> {
     /// detail while placing the image in cell coordinates. Returns `true` when
     /// an image command was emitted.
     fn emit_shading_image(&mut self, def: &crate::shading::ShadingDef, region: Rect) -> bool {
-        self.emit_shading_image_with_placement(def, region, false)
+        self.emit_shading_image_with_options(def, region, false, false)
+    }
+
+    fn emit_shading_image_for_pattern(
+        &mut self,
+        def: &crate::shading::ShadingDef,
+        region: Rect,
+    ) -> bool {
+        self.emit_shading_image_with_options(def, region, false, true)
     }
 
     fn emit_shading_image_with_placement(
@@ -4756,32 +4846,48 @@ impl<'a> ContentInterpreter<'a> {
         region: Rect,
         placement_dependent: bool,
     ) -> bool {
+        self.emit_shading_image_with_options(def, region, placement_dependent, false)
+    }
+
+    fn emit_shading_image_with_options(
+        &mut self,
+        def: &crate::shading::ShadingDef,
+        region: Rect,
+        placement_dependent: bool,
+        paint_background: bool,
+    ) -> bool {
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
         }
         // Honor optional shading dictionary `/BBox` (ISO 32000-1 Table 78) as
-        // a temporary clip in the shading's target coordinate system.
+        // a temporary clip in the shading's target coordinate system. When a
+        // shading pattern also defines `/Background`, `/Background` fills the
+        // full painted area outside `/BBox`, so `rasterize_with_background`
+        // enforces `/BBox` on the shading layer while preserving `/Background`.
         let mut region = region;
         let mut bbox_clip_path: Option<Path> = None;
+        let has_active_background = paint_background && def.background.is_some();
         if let Some(sb) = def.bbox {
-            if sb.width() <= 0.0 || sb.height() <= 0.0 {
-                return true;
+            if !has_active_background {
+                if sb.width() <= 0.0 || sb.height() <= 0.0 {
+                    return true;
+                }
+                let mut p = Path::new();
+                p.rect(sb);
+                let mapped = p.map_points(|pt| pt.transform(&def.to_page));
+                let Some(bb) = Self::path_bounds(&mapped) else {
+                    return true;
+                };
+                let x0 = region.x0.max(bb.x0);
+                let y0 = region.y0.max(bb.y0);
+                let x1 = region.x1.min(bb.x1);
+                let y1 = region.y1.min(bb.y1);
+                if x1 <= x0 || y1 <= y0 {
+                    return true;
+                }
+                region = Rect::new(x0, y0, x1, y1);
+                bbox_clip_path = Some(mapped);
             }
-            let mut p = Path::new();
-            p.rect(sb);
-            let mapped = p.map_points(|pt| pt.transform(&def.to_page));
-            let Some(bb) = Self::path_bounds(&mapped) else {
-                return true;
-            };
-            let x0 = region.x0.max(bb.x0);
-            let y0 = region.y0.max(bb.y0);
-            let x1 = region.x1.min(bb.x1);
-            let y1 = region.y1.min(bb.y1);
-            if x1 <= x0 || y1 <= y0 {
-                return true;
-            }
-            region = Rect::new(x0, y0, x1, y1);
-            bbox_clip_path = Some(mapped);
         }
         let embed_inline = self.image_cache.is_none() && !self.active_type3_glyphs.is_empty();
         let m = self.shading_space_to_page;
@@ -4811,7 +4917,7 @@ impl<'a> ContentInterpreter<'a> {
         // shading's cost can be attributed. (Both backends paint only
         // `Paint::Solid`; a `Paint::Shading` never reaches them.)
         let shading_started = zpdf_core::time::Instant::now();
-        let buf = crate::shading::rasterize(def, region, w, h);
+        let buf = crate::shading::rasterize_with_background(def, region, w, h, paint_background);
         self.stats.shading_ns += shading_started.elapsed().as_nanos() as u64;
         let Some(buf) = buf else {
             return false;
@@ -9072,7 +9178,7 @@ impl<'a> ContentInterpreter<'a> {
                                 path: outline.clone(),
                                 rule: FillRule::NonZero,
                             });
-                            if self.emit_shading_image(&def, bounds) {
+                            if self.emit_shading_image_for_pattern(&def, bounds) {
                                 self.display_list.push(RenderCommand::PopClip);
                                 return;
                             }
@@ -9156,7 +9262,7 @@ impl<'a> ContentInterpreter<'a> {
                                 path: page_path.clone(),
                                 style: style.clone(),
                             });
-                            if self.emit_shading_image(&def, bounds) {
+                            if self.emit_shading_image_for_pattern(&def, bounds) {
                                 self.display_list.push(RenderCommand::PopClip);
                                 return;
                             }
@@ -9270,7 +9376,7 @@ impl<'a> ContentInterpreter<'a> {
                                     rule,
                                 });
                             }
-                            let emitted = self.emit_shading_image(&def, bounds);
+                            let emitted = self.emit_shading_image_for_pattern(&def, bounds);
                             if push_clip {
                                 if !emitted && self.display_list.commands.len() == clip_idx + 1 {
                                     self.display_list.commands.pop();
@@ -9319,7 +9425,7 @@ impl<'a> ContentInterpreter<'a> {
                 {
                     return false;
                 }
-                self.emit_shading_image(def, bounds)
+                self.emit_shading_image_for_pattern(def, bounds)
             }
             PatternPaint::Tiling { def, base_ctm } => {
                 let Some(tiling) =
@@ -11474,7 +11580,7 @@ impl<'a> ContentInterpreter<'a> {
                             path: clip_path,
                             rule: FillRule::NonZero,
                         });
-                        self.emit_shading_image(&def, bounds);
+                        self.emit_shading_image_for_pattern(&def, bounds);
                         self.display_list.push(RenderCommand::PopClip);
                         true
                     }
@@ -15067,12 +15173,14 @@ mod tests {
                         },
                     ],
                 }],
+                parametric: None,
             },
             lut: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
             bbox: None,
+            background: None,
         };
 
         let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 612.0, 792.0));

@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Compatibility
+
+- **Breaking (`zpdf-content`, pre-1.0):** `shading::ShadingDef` adds
+  `background: Option<[f32; 3]>` and `shading::ShadingKind::Mesh` adds
+  `parametric: Option<MeshParametricEval>`. `shading::rasterize_with_background`
+  is added alongside the existing `shading::rasterize` helper. (#162)
+
+### Content and rendering (`zpdf-content`)
+
+- Interpolate the scalar `/Function` parameter `t` across mesh shadings
+  (Types 4–7) and evaluate `/Function` per rasterized pixel (with a per-row
+  cache) instead of pre-resolving vertex RGBs, preserving intermediate colours
+  for stitching and non-linear functions per ISO 32000-1 §8.7.4.5.5–§8.7.4.5.8.
+  (#162)
+- Honour shading dictionary `/Background` when painted as a `PatternType 2`
+  shading pattern (while keeping `sh` unaffected per ISO 32000-1 Table 78 Note
+  1), and ensure `/BBox` clips only the shading layer when `/Background` is
+  active. (#162)
+
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)
 
 Released 2026-12-18.
