@@ -44,14 +44,12 @@ pub fn dash_polyline(points: &[[f32; 2]], array: &[f32], phase: f32) -> Vec<Vec<
         .windows(2)
         .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
         .sum();
-    let min_step = pattern
-        .iter()
-        .copied()
-        .filter(|v| *v > 0.0)
-        .fold(f32::INFINITY, f32::min);
+    // A tiny interval can be followed by a large gap. Only count complete
+    // periods here and enforce the exact limit as we walk the partial ones.
+    let full_periods = (f64::from(total_len) / f64::from(period)).floor();
     if !period.is_finite()
         || !total_len.is_finite()
-        || total_len / min_step > MAX_DASH_TRANSITIONS as f32
+        || full_periods * pattern.len() as f64 > MAX_DASH_TRANSITIONS as f64
     {
         return vec![points.to_vec()];
     }
@@ -214,6 +212,13 @@ mod tests {
         assert_eq!(runs[0][0], [0.0, 0.0]);
         assert_eq!(runs[1][0], [4.0, 0.0]);
         assert_eq!(runs[2][0], [8.0, 0.0]);
+    }
+
+    #[test]
+    fn sparse_pattern_retains_its_long_gaps() {
+        let runs = dash_polyline(&line(0.0, 320.0), &[4.0, 0.002, 4.0, 32.0], 0.0);
+        assert_eq!(runs.len(), 16);
+        assert!((runs[2][0][0] - runs[1][1][0] - 32.0).abs() < 1e-4);
     }
 
     #[test]

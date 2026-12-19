@@ -1,0 +1,18 @@
+# Detached zpdf-vs-hayro differential render harness (Issue #186).
+#
+# Deliberately excluded from the parent workspace (`exclude = ["fuzz", "tools/diff-hayro"]`
+# in the root Cargo.toml plus the empty `[workspace]` table below) so `hayro`
+# never enters zpdf's normal dependency graph or workspace Cargo.lock.
+
+[package]
+name = "diff-hayro"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[dependencies]
+zpdf = { path = "../../crates/zpdf" }
+hayro = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[workspace]
