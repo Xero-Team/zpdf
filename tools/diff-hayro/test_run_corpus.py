@@ -195,6 +195,20 @@ class RunCorpusTests(unittest.TestCase):
             self.assertEqual(self.corpus(pdf, "--keep-renders")[0][0]["hayro_status"], "error")
         self.assertEqual(self.corpus(pdf, "--reuse-hayro", cache)[0][0]["hayro_status"], "ok")
 
+    def test_report_escapes_undecodable_names_and_keeps_later_rows(self):
+        name = b"scan-\xe9.pdf".decode("utf-8", errors="surrogateescape")
+        failed = run_corpus.EngineResult("error", error=name)
+        ok = run_corpus.EngineResult("ok")
+        report = self.root / "report.tsv"
+        run_corpus.write_tsv(report, [
+            run_corpus.CorpusRow(name, failed, failed),
+            run_corpus.CorpusRow("正常.pdf", ok, ok),
+        ])
+        with report.open(encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual([row["file"] for row in rows], [r"scan-\udce9.pdf", "正常.pdf"])
+        self.assertEqual(rows[0]["zpdf_error"], r"scan-\udce9.pdf")
+
     def test_report_uses_counts_and_separates_diff_and_montage_failures(self):
         rows, summary = self.corpus(*[
             self.pdf(name + ".pdf") for name in ("rounded", "montage-fail", "diff-fail", "bad-metrics")

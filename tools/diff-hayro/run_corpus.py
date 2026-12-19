@@ -479,7 +479,8 @@ def resolve_binary(explicit: Path | None, build: bool) -> Path:
 
 def write_tsv(report_path: Path, rows: Sequence[CorpusRow]) -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    with report_path.open("w", encoding="utf-8", newline="\n") as handle:
+    # POSIX filenames may contain bytes decoded with surrogateescape.
+    with report_path.open("w", encoding="utf-8", errors="backslashreplace", newline="\n") as handle:
         handle.write("\t".join(TSV_COLUMNS) + "\n")
         for row in rows:
             handle.write(row.to_tsv_line() + "\n")

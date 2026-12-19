@@ -270,6 +270,8 @@ fn render_zpdf(
     let mut options = zpdf::PageInterpretOptions::default();
     options.image_downscale = raster_scale;
     options.clip_elision_scale = raster_scale;
+    options.shading_scale = raster_scale;
+    options.mask_upsample_scale = raster_scale;
 
     let interpreted = zpdf::interpret_page(&doc, page_index, options)
         .map_err(|e| format!("zpdf interpret page {page}: {e}"))?;
@@ -603,18 +605,25 @@ mod tests {
     }
 
     fn build_minimal_red_square_pdf() -> Vec<u8> {
-        let stream = b"1 0 0 rg 10 10 40 40 re f\n";
-        let objects = [
+        test_page("60 60", "", "1 0 0 rg 10 10 40 40 re f\n", &[])
+    }
+
+    fn test_page(size: &str, resources: &str, stream: &str, extra: &[&str]) -> Vec<u8> {
+        let mut objects = vec![
             "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
             "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
-            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 60] /Contents 4 0 R >>\nendobj\n"
-                .to_string(),
             format!(
-                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
-                stream.len(),
-                std::str::from_utf8(stream).unwrap()
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {size}] \
+                      /Resources << {resources} >> /Contents 4 0 R >>\nendobj\n"
+            ),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+                stream.len()
             ),
         ];
+        for (index, object) in extra.iter().enumerate() {
+            objects.push(format!("{} 0 obj\n{object}\nendobj\n", index + 5));
+        }
 
         let mut pdf = Vec::new();
         pdf.extend_from_slice(b"%PDF-1.4\n");
@@ -745,6 +754,51 @@ mod tests {
         assert_eq!(metrics.dims_b, (3, 2));
         assert_eq!(metrics.total_pixels, 6);
         assert_eq!(metrics.diff_pixels, 1);
+    }
+
+    fn render_sample(label: &str, pdf: Vec<u8>, dpi: f32) -> RgbImage {
+        let input = temp_path(label, "pdf");
+        let output = temp_path(label, "png");
+        fs::write(&input, pdf).unwrap();
+        let metrics = render_zpdf(&input, &output, dpi, 1, DEFAULT_RENDER_BUDGET).unwrap();
+        let image = image::open(&output).unwrap().to_rgb8();
+        let _ = fs::remove_file(input);
+        let _ = fs::remove_file(output);
+        assert!(metrics.complete);
+        image
+    }
+
+    #[test]
+    fn zpdf_shading_uses_output_dpi() {
+        // A thin strip keeps the full 2550-pixel scanline cheap to render.
+        let page = test_page(
+            "612 12",
+            "/Shading << /S 5 0 R >>",
+            "/S sh\n",
+            &[
+                "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 612 0] \
+                 /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] \
+                 /Functions [ << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> \
+                              << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >> ] >> >>",
+            ],
+        );
+        let image = render_sample("shading", page, 300.0);
+        assert_eq!(image.width(), 2550);
+        assert_eq!(*image.get_pixel(1274, 25), Rgb([255, 0, 0]));
+        assert_eq!(*image.get_pixel(1275, 25), Rgb([0, 0, 255]));
+    }
+
+    #[test]
+    fn zpdf_caps_fine_stencil_at_the_draw_scale() {
+        let page = test_page("2 1", "/XObject << /Im 5 0 R >>", "2 0 0 1 0 0 cm /Im Do\n", &[
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB \
+             /BitsPerComponent 8 /Mask 6 0 R /Filter /ASCIIHexDecode /Length 13 >>\nstream\nFF00000000FF>\nendstream",
+            "<< /Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true \
+             /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length 3 >>\nstream\nCF>\nendstream",
+        ]);
+        // The mask covers half the red pixel without blending the blue neighbour.
+        let image = render_sample("stencil", page, 72.0);
+        assert_eq!(*image.get_pixel(0, 0), Rgb([255, 127, 127]));
     }
 
     #[test]
