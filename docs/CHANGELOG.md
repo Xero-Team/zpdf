@@ -86,8 +86,9 @@
     with unknown clip requirements. Keep a common parent window for repeated
     soft masks and share coverage when the remaining nesting limit can fit
     the entire mask, including backdrop-independent tiling cells. Round
-    clipped crops up to reusable sizes. Banded rendering can reuse or evict
-    idle masks and keeps at most one band of incompatible mask sizes.
+    clipped crops up to reusable sizes. Index cleared clip masks by size
+    so banded rendering can reuse or evict them without scanning the page
+    pool. Retain at most one band of incompatible mask sizes.
   - Evict incompatible idle surfaces in FIFO order before a new blend-group
     allocation so slightly different near-page-sized crops cannot accumulate.
 

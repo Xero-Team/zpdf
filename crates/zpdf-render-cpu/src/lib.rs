@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use zpdf_core::{ParseLimits, Point, Rect};
@@ -70,7 +70,7 @@ pub struct CpuRenderer<'a> {
     /// cleared over its own `clip_bounds` — the only pixels it can be non-zero
     /// in — so the next clip reuses it instead of allocating and zeroing a full
     /// raster.
-    mask_pool: Vec<tiny_skia::Mask>,
+    mask_pool: ClipMaskPool,
     blend_stack: Vec<BlendEntry>,
     /// Active non-isolated non-`Normal` transparency group currently recording
     /// its inner commands so `PopBlendGroup` can evaluate both live-backdrop
@@ -579,6 +579,102 @@ enum ClipFrame {
     Skipped,
 }
 
+type MaskSize = (u32, u32);
+type MaskBuckets = BTreeMap<MaskSize, Vec<tiny_skia::Mask>>;
+
+/// Index by size so a small band never searches a deep page clip stack.
+/// Both sets of idle masks remain evictable under the same byte budget.
+#[derive(Default)]
+struct ClipMaskPool {
+    reusable: MaskBuckets,
+    bands: MaskBuckets,
+    band_parent: Option<MaskSize>,
+    last_band: Option<MaskSize>,
+    #[cfg(test)]
+    trimmed_sizes: usize,
+}
+
+impl ClipMaskPool {
+    fn pop(buckets: &mut MaskBuckets, size: MaskSize) -> Option<tiny_skia::Mask> {
+        let bucket = buckets.get_mut(&size)?;
+        let mask = bucket.pop();
+        if bucket.is_empty() {
+            buckets.remove(&size);
+        }
+        mask
+    }
+
+    fn take(&mut self, size: MaskSize) -> Option<tiny_skia::Mask> {
+        Self::pop(&mut self.bands, size).or_else(|| Self::pop(&mut self.reusable, size))
+    }
+
+    fn evict(&mut self) -> Option<tiny_skia::Mask> {
+        let size = self
+            .bands
+            .keys()
+            .next()
+            .or_else(|| self.reusable.keys().next())?;
+        self.take(*size)
+    }
+
+    fn push(&mut self, mask: tiny_skia::Mask) {
+        let size = (mask.width(), mask.height());
+        if let Some((w, h)) = self.band_parent {
+            let bounds = PaintedBounds::whole(size.0, size.1);
+            if bounds.expand_for_clip_reuse(w, h) != bounds {
+                self.last_band = Some(size);
+                self.bands.entry(size).or_default().push(mask);
+                return;
+            }
+        }
+        self.reusable.entry(size).or_default().push(mask);
+    }
+
+    /// Nested replays share the outermost band's pool until it finishes.
+    fn begin_band(&mut self, w: u32, h: u32) -> bool {
+        let outermost = self.band_parent.is_none();
+        self.band_parent.get_or_insert((w, h));
+        outermost
+    }
+
+    /// Keep up to one band of the last scratch size. No work is needed
+    /// when the replay recycled no scratch masks, regardless of page depth.
+    fn finish_band(&mut self, outermost: bool) -> u64 {
+        if !outermost {
+            return 0;
+        }
+        let Some((w, h)) = self.band_parent.take() else {
+            return 0;
+        };
+        let Some(last) = self.last_band.take() else {
+            return 0;
+        };
+        let budget = (u64::from(w) * u64::from(h)).min(MAX_COVERAGE_BAND_BYTES / 8);
+        let mut freed = 0;
+        self.bands.retain(|&size, bucket| {
+            #[cfg(test)]
+            {
+                self.trimmed_sizes += 1;
+            }
+            let bytes = u64::from(size.0) * u64::from(size.1);
+            let keep = if size == last {
+                (budget / bytes) as usize
+            } else {
+                0
+            };
+            freed += bucket.len().saturating_sub(keep) as u64 * bytes;
+            bucket.truncate(keep);
+            !bucket.is_empty()
+        });
+        freed
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &tiny_skia::Mask> {
+        self.reusable.values().chain(self.bands.values()).flatten()
+    }
+}
+
 /// Ceiling on cumulative clip-mask pixel-work per page (see `clip_pixel_spent`).
 /// ~2 Gpx keeps every realistic clip-heavy page intact while bounding adversarial
 /// ones to roughly a second of mask work.
@@ -766,7 +862,7 @@ impl<'a> CpuRenderer<'a> {
             deferred_clip_bounds: None,
             clip_pixel_spent: 0,
             clip_mask_bytes: 0,
-            mask_pool: Vec::new(),
+            mask_pool: ClipMaskPool::default(),
             blend_stack: Vec::new(),
             recording_non_isolated: None,
             non_isolated_depth: 0,
@@ -1559,7 +1655,7 @@ impl<'a> CpuRenderer<'a> {
                 deferred_clip_bounds: None,
                 clip_pixel_spent: 0,
                 clip_mask_bytes: 0,
-                mask_pool: Vec::new(),
+                mask_pool: ClipMaskPool::default(),
                 blend_stack: Vec::new(),
                 recording_non_isolated: None,
                 non_isolated_depth: 0,
@@ -1862,7 +1958,7 @@ impl<'a> CpuRenderer<'a> {
             deferred_clip_bounds: None,
             clip_pixel_spent: 0,
             clip_mask_bytes: 0,
-            mask_pool: Vec::new(),
+            mask_pool: ClipMaskPool::default(),
             blend_stack: Vec::new(),
             recording_non_isolated: None,
             non_isolated_depth: 0,
@@ -2316,8 +2412,7 @@ impl<'a> CpuRenderer<'a> {
         let saved_clip_bounds = self.clip_bounds.take();
         let saved_deferred_bounds = self.deferred_clip_bounds.take();
         let saved_clip_stack = std::mem::take(&mut self.clip_stack);
-        // Cleared masks match by size. Leave them available for reuse or
-        // eviction when a band needs space alongside the live page clips.
+        let outermost_band = self.mask_pool.begin_band(w, h);
         let saved_soft_masks = std::mem::take(&mut self.soft_mask_planes);
         let saved_soft_mask_accounting = std::mem::take(&mut self.soft_mask_accounting);
         let saved_soft_mask_bytes = std::mem::replace(&mut self.soft_mask_cache_bytes, 0);
@@ -2540,7 +2635,7 @@ impl<'a> CpuRenderer<'a> {
             keep
         });
         self.pooled_surface_bytes = kept_bytes;
-        self.trim_band_masks(w, h);
+        self.clip_mask_bytes -= self.mask_pool.finish_band(outermost_band);
 
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
@@ -4045,18 +4140,14 @@ impl<'a> CpuRenderer<'a> {
     /// within [`MAX_CLIP_MASK_BYTES`] (charged as full-raster clip work, since
     /// the allocation zeroes it all).
     fn take_mask(&mut self, width: u32, height: u32) -> Option<tiny_skia::Mask> {
-        if let Some(at) = self
-            .mask_pool
-            .iter()
-            .rposition(|m| (m.width(), m.height()) == (width, height))
-        {
-            return Some(self.mask_pool.swap_remove(at));
+        if let Some(mask) = self.mask_pool.take((width, height)) {
+            return Some(mask);
         }
         let bytes = width as u64 * height as u64;
         // A differently sized idle crop mask must never displace a clip
         // that fits alongside the live masks.
         while self.clip_mask_bytes.saturating_add(bytes) > MAX_CLIP_MASK_BYTES {
-            let idle = self.mask_pool.pop()?;
+            let idle = self.mask_pool.evict()?;
             self.clip_mask_bytes -= u64::from(idle.width()) * u64::from(idle.height());
         }
         let mask = tiny_skia::Mask::new(width, height)?;
@@ -4083,31 +4174,6 @@ impl<'a> CpuRenderer<'a> {
             None => data.fill(0),
         }
         self.mask_pool.push(mask);
-    }
-
-    /// Keep page and reusable crop masks evictable during replay. Afterwards
-    /// keep at most one band's worth of incompatible sizes, newest first.
-    fn trim_band_masks(&mut self, width: u32, height: u32) {
-        let mut spare = (u64::from(width) * u64::from(height)).min(MAX_COVERAGE_BAND_BYTES / 8);
-        self.mask_pool.reverse();
-        self.mask_pool.retain(|mask| {
-            // A nested band can be smaller than its enclosing page or crop.
-            if mask.width() >= width && mask.height() >= height {
-                return true;
-            }
-            let bounds = PaintedBounds::whole(mask.width(), mask.height());
-            if bounds.expand_for_clip_reuse(width, height) == bounds {
-                return true;
-            }
-            let bytes = mask.data().len() as u64;
-            if bytes > spare {
-                self.clip_mask_bytes -= bytes;
-                return false;
-            }
-            spare -= bytes;
-            true
-        });
-        self.mask_pool.reverse();
     }
 
     /// A fully transparent `width`×`height` surface: a pooled one, or a new
@@ -5959,7 +6025,7 @@ impl<'a> CpuRenderer<'a> {
         let saved_clip_bounds = self.clip_bounds.take();
         let saved_deferred_bounds = self.deferred_clip_bounds.take();
         let saved_clip_stack = std::mem::take(&mut self.clip_stack);
-        // Keep idle page masks evictable by take_mask during band replay.
+        let outermost_band = self.mask_pool.begin_band(w, h);
         let saved_soft_masks = std::mem::take(&mut self.soft_mask_planes);
         let saved_soft_mask_accounting = std::mem::take(&mut self.soft_mask_accounting);
         let saved_soft_mask_bytes = std::mem::replace(&mut self.soft_mask_cache_bytes, 0);
@@ -6298,7 +6364,7 @@ impl<'a> CpuRenderer<'a> {
             keep
         });
         self.pooled_surface_bytes = kept_bytes;
-        self.trim_band_masks(w, h);
+        self.clip_mask_bytes -= self.mask_pool.finish_band(outermost_band);
 
         self.clip_stack = saved_clip_stack;
         self.current_clip = saved_clip;
@@ -7038,7 +7104,7 @@ impl<'a> CpuRenderer<'a> {
             deferred_clip_bounds: None,
             clip_pixel_spent: 0,
             clip_mask_bytes: 0,
-            mask_pool: Vec::new(),
+            mask_pool: ClipMaskPool::default(),
             blend_stack: Vec::new(),
             recording_non_isolated: None,
             non_isolated_depth: 0,
@@ -10508,7 +10574,7 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         self.skipped_blend_depth = 0;
         self.clip_pixel_spent = 0;
         self.clip_mask_bytes = 0;
-        self.mask_pool.clear();
+        self.mask_pool = ClipMaskPool::default();
         self.over_budget = false;
         self.soft_mask_depth = 0;
         self.clear_soft_mask_cache();
@@ -10721,7 +10787,7 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         self.clip_bounds = None;
         self.deferred_clip_bounds = None;
         self.clip_mask_bytes = 0;
-        self.mask_pool.clear();
+        self.mask_pool = ClipMaskPool::default();
         self.clear_soft_mask_cache();
         self.tiling_cache.clear();
         self.tiling_cache_bytes = 0;
@@ -13492,6 +13558,77 @@ mod tests {
             assert_eq!(px(&page, 7, y), [255, 0, 0, 255]);
             assert_eq!(px(&page, 8, y), [255; 4]);
         }
+    }
+
+    #[test]
+    fn clip_free_bands_leave_deep_page_mask_pools_untouched() {
+        let mut r = CpuRenderer::new().with_render_budget(None);
+        r.begin_page(&PageRenderInfo {
+            page_rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+            scale: 1.0,
+            background: Color::white(),
+        })
+        .unwrap();
+        let mut triangle = Path::new();
+        triangle.move_to(Point::new(0.0, 0.0));
+        triangle.line_to(Point::new(32.0, 0.0));
+        triangle.line_to(Point::new(0.0, 32.0));
+        triangle.close();
+        let clip = RenderCommand::PushClip {
+            path: triangle,
+            rule: FillRule::NonZero,
+        };
+        for _ in 0..512 {
+            r.execute(&clip).unwrap();
+        }
+        for _ in 0..512 {
+            r.execute(&RenderCommand::PopClip).unwrap();
+        }
+        assert_eq!(r.mask_pool.reusable[&(32, 32)].len(), 512);
+        // Leave a separate band bucket present as well.
+        let group = group_cmd(BlendMode::Multiply, false, 1.0, None);
+        let fill = solid_rect(Color::black(), 0.0, 0.0, 2.0, 2.0);
+        r.execute_commands(&[
+            group.clone(),
+            clip,
+            fill.clone(),
+            RenderCommand::PopClip,
+            RenderCommand::PopBlendGroup,
+        ])
+        .unwrap();
+        assert_eq!(r.mask_pool.trimmed_sizes, 1);
+        let spent = r.clip_pixel_spent;
+        let bytes = r.clip_mask_bytes;
+        let commands = [group, fill, RenderCommand::PopBlendGroup];
+        for _ in 0..512 {
+            r.execute_commands(&commands).unwrap();
+        }
+        assert_eq!(r.mask_pool.trimmed_sizes, 1);
+        assert_eq!(r.mask_pool.reusable[&(32, 32)].len(), 512);
+        assert_eq!(r.clip_mask_bytes, bytes);
+        assert_eq!(r.clip_pixel_spent, spent);
+        let page = r.end_page().unwrap();
+        assert_eq!(px(&page, 1, 31), [0, 0, 0, 255]);
+        assert_eq!(px(&page, 2, 31), [255; 4]);
+    }
+
+    #[test]
+    fn nested_band_masks_are_trimmed_only_after_the_outer_replay() {
+        let mut r = CpuRenderer::new();
+        let outer = r.mask_pool.begin_band(32, 32);
+        let first = r.take_mask(31, 32).unwrap();
+        r.recycle_mask(first, None);
+        let inner = r.mask_pool.begin_band(31, 32);
+        let second = r.take_mask(30, 32).unwrap();
+        r.recycle_mask(second, None);
+        assert_eq!(r.mask_pool.finish_band(inner), 0);
+        let spent = r.clip_pixel_spent;
+        let reused = r.take_mask(31, 32).unwrap();
+        assert_eq!(r.clip_pixel_spent, spent);
+        r.recycle_mask(reused, None);
+        r.clip_mask_bytes -= r.mask_pool.finish_band(outer);
+        assert_eq!(r.clip_mask_bytes, 31 * 32);
+        assert_eq!(r.mask_pool.iter().count(), 1);
     }
 
     #[test]
@@ -17146,7 +17283,7 @@ mod tests {
         let parent = r.take_mask(10, 10).unwrap();
         assert_eq!(parent.data().len(), 100);
         assert_eq!(r.clip_mask_bytes, MAX_CLIP_MASK_BYTES);
-        assert!(r.mask_pool.is_empty());
+        assert_eq!(r.mask_pool.iter().count(), 0);
         assert!(r.take_mask(1, 1).is_none());
     }
 
