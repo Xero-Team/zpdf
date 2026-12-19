@@ -1,12 +1,37 @@
-//! Axial / radial shading evaluation (ISO 32000-1 §8.7.4.5.3–4).
+//! Function-based, axial, radial, and mesh shading evaluation
+//! (ISO 32000-1 §8.7.4.5.2–§8.7.4.5.8).
 //!
 //! A [`ShadingDef`] is built by the interpreter (which resolves the PDF
-//! objects and colorspace) and holds a pre-sampled 256-entry RGB lookup of the
-//! shading function over its /Domain. [`rasterize`] renders it into an RGBA
-//! buffer covering a page-space rectangle, which the backends draw through the
-//! ordinary image pipeline.
+//! objects and colorspace) and holds either a pre-sampled 256-entry RGB lookup
+//! (for axial/radial shadings), a 2-input function sampler (for Type 1
+//! function-based shadings), or page-space Gouraud triangles (for Types 4–7
+//! meshes). [`rasterize`] renders it into an RGBA buffer covering a page-space
+//! rectangle, which the backends draw through the ordinary image pipeline.
+
+use std::sync::Arc;
 
 use zpdf_core::{Matrix, Rect};
+
+/// Evaluates a Type 1 (function-based) shading at domain coordinates `(x, y)`
+/// into display RGB `[r, g, b]` in `0.0..=1.0`, or `None` if evaluation fails.
+#[derive(Clone)]
+pub struct FunctionShadingSampler(Arc<dyn Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync>);
+
+impl FunctionShadingSampler {
+    pub fn new(f: impl Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn eval(&self, x: f64, y: f64) -> Option<[f32; 3]> {
+        (self.0)(x, y)
+    }
+}
+
+impl std::fmt::Debug for FunctionShadingSampler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FunctionShadingSampler(..)")
+    }
+}
 
 /// Public `rasterize` callers may supply dimensions directly. Keep a single
 /// shading allocation within the core page-pixel budget and reject arithmetic
@@ -31,6 +56,16 @@ pub struct ShadingDef {
 
 #[derive(Debug, Clone)]
 pub enum ShadingKind {
+    /// Type 1 (function-based) shading (ISO 32000-1 §8.7.4.5.2): maps a 2D
+    /// domain `[xmin, xmax, ymin, ymax]` through `matrix` into shading target
+    /// space, then `to_page` into page space. Points outside `/Domain` are
+    /// unpainted (transparent).
+    Function {
+        domain: [f64; 4],
+        matrix: Matrix,
+        sampler: FunctionShadingSampler,
+        heap_bytes: usize,
+    },
     Axial {
         x0: f64,
         y0: f64,
@@ -70,15 +105,17 @@ pub struct MeshTriangle {
 }
 
 impl ShadingDef {
-    /// Approximate heap bytes held: the colour LUT plus any mesh triangles.
+    /// Approximate heap bytes held: the colour LUT plus any mesh triangles or
+    /// Type 1 function data.
     pub fn heap_bytes(&self) -> usize {
-        let triangles = match &self.kind {
-            ShadingKind::Mesh { triangles } => triangles.len(),
+        let extra = match &self.kind {
+            ShadingKind::Mesh { triangles } => {
+                triangles.len() * std::mem::size_of::<MeshTriangle>()
+            }
+            ShadingKind::Function { heap_bytes, .. } => *heap_bytes,
             _ => 0,
         };
-        std::mem::size_of::<Self>()
-            + self.lut.len() * std::mem::size_of::<[f32; 3]>()
-            + triangles * std::mem::size_of::<MeshTriangle>()
+        std::mem::size_of::<Self>() + self.lut.len() * std::mem::size_of::<[f32; 3]>() + extra
     }
 
     fn transform_rect_bounds(r: Rect, m: &Matrix) -> Option<Rect> {
@@ -109,6 +146,17 @@ impl ShadingDef {
     /// Returns `None` for unbounded shadings (axial or extended radial).
     pub fn finite_geometry_bounds(&self) -> Option<Rect> {
         let raw = match &self.kind {
+            ShadingKind::Function { domain, matrix, .. } => {
+                if !domain.iter().all(|v| v.is_finite())
+                    || domain[1] <= domain[0]
+                    || domain[3] <= domain[2]
+                {
+                    return None;
+                }
+                let local = Rect::new(domain[0], domain[2], domain[1], domain[3]);
+                let domain_to_page = self.to_page.concat(matrix);
+                Self::transform_rect_bounds(local, &domain_to_page)?
+            }
             ShadingKind::Radial {
                 x0,
                 y0,
@@ -164,6 +212,17 @@ impl ShadingDef {
     /// shading has unknown glyph bounds).
     pub fn coords_bounds(&self) -> Option<Rect> {
         match &self.kind {
+            ShadingKind::Function { domain, matrix, .. } => {
+                if !domain.iter().all(|v| v.is_finite())
+                    || domain[1] <= domain[0]
+                    || domain[3] <= domain[2]
+                {
+                    return None;
+                }
+                let local = Rect::new(domain[0], domain[2], domain[1], domain[3]);
+                let domain_to_page = self.to_page.concat(matrix);
+                Self::transform_rect_bounds(local, &domain_to_page)
+            }
             ShadingKind::Axial { x0, y0, x1, y1 } => {
                 if ![*x0, *y0, *x1, *y1].iter().all(|v| v.is_finite()) {
                     return None;
@@ -281,8 +340,8 @@ impl ShadingDef {
                 }
                 None
             }
-            // Meshes are not parametric; `rasterize` handles them directly.
-            ShadingKind::Mesh { .. } => None,
+            // Meshes and Type 1 function shadings are rasterized directly.
+            ShadingKind::Mesh { .. } | ShadingKind::Function { .. } => None,
         }
     }
 
@@ -314,6 +373,17 @@ pub fn rasterize(def: &ShadingDef, region: Rect, w: u32, h: u32) -> Option<Vec<u
     if let ShadingKind::Mesh { triangles } = &def.kind {
         return rasterize_mesh(triangles, region, w, h);
     }
+    // Function-based (Type 1) shadings map pixel centers through
+    // `(to_page * matrix)^-1` into `/Domain` and evaluate the 2-input function.
+    if let ShadingKind::Function {
+        domain,
+        matrix,
+        sampler,
+        ..
+    } = &def.kind
+    {
+        return rasterize_function(*domain, &def.to_page.concat(matrix), sampler, region, w, h);
+    }
     let inv = def.to_page.inverse()?;
     let mut buf = vec![0u8; rgba_len(w, h)?];
     let (rw, rh) = (region.width(), region.height());
@@ -327,6 +397,48 @@ pub fn rasterize(def: &ShadingDef, region: Rect, w: u32, h: u32) -> Option<Vec<u
             let sy = inv.b * px + inv.d * py + inv.f;
             if let Some(t) = def.param_at(sx, sy) {
                 let rgb = def.sample(t);
+                let o = ((j as usize) * (w as usize) + i as usize) * 4;
+                buf[o] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                buf[o + 1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                buf[o + 2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                buf[o + 3] = 255;
+            }
+        }
+    }
+    Some(buf)
+}
+
+/// Rasterize a Type 1 (function-based) shading into a `w`×`h` premultiplied-RGBA
+/// buffer covering page-space `region` (row 0 = top). Points whose mapped domain
+/// coordinates fall outside `[xmin, xmax] × [ymin, ymax]` remain transparent.
+fn rasterize_function(
+    domain: [f64; 4],
+    domain_to_page: &Matrix,
+    sampler: &FunctionShadingSampler,
+    region: Rect,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
+    if !domain.iter().all(|v| v.is_finite()) || domain[1] < domain[0] || domain[3] < domain[2] {
+        return None;
+    }
+    let inv = domain_to_page.inverse()?;
+    let mut buf = vec![0u8; rgba_len(w, h)?];
+    let (rw, rh) = (region.width(), region.height());
+    if rw <= 0.0 || rh <= 0.0 || w == 0 || h == 0 {
+        return Some(buf);
+    }
+    let [xmin, xmax, ymin, ymax] = domain;
+    for j in 0..h {
+        let py = region.y1 - (j as f64 + 0.5) / h as f64 * rh;
+        for i in 0..w {
+            let px = region.x0 + (i as f64 + 0.5) / w as f64 * rw;
+            let dx = inv.a * px + inv.c * py + inv.e;
+            let dy = inv.b * px + inv.d * py + inv.f;
+            if dx < xmin || dx > xmax || dy < ymin || dy > ymax {
+                continue;
+            }
+            if let Some(rgb) = sampler.eval(dx, dy) {
                 let o = ((j as usize) * (w as usize) + i as usize) * 4;
                 buf[o] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
                 buf[o + 1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -687,5 +799,39 @@ mod tests {
         d.lut.clear();
         let buf = rasterize(&d, Rect::new(0.0, 0.0, 1.0, 1.0), 1, 1).unwrap();
         assert_eq!(buf, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rasterize_type1_function_shading_respects_domain_and_matrix() {
+        // Domain [0, 1] x [0, 1] mapped by Matrix [50 0 0 50 25 25] -> page [25..75] x [25..75].
+        // Color(x, y) = (x, y, 0.5).
+        let def = ShadingDef {
+            kind: ShadingKind::Function {
+                domain: [0.0, 1.0, 0.0, 1.0],
+                matrix: Matrix::new(50.0, 0.0, 0.0, 50.0, 25.0, 25.0),
+                sampler: FunctionShadingSampler::new(|x, y| Some([x as f32, y as f32, 0.5])),
+                heap_bytes: 64,
+            },
+            lut: vec![[0.5, 0.5, 0.5]],
+            extend_start: false,
+            extend_end: false,
+            to_page: Matrix::identity(),
+            bbox: None,
+        };
+        let buf = rasterize(&def, Rect::new(0.0, 0.0, 100.0, 100.0), 100, 100).unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 100 + x) * 4;
+            [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+        };
+        // Outside domain (10, 10) -> transparent.
+        assert_eq!(px(10, 10), [0, 0, 0, 0]);
+        // Center of domain (page (50, 50) -> pixel (50, 50)): (x=0.5, y=0.5) -> (~128, ~128, 128, 255).
+        let center = px(50, 50);
+        assert_eq!(center[3], 255);
+        assert!(center[0].abs_diff(128) <= 4 && center[1].abs_diff(128) <= 4);
+        // Near domain (1, 1) -> page (74.5, 74.5) -> pixel (74, 25): high R & G.
+        let top_right = px(74, 25);
+        assert_eq!(top_right[3], 255);
+        assert!(top_right[0] > 240 && top_right[1] > 240);
     }
 }

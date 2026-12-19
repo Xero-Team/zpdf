@@ -3592,8 +3592,13 @@ impl<'a> ContentInterpreter<'a> {
         cs.map(|cs| route(cs, oi))
     }
 
-    /// Convert component values in `cs` to an RGB display color.
-    fn components_to_rgb(&self, cs: &ActiveColorSpace, vals: &[f64]) -> Color {
+    /// Convert component values in `cs` to an RGB display color, using an
+    /// optional output-intent CMYK ICC transform without borrowing `self`.
+    fn components_to_rgb_with_intent(
+        cs: &ActiveColorSpace,
+        vals: &[f64],
+        output_intent_cmyk: Option<&zpdf_color::IccTransform>,
+    ) -> Color {
         let get = |i: usize| vals.get(i).copied().unwrap_or(0.0);
         match cs {
             ActiveColorSpace::CalGray(params) => {
@@ -3611,7 +3616,11 @@ impl<'a> ContentInterpreter<'a> {
                 Color::rgb(get(0) as f32, get(1) as f32, get(2) as f32)
             }
             ActiveColorSpace::DeviceCMYK | ActiveColorSpace::ICCBased(4) => {
-                let (r, g, b) = self.cmyk_to_display(get(0), get(1), get(2), get(3));
+                let (c, m, y, k) = (get(0), get(1), get(2), get(3));
+                let (r, g, b) = match output_intent_cmyk {
+                    Some(t) => t.color_to_rgb(&[c, m, y, k]),
+                    None => zpdf_color::cmyk_to_rgb(c, m, y, k),
+                };
                 Color::rgb(r as f32, g as f32, b as f32)
             }
             ActiveColorSpace::ICCBased(_) => Color::gray(get(0) as f32),
@@ -3637,21 +3646,17 @@ impl<'a> ContentInterpreter<'a> {
                 let mut comps = Vec::with_capacity(bn);
                 for i in 0..bn {
                     let byte = lookup.get(start + i).copied().unwrap_or(0);
-                    // Component byte scaled to the base space's nominal range.
                     let v = byte as f64 / 255.0;
                     comps.push(match base.as_ref() {
-                        ActiveColorSpace::Lab { range, .. } => {
-                            // Lab components are not 0..1; scale per Decode default.
-                            match i {
-                                0 => v * 100.0,
-                                1 => range[0] + v * (range[1] - range[0]),
-                                _ => range[2] + v * (range[3] - range[2]),
-                            }
-                        }
+                        ActiveColorSpace::Lab { range, .. } => match i {
+                            0 => v * 100.0,
+                            1 => range[0] + v * (range[1] - range[0]),
+                            _ => range[2] + v * (range[3] - range[2]),
+                        },
                         _ => v,
                     });
                 }
-                self.components_to_rgb(base, &comps)
+                Self::components_to_rgb_with_intent(base, &comps, output_intent_cmyk)
             }
             ActiveColorSpace::Tint {
                 n,
@@ -3661,10 +3666,13 @@ impl<'a> ContentInterpreter<'a> {
             } => {
                 if let Some(f) = transform {
                     if let Some(out) = f.eval(vals) {
-                        return self.components_to_rgb(alternate, &out);
+                        return Self::components_to_rgb_with_intent(
+                            alternate,
+                            &out,
+                            output_intent_cmyk,
+                        );
                     }
                 }
-                // No usable transform: dark-for-full-tint approximation.
                 let max_tint = vals
                     .iter()
                     .take(*n)
@@ -3673,6 +3681,19 @@ impl<'a> ContentInterpreter<'a> {
             }
             ActiveColorSpace::Pattern { .. } => Color::black(),
         }
+    }
+
+    /// Convert component values in `cs` to an RGB display color.
+    fn components_to_rgb(&self, cs: &ActiveColorSpace, vals: &[f64]) -> Color {
+        if matches!(
+            cs,
+            ActiveColorSpace::DeviceCMYK | ActiveColorSpace::ICCBased(4)
+        ) {
+            let get = |i: usize| vals.get(i).copied().unwrap_or(0.0);
+            let (r, g, b) = self.cmyk_to_display(get(0), get(1), get(2), get(3));
+            return Color::rgb(r as f32, g as f32, b as f32);
+        }
+        Self::components_to_rgb_with_intent(cs, vals, self.output_intent_cmyk.as_deref())
     }
 
     /// CMYK colorant projection of `vals` in `cs` for overprint (PDF 8.6.7),
@@ -3939,7 +3960,99 @@ impl<'a> ContentInterpreter<'a> {
         Some(self.pop_color(&base))
     }
 
-    /// Build an evaluatable shading from a /Shading dict (type 2/3 only).
+    /// Build a Type 1 (function-based) shading (ISO 32000-1 §8.7.4.5.2) from
+    /// its dictionary and already-parsed `/Function` list.
+    fn build_function_shading_from_parts(
+        &mut self,
+        dict: &PdfDict,
+        funcs: Vec<zpdf_color::PdfFunction>,
+        to_page: Matrix,
+    ) -> Option<crate::shading::ShadingDef> {
+        use crate::shading::{FunctionShadingSampler, ShadingDef, ShadingKind};
+        if funcs.is_empty() || !funcs.iter().all(|f| f.n_inputs() == 2) {
+            return None;
+        }
+        let domain = dict
+            .get("Domain")
+            .map(|o| self.resolve_plain(o))
+            .and_then(|o| {
+                let arr = o.as_array().ok()?;
+                let v: Vec<f64> = arr.iter().filter_map(|x| x.as_f64().ok()).collect();
+                (v.len() >= 4 && v[..4].iter().all(|c| c.is_finite()))
+                    .then(|| [v[0], v[1], v[2], v[3]])
+            })
+            .unwrap_or([0.0, 1.0, 0.0, 1.0]);
+        if domain[1] < domain[0] || domain[3] < domain[2] {
+            return None;
+        }
+        let matrix = dict
+            .get("Matrix")
+            .map(|o| self.resolve_plain(o))
+            .and_then(|o| {
+                let arr = o.as_array().ok()?;
+                let v: Vec<f64> = arr.iter().filter_map(|x| x.as_f64().ok()).collect();
+                (v.len() >= 6 && v[..6].iter().all(|c| c.is_finite()))
+                    .then(|| Matrix::new(v[0], v[1], v[2], v[3], v[4], v[5]))
+            })
+            .unwrap_or_else(Matrix::identity);
+        let cs = dict
+            .get("ColorSpace")
+            .map(|o| self.resolve_color_space_obj(o, 0))
+            .unwrap_or(ActiveColorSpace::DeviceRGB);
+        let bbox = dict
+            .get("BBox")
+            .map(|o| self.resolve_plain(o))
+            .and_then(|o| o.as_array().ok().and_then(Self::parse_shading_bbox_array));
+        let output_intent_cmyk = self.output_intent_cmyk.clone();
+        let heap_bytes = funcs.len() * std::mem::size_of::<zpdf_color::PdfFunction>() + 256;
+
+        let sampler = FunctionShadingSampler::new(move |x, y| {
+            let comps: Vec<f64> = if funcs.len() == 1 {
+                funcs[0].eval(&[x, y])?
+            } else {
+                let mut out = Vec::with_capacity(funcs.len());
+                for f in &funcs {
+                    out.push(f.eval(&[x, y]).and_then(|v| v.first().copied())?);
+                }
+                out
+            };
+            let c = Self::components_to_rgb_with_intent(&cs, &comps, output_intent_cmyk.as_deref());
+            Some([c.r, c.g, c.b])
+        });
+
+        // Pre-sample a coarse 4×4 grid over /Domain into `lut` for `average_rgb()`.
+        let mut lut = Vec::with_capacity(16);
+        for jy in 0..4 {
+            let fy = (jy as f64 + 0.5) / 4.0;
+            let y = domain[2] + fy * (domain[3] - domain[2]);
+            for ix in 0..4 {
+                let fx = (ix as f64 + 0.5) / 4.0;
+                let x = domain[0] + fx * (domain[1] - domain[0]);
+                if let Some(rgb) = sampler.eval(x, y) {
+                    lut.push(rgb);
+                }
+            }
+        }
+        if lut.is_empty() {
+            lut.push([0.0, 0.0, 0.0]);
+        }
+
+        Some(ShadingDef {
+            kind: ShadingKind::Function {
+                domain,
+                matrix,
+                sampler,
+                heap_bytes,
+            },
+            lut,
+            extend_start: false,
+            extend_end: false,
+            to_page,
+            bbox,
+        })
+    }
+
+    /// Build an evaluatable shading from a /Shading dict (types 1–7).
     /// `to_page` maps shading space to page space.
     fn build_shading(
         &mut self,
@@ -3949,6 +4062,18 @@ impl<'a> ContentInterpreter<'a> {
         use crate::shading::{ShadingDef, ShadingKind};
         let dict = self.resolve_dict_of(obj)?;
         let shading_type = dict.get_i64("ShadingType").ok()?;
+        // Function-based shadings (type 1) have /Domain [xmin xmax ymin ymax],
+        // optional /Matrix, and a 2-input /Function (no /Coords).
+        if shading_type == 1 {
+            let func_obj = dict.get("Function")?;
+            let funcs: Vec<zpdf_color::PdfFunction> = match self.resolve_plain(func_obj) {
+                PdfObject::Array(arr) => {
+                    arr.iter().filter_map(|o| self.parse_function(o)).collect()
+                }
+                _ => self.parse_function(func_obj).into_iter().collect(),
+            };
+            return self.build_function_shading_from_parts(&dict, funcs, to_page);
+        }
         // Mesh shadings (types 4–7) are streams with a packed vertex/patch
         // bit-stream — a different decode path with no /Coords or required
         // /Function, so branch before the axial/radial logic below.
@@ -4073,6 +4198,9 @@ impl<'a> ContentInterpreter<'a> {
             .iter()
             .filter_map(Self::parse_type3_function)
             .collect();
+        if shading_type == 1 {
+            return self.build_function_shading_from_parts(dict, funcs, to_page);
+        }
         if matches!(shading_type, 4..=7) {
             let data = shading.stream_data.as_deref()?;
             return self.build_mesh_shading_from_decoded(dict, data, &funcs, shading_type, to_page);

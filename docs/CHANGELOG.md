@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Content and rendering (`zpdf-content`)
+
+- Support function-based (Type 1) shadings per ISO 32000-1 §8.7.4.5.2 (both
+  via `sh` and `PatternType 2` shading patterns, as well as Type 3 glyph
+  streams). Samples 2-input PDF functions (single n-output function or array of
+  n 1-output functions) over `/Domain` mapped through `/Matrix` and the active
+  CTM/pattern matrix into the shading raster, leaving points outside `/Domain`
+  transparent. (#161)
+
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)
 
 Released 2026-12-18.

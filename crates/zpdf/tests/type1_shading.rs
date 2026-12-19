@@ -1,0 +1,223 @@
+//! Regression tests for Issue #161: Type 1 (function-based) shadings
+//! (ISO 32000-1 §8.7.4.5.2).
+
+use zpdf::cpu::CpuRenderer;
+use zpdf::{ContentInterpreter, ImageCache, PdfDocument, RenderBackend};
+
+fn build_pdf(objects: &[String]) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let startxref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{startxref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn render_pdf(pdf_bytes: &[u8]) -> zpdf::cpu::RenderedPage {
+    let doc = PdfDocument::open(pdf_bytes).expect("open pdf");
+    let page = doc.page(0).expect("page 0");
+    let content = doc.page_content_bytes(&page).expect("content bytes");
+    let mut images = ImageCache::new();
+    let dl = ContentInterpreter::new(page.media_box)
+        .with_document(doc.file(), &page.resources)
+        .with_images(&mut images)
+        .interpret(&content);
+    CpuRenderer::new()
+        .with_images(&images)
+        .render_display_list(&dl, 1.0)
+        .expect("cpu render")
+}
+
+fn pixel(img: &zpdf::cpu::RenderedPage, x: u32, y: u32) -> [u8; 4] {
+    let o = ((y * img.width + x) * 4) as usize;
+    [
+        img.data[o],
+        img.data[o + 1],
+        img.data[o + 2],
+        img.data[o + 3],
+    ]
+}
+
+#[test]
+fn type1_shading_type4_postscript_2in_3out_via_sh_operator() {
+    // 2-in, 3-out Type 4 PostScript calculator function:
+    //   input: (x, y) on stack
+    //   output: (x, y, 1 - x) -> R = x, G = y, B = 1 - x
+    // PostScript: `exch dup 1 exch sub 3 1 roll exch`
+    // Let's trace with (x, y):
+    //   `1 index 1 exch sub` -> stack: x, y, (1 - x)
+    let ps = "{ 1 index 1 exch sub }";
+    let content = "/Sh1 sh";
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        // Domain [0, 1] x [0, 1] mapped by /Matrix [80 0 0 80 10 10] -> page [10..90] x [10..90].
+        "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [80 0 0 80 10 10] /Function 6 0 R >>".to_string(),
+        format!(
+            "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Length {} >>\nstream\n{ps}\nendstream",
+            ps.len()
+        ),
+    ];
+
+    let img = render_pdf(&build_pdf(&objects));
+
+    // Outside /Domain (page (5, 5) -> pixel (5, 95)): remains white page background.
+    assert_eq!(pixel(&img, 5, 95), [255, 255, 255, 255]);
+
+    // Near domain (0, 0) -> page (11, 11) -> pixel (11, 89): R≈0, G≈0, B≈255.
+    let bl = pixel(&img, 11, 89);
+    assert!(
+        bl[0] < 15 && bl[1] < 15 && bl[2] > 240,
+        "bottom-left expected blue, got {bl:?}"
+    );
+
+    // Near domain (1, 0) -> page (89, 11) -> pixel (89, 89): R≈255, G≈0, B≈0.
+    let br = pixel(&img, 89, 89);
+    assert!(
+        br[0] > 240 && br[1] < 15 && br[2] < 15,
+        "bottom-right expected red, got {br:?}"
+    );
+
+    // Near domain (0, 1) -> page (11, 89) -> pixel (11, 11): R≈0, G≈255, B≈255 (cyan).
+    let tl = pixel(&img, 11, 11);
+    assert!(
+        tl[0] < 15 && tl[1] > 240 && tl[2] > 240,
+        "top-left expected cyan, got {tl:?}"
+    );
+
+    // Near domain (1, 1) -> page (89, 89) -> pixel (89, 11): R≈255, G≈255, B≈0 (yellow).
+    let tr = pixel(&img, 89, 11);
+    assert!(
+        tr[0] > 240 && tr[1] > 240 && tr[2] < 15,
+        "top-right expected yellow, got {tr:?}"
+    );
+
+    // Center of domain (0.5, 0.5) -> page (50, 50) -> pixel (50, 50): (~128, ~128, ~128).
+    let mid = pixel(&img, 50, 50);
+    assert!(
+        mid[0].abs_diff(128) <= 6 && mid[1].abs_diff(128) <= 6 && mid[2].abs_diff(128) <= 6,
+        "center expected mid-gray, got {mid:?}"
+    );
+}
+
+#[test]
+fn type1_shading_sampled_2in_3out_as_shading_pattern() {
+    // 2-in, 3-out Type 0 sampled function (2×2 grid, 8 bits/sample):
+    // In PDF Table 40, index varies fastest in input 0 (x), then input 1 (y):
+    //   (x=0, y=0) -> [255, 0, 0]   (red)
+    //   (x=1, y=0) -> [0, 255, 0]   (green)
+    //   (x=0, y=1) -> [0, 0, 255]   (blue)
+    //   (x=1, y=1) -> [255, 255, 0] (yellow)
+    let samples: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+    let content = "/Pattern cs /P1 scn 0 0 100 100 re f";
+
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let push_obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &[u8]| {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    };
+
+    push_obj(
+        &mut out,
+        &mut offsets,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    push_obj(
+        &mut out,
+        &mut offsets,
+        2,
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    );
+    push_obj(
+        &mut out,
+        &mut offsets,
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Pattern << /P1 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    push_obj(
+        &mut out,
+        &mut offsets,
+        4,
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    push_obj(
+        &mut out,
+        &mut offsets,
+        5,
+        b"<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>",
+    );
+    push_obj(
+        &mut out,
+        &mut offsets,
+        6,
+        b"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function 7 0 R >>",
+    );
+    let mut fn_obj = format!(
+        "<< /FunctionType 0 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Size [2 2] /BitsPerSample 8 /Length {} >>\nstream\n",
+        samples.len()
+    )
+    .into_bytes();
+    fn_obj.extend_from_slice(&samples);
+    fn_obj.extend_from_slice(b"\nendstream");
+    push_obj(&mut out, &mut offsets, 7, &fn_obj);
+
+    let startxref = out.len();
+    out.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{startxref}\n%%EOF\n").as_bytes(),
+    );
+
+    let img = render_pdf(&out);
+    // (x≈0, y≈0) -> pixel (2, 98): red
+    let bl = pixel(&img, 2, 98);
+    assert!(
+        bl[0] > 235 && bl[1] < 20 && bl[2] < 20,
+        "expected red at (0,0), got {bl:?}"
+    );
+    // (x≈1, y≈0) -> pixel (98, 98): green
+    let br = pixel(&img, 98, 98);
+    assert!(
+        br[0] < 20 && br[1] > 235 && br[2] < 20,
+        "expected green at (1,0), got {br:?}"
+    );
+    // (x≈0, y≈1) -> pixel (2, 2): blue
+    let tl = pixel(&img, 2, 2);
+    assert!(
+        tl[0] < 20 && tl[1] < 20 && tl[2] > 235,
+        "expected blue at (0,1), got {tl:?}"
+    );
+    // (x≈1, y≈1) -> pixel (98, 2): yellow
+    let tr = pixel(&img, 98, 2);
+    assert!(
+        tr[0] > 235 && tr[1] > 235 && tr[2] < 20,
+        "expected yellow at (1,1), got {tr:?}"
+    );
+}
