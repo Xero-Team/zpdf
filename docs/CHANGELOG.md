@@ -52,6 +52,13 @@
     with a rectangular text warp where possible and rasterizes mixed scales
     and clipped artwork using the scaled outlines.
 
+### Content (`zpdf-content`)
+
+- Validate candidate `EI` terminators for filtered inline images in
+  `ContentTokenizer::scan_for_ei` with a bounded content-operator and
+  non-ASCII binary look-ahead so payloads containing ` EI ` no longer truncate
+  the inline image prematurely. (#178)
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new

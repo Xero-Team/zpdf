@@ -585,6 +585,8 @@ impl<'a> ContentTokenizer<'a> {
     fn scan_for_ei(&self, start: usize) -> usize {
         let data = self.data;
         let mut i = start;
+        let mut fallback: Option<usize> = None;
+
         while i + 2 <= data.len() {
             if &data[i..i + 2] == b"EI" {
                 let prev_ws = i == start || is_whitespace(data[i - 1]);
@@ -595,13 +597,257 @@ impl<'a> ContentTokenizer<'a> {
                     if end > start && is_whitespace(data[end - 1]) {
                         end -= 1;
                     }
-                    return end;
+                    fallback = Some(end);
+
+                    // Validate that bytes following this candidate `EI` look
+                    // like a real PDF content stream rather than remaining
+                    // filtered inline-image payload (Issue #178; reference:
+                    // hayro-syntax `src/content/mod.rs`).
+                    let tail = &data[i + 2..];
+                    if tail_looks_like_content(tail) && !has_binary_or_stray_ei_before_next_bi(tail)
+                    {
+                        return end;
+                    }
                 }
             }
             i += 1;
         }
-        data.len()
+        fallback.unwrap_or(data.len())
     }
+}
+
+/// Bounded look-ahead verifying that `tail` (immediately after a candidate `EI`)
+/// begins with syntactically valid PDF content stream operators rather than
+/// remaining filtered inline-image data.
+fn tail_looks_like_content(tail: &[u8]) -> bool {
+    const MAX_CHECK_BYTES: usize = 4096;
+    const MAX_CHECK_OPS: usize = 20;
+    const MAX_CHECK_TOKENS: usize = 128;
+
+    let mut tok = ContentTokenizer::new(tail);
+    let mut ops = 0usize;
+    let mut tokens = 0usize;
+    let mut pending_operands = 0usize;
+    let mut compat_depth = 0usize;
+
+    while ops < MAX_CHECK_OPS && tokens < MAX_CHECK_TOKENS && tok.pos < MAX_CHECK_BYTES {
+        tok.skip_whitespace();
+        if tok.is_eof() {
+            return tok.diagnostics().malformed_content == 0 && (pending_operands == 0 || ops > 0);
+        }
+        if looks_like_inline_image_start(tail, tok.pos) {
+            return tok.diagnostics().malformed_content == 0 && pending_operands == 0;
+        }
+        let before_malformed = tok.diagnostics().malformed_content;
+        let Some(token) = tok.next_borrowed_recovering() else {
+            return false;
+        };
+        if tok.diagnostics().malformed_content > before_malformed {
+            return false;
+        }
+        tokens += 1;
+        match token {
+            BorrowedContentToken::Operand(_) => {
+                pending_operands += 1;
+            }
+            BorrowedContentToken::Operator(op) => {
+                let op_str = op.as_ref();
+                if op_str == "BX" {
+                    compat_depth += 1;
+                } else if op_str == "EX" {
+                    if compat_depth == 0 {
+                        return false;
+                    }
+                    compat_depth -= 1;
+                } else if compat_depth == 0 && !is_standard_pdf_operator(op_str) {
+                    return false;
+                }
+                ops += 1;
+                pending_operands = 0;
+            }
+            BorrowedContentToken::InlineImage { .. } => {
+                // Handled above without recursion via `looks_like_inline_image_start`.
+                return false;
+            }
+        }
+    }
+
+    tok.diagnostics().malformed_content == 0 && (ops > 0 || tokens > 0)
+}
+
+/// Bounded scan after a candidate `EI` checking whether non-ASCII binary bytes
+/// or another standalone `EI` appear outside literal strings, comments, and
+/// names before EOF or the start of another inline image (`BI`).
+fn has_binary_or_stray_ei_before_next_bi(tail: &[u8]) -> bool {
+    const MAX_LOOKAHEAD_BYTES: usize = 64 * 1024;
+    let limit = tail.len().min(MAX_LOOKAHEAD_BYTES);
+
+    let mut pos = 0usize;
+    let mut string_depth = 0usize;
+    let mut escaped = false;
+    let mut in_comment = false;
+    let mut in_name = false;
+
+    while pos < limit {
+        let b = tail[pos];
+        if in_comment {
+            if b == b'\r' || b == b'\n' {
+                in_comment = false;
+            }
+            pos += 1;
+            continue;
+        }
+        if string_depth > 0 {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'(' {
+                string_depth += 1;
+            } else if b == b')' {
+                string_depth -= 1;
+            }
+            pos += 1;
+            continue;
+        }
+        if in_name {
+            if is_whitespace(b) || is_delimiter(b) {
+                in_name = false;
+                continue;
+            }
+            pos += 1;
+            continue;
+        }
+
+        match b {
+            b'%' => {
+                in_comment = true;
+                pos += 1;
+            }
+            b'(' => {
+                string_depth = 1;
+                pos += 1;
+            }
+            b'/' => {
+                in_name = true;
+                pos += 1;
+            }
+            b if !b.is_ascii() => return true,
+            b'B' if pos + 2 <= tail.len()
+                && tail[pos + 1] == b'I'
+                && (pos == 0 || is_whitespace(tail[pos - 1]) || is_delimiter(tail[pos - 1]))
+                && looks_like_inline_image_start(tail, pos) =>
+            {
+                // Reached a legitimate subsequent inline image before any
+                // binary data or stray `EI`.
+                return false;
+            }
+            b'E' if pos + 2 <= tail.len()
+                && tail[pos + 1] == b'I'
+                && (pos == 0 || is_whitespace(tail[pos - 1]))
+                && (pos + 2 >= tail.len()
+                    || is_whitespace(tail[pos + 2])
+                    || is_delimiter(tail[pos + 2])) =>
+            {
+                // A standalone `EI` outside strings/comments and before any `BI`
+                // indicates our earlier candidate was inside the image payload.
+                return true;
+            }
+            _ => pos += 1,
+        }
+    }
+
+    false
+}
+
+/// Returns `true` if `data[pos..]` starts with a token-delimited `BI` followed
+/// by the beginning of an inline-image dictionary (`/Key` or `ID`).
+fn looks_like_inline_image_start(data: &[u8], pos: usize) -> bool {
+    let mut tok = ContentTokenizer::new(&data[pos..]);
+    if !tok.starts_keyword(b"BI") {
+        return false;
+    }
+    tok.pos += 2;
+    tok.skip_whitespace();
+    matches!(tok.peek(), Some(b'/')) || tok.starts_keyword(b"ID")
+}
+
+/// Standard PDF content-stream operators (ISO 32000-1 Table 51 / Table A.1),
+/// excluding `ID` and `EI` which are only valid inside an inline image.
+fn is_standard_pdf_operator(op: &str) -> bool {
+    matches!(
+        op,
+        "w" | "J"
+            | "j"
+            | "M"
+            | "d"
+            | "ri"
+            | "i"
+            | "gs"
+            | "q"
+            | "Q"
+            | "cm"
+            | "m"
+            | "l"
+            | "c"
+            | "v"
+            | "y"
+            | "h"
+            | "re"
+            | "S"
+            | "s"
+            | "f"
+            | "F"
+            | "f*"
+            | "B"
+            | "B*"
+            | "b"
+            | "b*"
+            | "n"
+            | "W"
+            | "W*"
+            | "BT"
+            | "ET"
+            | "Tc"
+            | "Tw"
+            | "Tz"
+            | "TL"
+            | "Tf"
+            | "Tr"
+            | "Ts"
+            | "Td"
+            | "TD"
+            | "Tm"
+            | "T*"
+            | "Tj"
+            | "TJ"
+            | "'"
+            | "\""
+            | "d0"
+            | "d1"
+            | "CS"
+            | "cs"
+            | "SC"
+            | "SCN"
+            | "sc"
+            | "scn"
+            | "G"
+            | "g"
+            | "RG"
+            | "rg"
+            | "K"
+            | "k"
+            | "sh"
+            | "BI"
+            | "Do"
+            | "MP"
+            | "DP"
+            | "BMC"
+            | "BDC"
+            | "EMC"
+            | "BX"
+            | "EX"
+    )
 }
 
 /// Components per sample for an inline image, from its (raw) dict; `None` when the
@@ -897,5 +1143,89 @@ mod tests {
             panic!("expected array operand");
         };
         assert_eq!(items.len(), MAX_RETAINED_OBJECTS);
+    }
+
+    #[test]
+    fn filtered_inline_image_ignores_ei_inside_binary_payload() {
+        // Issue #178: a Flate-filtered inline image whose binary data contains
+        // ` EI ` followed by non-ASCII bytes must not truncate at the first `EI`.
+        let payload: &[u8] = b"\x78\x9c\x01\x08\x00 EI \x80\xff\xfe\x12\x34";
+        let mut stream = b"q BI /W 2 /H 2 /CS /G /BPC 8 /F /Fl ID ".to_vec();
+        stream.extend_from_slice(payload);
+        stream.extend_from_slice(b" EI Q");
+
+        let tokens: Vec<_> = ContentTokenizer::new(&stream).collect();
+        assert_eq!(tokens.len(), 3, "expected q, InlineImage, Q");
+        match &tokens[1] {
+            ContentToken::InlineImage { data, .. } => assert_eq!(data.as_slice(), payload),
+            other => panic!("expected inline image, got {other:?}"),
+        }
+        assert!(matches!(&tokens[2], ContentToken::Operator(op) if op == "Q"));
+    }
+
+    #[test]
+    fn filtered_inline_image_ignores_ei_followed_by_ascii_non_operators() {
+        // Issue #178: ASCII-filtered payload (`/F /AHx` or `/F /A85`) containing
+        // ` EI ` followed by non-content ASCII tokens (e.g. `FF>`) must continue
+        // to the real `EI`.
+        let payload: &[u8] = b"00 EI FF>";
+        let mut stream = b"q BI /W 2 /H 1 /CS /G /BPC 8 /F /AHx ID ".to_vec();
+        stream.extend_from_slice(payload);
+        stream.extend_from_slice(b" EI Q");
+
+        let tokens: Vec<_> = ContentTokenizer::new(&stream).collect();
+        assert_eq!(tokens.len(), 3, "expected q, InlineImage, Q");
+        match &tokens[1] {
+            ContentToken::InlineImage { data, .. } => assert_eq!(data.as_slice(), payload),
+            other => panic!("expected inline image, got {other:?}"),
+        }
+        assert!(matches!(&tokens[2], ContentToken::Operator(op) if op == "Q"));
+    }
+
+    #[test]
+    fn filtered_inline_image_ignores_fake_ei_even_before_valid_looking_op_and_binary() {
+        // Fake ` EI Q ` inside binary payload followed by non-ASCII bytes before
+        // the real ` EI Q `.
+        let payload: &[u8] = b"\x78\x9c EI Q \xfe\xed\xfa\xce";
+        let mut stream = b"q BI /W 2 /H 2 /CS /G /BPC 8 /F /Fl ID ".to_vec();
+        stream.extend_from_slice(payload);
+        stream.extend_from_slice(b" EI Q");
+
+        let tokens: Vec<_> = ContentTokenizer::new(&stream).collect();
+        assert_eq!(tokens.len(), 3, "expected q, InlineImage, Q");
+        match &tokens[1] {
+            ContentToken::InlineImage { data, .. } => assert_eq!(data.as_slice(), payload),
+            other => panic!("expected inline image, got {other:?}"),
+        }
+        assert!(matches!(&tokens[2], ContentToken::Operator(op) if op == "Q"));
+    }
+
+    #[test]
+    fn back_to_back_filtered_inline_images_and_text_with_ei_tokenize_cleanly() {
+        // Two consecutive filtered inline images where image 2 has non-ASCII
+        // bytes and an embedded ` EI `, followed by a text string containing
+        // non-ASCII bytes and ` EI `. Image 1 must end at its own `EI`, not
+        // merge into image 2, and image 2 must end before `BT (...) Tj ET`.
+        let payload1: &[u8] = b"\x78\x9c\x01\x02\x03";
+        let payload2: &[u8] = b"\x78\x9c EI \x90\xa0\xb0";
+
+        let mut stream = b"q BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID ".to_vec();
+        stream.extend_from_slice(payload1);
+        stream.extend_from_slice(b" EI Q q BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID ");
+        stream.extend_from_slice(payload2);
+        stream.extend_from_slice(b" EI Q BT (caf\xe9 EI ok) Tj ET");
+
+        let tokens: Vec<_> = ContentTokenizer::new(&stream).collect();
+        let images: Vec<&[u8]> = tokens
+            .iter()
+            .filter_map(|t| match t {
+                ContentToken::InlineImage { data, .. } => Some(data.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, vec![payload1, payload2]);
+        assert!(tokens.iter().any(
+            |t| matches!(t, ContentToken::Operand(PdfObject::String(s)) if s.0 == b"caf\xe9 EI ok")
+        ));
     }
 }

@@ -18819,4 +18819,44 @@ mod tests {
         assert!((rules[0].start - 40.0).abs() < 1e-6);
         assert!((rules[0].end - 240.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn filtered_flate_inline_image_containing_ei_decodes_complete_pixels() {
+        // Issue #178: a valid zlib stored block encoding the 4 grayscale pixels
+        // [0x20, 0x45, 0x49, 0x20] (" EI ") embeds literal ` EI ` inside the
+        // filtered stream. ContentInterpreter must decode all 4 pixels intact.
+        let flate_payload: &[u8] = &[
+            0x78, 0x01, // zlib header
+            0x01, // BFINAL=1, BTYPE=00 (stored)
+            0x04, 0x00, 0xFB, 0xFF, // LEN=4, NLEN=!4
+            b' ', b'E', b'I', b' ', // 2x2 DeviceGray pixels
+            0x02, 0x05, 0x00, 0xCF, // Adler-32(b" EI ")
+        ];
+        let mut stream = b"q 20 0 0 20 0 0 cm BI /W 2 /H 2 /CS /G /BPC 8 /F /Fl ID ".to_vec();
+        stream.extend_from_slice(flate_payload);
+        stream.extend_from_slice(b" EI Q");
+
+        let mut images = zpdf_image::ImageCache::new();
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_images(&mut images)
+            .interpret(&stream);
+        let img_id = dl
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                RenderCommand::DrawImage(draw) => Some(draw.image_id),
+                _ => None,
+            })
+            .expect("Flate inline image containing ` EI ` must decode without truncating");
+        let decoded = images.get(img_id).expect("decoded inline image in cache");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        let grays: Vec<u8> = decoded
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0])
+            .collect();
+        assert_eq!(grays, vec![0x20, 0x45, 0x49, 0x20]);
+    }
 }
