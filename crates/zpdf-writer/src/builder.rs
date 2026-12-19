@@ -563,7 +563,7 @@ impl DocumentMetadata {
 }
 
 /// Validate an ISO 32000-1 §7.9.4 PDF date string:
-/// `D:YYYY[MM[DD[HH[mm[SS[Z[00['[00[']]]|(+|-)HH'[mm[']]]]]]]]`.
+/// `D:YYYY[MM[DD[HH[mm[SS[Z|(+|-)HH'mm[']]]]]]]`.
 fn validate_pdf_date(date: &str, field: &str) -> Result<()> {
     let invalid = |reason: &str| {
         zpdf_core::Error::Io(std::io::Error::new(
@@ -670,29 +670,27 @@ fn validate_pdf_date(date: &str, field: &str) -> Result<()> {
         return Ok(());
     }
 
-    // Optional timezone: `Z` (optionally `Z00'` / `Z00'00` / `Z00'00'`) or
-    // `(+|-)HH'` / `(+|-)HH'mm` / `(+|-)HH'mm'`.
+    // Optional timezone: bare `Z`, or `(+|-)HH'mm` / `(+|-)HH'mm'`.
     let tz = &bytes[pos..];
     match tz[0] {
         b'Z' => {
-            if tz == b"Z" || tz == b"Z00'" || tz == b"Z00'00" || tz == b"Z00'00'" {
+            if tz == b"Z" {
                 Ok(())
             } else {
-                Err(invalid("invalid UTC timezone suffix"))
+                Err(invalid(
+                    "UTC timezone 'Z' must not be followed by offset fields",
+                ))
             }
         }
         b'+' | b'-' => {
             if tz.len() < 4 || tz[3] != b'\'' {
-                return Err(invalid("timezone offset must follow (+|-)HH'[mm[']]"));
+                return Err(invalid("timezone offset must follow (+|-)HH'mm[']"));
             }
             let tz_h = parse_digits(&tz[1..3]).ok_or_else(|| invalid("invalid timezone hour"))?;
             if tz_h > 23 {
                 return Err(invalid("timezone hour out of range 00..=23"));
             }
             let rest = &tz[4..];
-            if rest.is_empty() {
-                return Ok(());
-            }
             if rest.len() == 2 || (rest.len() == 3 && rest[2] == b'\'') {
                 let tz_m =
                     parse_digits(&rest[..2]).ok_or_else(|| invalid("invalid timezone minute"))?;
@@ -701,7 +699,7 @@ fn validate_pdf_date(date: &str, field: &str) -> Result<()> {
                 }
                 Ok(())
             } else {
-                Err(invalid("invalid timezone minute suffix"))
+                Err(invalid("timezone offset must include two-digit minutes"))
             }
         }
         _ => Err(invalid("unexpected trailing characters")),
