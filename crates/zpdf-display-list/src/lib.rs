@@ -2342,7 +2342,9 @@ mod tests {
             ..PositionedGlyph::default()
         };
         assert_eq!(glyph.code_len, 0);
-        assert_eq!(std::mem::size_of::<PositionedGlyph>(), 20);
+        assert_eq!(glyph.x_scale, 1.0);
+        assert_eq!(glyph.effective_x_scale(), 1.0);
+        assert_eq!(std::mem::size_of::<PositionedGlyph>(), 24);
     }
 
     #[test]
@@ -2428,6 +2430,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -2580,14 +2583,14 @@ pub struct GlyphRun {
     pub h_scale: f32,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct PositionedGlyph {
     pub glyph_id: u16,
     /// Source byte length of `code` in the PDF text string (`1..=4`), or `0`
     /// when unspecified by a synthetic caller (or via `..PositionedGlyph::default()`),
     /// in which case exporters infer the byte width from the logical font's
     /// CMap or `/ToUnicode` table. Fits in the alignment padding after
-    /// `glyph_id` without increasing struct size (20 bytes).
+    /// `glyph_id`.
     pub code_len: u8,
     /// Raw big-endian source character code bytes from the PDF string (before
     /// CID/CMap mapping). `/ToUnicode` CMaps are keyed by these packed source
@@ -2597,6 +2600,40 @@ pub struct PositionedGlyph {
     pub x: f32,
     pub y: f32,
     pub advance: f32,
+    /// Per-glyph horizontal stretch factor applied to the glyph outline shape
+    /// on top of [`GlyphRun::h_scale`] (`1.0` for embedded fonts; `pdf_width /
+    /// substitute_advance` when a non-embedded font is rendered with a
+    /// substituted face whose metrics differ from the PDF `/Widths`).
+    /// Non-positive or non-finite values normalize to `1.0` via
+    /// [`Self::effective_x_scale`].
+    pub x_scale: f32,
+}
+
+impl Default for PositionedGlyph {
+    fn default() -> Self {
+        Self {
+            glyph_id: 0,
+            code_len: 0,
+            code: 0,
+            x: 0.0,
+            y: 0.0,
+            advance: 0.0,
+            x_scale: 1.0,
+        }
+    }
+}
+
+impl PositionedGlyph {
+    /// Sanitized per-glyph horizontal stretch factor: returns `self.x_scale`
+    /// when finite and strictly positive, otherwise `1.0`.
+    #[inline]
+    pub fn effective_x_scale(&self) -> f32 {
+        if self.x_scale.is_finite() && self.x_scale > 0.0 {
+            self.x_scale
+        } else {
+            1.0
+        }
+    }
 }
 
 // -- Image --

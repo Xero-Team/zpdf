@@ -4483,8 +4483,10 @@ fn compute_commands_bounds(
                         continue;
                     }
                     saw_paint = true;
+                    let glyph_h_scale = run.h_scale * glyph.effective_x_scale();
                     let mut include_outline = |gx: f64, gy: f64| -> bool {
-                        let tx = (gx as f32 / upem * run.font_size * run.h_scale + glyph.x) as f64;
+                        let tx =
+                            (gx as f32 / upem * run.font_size * glyph_h_scale + glyph.x) as f64;
                         let ty = (gy as f32 / upem * run.font_size + glyph.y) as f64;
                         let page_x = run.transform.a * tx + run.transform.c * ty + run.transform.e;
                         let page_y = run.transform.b * tx + run.transform.d * ty + run.transform.f;
@@ -7977,6 +7979,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 6.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::black()),
                 alpha: 1.0,
@@ -8066,6 +8069,7 @@ mod export_tests {
                 x: 100.0,
                 y: 100.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -8138,6 +8142,7 @@ mod export_tests {
                     x: 100.0,
                     y: 100.0,
                     advance: 6.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 8,
@@ -8146,6 +8151,7 @@ mod export_tests {
                     x: 106.0,
                     y: 100.0,
                     advance: 6.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Solid(Color::black()),
@@ -8216,6 +8222,7 @@ mod export_tests {
                 x: 100.0,
                 y: 100.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -8265,6 +8272,7 @@ mod export_tests {
                 x: 100.0,
                 y: 100.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -9730,6 +9738,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 12.0,
+                        x_scale: 1.0,
                     },
                     PositionedGlyph {
                         glyph_id: 66,
@@ -9738,6 +9747,7 @@ mod export_tests {
                         x: 12.0,
                         y: 0.0,
                         advance: 12.0,
+                        x_scale: 1.0,
                     },
                 ],
                 paint: Paint::Solid(Color::black()),
@@ -10001,6 +10011,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 36.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::white()),
             alpha: 1.0,
@@ -10771,6 +10782,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 40.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::rgb(1.0, 0.0, 0.0)),
                 alpha: 1.0,
@@ -10899,6 +10911,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 40.0,
+                        x_scale: 1.0,
                     },
                     PositionedGlyph {
                         glyph_id: 66,
@@ -10907,6 +10920,7 @@ mod export_tests {
                         x: 60.0,
                         y: 0.0,
                         advance: 40.0,
+                        x_scale: 1.0,
                     },
                 ],
                 paint: Paint::Solid(Color::rgb(1.0, 0.0, 0.0)),
@@ -17431,6 +17445,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 16.0,
+                x_scale: 1.0,
             }],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::black()),
             alpha: 1.0,
@@ -17583,6 +17598,7 @@ mod export_tests {
                             x: 0.0,
                             y: 0.0,
                             advance: 10.0,
+                            x_scale: 1.0,
                         }],
                         paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::black()),
                         alpha: 1.0,
@@ -17676,6 +17692,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 1.0,
@@ -17964,6 +17981,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 30.0,
+                        x_scale: 1.0,
                     },
                     zpdf_display_list::PositionedGlyph {
                         glyph_id: 0,
@@ -17972,6 +17990,7 @@ mod export_tests {
                         x: 30.0,
                         y: 0.0,
                         advance: 30.0,
+                        x_scale: 1.0,
                     },
                 ],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
@@ -18396,6 +18415,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 10.0,
+                        x_scale: 1.0,
                     }],
                     paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                     alpha: 1.0,
@@ -18569,6 +18589,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: 30.0,
+                        x_scale: 1.0,
                     },
                     zpdf_display_list::PositionedGlyph {
                         glyph_id: 0,
@@ -18577,6 +18598,7 @@ mod export_tests {
                         x: 30.0,
                         y: 0.0,
                         advance: 30.0,
+                        x_scale: 1.0,
                     },
                 ],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
@@ -18810,6 +18832,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 1.0,
@@ -18836,6 +18859,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::black()),
                 alpha: 1.0,
@@ -19226,6 +19250,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 30.0,
+                x_scale: 1.0,
             }],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::rgb(1.0, 0.0, 0.0)),
             alpha: 1.0,
@@ -19244,6 +19269,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 30.0,
+                x_scale: 1.0,
             }],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
             alpha: 1.0,
@@ -19292,6 +19318,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 },
                 zpdf_display_list::PositionedGlyph {
                     glyph_id: 0,
@@ -19300,6 +19327,7 @@ mod export_tests {
                     x: 30.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::rgb(1.0, 0.0, 0.0)),
@@ -19425,6 +19453,7 @@ mod export_tests {
                         x: 0.0,
                         y: 0.0,
                         advance: width as f32,
+                        x_scale: 1.0,
                     }],
                     paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                     alpha,
@@ -19831,6 +19860,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 200.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 1.0,
@@ -19861,6 +19891,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 40.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 1.0,
@@ -20058,6 +20089,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::white()),
                 alpha: 1.0,
@@ -20147,6 +20179,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 0.5,
@@ -20166,6 +20199,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 30.0,
+                x_scale: 1.0,
             }],
             paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
             alpha: 1.0,
@@ -20214,6 +20248,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint: zpdf_display_list::Paint::Solid(zpdf_display_list::Color::gray(0.5)),
                 alpha: 0.5,
@@ -21493,6 +21528,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 24.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(tiling),
             alpha: 0.5,
@@ -21754,6 +21790,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: b'K' as u16,
@@ -21762,6 +21799,7 @@ mod export_tests {
                     x: 10.0,
                     y: 0.0,
                     advance: 10.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Solid(Color::black()),
@@ -21781,6 +21819,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 24.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(tiling),
             alpha: 1.0,
@@ -22025,6 +22064,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 24.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(tiling),
             alpha: 1.0,
@@ -22107,6 +22147,7 @@ mod export_tests {
                 x: (i % 25) as f32 * 4.0,
                 y: (i / 25) as f32 * 4.0,
                 advance: 4.0,
+                x_scale: 1.0,
             })
             .collect();
         let run = GlyphRun {
@@ -22246,6 +22287,7 @@ mod export_tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 60.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: gid_b,
@@ -22254,6 +22296,7 @@ mod export_tests {
                     x: 60.0,
                     y: 0.0,
                     advance: 12.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Solid(Color::black()),
@@ -22595,6 +22638,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 8.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -22818,6 +22862,7 @@ mod export_tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(tiling),
             alpha: 1.0,
@@ -22865,6 +22910,80 @@ mod export_tests {
         assert!(
             px[0] < 15 && px[1] < 15 && px[2] > 240 && px[3] > 240,
             "flattened PPTX image at x=80% (glyph x=2000) must preserve extended blue, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn pptx_flattened_glyph_honours_per_glyph_x_scale_in_bounds_and_raster() {
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            std::sync::Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        let build_width_emu = |x_scale: f32, advance: f32| -> i64 {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 100.0));
+            // Wrap in a Multiply blend group so PPTX flattens the glyph through
+            // outline bounds + CpuRenderer rasterization.
+            dl.push(RenderCommand::PushBlendGroup {
+                blend_mode: zpdf_display_list::BlendMode::Multiply,
+                isolated: true,
+                knockout: false,
+                bounds: Rect::new(0.0, 0.0, 200.0, 100.0),
+                alpha: 1.0,
+                mask: None,
+            });
+            dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+                font_id,
+                font_size: 40.0,
+                glyphs: vec![PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 10.0,
+                    y: 20.0,
+                    advance,
+                    x_scale,
+                }],
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+                transform: Matrix::identity(),
+                h_scale: 1.0,
+            }));
+            dl.push(RenderCommand::PopBlendGroup);
+            let (slide, _) = display_list_to_slide_internal(
+                &dl,
+                0,
+                &fonts,
+                &ImageCache::new(),
+                &ConversionOptions::default(),
+                Some(zpdf_render_cpu::DEFAULT_RENDER_BUDGET),
+                None,
+            )
+            .expect("pptx slide");
+            slide
+                .elements
+                .iter()
+                .find_map(|e| match e.base() {
+                    SlideElement::Image { width_emu, .. } => Some(*width_emu),
+                    _ => None,
+                })
+                .expect("flattened image element")
+        };
+
+        let w_stretched = build_width_emu(2.0, 80.0) as f64;
+        let w_native = build_width_emu(1.0, 40.0) as f64;
+        assert!(
+            w_stretched > w_native * 1.6,
+            "2x stretched PPTX flattened glyph width ({w_stretched}) must reflect x_scale vs native ({w_native})"
         );
     }
 }

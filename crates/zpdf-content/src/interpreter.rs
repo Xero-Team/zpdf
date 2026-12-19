@@ -10591,6 +10591,11 @@ impl<'a> ContentInterpreter<'a> {
         // Vertical runs: text-space horizontal extent of the glyph column.
         let mut column = (f32::INFINITY, f32::NEG_INFINITY);
 
+        let sub_lookup = font_and_id
+            .map(|(_, f)| f)
+            .filter(|f| f.is_substitute && !f.is_type3())
+            .map(|f| f.substitute_advance_lookup());
+
         if is_two_byte {
             // Composite font: segment codes through the /Encoding CMap
             // (Identity-H semantics when absent) and map code → CID → glyph.
@@ -10673,6 +10678,7 @@ impl<'a> ContentInterpreter<'a> {
                         x: -vx,
                         y: x_offset - vy,
                         advance,
+                        x_scale: 1.0,
                     });
                     x_offset += advance + char_spacing;
                     if len == 1 && code == 32 {
@@ -10680,6 +10686,13 @@ impl<'a> ContentInterpreter<'a> {
                     }
                 } else {
                     let advance = adv_units as f32 * scale_factor * h_scale;
+                    let x_scale = match &sub_lookup {
+                        Some(lookup) => zpdf_font::substitute_width_scale(
+                            adv_units / advance_divisor,
+                            lookup.native_advance_em(glyph_id),
+                        ),
+                        None => 1.0,
+                    };
                     glyphs.push(PositionedGlyph {
                         glyph_id,
                         code_len: raw_len,
@@ -10687,6 +10700,7 @@ impl<'a> ContentInterpreter<'a> {
                         x: x_offset,
                         y: 0.0,
                         advance,
+                        x_scale,
                     });
                     // Per PDF 9.4.4, char/word spacing are inside the ·Th product.
                     x_offset += advance + char_spacing * h_scale;
@@ -10711,7 +10725,7 @@ impl<'a> ContentInterpreter<'a> {
                 let code = byte as u16;
                 // Type3 CharProcs are addressed by character code. Other fonts
                 // require an actual glyph mapping; an unmapped code is .notdef.
-                let (glyph_id, advance) = if let Some((_, glyph)) =
+                let (glyph_id, advance, x_scale) = if let Some((_, glyph)) =
                     previous.filter(|(previous_code, _)| *previous_code == byte)
                 {
                     glyph
@@ -10721,15 +10735,23 @@ impl<'a> ContentInterpreter<'a> {
                         None => font.code_to_gid(code),
                     };
                     let gid = gid.unwrap_or_else(|| if font.is_type3() { code } else { 0 });
-                    let adv = font.simple_glyph_advance(code, gid) as f32 * scale_factor * h_scale;
-                    (gid, adv)
+                    let adv_units = font.simple_glyph_advance(code, gid);
+                    let adv = adv_units as f32 * scale_factor * h_scale;
+                    let xs = match &sub_lookup {
+                        Some(lookup) => zpdf_font::substitute_width_scale(
+                            adv_units / advance_divisor,
+                            lookup.native_advance_em(gid),
+                        ),
+                        None => 1.0,
+                    };
+                    (gid, adv, xs)
                 } else {
-                    (code, font_size * 0.6 * h_scale)
+                    (code, font_size * 0.6 * h_scale, 1.0)
                 };
                 // Font and text-space scale are constant within this operation.
                 // Repeated codes need no repeated cmap parsing or width lookup;
                 // positions and word/character spacing are still applied below.
-                previous = Some((byte, (glyph_id, advance)));
+                previous = Some((byte, (glyph_id, advance, x_scale)));
                 glyphs.push(PositionedGlyph {
                     glyph_id,
                     code_len: 1,
@@ -10737,6 +10759,7 @@ impl<'a> ContentInterpreter<'a> {
                     x: x_offset,
                     y: 0.0,
                     advance,
+                    x_scale,
                 });
                 x_offset += advance + char_spacing * h_scale;
                 // Word spacing applies only to the single-byte code 32.
@@ -10960,6 +10983,7 @@ impl<'a> ContentInterpreter<'a> {
                 combined,
                 font_size,
                 h_scale,
+                vertical,
                 repair,
                 unreadable_embedded,
             );
@@ -11325,6 +11349,7 @@ impl<'a> ContentInterpreter<'a> {
     /// Keep optional fallback and clipping state off the main decoding stack.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn paint_positioned_text(
         &mut self,
         bytes: &[u8],
@@ -11332,6 +11357,7 @@ impl<'a> ContentInterpreter<'a> {
         combined: Matrix,
         font_size: f32,
         h_scale: f32,
+        vertical: bool,
         repair: bool,
         unreadable_embedded: bool,
     ) {
@@ -11368,7 +11394,16 @@ impl<'a> ContentInterpreter<'a> {
         }
 
         let resolved_runs = self.current_font_id.and_then(|font_id| {
-            self.resolve_text_glyphs(font_id, bytes, &mut glyphs, repair, unreadable_embedded)
+            self.resolve_text_glyphs(
+                font_id,
+                bytes,
+                &mut glyphs,
+                font_size,
+                h_scale,
+                vertical,
+                repair,
+                unreadable_embedded,
+            )
         });
 
         // Text render modes 4–7 also *add the glyph outlines to the clipping
@@ -11611,11 +11646,15 @@ impl<'a> ContentInterpreter<'a> {
     /// The absent/empty-provider path allocates no resolution state or vectors.
     /// `repair` marks a show with broken-subset blanks (see `font_repair`):
     /// those draw from a validated page font first, then from the provider.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_text_glyphs(
         &mut self,
         font_id: FontId,
         bytes: &[u8],
         glyphs: &mut Vec<PositionedGlyph>,
+        font_size: f32,
+        h_scale: f32,
+        vertical: bool,
         repair: bool,
         unreadable_embedded: bool,
     ) -> Option<Vec<(FontId, Vec<PositionedGlyph>)>> {
@@ -11836,7 +11875,30 @@ impl<'a> ContentInterpreter<'a> {
             if drawing != original && ids.is_none() {
                 ids = Some(vec![font_id; index]);
             }
-            glyph.glyph_id = drawing.glyph_id;
+            if drawing != original {
+                glyph.glyph_id = drawing.glyph_id;
+                glyph.x_scale = if !vertical
+                    && font_size.is_finite()
+                    && h_scale.is_finite()
+                    && font_size != 0.0
+                    && h_scale != 0.0
+                {
+                    cache
+                        .get(drawing.font_id)
+                        .filter(|f| f.is_substitute && !f.is_type3())
+                        .map(|f| {
+                            let pdf_adv_em =
+                                glyph.advance as f64 / (font_size as f64 * h_scale as f64);
+                            zpdf_font::substitute_width_scale(
+                                pdf_adv_em,
+                                f.native_glyph_advance_em(drawing.glyph_id),
+                            )
+                        })
+                        .unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+            }
             if let Some(ids) = &mut ids {
                 ids.push(drawing.font_id);
             }
@@ -12031,10 +12093,11 @@ fn build_glyph_clip_path(
     let upem = font.units_per_em as f32;
 
     // Glyph-space point (font units, + the glyph's text-space offset) → page.
-    // The shape x carries the horizontal-scaling factor (Th); the offset already
-    // does (it's an accumulated advance), so Th multiplies only the outline term.
-    let to_page = |gx: f64, gy: f64, ox: f32, oy: f32| -> Point {
-        let tx = (gx as f32 / upem * font_size * h_scale + ox) as f64;
+    // The shape x carries the horizontal-scaling factor (Th * glyph.x_scale);
+    // the offset already includes Th (it's an accumulated advance), so horizontal
+    // scaling multiplies only the outline term.
+    let to_page = |gx: f64, gy: f64, ox: f32, oy: f32, glyph_h_scale: f32| -> Point {
+        let tx = (gx as f32 / upem * font_size * glyph_h_scale + ox) as f64;
         let ty = (gy as f32 / upem * font_size + oy) as f64;
         Point::new(tm.a * tx + tm.c * ty + tm.e, tm.b * tx + tm.d * ty + tm.f)
     };
@@ -12065,27 +12128,28 @@ fn build_glyph_clip_path(
             }
         };
         let (ox, oy) = (glyph.x, glyph.y);
+        let glyph_h_scale = h_scale * glyph.effective_x_scale();
         let mut cur = Point::new(0.0, 0.0);
         let out = &mut glyph_path;
         out.clear();
         for cmd in &outline.commands {
             match *cmd {
                 zpdf_font::OutlineCommand::MoveTo(x, y) => {
-                    let p = to_page(x, y, ox, oy);
+                    let p = to_page(x, y, ox, oy, glyph_h_scale);
                     out.move_to(p);
                     track(p, &mut bb);
                     cur = p;
                     any = true;
                 }
                 zpdf_font::OutlineCommand::LineTo(x, y) => {
-                    let p = to_page(x, y, ox, oy);
+                    let p = to_page(x, y, ox, oy, glyph_h_scale);
                     out.line_to(p);
                     track(p, &mut bb);
                     cur = p;
                 }
                 zpdf_font::OutlineCommand::QuadTo(cx, cy, x, y) => {
-                    let c = to_page(cx, cy, ox, oy);
-                    let e = to_page(x, y, ox, oy);
+                    let c = to_page(cx, cy, ox, oy, glyph_h_scale);
+                    let e = to_page(x, y, ox, oy, glyph_h_scale);
                     // Quadratic → cubic: control points at 2/3 toward the quad ctrl.
                     let c1 = Point::new(
                         cur.x + 2.0 / 3.0 * (c.x - cur.x),
@@ -12100,9 +12164,9 @@ fn build_glyph_clip_path(
                     cur = e;
                 }
                 zpdf_font::OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
-                    let c1 = to_page(x1, y1, ox, oy);
-                    let c2 = to_page(x2, y2, ox, oy);
-                    let e = to_page(x, y, ox, oy);
+                    let c1 = to_page(x1, y1, ox, oy, glyph_h_scale);
+                    let c2 = to_page(x2, y2, ox, oy, glyph_h_scale);
+                    let e = to_page(x, y, ox, oy, glyph_h_scale);
                     out.curve_to(c1, c2, e);
                     track(c1, &mut bb);
                     track(c2, &mut bb);
@@ -13862,6 +13926,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 0.0,
+                x_scale: 1.0,
             },
             PositionedGlyph {
                 glyph_id: 42,
@@ -13870,6 +13935,7 @@ mod tests {
                 x: 50.0,
                 y: 0.0,
                 advance: 0.0,
+                x_scale: 1.0,
             },
         ];
         let (path, bounds) =
