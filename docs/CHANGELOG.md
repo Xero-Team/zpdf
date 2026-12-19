@@ -2,6 +2,144 @@
 
 ## Unreleased
 
+### Compatibility
+
+- **Breaking:** exhaustive `zpdf_display_list::PositionedGlyph` struct literals
+  must add `x_scale: 1.0` or use `..PositionedGlyph::default()`. `Default`
+  initializes `x_scale` to `1.0`, and `PositionedGlyph::effective_x_scale()`
+  normalizes non-positive/non-finite values to `1.0`. Struct size changes from
+  20 to 24 bytes. (#159)
+- **Breaking:** constructors of `zpdf_pptx_export::SlideElement::TextBox`
+  must set `fit_to_ink: false` for ordinary auto-fitting text. Exhaustive
+  patterns must include the new field or use `..`. (#159)
+- Exhaustive matches on `zpdf_content::shading::ShadingKind` must handle
+  the new `Function` variant for Type 1 shadings. (#161)
+- **Breaking (`zpdf-content`, pre-1.0):** `shading::ShadingDef` adds
+  `background: Option<[f32; 3]>` and `shading::ShadingKind::Mesh` adds
+  `parametric: Option<MeshParametricEval>`. Replace `MeshVertex { rgb, .. }`
+  with `MeshVertex { color: MeshColor::Rgb(rgb), .. }` for Gouraud colours
+  or use `MeshColor::Parameter(t)` for a decoded `f64` input. (#162)
+- **Breaking (`zpdf-display-list`, pre-1.0):** `StrokeStyle` adds a public
+  `transform: Option<[f32; 4]>` field (defaulting to `None` in
+  `StrokeStyle::default()`) to carry the normalized 2×2 linear part of a
+  non-uniform stroking CTM (`StrokeStyle::from_ctm_linear`,
+  `StrokeStyle::linear_transform`, `StrokeStyle::page_space_width_bound`,
+  `StrokeStyle::transformed`). Exhaustive struct literals must add
+  `transform: None` or `..Default::default()`. (#165)
+
+### Content & Shading (`zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
+
+- Size shading rasters (`sh` and `PatternType 2` shading patterns, ISO 32000-1
+  §8.7.4) from the target render scale via `ContentInterpreter::with_shading_scale`
+  and `PageInterpretOptions::shading_scale`, wired through `zpdf-cli`, `zpdf-wasm`,
+  and `zpdf-benches`. (#163)
+  - Replaces the hardcoded 768 px long-side cap with device-pixel resolution
+    capped by the configured raster pixel budget (`max_page_pixels`,
+    `max_image_pixels`, and `MAX_RASTER_PIXELS`), the remaining image cache
+    capacity, and an 8192 px per-side ceiling. With enough capacity, hard
+    colour stops at 300 DPI span at most 1 device pixel and thumbnail shadings
+    shrink to their device footprint.
+  - Intersects shading raster regions with the visible clip/page box and
+    `ShadingDef::finite_geometry_bounds()` (meshes and non-extended radial
+    shadings) so small meshes no longer rasterize across the full clip or page.
+  - Aligns page shadings to the output pixel grid even under fractional
+    clips. Tiling patterns sample in cell coordinates, so translating the
+    pattern preserves its detail. Without a target scale, finite crops
+    retain the original sampling grid.
+  - Handles triangle fans in tiny thumbnails and fills shared edges
+    without gaps even when adjacent triangles have different winding.
+  - Narrows scanlines for thin diagonal triangles, checks the page deadline
+    during rasterization and reduces mesh resolution when needed to fit
+    the fixed scan budget. The separate overlap limit still applies on all
+    targets including WebAssembly.
+
+### Content and rendering (`zpdf-content`)
+
+- Support function-based (Type 1) shadings per ISO 32000-1 §8.7.4.5.2 (both
+  via `sh` and `PatternType 2` shading patterns, as well as Type 3 glyph
+  streams). Samples 2-input PDF functions (single n-output function or array of
+  n 1-output functions) over `/Domain` mapped through `/Matrix` and the active
+  CTM/pattern matrix into the shading raster. Outside `/Domain`, shading
+  patterns use their optional `/Background` and direct `sh` leaves the page
+  unchanged. The foreground uses its own sample grid within the configured
+  image pixel and function evaluation limits. Pattern strokes use stroking
+  opacity. Type 3 glyphs retain stream-backed tint transforms, including
+  stitching functions, for standalone replay. Separation and
+  DeviceN spaces with only `/None` colorants produce no marks. (#161)
+- Interpolate the scalar `/Function` parameter `t` across mesh shadings
+  (Types 4–7) and evaluate `/Function` per rasterized pixel (with a per-row
+  cache) instead of pre-resolving vertex RGBs, preserving intermediate colours
+  for stitching and non-linear functions per ISO 32000-1 §8.7.4.5.5–§8.7.4.5.8.
+  Scale expensive meshes to fit the evaluation budget. (#162)
+- Honour shading dictionary `/Background` when painted as a `PatternType 2`
+  shading pattern (while keeping `sh` unaffected per ISO 32000-1 Table 78 Note
+  1). For Types 2–7, apply `/BBox` as an antialiased vector clip to the
+  shading layer, leaving the background visible outside the box. Apply the
+  outer shape coverage and fill or stroke opacity once to the composed
+  pattern. (#162)
+
+### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
+
+- Stretch substituted non-embedded glyphs horizontally to match declared PDF
+  `/Widths` (and `/W` / `/DW` / Standard-14 metrics) instead of leaving each
+  glyph at its substitute face's native outline width. (#159)
+  - Add `PositionedGlyph::x_scale` (`f32`) and `effective_x_scale()`,
+    `LoadedFont::substitute_advance_lookup()`,
+    `LoadedFont::native_glyph_advance_em()`, and
+    `zpdf_font::substitute_width_scale()`.
+  - Compute `x_scale = pdf_advance_em / native_advance_em` in
+    `ContentInterpreter` for substituted primary fonts and draw-time
+    `FontProvider` fallback faces (horizontal writing mode only; embedded and
+    Type 3 fonts remain unstretched at `1.0`), and apply it to text clipping
+    and stroked text (`build_glyph_clip_path`).
+  - Resolve synthesized Standard 14 metrics by glyph name after applying
+    `/Encoding` and `/Differences`. Reuse one advance lookup per drawing
+    font within a show, including alternating fallback faces.
+  - Honour `PositionedGlyph::effective_x_scale()` consistently across CPU
+    rendering, wgpu GPU rendering (including independent x/y glyph atlas keys),
+    SVG export, and PPTX export. PPTX keeps uniformly scaled text editable
+    with a rectangular text warp where possible and rasterizes mixed scales
+    and clipped artwork using the scaled outlines.
+
+### Performance (`zpdf-render-cpu`)
+
+- Elide associative `Normal` transparency groups and bound retained offscreen
+  blend surfaces to their device-space content extent in `CpuRenderer`
+  (`render_display_list`, soft-mask rasterization, and tiling cell rendering).
+  (#204)
+  - Draw eligible full-opacity isolated `Normal` groups directly on the
+    target when they contribute at most one paint or composite. Retain
+    intermediate surfaces for repeated paints to preserve 8-bit rounding.
+  - Composite pixel-aligned solid rectangles from one premultiplied pixel
+    and reuse the source bytes of unfiltered image copies. Keep rounding for
+    fractional coverage, nested opacity and backdrop interpolation. Soft masks
+    with a transfer function preserve rounding throughout their contents.
+  - Skip fully clipped groups and crop retained surfaces when the clip and
+    scratch budgets allow. Account for transformed pen widths and retain
+    the parent window for viewport-dependent dashes, transformed stroke
+    clips and Type 3 glyph programs with unknown clip requirements.
+    Keep a common parent window for repeated
+    soft masks and share coverage when the remaining nesting limit can fit
+    the entire mask, including backdrop-independent tiling cells. Round
+    clipped crops up to reusable sizes. Index cleared clip masks by size
+    so banded rendering can reuse or evict them without scanning the page
+    pool. Retain at most one band of incompatible mask sizes.
+  - Evict incompatible idle surfaces in FIFO order before a new blend-group
+    allocation so slightly different near-page-sized crops cannot accumulate.
+
+### Rendering and content (`zpdf-display-list`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
+
+- Preserve directional stroke widths, caps, joins, and dash lengths under
+  non-uniform (anisotropic or sheared) CTMs per ISO 32000-1 §8.4.3.2 /
+  §8.4.3.6 / §8.5.3.2 instead of collapsing the CTM to an averaged scalar.
+  `ContentInterpreter::stroke_style` attaches the normalized 2×2 linear CTM on
+  `StrokeStyle::transform` for non-uniform transforms (leaving uniform
+  similarity CTMs as `None`), and CPU, wgpu, SVG (matrix-transformed stroke
+  with `vector-effect` off and page-space clips/tiling masks preserved), and
+  PPTX (editable freeform geometry for standalone solid strokes, raster
+  fallback for clipped or composited artwork) backends expand strokes and dashes in
+  pre-transform user space before mapping to device space. (#165)
+
 ### Images & Masks (`zpdf-image`, `zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
 
 - Cap finer `/SMask` and `/Mask` colour-layer upsampling at the draw's

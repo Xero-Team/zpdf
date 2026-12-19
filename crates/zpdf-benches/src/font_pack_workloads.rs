@@ -79,6 +79,7 @@ pub fn assert_cjk(doc: &PdfDocument) -> PageSetup {
     let expected: Vec<_> = TEXT.chars().collect();
     let advances = [15.0, 18.0, 12.0, 22.0];
     let positions = [0.0, 15.0, 33.0, 45.0];
+    let expected_x_scales = [0.75f32, 0.90, 0.60, 1.10];
     let mut count = 0;
     for command in &setup.dl.commands {
         if let zpdf::display_list::RenderCommand::DrawGlyphRun(run) = command {
@@ -96,6 +97,12 @@ pub fn assert_cjk(doc: &PdfDocument) -> PageSetup {
                 assert!(outline.commands.len() > 10, "real CJK outline missing");
                 assert!((glyph.advance - advances[count]).abs() < 0.001);
                 assert!((glyph.x - positions[count]).abs() < 0.001);
+                assert!(
+                    (glyph.x_scale - expected_x_scales[count]).abs() < 0.002,
+                    "CJK cell {count} expected x_scale {}, got {}",
+                    expected_x_scales[count],
+                    glyph.x_scale
+                );
                 count += 1;
             }
         }
@@ -105,10 +112,12 @@ pub fn assert_cjk(doc: &PdfDocument) -> PageSetup {
         .with_fonts(&setup.font_cache)
         .render_display_list(&setup.dl, setup.scale)
         .unwrap();
+    // Baseline is at PDF y = 60 on a 100 pt page (pixel y = 80 at 144 DPI /
+    // scale 2.0), so the 20 pt CJK em box spans roughly pixel y = 40..90.
     for index in 0..4 {
         let x0 = ((10.0 + positions[index]) * setup.scale) as usize;
         let x1 = ((10.0 + positions[index] + advances[index]) * setup.scale) as usize;
-        let ink = (76..126)
+        let ink = (40..90)
             .flat_map(|y| (x0..x1).map(move |x| (y * image.width as usize + x) * 4))
             .filter(|&offset| image.data[offset] < 128)
             .count();

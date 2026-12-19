@@ -86,7 +86,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p zpdf --features gpu-render \
-            --test gpu_acceptance --test gpu_overprint --test gpu_softmask \
+            --test gpu_acceptance --test gpu_overprint --test gpu_softmask --test non_uniform_stroke \
             -- --nocapture 2>&1 | tee gpu-oracle.log
           # Mixed-face fallback glyphs must land in the same cells as on the CPU.
           cargo test -p zpdf-benches --features gpu-render --test font_fallback \
