@@ -17,9 +17,9 @@
     with a transfer function preserve rounding throughout their contents.
   - Skip fully clipped groups and crop retained surfaces when the clip and
     scratch budgets allow. Keep parent dimensions for Type 3 glyph programs
-    with unknown clip requirements. Reuse shared soft-mask scans, coverage
-    planes for matching device windows and depths, and cleared clip masks
-    for matching surface sizes within the page budgets.
+    with unknown clip requirements. Keep a common parent window for repeated
+    soft masks so sibling crops can reuse coverage at the same depth. Round
+    crops containing clips up to reusable sizes to limit mask allocations.
   - Evict incompatible idle surfaces in FIFO order before a new blend-group
     allocation so slightly different near-page-sized crops cannot accumulate.
 

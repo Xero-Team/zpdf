@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zpdf_core::{ParseLimits, Point, Rect};
@@ -234,9 +234,9 @@ impl SoftMaskPlaneKey {
 /// addresses form [`SoftMaskPlaneKey`], preventing freed-address aliasing.
 type SoftMaskPlaneEntry = (Arc<DisplayList>, Option<Arc<[u8; 256]>>, Arc<[u8]>);
 
-/// Local to one execution of a borrowed command slice. The slice keeps every
-/// reachable mask list alive. Depth matters because the walk has a depth cap.
-type MaskOffsetCache = HashMap<(*const DisplayList, usize), bool>;
+/// Whether a mask needs its parent window, keyed by list and scan depth.
+/// The borrowed command slice keeps every reachable list alive for this pass.
+type MaskBoundsCache = HashMap<(*const DisplayList, usize), bool>;
 
 /// Identity of a rasterized [`TilingPattern`] cell pixmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -439,6 +439,26 @@ impl PaintedBounds {
 
     fn area(self) -> u64 {
         self.x1.saturating_sub(self.x0) as u64 * self.y1.saturating_sub(self.y0) as u64
+    }
+
+    /// Clip masks are reusable only at exactly matching dimensions. Choose
+    /// each axis from the parent size and its successive halves, so a run of
+    /// slightly different crops shares a mask and pays for zeroing it once.
+    fn expand_for_clip_reuse(self, width: u32, height: u32) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        fn axis(start: u32, end: u32, limit: u32) -> (u32, u32) {
+            let mut size = limit;
+            while size / 2 >= end - start {
+                size /= 2;
+            }
+            let start = start.min(limit - size);
+            (start, start + size)
+        }
+        let (x0, x1) = axis(self.x0, self.x1, width);
+        let (y0, y1) = axis(self.y0, self.y1, height);
+        Self { x0, y0, x1, y1 }
     }
 
     /// The region as a device-space rectangle, or `None` when it is empty.
@@ -659,6 +679,7 @@ struct BlendGroupPlan {
     skip: Vec<bool>,
     alpha_scale: HashMap<usize, f32>,
     retained_groups: HashMap<usize, RetainedGroupSpan>,
+    mask_bounds: MaskBoundsCache,
 }
 
 #[derive(Clone, Copy)]
@@ -4656,6 +4677,8 @@ impl<'a> CpuRenderer<'a> {
         let mut skip = vec![false; cmds.len()];
         let mut alpha_scale: HashMap<usize, f32> = HashMap::new();
         let mut retained_groups: HashMap<usize, RetainedGroupSpan> = HashMap::new();
+        let mut seen_masks = HashSet::new();
+        let mut mask_bounds = MaskBoundsCache::new();
         let mut stack: Vec<Frame> = Vec::new();
         let mut enclosing_knockout: usize = 0;
         let mut enclosing_non_isolated_non_normal: usize = 0;
@@ -4686,6 +4709,17 @@ impl<'a> CpuRenderer<'a> {
                     let entry_depth = base_depth.saturating_add(stack.len());
                     let exceeds_depth_limit = entry_depth >= self.max_blend_group_depth;
                     if !exceeds_depth_limit {
+                        if let Some(mask) = mask {
+                            let list = Arc::as_ptr(&mask.commands);
+                            if !seen_masks.insert(list) {
+                                // Keep all enclosing groups at the same origin
+                                // and size before the first use. Otherwise each
+                                // distinct crop renders this entire mask graph
+                                // again in a fresh subrenderer. The masked group
+                                // itself can still crop after obtaining its plane.
+                                mask_bounds.insert((list, 0), true);
+                            }
+                        }
                         if *knockout {
                             enclosing_knockout += 1;
                         }
@@ -4933,6 +4967,7 @@ impl<'a> CpuRenderer<'a> {
             skip,
             alpha_scale,
             retained_groups,
+            mask_bounds,
         })
     }
 
@@ -4980,7 +5015,7 @@ impl<'a> CpuRenderer<'a> {
         &mut self,
         mask: &SoftMask,
         depth: usize,
-        cache: &mut MaskOffsetCache,
+        cache: &mut MaskBoundsCache,
     ) -> bool {
         // Offsets belong to individual uses, even when their command lists
         // are shared. Only the scan of the list itself can be reused.
@@ -5012,14 +5047,13 @@ impl<'a> CpuRenderer<'a> {
     /// `self.pixmap` coordinates `0..w, 0..h`). Tracks balanced inner clips so a
     /// full-page fill clipped to a small box produces a small bounded offscreen
     /// surface. Returns `None` if clips inside `cmds` are unbalanced or if an
-    /// enclosing sub-surface crop would clip away a nested shifted soft mask's
-    /// source pixels.
+    /// enclosing crop would change the device window of a shared or shifted mask.
     fn scoped_commands_bounds(
         &mut self,
         cmds: &[RenderCommand],
         w: u32,
         h: u32,
-        mask_offsets: &mut MaskOffsetCache,
+        mask_bounds: &mut MaskBoundsCache,
     ) -> Option<PaintedBounds> {
         let mut scope: Option<PaintedBounds> = None;
         let mask_bytes = w as u64 * h as u64;
@@ -5212,7 +5246,7 @@ impl<'a> CpuRenderer<'a> {
                         sim_mask_bytes = sim_mask_bytes.saturating_add(mask_bytes);
                     }
                     if let Some(m) = mask {
-                        if self.soft_mask_needs_parent_bounds(m, 0, mask_offsets) {
+                        if self.soft_mask_needs_parent_bounds(m, 0, mask_bounds) {
                             return None;
                         }
                     }
@@ -5233,6 +5267,9 @@ impl<'a> CpuRenderer<'a> {
             // transform can round a bilinear sample to a different byte.
             bounds.x0 = 0;
             bounds.y0 = 0;
+        }
+        if max_inner_clips > 0 {
+            bounds = bounds.expand_for_clip_reuse(w, h);
         }
         // A crop parks the parent's active masks. Count even clips ignored
         // by the conservative scan: they may still fit at parent dimensions.
@@ -5294,7 +5331,7 @@ impl<'a> CpuRenderer<'a> {
         if self.pixmap.is_none() {
             return Err(CpuRenderError::NotInitialized);
         }
-        let Some(plan) = self.plan_blend_groups(cmds) else {
+        let Some(mut plan) = self.plan_blend_groups(cmds) else {
             for cmd in cmds {
                 self.execute(cmd)?;
             }
@@ -5302,7 +5339,6 @@ impl<'a> CpuRenderer<'a> {
         };
 
         let saved_elided_depth = self.elided_blend_depth;
-        let mut mask_offsets = MaskOffsetCache::new();
         let mut idx = 0usize;
         while idx < cmds.len() {
             if plan.skip[idx] {
@@ -5355,7 +5391,7 @@ impl<'a> CpuRenderer<'a> {
                                     &cmds[idx + 1..span.pop_idx],
                                     pw,
                                     ph,
-                                    &mut mask_offsets,
+                                    &mut plan.mask_bounds,
                                 );
                                 if !self.over_budget {
                                     if let Some(region) = scoped {
@@ -16209,7 +16245,7 @@ mod tests {
             background: Color::white(),
         })
         .unwrap();
-        let mut cache = MaskOffsetCache::new();
+        let mut cache = MaskBoundsCache::new();
         let cmds = [
             group_cmd(BlendMode::Normal, true, 1.0, Some(mask.clone())),
             solid_rect(Color::white(), 10.0, 10.0, 20.0, 20.0),
@@ -16240,7 +16276,7 @@ mod tests {
         };
         let mut r = CpuRenderer::new();
         r.deadline = Some(zpdf_core::time::Instant::now());
-        let mut cache = MaskOffsetCache::new();
+        let mut cache = MaskBoundsCache::new();
         assert!(r.soft_mask_needs_parent_bounds(&mask, 0, &mut cache));
         assert!(r.over_budget);
         assert!(cache.is_empty());
@@ -16369,6 +16405,51 @@ mod tests {
             );
             assert_eq!(px(&page, 16, 16), [255, 0, 0, 255]);
             assert_eq!(px(&page, 13, 16), [255; 4]);
+            assert!(r.peak_blend_surface_bytes < page.data.len() as u64 * 3);
+        }
+    }
+
+    #[test]
+    fn different_sibling_crops_share_one_mask_plane_per_level() {
+        let rect = Rect::new(0.0, 0.0, 128.0, 128.0);
+        let mut list = DisplayList::new(rect);
+        list.push(solid_rect(Color::white(), 0.0, 0.0, 12.0, 128.0));
+        // Grow outwards, checking reuse before attempting the next level.
+        // Without it, the fifth level would reach the leaf 16^5 times.
+        for level in 1..=5 {
+            let mask = SoftMask {
+                kind: SoftMaskKind::Alpha,
+                commands: Arc::new(list),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            };
+            list = DisplayList::new(rect);
+            for width in 20 * level..20 * level + 16 {
+                list.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+                list.push(group_cmd(BlendMode::Normal, true, 1.0, Some(mask.clone())));
+                list.push(solid_rect(
+                    Color::rgb(1.0, 0.0, 0.0),
+                    0.0,
+                    0.0,
+                    f64::from(width),
+                    128.0,
+                ));
+                list.push(RenderCommand::PopBlendGroup);
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            let mut r = CpuRenderer::new()
+                .with_stage_timing(true)
+                .with_render_budget(None);
+            let page = r.render_display_list(&list, 1.0).unwrap();
+            assert_eq!(
+                r.stage_stats().unwrap().soft_mask_planes,
+                1,
+                "level {level}"
+            );
+            assert_eq!(px(&page, 11, 64), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 12, 64), [255; 4]);
+            // The masked paints themselves can still use smaller surfaces.
             assert!(r.peak_blend_surface_bytes < page.data.len() as u64 * 3);
         }
     }
@@ -16519,7 +16600,7 @@ mod tests {
                 rule: FillRule::NonZero,
             });
             dl.push(RenderCommand::PopClip);
-            dl.push(solid_rect(Color::white(), 2.0, 2.0, 30.0, 30.0));
+            dl.push(solid_rect(Color::white(), 2.0, 2.0, 16.0, 16.0));
             dl.push(RenderCommand::PopBlendGroup);
         }
         dl.push(RenderCommand::PushClip {
@@ -16536,14 +16617,67 @@ mod tests {
             background: Color::white(),
         })
         .unwrap();
-        let initial = MAX_CLIP_PIXEL_WORK - 10 * 30 * 30;
+        let initial = MAX_CLIP_PIXEL_WORK - 10 * 16 * 16;
         r.clip_pixel_spent = initial;
         r.execute_commands(&dl.commands).unwrap();
-        assert!(r.clip_pixel_spent - initial < 3 * 32 * 32);
-        assert_eq!(r.clip_mask_bytes, 30 * 30 + 32 * 32);
+        assert!(r.clip_pixel_spent - initial < 2 * 32 * 32);
+        assert_eq!(r.clip_mask_bytes, 16 * 16 + 32 * 32);
         let page = r.end_page().unwrap();
         assert_eq!(px(&page, 4, 16), [255, 0, 0, 255]);
         assert_eq!(px(&page, 16, 16), [255; 4]);
+    }
+
+    #[test]
+    fn different_sibling_crops_leave_clip_work_for_a_later_page_fill() {
+        let rect = Rect::new(0.0, 0.0, 128.0, 128.0);
+        let clip = |x0, x1| RenderCommand::PushClip {
+            path: rect_path(x0, 0.0, x1, 128.0),
+            rule: FillRule::NonZero,
+        };
+        for (min_width, mask_width) in [(111, 128), (16, 32)] {
+            let mut list = DisplayList::new(rect);
+            for width in min_width..min_width + 16 {
+                list.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+                list.push(clip(128.0 - f64::from(width), 128.0));
+                list.push(solid_rect(
+                    Color::rgb(0.0, 0.0, 1.0),
+                    0.0,
+                    0.0,
+                    128.0,
+                    128.0,
+                ));
+                list.push(RenderCommand::PopClip);
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            let split = list.commands.len();
+            list.push(clip(0.0, 32.0));
+            list.push(solid_rect(
+                Color::rgb(1.0, 0.0, 0.0),
+                0.0,
+                0.0,
+                128.0,
+                128.0,
+            ));
+            list.push(RenderCommand::PopClip);
+            let mut r = CpuRenderer::new().with_render_budget(None);
+            r.begin_page(&PageRenderInfo {
+                page_rect: rect,
+                scale: 1.0,
+                background: Color::white(),
+            })
+            .unwrap();
+            // Leave room for 16 clip extents, one mask and a final clip.
+            r.clip_pixel_spent = MAX_CLIP_PIXEL_WORK - 18 * 128 * 128;
+            r.execute_commands(&list.commands[..split]).unwrap();
+            let pooled = r.clip_mask_bytes;
+            r.execute_commands(&list.commands[split..]).unwrap();
+            let page = r.end_page().unwrap();
+            let (reference, _) = render_unoptimized_reference(&list, 1.0, None, None);
+            assert_eq!(px(&page, 16, 64), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 127, 64), [0, 0, 255, 255]);
+            assert_eq!(max_channel_diff(&page, &reference), 0);
+            assert_eq!(pooled, mask_width * 128);
+        }
     }
 
     #[test]
@@ -16604,7 +16738,8 @@ mod tests {
             let side = f64::from(size);
             let cmds = [
                 group_cmd(BlendMode::Multiply, true, 1.0, None),
-                solid_rect(Color::white(), 0.0, 0.0, side - 100.0, side),
+                // With the edge pixel included, this fits a half-width crop.
+                solid_rect(Color::white(), 0.0, 0.0, side / 2.0 - 1.0, side),
                 RenderCommand::PushClipStroke {
                     path: line_path(10.0, 0.0, 10.0, side),
                     style: StrokeStyle::default(),
@@ -16614,12 +16749,12 @@ mod tests {
                 RenderCommand::PopBlendGroup,
             ];
             let bounds = r
-                .scoped_commands_bounds(&cmds, size, size, &mut MaskOffsetCache::new())
+                .scoped_commands_bounds(&cmds, size, size, &mut MaskBoundsCache::new())
                 .unwrap();
             if size == 6000 {
                 assert_eq!(bounds, PaintedBounds::whole(size, size));
             } else {
-                assert_eq!(bounds.x1, size - 99, "scratch fits at the smaller size");
+                assert_eq!(bounds.x1, size / 2, "scratch fits at the smaller size");
             }
         }
     }
@@ -16685,7 +16820,7 @@ mod tests {
         }
 
         let bounds = r
-            .scoped_commands_bounds(&cmds, 4096, 4096, &mut MaskOffsetCache::new())
+            .scoped_commands_bounds(&cmds, 4096, 4096, &mut MaskBoundsCache::new())
             .expect("balanced clips");
         assert!(
             !bounds.is_empty(),
