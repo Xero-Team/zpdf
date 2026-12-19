@@ -94,6 +94,24 @@ fn small_mesh_pdf(triangle_count: usize) -> Vec<u8> {
     shading_page(stream_obj(mesh_dict, &mesh.repeat(triangle_count)))
 }
 
+fn red_lattice(rows: impl IntoIterator<Item = [(u16, u16); 2]>, decode: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    for row in rows {
+        for (x, y) in row {
+            data.extend_from_slice(&x.to_be_bytes());
+            data.extend_from_slice(&y.to_be_bytes());
+            data.extend_from_slice(&[255, 0, 0]);
+        }
+    }
+    stream_obj(
+        &format!(
+            "/ShadingType 5 /ColorSpace /DeviceRGB /VerticesPerRow 2 \
+             /BitsPerCoordinate 16 /BitsPerComponent 8 /Decode [{decode} 0 1 0 1 0 1]"
+        ),
+        &data,
+    )
+}
+
 fn axial_with_limits(limits: ParseLimits, scale: f32) -> zpdf::InterpretedPage {
     let doc = PdfDocument::open_with_limits(hard_stop_axial_pdf(0.5), limits).unwrap();
     let mut opts = PageInterpretOptions::default();
@@ -250,26 +268,140 @@ fn cropped_mesh_keeps_the_device_row_and_both_clips() {
 }
 
 #[test]
+fn finite_crops_keep_device_and_legacy_sample_centers() {
+    let radial = b"<< /ShadingType 3 /ColorSpace /DeviceRGB \
+        /Coords [25 50.25 0.1875 65 50.25 0.1875] \
+        /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >>";
+    let mesh = red_lattice(
+        [[(0, 0), (65535, 0)], [(0, 65535), (65535, 65535)]],
+        "25 65 50.0625 50.4375",
+    );
+    for shading in [radial.to_vec(), mesh] {
+        let doc =
+            PdfDocument::open(shading_page_with_box(shading, "0 0 200 200", b"/Sh1 sh")).unwrap();
+        for scale in [Some(2.0), None] {
+            let mut opts = PageInterpretOptions::default();
+            opts.shading_scale = scale;
+            let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+            page.ensure_complete().unwrap();
+            let pixels = CpuRenderer::new()
+                .with_images(&page.images)
+                .render_display_list(&page.display_list, 2.0)
+                .unwrap();
+            // Both the 144 DPI grid and the legacy 400×400 raster sample y=50.25.
+            let pixel = |row: usize| pixels.data.as_chunks::<4>().0[row * 400 + 90];
+            assert_eq!(pixel(299), [255, 0, 0, 255], "scale {scale:?}");
+            assert_eq!(pixel(298), [255; 4]);
+            assert_eq!(pixel(300), [255; 4]);
+        }
+    }
+}
+
+#[test]
+fn legacy_crop_uses_the_rounded_grid_of_the_original_clip() {
+    // Before geometry cropping this 800×251 pt clip produced 768×241 pixels.
+    let pitch_x = 800.0 / 768.0;
+    let pitch_y = 251.0 / 241.0;
+    let y = 261.0 - 30.5 * pitch_y;
+    let mesh = red_lattice(
+        [[(0, 0), (65535, 0)], [(0, 65535), (65535, 65535)]],
+        &format!("250 290 {} {}", y - 0.125, y + 0.125),
+    );
+    let doc = PdfDocument::open(shading_page_with_box(
+        mesh,
+        "0 0 1100 450",
+        b"q 100.25 10 800 251 re W n /Sh1 sh Q",
+    ))
+    .unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.shading_scale = None;
+    let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+    page.ensure_complete().unwrap();
+    let draw = page
+        .display_list
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            RenderCommand::DrawImage(d) => Some(d),
+            _ => None,
+        })
+        .unwrap();
+    let img = page.images.get(draw.image_id).unwrap();
+    let m = draw.transform;
+    assert!((m.a - pitch_x * f64::from(img.width)).abs() < 1e-9);
+    assert!((m.d - pitch_y * f64::from(img.height)).abs() < 1e-9);
+    let left = (m.e - 100.25) / pitch_x;
+    assert!((left - left.round()).abs() < 1e-9);
+    let row = img
+        .data
+        .chunks_exact(img.width as usize * 4)
+        .position(|row| row.contains(&255))
+        .unwrap();
+    assert!((m.f + m.d - (row as f64 + 0.5) * pitch_y - y).abs() < 1e-9);
+}
+
+#[test]
+fn lattice_with_opposite_windings_has_no_diagonal_seam() {
+    for (low, high) in [(0, 65535), (65535, 0)] {
+        let mesh = red_lattice(
+            [[(0, low), (65535, low)], [(0, high), (65535, high)]],
+            "50 130 50.25 90.25",
+        );
+        let doc =
+            PdfDocument::open(shading_page_with_box(mesh, "0 0 200 200", b"/Sh1 sh")).unwrap();
+        let mut opts = PageInterpretOptions::default();
+        opts.shading_scale = Some(1.0);
+        let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+        page.ensure_complete().unwrap();
+        let pixels = CpuRenderer::new()
+            .with_images(&page.images)
+            .render_display_list(&page.display_list, 1.0)
+            .unwrap();
+        for y in 110..150 {
+            for x in 50..130 {
+                assert_eq!(
+                    pixels.data.as_chunks::<4>().0[y * 200 + x],
+                    [255, 0, 0, 255],
+                    "gap at {x},{y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn diagonal_lattice_fits_the_cropped_scan_budget() {
+    let mesh = red_lattice(
+        (0..=50).map(|i| [(50, 50 + i), (250, 200 + i)]),
+        "0 65535 0 65535",
+    );
+    let doc = PdfDocument::open(shading_page_with_box(mesh, "0 0 300 300", b"/Sh1 sh")).unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.shading_scale = Some(1.0);
+    let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+    page.ensure_complete().unwrap();
+    let [RenderCommand::DrawImage(draw)] = page.display_list.commands.as_slice() else {
+        panic!("expected a single diagonal strip");
+    };
+    let img = page.images.get(draw.image_id).unwrap();
+    assert_eq!((img.width, img.height), (208, 208));
+    let red = img
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p == [255, 0, 0, 255])
+        .count();
+    assert_eq!(red, 200 * 50);
+}
+
+#[test]
 fn high_dpi_diagonal_mesh_fits_by_reducing_resolution() {
     // Four disjoint triangles. At 8× their boxes cost 184,320,000 samples,
     // above the absolute scan limit but well under the overlap limit.
-    let mut data = Vec::new();
-    for (x, y) in [
-        (0u16, 0u16),
-        (900, 800),
-        (0, 50),
-        (900, 850),
-        (0, 100),
-        (900, 900),
-    ] {
-        data.extend_from_slice(&x.to_be_bytes());
-        data.extend_from_slice(&y.to_be_bytes());
-        data.extend_from_slice(&[255, 0, 0]);
-    }
-    let mesh = stream_obj(
-        "/ShadingType 5 /ColorSpace /DeviceRGB /VerticesPerRow 2 \
-         /BitsPerCoordinate 16 /BitsPerComponent 8 /Decode [0 65535 0 65535 0 1 0 1 0 1]",
-        &data,
+    let mesh = red_lattice(
+        (0..=2).map(|i| [(0, 50 * i), (900, 800 + 50 * i)]),
+        "0 65535 0 65535",
     );
     let doc = PdfDocument::open(shading_page_with_box(mesh, "0 0 900 900", b"/Sh1 sh")).unwrap();
     let mut opts = PageInterpretOptions::default();

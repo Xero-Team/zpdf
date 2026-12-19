@@ -419,9 +419,8 @@ fn rasterize_mesh(
     if region.width() <= 0.0 || region.height() <= 0.0 || w == 0 || h == 0 {
         return Ok(());
     }
-    // Each triangle scans its clipped bounding box, so a mesh of large
-    // overlapping triangles costs far more than its triangle count suggests.
-    // Real meshes cover the raster a few times over; stop past a budget.
+    // Charge the actual scan widths. Large overlapping triangles cost
+    // far more than their count suggests.
     let mut remaining = mesh_scan_budget(w, h);
     for (index, tri) in triangles.iter().enumerate() {
         // Even a long sequence of subpixel or degenerate triangles takes time.
@@ -500,11 +499,35 @@ struct TriangleScan {
     area: f32,
     xs: std::ops::Range<u32>,
     ys: std::ops::Range<u32>,
+    strip: Option<ScanStrip>,
+}
+
+/// A constant-width strip parallel to the edge with the largest y span.
+/// This keeps preflight O(1) per triangle even for very tall rasters.
+struct ScanStrip {
+    left: f64,
+    slope: f64,
+    width: u32,
 }
 
 impl TriangleScan {
     fn samples(&self) -> u64 {
-        u64::from(self.xs.end - self.xs.start) * u64::from(self.ys.end - self.ys.start)
+        let width = self
+            .strip
+            .as_ref()
+            .map_or(self.xs.end - self.xs.start, |s| s.width);
+        u64::from(width) * u64::from(self.ys.end - self.ys.start)
+    }
+
+    fn columns(&self, y: u32) -> std::ops::Range<u32> {
+        let Some(strip) = &self.strip else {
+            return self.xs.clone();
+        };
+        // Slide the whole strip inside the clipped box, keeping the number
+        // of samples per row identical to the preflight charge.
+        let left = strip.left + f64::from(y - self.ys.start) * strip.slope;
+        let start = (left.floor() as u32).clamp(self.xs.start, self.xs.end - strip.width);
+        start..start + strip.width
     }
 }
 
@@ -532,7 +555,37 @@ fn triangle_scan(tri: &MeshTriangle, region: Rect, w: u32, h: u32) -> Option<Tri
     if xs.is_empty() || ys.is_empty() || !area.is_finite() || area.abs() < 1e-7 {
         return None;
     }
-    Some(TriangleScan { p, area, xs, ys })
+    // A disjoint mesh can exceed the overlap budget if the bounding box
+    // alone costs more than that many times the triangle's area.
+    let box_width = xs.end - xs.start;
+    let box_pixels = f64::from(box_width) * f64::from(ys.end - ys.start);
+    let mut strip = None;
+    if box_pixels > f64::from(area.abs()) * 0.5 * MESH_COVERAGE_BUDGET as f64 {
+        let mut points = p.map(|(x, y)| (f64::from(x), f64::from(y)));
+        points.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let [a, b, c] = points;
+        // The triangle lies between the line ac and its parallel through b.
+        // Their horizontal separation is constant. Include both endpoints
+        // and round outwards so the edge tests still own boundary samples.
+        let slope = (c.0 - a.0) / (c.1 - a.1);
+        let offset = (b.0 - a.0) - (b.1 - a.1) * slope;
+        let width = offset.abs().ceil() + 2.0;
+        if width < f64::from(box_width) {
+            let left = a.0 + (f64::from(ys.start) + 0.5 - a.1) * slope + offset.min(0.0) - 0.5;
+            strip = Some(ScanStrip {
+                left,
+                slope,
+                width: width as u32,
+            });
+        }
+    }
+    Some(TriangleScan {
+        p,
+        area,
+        xs,
+        ys,
+        strip,
+    })
 }
 
 /// Scanline-fill one triangle with barycentric RGB interpolation. The top-left
@@ -554,17 +607,19 @@ fn raster_triangle(
     *remaining = remaining
         .checked_sub(scan.samples())
         .ok_or(RasterError::Limit)?;
-    let TriangleScan { p, area, xs, ys } = scan;
+    let TriangleScan { p, area, .. } = scan;
     let c = [tri.v[0].rgb, tri.v[1].rgb, tri.v[2].rgb];
     let inv = 1.0 / area;
-    // An edge a→b is a "top or left" edge (its zero-coverage pixels are filled).
-    let tl = |a: (f32, f32), b: (f32, f32)| -> bool { a.1 > b.1 || (a.1 == b.1 && a.0 < b.0) };
+    // Adjacent lattice triangles can wind in opposite directions, sharing
+    // the same directed edge. Apply the top-left rule in positive winding.
+    let tl =
+        |a: (f32, f32), b: (f32, f32)| (a.1 > b.1 || (a.1 == b.1 && a.0 < b.0)) == (area > 0.0);
     let (tl0, tl1, tl2) = (tl(p[1], p[2]), tl(p[2], p[0]), tl(p[0], p[1]));
-    for (row, y) in ys.enumerate() {
+    for (row, y) in scan.ys.clone().enumerate() {
         if row.is_multiple_of(16) {
             check()?;
         }
-        for x in xs.clone() {
+        for x in scan.columns(y) {
             let s = (x as f32 + 0.5, y as f32 + 0.5);
             let w0 = edge(p[1], p[2], s);
             let w1 = edge(p[2], p[0], s);
@@ -755,6 +810,55 @@ mod tests {
             });
             assert_eq!(result.unwrap_err(), RasterError::TimedOut);
             assert_eq!(polls, 5);
+        }
+    }
+
+    #[test]
+    fn adjacent_triangles_own_each_shared_center_exactly_once() {
+        let [a, b, c] = unit_triangle().v;
+        let d = MeshVertex {
+            x: 1.0,
+            y: 1.0,
+            ..a
+        };
+        for shared in [[b, c], [c, b]] {
+            let [u, v] = shared;
+            let masks = [a, d].map(|corner| {
+                let def = ramp_def(
+                    ShadingKind::Mesh {
+                        triangles: vec![MeshTriangle { v: [corner, u, v] }],
+                    },
+                    (false, false),
+                );
+                rasterize(&def, Rect::new(0.0, 0.0, 1.0, 1.0), 8, 8).unwrap()
+            });
+            for i in (3..masks[0].len()).step_by(4) {
+                assert_ne!(masks[0][i], masks[1][i]);
+            }
+        }
+    }
+
+    #[test]
+    fn thin_triangle_preflight_matches_clipped_scanlines() {
+        let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (left, right) in [(-25.0, 125.0), (125.0, -25.0)] {
+            let mut tri = unit_triangle();
+            for (v, (x, y)) in tri
+                .v
+                .iter_mut()
+                .zip([(left, 0.0), (right, 100.0), (left, 1.0)])
+            {
+                (v.x, v.y) = (x, y);
+            }
+            let scan = triangle_scan(&tri, region, 100, 100).unwrap();
+            let visited: u64 = scan.ys.clone().map(|y| scan.columns(y).len() as u64).sum();
+            assert_eq!(visited, scan.samples());
+            assert!(visited < 1000);
+            // These long boxes would exceed both work limits at 8K.
+            assert_eq!(
+                fit_mesh_size(&[tri; 65], region, 8000, 8000, &mut || false),
+                Ok((8000, 8000))
+            );
         }
     }
 

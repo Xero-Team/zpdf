@@ -4778,9 +4778,31 @@ impl<'a> ContentInterpreter<'a> {
         self.emit_shading_image_with_placement(def, region, false)
     }
 
+    /// Snap a finite crop outwards to whole pixels of the original grid.
+    /// Return integer spans directly to avoid rounding an extent up twice.
+    /// The path and /BBox clips still apply at their exact coordinates.
+    fn align_shading_crop(region: Rect, grid: Rect, sx: f64, sy: f64) -> Option<(Rect, f64, f64)> {
+        let left = ((region.x0 - grid.x0) * sx).floor();
+        let right = ((region.x1 - grid.x0) * sx).ceil();
+        let top = ((grid.y1 - region.y1) * sy).floor();
+        let bottom = ((grid.y1 - region.y0) * sy).ceil();
+        let aligned = Rect::new(
+            grid.x0 + left / sx,
+            grid.y1 - bottom / sy,
+            grid.x0 + right / sx,
+            grid.y1 - top / sy,
+        );
+        (aligned.x1 > aligned.x0 && aligned.y1 > aligned.y0 && Self::finite_rect(aligned).is_some())
+            .then_some((aligned, right - left, bottom - top))
+    }
+
     /// Return the same rectangle for sampling and placement, together with
     /// the raster dimensions allowed by the device scale and image budgets.
-    fn shading_raster_layout(&mut self, mut region: Rect, mesh: bool) -> Option<(Rect, u32, u32)> {
+    fn shading_raster_layout(
+        &mut self,
+        mut region: Rect,
+        before_geometry_crop: Option<Rect>,
+    ) -> Option<(Rect, u32, u32)> {
         let m = self.shading_space_to_page;
         let page_w = (m.a * region.width()).hypot(m.b * region.width());
         let page_h = (m.c * region.height()).hypot(m.d * region.height());
@@ -4793,6 +4815,10 @@ impl<'a> ContentInterpreter<'a> {
         if !(eff_w.is_finite() && eff_h.is_finite() && eff_w > 0.0 && eff_h > 0.0) {
             return None;
         }
+        // Reusable pattern cells with a separate transform have no single
+        // page pixel origin. Standalone glyphs use their own resolution.
+        let page_crop =
+            before_geometry_crop.filter(|_| m == Matrix::identity() && self.file.is_some());
         if self.shading_render_scale > 0.0 {
             /// Per-side cap compatible with both CPU and GPU (8K 2D texture)
             /// backends while covering A4/Letter at 300–600 DPI 1:1.
@@ -4800,32 +4826,13 @@ impl<'a> ContentInterpreter<'a> {
             let render_scale = f64::from(self.shading_render_scale);
             let mut w_f = (eff_w * render_scale).ceil().max(1.0);
             let mut h_f = (eff_h * render_scale).ceil().max(1.0);
-            // A cropped page-space mesh must sample the same pixel centers
-            // as the full page. The device origin is at the page's top left.
-            // Keep the path and /BBox clips unchanged. Reusable pattern cells
-            // with a separate transform have no single page pixel origin.
-            if mesh && m == Matrix::identity() {
-                let page = self.display_list.page_rect.normalize();
-                let left = ((region.x0 - page.x0) * render_scale).floor();
-                let right = ((region.x1 - page.x0) * render_scale).ceil();
-                let top = ((page.y1 - region.y1) * render_scale).floor();
-                let bottom = ((page.y1 - region.y0) * render_scale).ceil();
-                let aligned = Rect::new(
-                    page.x0 + left / render_scale,
-                    page.y1 - bottom / render_scale,
-                    page.x0 + right / render_scale,
-                    page.y1 - top / render_scale,
-                );
-                if aligned.x1 > aligned.x0
-                    && aligned.y1 > aligned.y0
-                    && Self::finite_rect(aligned).is_some()
-                {
-                    region = aligned;
-                    // Use the integer spans directly to avoid rounding a
-                    // fractional point extent up by a second pixel.
-                    w_f = right - left;
-                    h_f = bottom - top;
-                }
+            if page_crop.is_some() {
+                (region, w_f, h_f) = Self::align_shading_crop(
+                    region,
+                    self.display_list.page_rect.normalize(),
+                    render_scale,
+                    render_scale,
+                )?;
             }
             if !w_f.is_finite() || !h_f.is_finite() {
                 return None;
@@ -4877,6 +4884,9 @@ impl<'a> ContentInterpreter<'a> {
         // coordinates can be small (e.g. unit-square `[0..1]`) before `font_size`
         // scaling, so rasterize at least 256 px along the long edge to preserve
         // smooth gradients when enlarged on the page.
+        // The legacy grid covered the clip (including any /BBox) before
+        // geometry cropping. Rounding each axis can give different pitches.
+        let (eff_w, eff_h) = page_crop.map_or((eff_w, eff_h), |r| (r.width(), r.height()));
         let long = eff_w.max(eff_h);
         let scale = if self.file.is_none() {
             (256.0 / long).max(2.0).min(768.0 / long)
@@ -4885,6 +4895,11 @@ impl<'a> ContentInterpreter<'a> {
         };
         let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
         let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
+        if let Some(grid) = page_crop {
+            let (region, cols, rows) =
+                Self::align_shading_crop(region, grid, f64::from(w) / eff_w, f64::from(h) / eff_h)?;
+            return Some((region, cols as u32, rows as u32));
+        }
         Some((region, w, h))
     }
 
@@ -4940,7 +4955,9 @@ impl<'a> ContentInterpreter<'a> {
         // Intersect with finite shading geometry bounds (meshes and non-extended
         // radial shadings) so small shadings do not rasterize across the entire
         // clip region or page.
+        let mut before_geometry_crop = None;
         if let Some(fb) = def.finite_geometry_bounds() {
+            before_geometry_crop = Some(region);
             let x0 = region.x0.max(fb.x0);
             let y0 = region.y0.max(fb.y0);
             let x1 = region.x1.min(fb.x1);
@@ -4963,8 +4980,7 @@ impl<'a> ContentInterpreter<'a> {
             return false;
         }
         let embed_inline = self.image_cache.is_none() && !self.active_type3_glyphs.is_empty();
-        let mesh = matches!(def.kind, crate::shading::ShadingKind::Mesh { .. });
-        let Some((region, w, h)) = self.shading_raster_layout(region, mesh) else {
+        let Some((region, w, h)) = self.shading_raster_layout(region, before_geometry_crop) else {
             return false;
         };
         // Gradient/mesh evaluation is CPU work here, and the result reaches a
@@ -15248,15 +15264,15 @@ mod tests {
         let thin = Rect::new(0.0, 0.0, 100.0, 1.0);
         let square = Rect::new(0.0, 0.0, 100.0, 100.0);
         assert_eq!(
-            interp.shading_raster_layout(thin, false),
+            interp.shading_raster_layout(thin, None),
             Some((thin, 25, 1))
         );
         assert_eq!(
-            interp.shading_raster_layout(square, false),
+            interp.shading_raster_layout(square, None),
             Some((square, 5, 5))
         );
         interp.type3_inline_fallback_bytes += 100;
-        assert_eq!(interp.shading_raster_layout(thin, false), None);
+        assert_eq!(interp.shading_raster_layout(thin, None), None);
         assert!(interp.stats.diagnostics.resource_limit_reached);
     }
 
