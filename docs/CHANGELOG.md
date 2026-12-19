@@ -123,6 +123,16 @@
     with a rectangular text warp where possible and rasterizes mixed scales
     and clipped artwork using the scaled outlines.
 
+### Fonts and WASM (`zpdf-font`, `zpdf-wasm`)
+
+- Shrink CJK CMap data linked into `zpdf-wasm` and native binaries. (#181)
+  - Compress Adobe mapping pages and multi-character text separately at
+    build time with `flate2` and inflate each on first use.
+  - Preserve all six codecs' double-byte results for manually configured
+    `CidCMap::legacy` with compact exceptions to the shared Adobe data.
+    Named CMaps keep Adobe mappings. The original public codec tables remain
+    available to direct callers without adding their full size to WASM.
+
 ### Performance (`zpdf-render-cpu`)
 
 - Elide associative `Normal` transparency groups and bound retained offscreen

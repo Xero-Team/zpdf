@@ -4,10 +4,16 @@ import random
 import struct
 import unittest
 
-from generate_adobe_cmaps import compile_data, normalize_ranges, parse
+from generate_adobe_cmaps import compile_data, legacy_ranges, normalize_ranges, parse
 
 
 class MappingGenerationTests(unittest.TestCase):
+    def test_legacy_exceptions_coalesce_scalars_and_misses_without_crossing_gaps(self):
+        original = {1: 41, 2: 42, 3: 43, 4: 44, 8: 90}
+        adobe = {1: 51, 3: 43, 5: 63, 6: 64, 8: 81}
+        self.assertEqual(legacy_ranges(original, adobe),
+                         [(1, 2, 41), (4, 4, 44), (5, 6, 0), (8, 8, 90)])
+
     def test_four_byte_legacy_directory_buckets_preserve_empty_high_bytes(self):
         rows = [(4, (high << 24) | (prefix << 8) | 0x36,
                  (high << 24) | (prefix << 8) | 0x36, 1 + (high - 0x81) * 70 + prefix)

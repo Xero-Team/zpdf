@@ -37,8 +37,17 @@ keeps direct prefix directories for one/two-byte source codes and sparse
 directories for three/four-byte codes. Large four-byte legacy directories also
 use a 257-boundary high-byte index to narrow searches. Descriptors select sparse or
 dense pages; Unicode-source pages store CIDs only. Canonical strings use a
-direct CID-indexed table and a deduplicated UTF-8 pool. Runtime data totals
-2,530,688 mapping bytes plus 18,550 text bytes.
+direct CID-indexed table and a deduplicated UTF-8 pool. The build compresses
+the 2,530,688 mapping bytes and 18,550 text bytes separately. Each resource
+is inflated once on first use.
+
+For manually configured `CidCMap::legacy`, the generator compares the six
+checked-in codec tables in `src/` with the corresponding Adobe maps.
+`legacy.rs` stores only the differences as inclusive code ranges. A nonzero
+base gives the first Unicode scalar in a consecutive run. Zero marks codes
+that the original codec leaves unmapped. Named CMaps use Adobe data directly.
+Regenerate and check this file with the same commands after changing a codec
+table or the Adobe sources.
 
 `test-oracle.rs` contains digests computed from normalized source ranges,
 independent of the packed page layout. Rust tests verify all 1,204,432 encoding
