@@ -9321,42 +9321,21 @@ fn composite_knockout_group(
     });
 }
 
-/// Knockout merge: `group = lerp(group, elem OVER b0, shape)`, in place,
-/// premultiplied RGBA8. `shape` carries the element's geometric coverage in its
-/// alpha channel (a full-opacity render of the same element), while `elem`
-/// carries its real premultiplied colour/opacity. `b0` is the group's initial
-/// backdrop (`None` == transparent, where `elem OVER transparent == elem`).
-/// Where shape is full, the element fully knocks out preceding elements.
+/// Merge a single paint into a knockout group (ISO 32000-1 §11.4.6).
+/// The scratch render already includes geometric coverage in both colour
+/// and alpha. Keep the previous group outside the shape and reveal the
+/// initial backdrop only through the translucent part of the covered area.
 fn knockout_merge(group: &mut [u8], elem: &[u8], shape: &[u8], b0: Option<&[u8]>) {
-    let n = group.len() / 4;
-    for i in 0..n {
-        let o = i * 4;
-        let f = shape[o + 3]; // geometric coverage of this element
-        if f == 0 {
+    for o in (0..group.len()).step_by(4) {
+        let coverage = u32::from(shape[o + 3]);
+        if coverage == 0 {
             continue;
         }
-        let ea = elem[o + 3];
-        let inv_e = (255 - ea) as u32; // 1 − elem.alpha
-                                       // X = elem OVER b0 (premultiplied), using the element's real opacity.
-        let x = match b0 {
-            Some(b) => [
-                elem[o] as u32 + (inv_e * b[o] as u32 + 127) / 255,
-                elem[o + 1] as u32 + (inv_e * b[o + 1] as u32 + 127) / 255,
-                elem[o + 2] as u32 + (inv_e * b[o + 2] as u32 + 127) / 255,
-                ea as u32 + (inv_e * b[o + 3] as u32 + 127) / 255,
-            ],
-            None => [
-                elem[o] as u32,
-                elem[o + 1] as u32,
-                elem[o + 2] as u32,
-                ea as u32,
-            ],
-        };
-        // group = group·(1 − shape) + X·shape.
-        let inv_f = (255 - f) as u32;
-        for c in 0..4 {
-            let v = (group[o + c] as u32 * inv_f + x[c] * f as u32 + 127) / 255;
-            group[o + c] = v.min(255) as u8;
+        let reveal = coverage.saturating_sub(u32::from(elem[o + 3]));
+        for k in o..o + 4 {
+            let previous = u32::from(group[k]) * (255 - coverage);
+            let initial = b0.map_or(0, |b| u32::from(b[k]) * reveal);
+            group[k] = elem[k].saturating_add(((previous + initial + 127) / 255) as u8);
         }
     }
 }
@@ -13033,6 +13012,19 @@ mod tests {
             px.iter().all(|&c| (186..=197).contains(&c)),
             "Screen(0.5, 0.5) with rect extending to x=1,100,000 on 20000x16 raster must paint ~191 (not be dropped as empty), got {px:?}"
         );
+    }
+
+    #[test]
+    fn knockout_paint_applies_partial_coverage_once() {
+        // Half-covered, half-opaque red over a previous blue sibling.
+        let elem = [64, 0, 0, 64];
+        let shape = [0, 0, 0, 128];
+        let mut isolated = [0, 0, 255, 255];
+        knockout_merge(&mut isolated, &elem, &shape, None);
+        assert_eq!(isolated, [64, 0, 127, 191]);
+        let mut non_isolated = [0, 0, 255, 255];
+        knockout_merge(&mut non_isolated, &elem, &shape, Some(&[0, 255, 0, 255]));
+        assert_eq!(non_isolated, [64, 64, 127, 255]);
     }
 
     #[test]

@@ -4509,6 +4509,7 @@ impl<'a> ContentInterpreter<'a> {
             &stitching_bounds,
             crate::shading::GRADIENT_STOP_TOLERANCE,
         )
+        .filter(|stops| crate::shading::gradient_matches_lut(stops, &lut))
         .unwrap_or_default();
 
         let (extend_start, extend_end) = dict
@@ -10137,8 +10138,7 @@ impl<'a> ContentInterpreter<'a> {
                         if let Some(bounds) = Self::path_bounds(&page_path) {
                             // Native gradient fill when no /Background needs to
                             // show outside /BBox and /Extend covers the shape.
-                            if !self.type3_glyph
-                                && (def.bbox.is_none() || def.background.is_none())
+                            if !self.type3_glyph && (def.bbox.is_none() || def.background.is_none())
                             {
                                 let mut target_bounds = bounds;
                                 let mut bbox_clip: Option<Path> = None;

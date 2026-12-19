@@ -4390,7 +4390,8 @@ impl<'a> SvgWriter<'a> {
                 self.defs.push_str("</radialGradient>\n");
             }
         }
-        self.gradient_defs.insert(key, (std::sync::Arc::clone(grad), id));
+        self.gradient_defs
+            .insert(key, (std::sync::Arc::clone(grad), id));
         Some(id)
     }
 
@@ -4579,13 +4580,9 @@ impl<'a> SvgWriter<'a> {
                     return;
                 };
                 let placement = self.placement_attrs();
-                if let Some(stroke_mask_elem) = self.format_nonuniform_stroke_element(
-                    path,
-                    style,
-                    "#ffffff",
-                    1.0,
-                    &placement,
-                ) {
+                if let Some(stroke_mask_elem) =
+                    self.format_nonuniform_stroke_element(path, style, "#ffffff", 1.0, &placement)
+                {
                     let mid = self.fresh_id();
                     let _ = writeln!(
                         self.defs,
@@ -4603,7 +4600,10 @@ impl<'a> SvgWriter<'a> {
                 let Some(d) = self.path_data(path) else {
                     return;
                 };
-                let _ = write!(self.out, "<path d=\"{d}\" fill=\"none\" stroke=\"url(#gr{gid})\"");
+                let _ = write!(
+                    self.out,
+                    "<path d=\"{d}\" fill=\"none\" stroke=\"url(#gr{gid})\""
+                );
                 push_opacity(&mut self.out, "stroke-opacity", opacity);
                 push_stroke_attrs(&mut self.out, style, self.scale);
                 self.out.push_str(&placement);
@@ -5241,9 +5241,10 @@ impl<'a> SvgWriter<'a> {
                     return;
                 }
                 if !font.is_type3() {
-                    if let (Some(gid), Some((d, _))) =
-                        (self.emit_gradient_def(grad), self.outline_run_path_data(run, font))
-                    {
+                    if let (Some(gid), Some((d, _))) = (
+                        self.emit_gradient_def(grad),
+                        self.outline_run_path_data(run, font),
+                    ) {
                         let _ = write!(self.out, "<path d=\"{d}\" fill=\"url(#gr{gid})\"");
                         push_opacity(&mut self.out, "fill-opacity", opacity);
                         let placement = self.placement_attrs();
@@ -16081,7 +16082,10 @@ mod tests {
         let svg = display_list_to_svg(&dl, &fonts, &images, &SvgOptions::default());
         assert!(svg.contains("<linearGradient id=\"gr"), "{svg}");
         assert!(svg.contains("<radialGradient id=\"gr"), "{svg}");
-        assert!(!svg.contains("<image "), "native gradients must not embed PNGs: {svg}");
+        assert!(
+            !svg.contains("<image "),
+            "native gradients must not embed PNGs: {svg}"
+        );
 
         let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
             .expect("valid gradient SVG");

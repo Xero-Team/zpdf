@@ -272,9 +272,10 @@ fn cpu_preserves_shading_sampling_grid_inside_tiling_cell() {
             cell,
         ),
         // Sharp transition across x = 49.5..50.5 inside the cell so any
-        // sampling-grid change shifts boundary pixels immediately.
+        // sampling-grid change shifts boundary pixels immediately. Leave the
+        // start unextended to exercise raster sampling even with native paints.
         b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [49.5 0 50.5 0] \
-          /Function 7 0 R /Extend [true true] >>"
+          /Function 7 0 R /Extend [false true] >>"
             .to_vec(),
         b"<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>".to_vec(),
     ]);

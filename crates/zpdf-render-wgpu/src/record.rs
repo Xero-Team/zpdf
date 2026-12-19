@@ -159,6 +159,67 @@ fn arena_fits_u32(current: usize, additional: usize) -> bool {
         .is_some()
 }
 
+/// Inputs that determine the pixels of an inline gradient, after mapping into
+/// raster space. Coverage, opacity and overprint are applied at draw time.
+#[derive(PartialEq, Eq, Hash)]
+pub struct GradientRasterKey {
+    width: u32,
+    height: u32,
+    transform: [u32; 6],
+    geometry: GradientGeometry,
+    stops: Vec<[u32; 5]>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum GradientGeometry {
+    Linear([u32; 4]),
+    Radial([u32; 6]),
+}
+
+impl GradientRasterKey {
+    pub fn new(
+        gradient: &zpdf_display_list::GradientPaint,
+        transform: tiny_skia::Transform,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        use zpdf_display_list::GradientKind;
+        let bits = |v: f64| (v as f32).to_bits();
+        let geometry = match gradient.kind {
+            GradientKind::Linear { x0, y0, x1, y1 } => {
+                GradientGeometry::Linear([x0, y0, x1, y1].map(bits))
+            }
+            GradientKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            } => GradientGeometry::Radial([x0, y0, r0, x1, y1, r1].map(bits)),
+        };
+        Self {
+            width,
+            height,
+            transform: [
+                transform.sx,
+                transform.ky,
+                transform.kx,
+                transform.sy,
+                transform.tx,
+                transform.ty,
+            ]
+            .map(f32::to_bits),
+            geometry,
+            stops: gradient
+                .stops
+                .iter()
+                .map(|s| [s.offset, s.color.r, s.color.g, s.color.b, s.color.a].map(f32::to_bits))
+                .collect(),
+        }
+    }
+}
+
 /// Identity of a GPU-rasterized [`zpdf_display_list::TilingPattern`] cell texture.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SyntheticTileKey {
@@ -275,6 +336,11 @@ pub struct PageRecorder {
     /// `Arc` identity (`inline_image_ids`).
     pub inline_images: Vec<std::sync::Arc<zpdf_display_list::InlineImage>>,
     inline_image_ids: std::collections::HashMap<usize, u32>,
+    gradient_images: std::collections::HashMap<GradientRasterKey, u32>,
+    page_image_ids: std::collections::HashSet<u32>,
+    /// Page attachments and readback, plus unique page and inline images.
+    page_texture_bytes: u64,
+    sample_count: u32,
     pub ops: Vec<PageOp>,
     /// Offscreen cell textures for dense tiling patterns, ordered bottom-up so
     /// nested dense tiles always precede their enclosing tile.
@@ -352,6 +418,12 @@ impl PageRecorder {
         self.with_max_blend_depth(limits.max_blend_group_depth as usize)
     }
 
+    pub fn with_page_target(mut self, bytes: u64, sample_count: u32) -> Self {
+        self.page_texture_bytes = bytes;
+        self.sample_count = sample_count;
+        self
+    }
+
     pub fn with_page_rect(mut self, rect: zpdf_core::Rect) -> Self {
         self.page_rect = Some(rect);
         self
@@ -415,9 +487,8 @@ impl PageRecorder {
         key: SyntheticTileKey,
         tile: SyntheticTile,
     ) -> Option<u32> {
-        let tile_bytes = (tile.width as u64)
-            .saturating_mul(tile.height as u64)
-            .saturating_mul(4);
+        let tile_bytes =
+            crate::blend::estimated_layer_bytes(tile.width, tile.height, self.sample_count.max(1));
         let next_bytes = self.synthetic_tile_bytes.saturating_add(tile_bytes);
         if next_bytes > self.limits.max_gpu_texture_bytes {
             self.recording_error = Some("GPU tiling cell textures exceed max_gpu_texture_bytes");
@@ -651,7 +722,64 @@ impl PageRecorder {
         self.add_image_with_key(quad, ImageKey::Cache(image_id));
     }
 
-    /// Record an inline image quad, deduplicating textures by `Arc` identity.
+    pub fn add_page_image(
+        &mut self,
+        quad: [TexturedVertex; 4],
+        image_id: u32,
+        image: &zpdf_image::DecodedImage,
+    ) {
+        if self.page_image_ids.insert(image_id) {
+            self.page_texture_bytes = self
+                .page_texture_bytes
+                .saturating_add((image.width as u64 * image.height as u64).saturating_mul(4));
+        }
+        self.add_image(quad, image_id);
+    }
+
+    /// Only allocate pixels on a cache miss with room in the page budget.
+    /// Page finalization also accounts for resources recorded after this draw.
+    pub fn gradient_image(
+        &mut self,
+        key: GradientRasterKey,
+        render: impl FnOnce() -> Option<zpdf_display_list::InlineImage>,
+    ) -> Option<ImageKey> {
+        if !self.can_record() {
+            return None;
+        }
+        if let Some(&idx) = self.gradient_images.get(&key) {
+            return Some(ImageKey::Inline(idx));
+        }
+        let used = self
+            .page_texture_bytes
+            .saturating_add(self.synthetic_tile_bytes)
+            .saturating_add(self.type3_image_bytes)
+            .saturating_add(self.glyph_atlas.gpu_texture_bytes());
+        let bytes = (key.width as u64 * key.height as u64).saturating_mul(4);
+        if bytes > self.limits.max_gpu_texture_bytes.saturating_sub(used) {
+            self.set_recording_error("GPU gradient images exceed max_gpu_texture_bytes");
+            return None;
+        }
+        let idx = self.store_inline_image(std::sync::Arc::new(render()?))?;
+        self.gradient_images.insert(key, idx);
+        Some(ImageKey::Inline(idx))
+    }
+
+    fn store_inline_image(
+        &mut self,
+        image: std::sync::Arc<zpdf_display_list::InlineImage>,
+    ) -> Option<u32> {
+        let Ok(idx) = u32::try_from(self.inline_images.len()) else {
+            self.set_recording_error("GPU inline image count exceeds u32 indexing");
+            return None;
+        };
+        self.page_texture_bytes = self
+            .page_texture_bytes
+            .saturating_add((image.width as u64 * image.height as u64).saturating_mul(4));
+        self.inline_images.push(image);
+        Some(idx)
+    }
+
+    /// Record an inline image quad, deduplicating textures by Arc identity.
     pub fn add_inline_image(
         &mut self,
         quad: [TexturedVertex; 4],
@@ -664,18 +792,16 @@ impl PageRecorder {
         let idx = if let Some(&existing) = self.inline_image_ids.get(&ptr) {
             existing
         } else {
-            let Ok(idx) = u32::try_from(self.inline_images.len()) else {
-                self.recording_error = Some("GPU inline image count exceeds u32 indexing");
+            let Some(idx) = self.store_inline_image(image) else {
                 return;
             };
-            self.inline_images.push(image);
             self.inline_image_ids.insert(ptr, idx);
             idx
         };
         self.add_image_with_key(quad, ImageKey::Inline(idx));
     }
 
-    fn add_image_with_key(&mut self, quad: [TexturedVertex; 4], image_id: ImageKey) {
+    pub fn add_image_with_key(&mut self, quad: [TexturedVertex; 4], image_id: ImageKey) {
         if !self.reserve_geometry::<TexturedVertex>(
             self.tex_vertices.len(),
             self.tex_indices.len(),
