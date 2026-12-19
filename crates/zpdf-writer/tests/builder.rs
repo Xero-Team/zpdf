@@ -681,3 +681,186 @@ fn tagged_text_embedded_and_image_reject_invalid_role_without_mutating_page() {
     assert_eq!(tree.children.len(), 1);
     assert_eq!(tree.children[0].role, StructRole::P);
 }
+
+#[test]
+fn metadata_round_trips_ascii_cjk_and_dates() {
+    use zpdf_writer::DocumentMetadata;
+
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(595.0, 842.0);
+    builder
+        .add_text(
+            page,
+            "Hello",
+            72.0,
+            750.0,
+            "Helvetica",
+            12.0,
+            (0.0, 0.0, 0.0),
+        )
+        .unwrap();
+    builder.set_metadata(
+        DocumentMetadata::new()
+            .with_title("Phase 2 导出评估 · Alcyo")
+            .with_author("张伟 / Café Author")
+            .with_subject("Meeting export 😀")
+            .with_keywords("pdf, zpdf, 中文")
+            .with_creator("Alcyo")
+            .with_producer("zpdf-writer")
+            .with_creation_date("D:20261219123045+08'00'")
+            .with_mod_date("D:20261219123045Z"),
+    );
+
+    let bytes1 = builder.build().expect("build with metadata");
+    let bytes2 = builder.build().expect("deterministic rebuild");
+    assert_eq!(
+        bytes1, bytes2,
+        "building twice with the same metadata must be byte-for-byte deterministic"
+    );
+
+    let doc = PdfDocument::open(bytes1).expect("open built PDF");
+    assert!(
+        doc.file().trailer.get("Info").is_some(),
+        "trailer must carry /Info when metadata is set"
+    );
+    let info = doc.info().expect("document info present");
+    assert_eq!(info.title.as_deref(), Some("Phase 2 导出评估 · Alcyo"));
+    assert_eq!(info.author.as_deref(), Some("张伟 / Café Author"));
+    assert_eq!(info.subject.as_deref(), Some("Meeting export 😀"));
+    assert_eq!(info.keywords.as_deref(), Some("pdf, zpdf, 中文"));
+    assert_eq!(info.creator.as_deref(), Some("Alcyo"));
+    assert_eq!(info.producer.as_deref(), Some("zpdf-writer"));
+    assert_eq!(
+        info.creation_date.as_deref(),
+        Some("D:20261219123045+08'00'")
+    );
+    assert_eq!(info.mod_date.as_deref(), Some("D:20261219123045Z"));
+}
+
+#[test]
+fn metadata_unset_emits_no_info_and_stays_byte_identical() {
+    use zpdf_writer::DocumentMetadata;
+
+    let mut plain = DocumentBuilder::new();
+    let p1 = plain.add_page(200.0, 200.0);
+    plain
+        .add_text(p1, "Plain", 20.0, 100.0, "Helvetica", 12.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    let plain_bytes = plain.build().expect("build plain");
+
+    let mut reset = DocumentBuilder::new();
+    let p2 = reset.add_page(200.0, 200.0);
+    reset
+        .add_text(p2, "Plain", 20.0, 100.0, "Helvetica", 12.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    reset.set_title("Temporary");
+    reset.set_metadata(DocumentMetadata::default());
+    let reset_bytes = reset.build().expect("build reset");
+
+    assert_eq!(
+        plain_bytes, reset_bytes,
+        "clearing metadata back to empty must produce byte-identical output"
+    );
+    let doc = PdfDocument::open(plain_bytes).expect("open plain PDF");
+    assert!(doc.file().trailer.get("Info").is_none());
+    assert!(doc.info().is_none());
+}
+
+#[test]
+fn metadata_convenience_setters_and_incremental_update_compose() {
+    use zpdf_writer::{IncrementalWriter, InfoUpdate};
+
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 200.0);
+    builder
+        .add_text(page, "Doc", 20.0, 100.0, "Helvetica", 12.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    builder.set_title("Initial Title");
+    builder.set_author("Alice");
+    builder.set_creation_date("D:20240229000000-05'30");
+    assert_eq!(builder.metadata().title.as_deref(), Some("Initial Title"));
+    builder.metadata_mut().producer = Some("zpdf".into());
+
+    let initial_bytes = builder.build().expect("build");
+    let doc = PdfDocument::open(initial_bytes.clone()).expect("open");
+    let info = doc.info().expect("info");
+    assert_eq!(info.title.as_deref(), Some("Initial Title"));
+    assert_eq!(info.author.as_deref(), Some("Alice"));
+    assert_eq!(info.producer.as_deref(), Some("zpdf"));
+    assert_eq!(
+        info.creation_date.as_deref(),
+        Some("D:20240229000000-05'30")
+    );
+
+    // Updating the built PDF incrementally preserves existing /Info fields.
+    let mut writer = IncrementalWriter::new(initial_bytes).expect("incremental writer");
+    writer
+        .set_info(&InfoUpdate {
+            title: Some(Some("Updated Title".into())),
+            ..Default::default()
+        })
+        .expect("set_info");
+    let mut updated = std::io::Cursor::new(Vec::new());
+    writer.write(&mut updated).expect("write");
+
+    let doc2 = PdfDocument::open(updated.into_inner()).expect("reopen updated");
+    let info2 = doc2.info().expect("info2");
+    assert_eq!(info2.title.as_deref(), Some("Updated Title"));
+    assert_eq!(info2.author.as_deref(), Some("Alice"));
+    assert_eq!(
+        info2.creation_date.as_deref(),
+        Some("D:20240229000000-05'30")
+    );
+}
+
+#[test]
+fn metadata_validates_pdf_date_format() {
+    for valid in [
+        "D:2026",
+        "D:202612",
+        "D:20261219",
+        "D:2026121912",
+        "D:202612191230",
+        "D:20261219123045",
+        "D:20261219123045Z",
+        "D:20261219123045+08'00'",
+        "D:20240229235959-05'30",
+    ] {
+        let mut b = DocumentBuilder::new();
+        b.add_page(100.0, 100.0);
+        b.set_creation_date(valid);
+        assert!(b.build().is_ok(), "valid PDF date {valid:?} must succeed");
+    }
+
+    for invalid in [
+        "",
+        "20261219",
+        "D:202",
+        "D:20261",
+        "D:202600",
+        "D:202613",
+        "D:20250229", // non-leap year Feb 29
+        "D:20260431", // April 31
+        "D:20261219240000Z",
+        "D:20261219126000Z",
+        "D:20261219120060Z",
+        "D:20261219123045Z00'",
+        "D:20261219123045Z00'00",
+        "D:20261219123045Z00'00'",
+        "D:20261219123045+08'",
+        "D:20261219120000+24'00'",
+        "D:20261219120000+08'60'",
+        "D:20261219120000+0800",
+        "D:20261219120000Z01'00'",
+        "D:20261219120000Zextra",
+        "D:2026年",
+    ] {
+        let mut b = DocumentBuilder::new();
+        b.add_page(100.0, 100.0);
+        b.set_mod_date(invalid);
+        assert!(
+            b.build().is_err(),
+            "invalid PDF date {invalid:?} must be rejected"
+        );
+    }
+}
