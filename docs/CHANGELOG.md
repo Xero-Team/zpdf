@@ -75,6 +75,32 @@
     with a rectangular text warp where possible and rasterizes mixed scales
     and clipped artwork using the scaled outlines.
 
+### Performance (`zpdf-render-cpu`)
+
+- Elide associative `Normal` transparency groups and bound retained offscreen
+  blend surfaces to their device-space content extent in `CpuRenderer`
+  (`render_display_list`, soft-mask rasterization, and tiling cell rendering).
+  (#204)
+  - Draw eligible full-opacity isolated `Normal` groups directly on the
+    target when they contribute at most one paint or composite. Retain
+    intermediate surfaces for repeated paints to preserve 8-bit rounding.
+  - Composite pixel-aligned solid rectangles from one premultiplied pixel
+    and reuse the source bytes of unfiltered image copies. Keep rounding for
+    fractional coverage, nested opacity and backdrop interpolation. Soft masks
+    with a transfer function preserve rounding throughout their contents.
+  - Skip fully clipped groups and crop retained surfaces when the clip and
+    scratch budgets allow. Account for transformed pen widths and retain
+    the parent window for viewport-dependent dashes, transformed stroke
+    clips and Type 3 glyph programs with unknown clip requirements.
+    Keep a common parent window for repeated
+    soft masks and share coverage when the remaining nesting limit can fit
+    the entire mask, including backdrop-independent tiling cells. Round
+    clipped crops up to reusable sizes. Index cleared clip masks by size
+    so banded rendering can reuse or evict them without scanning the page
+    pool. Retain at most one band of incompatible mask sizes.
+  - Evict incompatible idle surfaces in FIFO order before a new blend-group
+    allocation so slightly different near-page-sized crops cannot accumulate.
+
 ### Rendering and content (`zpdf-display-list`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
 
 - Preserve directional stroke widths, caps, joins, and dash lengths under
