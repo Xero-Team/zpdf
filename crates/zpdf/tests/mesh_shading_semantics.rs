@@ -5,10 +5,9 @@
 //! - `/Background` fills unpainted areas for shading patterns (`PatternType 2`),
 //!   but is ignored by direct `sh` (ISO 32000-1 Table 78 Note 1).
 
-#![cfg(feature = "cpu-render")]
-
-use zpdf::cpu::CpuRenderer;
-use zpdf::{ContentInterpreter, ImageCache, PdfDocument, RenderBackend};
+#[cfg(feature = "cpu-render")]
+use zpdf::{cpu::CpuRenderer, RenderBackend};
+use zpdf::{ContentInterpreter, DisplayList, ImageCache, PdfDocument};
 
 fn assemble_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
@@ -36,7 +35,7 @@ fn assemble_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-fn render_pdf(pdf_bytes: &[u8]) -> zpdf::cpu::RenderedPage {
+fn interpret_pdf(pdf_bytes: &[u8]) -> (DisplayList, ImageCache) {
     let doc = PdfDocument::open(pdf_bytes).expect("open pdf");
     let page = doc.page(0).expect("page 0");
     let content = doc.page_content_bytes(&page).expect("content bytes");
@@ -45,12 +44,140 @@ fn render_pdf(pdf_bytes: &[u8]) -> zpdf::cpu::RenderedPage {
         .with_document(doc.file(), &page.resources)
         .with_images(&mut images)
         .interpret(&content);
+    (dl, images)
+}
+
+#[cfg(feature = "cpu-render")]
+fn render_pdf(pdf_bytes: &[u8]) -> zpdf::cpu::RenderedPage {
+    render_pdf_at_scale(pdf_bytes, 1.0)
+}
+
+#[cfg(feature = "cpu-render")]
+fn render_pdf_at_scale(pdf_bytes: &[u8], scale: f32) -> zpdf::cpu::RenderedPage {
+    let (dl, images) = interpret_pdf(pdf_bytes);
     CpuRenderer::new()
         .with_images(&images)
-        .render_display_list(&dl, 1.0)
+        .render_display_list(&dl, scale)
         .expect("cpu render")
 }
 
+fn pattern_page(shading: &[u8], content: &str) -> Vec<u8> {
+    assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+            /Resources << /Pattern << /P 6 0 R >> /Shading << /Sh 5 0 R >> \
+            /ExtGState << /Half << /ca 0.5 >> >> >> >>"
+            .to_vec(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+        .into_bytes(),
+        shading.to_vec(),
+        b"<< /Type /Pattern /PatternType 2 /Matrix [1 0 0.5 1 0 0] /Shading 5 0 R >>".to_vec(),
+    ])
+}
+
+fn red_axial(background: &str, bbox: &str) -> Vec<u8> {
+    format!(
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] \
+        /BBox [{bbox}] /Background [{background}] \
+        /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >>"
+    )
+    .into_bytes()
+}
+
+const PATTERN_FILL: &str = "/Pattern cs /P scn 0 0 100 100 re f";
+
+#[test]
+fn pattern_background_precedes_the_bbox_clip_in_one_transparency_group() {
+    use zpdf::display_list::{Paint, RenderCommand::*};
+    let shading = red_axial("0 1 0", "10 10 60 70");
+    let (dl, _) = interpret_pdf(&pattern_page(&shading, &format!("/Half gs {PATTERN_FILL}")));
+    assert!(dl.commands.windows(6).any(|cmds| matches!(cmds, [
+        PushBlendGroup { isolated: true, alpha: 0.5, .. },
+        FillPath { paint: Paint::Solid(c), alpha: 1.0, .. },
+        PushClip { .. },
+        DrawImage(img),
+        PopClip,
+        PopBlendGroup,
+    ] if [c.r, c.g, c.b] == [0.0, 1.0, 0.0] && img.alpha == 1.0)));
+}
+
+#[cfg(feature = "cpu-render")]
+#[test]
+fn malformed_pattern_background_is_ignored_as_a_whole() {
+    for bg in [
+        "null 0 1 0",
+        "0 /bad 1 0",
+        "0 /bad 1",
+        "0 1 0 null",
+        "0 1",
+        "0 1 0 1",
+    ] {
+        let shading = red_axial(bg, "10 10 60 70");
+        let img = render_pdf(&pattern_page(&shading, PATTERN_FILL));
+        assert_eq!(pixel(&img, 4, 79), [255; 4], "malformed [{bg}]");
+        assert_eq!(pixel(&img, 35, 79), [255, 0, 0, 255]);
+    }
+}
+
+#[cfg(feature = "cpu-render")]
+#[test]
+fn skewed_pattern_bbox_has_the_same_edge_coverage_as_vector_clipped_sh() {
+    let axial = red_axial("0 1 0", "10 10 60 70");
+    let mut mesh = b"<< /ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 \
+        /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1] \
+        /BBox [10 10 60 70] /Background [0 1 0] /Length 18 >>\nstream\n"
+        .to_vec();
+    mesh.extend_from_slice(&[
+        0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255, 0, 0,
+    ]);
+    mesh.extend_from_slice(b"\nendstream");
+    for shading in [axial, mesh] {
+        // At 4x zoom the edge x = 10 + y/2 runs through the interior of
+        // pixel (80,319). Coverage must come from the final device clip.
+        let reference = render_pdf_at_scale(
+            &pattern_page(
+                &shading,
+                "0 1 0 rg 0 0 100 100 re f q 1 0 0.5 1 0 0 cm /Sh sh Q",
+            ),
+            4.0,
+        );
+        let pattern = render_pdf_at_scale(&pattern_page(&shading, PATTERN_FILL), 4.0);
+        let edge = pixel(&reference, 80, 319);
+        assert!(edge[0] > 0 && edge[1] > 0 && edge[2] == 0, "{edge:?}");
+        for x in 77..85 {
+            assert_eq!(pixel(&pattern, x, 319), pixel(&reference, x, 319), "x={x}");
+        }
+    }
+}
+
+#[cfg(feature = "cpu-render")]
+#[test]
+fn shading_pattern_applies_opacity_once_and_preserves_background_for_empty_bbox() {
+    for bbox in ["10 10 60 70", "10 10 10 70", "200 200 300 300"] {
+        let shading = red_axial("0 1 0", bbox);
+        let img = render_pdf(&pattern_page(&shading, &format!("/Half gs {PATTERN_FILL}")));
+        let bg = pixel(&img, 4, 79);
+        assert!(
+            bg[1] == 255 && (126..=129).contains(&bg[0]) && bg[0] == bg[2],
+            "{bg:?}"
+        );
+        let center = pixel(&img, 35, 79);
+        if bbox == "10 10 60 70" {
+            assert!(
+                center[0] == 255 && (126..=129).contains(&center[1]) && center[1] == center[2],
+                "{center:?}"
+            );
+        } else {
+            assert_eq!(center, bg);
+        }
+    }
+}
+
+#[cfg(feature = "cpu-render")]
 fn pixel(img: &zpdf::cpu::RenderedPage, x: u32, y: u32) -> [u8; 4] {
     let o = ((y * img.width + x) * 4) as usize;
     [
@@ -61,6 +188,7 @@ fn pixel(img: &zpdf::cpu::RenderedPage, x: u32, y: u32) -> [u8; 4] {
     ]
 }
 
+#[cfg(feature = "cpu-render")]
 #[test]
 fn mesh_shading_interpolates_function_parameter_preserving_stitched_green_band() {
     // Type 4 free-form Gouraud triangle mesh with a Type 3 stitching function:
@@ -126,6 +254,7 @@ fn mesh_shading_interpolates_function_parameter_preserving_stitched_green_band()
     );
 }
 
+#[cfg(feature = "cpu-render")]
 #[test]
 fn shading_bbox_clips_and_background_applies_only_to_pattern_not_sh() {
     // Axial shading from x=20 to x=60 (red -> blue, Extend=[false false]),

@@ -391,14 +391,14 @@ impl PdfFunction {
             } => {
                 let x = clamped[0];
                 let [d0, d1] = self.domain[0];
-                // Select sub-function k: x in [bounds[k-1], bounds[k]).
-                let mut k = bounds.partition_point(|&b| b <= x);
-                k = k.min(functions.len() - 1);
-                // Domain end: intervals starting at Domain1 (bounds clamped
-                // onto it) are empty, so x ends the last non-empty one.
-                while k > 0 && x >= d1 && bounds[k - 1] >= d1 {
-                    k -= 1;
-                }
+                // Interior stops belong to the next interval. Domain1 ends
+                // the last non-empty interval, even if many bounds coincide
+                // there. Both lookups are logarithmic.
+                let k = if x >= d1 {
+                    bounds.partition_point(|&b| b < d1)
+                } else {
+                    bounds.partition_point(|&b| b <= x)
+                };
                 let lo = if k == 0 { d0 } else { bounds[k - 1] };
                 let hi = if k == functions.len() - 1 {
                     d1
@@ -524,7 +524,9 @@ impl PdfFunction {
                 let corners = 1u64 << self.domain.len().min(MAX_SAMPLED_INPUTS);
                 corners.saturating_mul((*n_outputs).max(1) as u64).max(1)
             }
-            FunctionKind::Stitching { functions, .. } => {
+            FunctionKind::Stitching {
+                functions, bounds, ..
+            } => {
                 let mut worst = 1u64;
                 for sub in functions {
                     let ptr = Arc::as_ptr(sub) as usize;
@@ -537,7 +539,8 @@ impl PdfFunction {
                     };
                     worst = worst.max(sub_cost);
                 }
-                worst.saturating_add(1)
+                let comparisons = bounds.len().checked_ilog2().map_or(0, |n| u64::from(n) + 1);
+                worst.saturating_add(1 + comparisons)
             }
             FunctionKind::PostScript { program } => {
                 ps_ops_work(program).clamp(1, MAX_PS_STEPS as u64)
@@ -1340,6 +1343,24 @@ mod tests {
         bad.0
             .insert(zpdf_core::PdfName("Bounds".into()), arr(&[0.6, 0.4]));
         assert!(PdfFunction::parse(&bad, None, &mut r).is_none());
+    }
+
+    #[test]
+    fn stitching_charges_binary_lookup_and_skips_all_empty_trailing_intervals() {
+        let width = MAX_FUNCTION_COMPONENTS;
+        let PdfObject::Dict(mut d) = stitch(width, ramp()) else {
+            unreachable!()
+        };
+        let mut bounds = vec![1.0; width - 1];
+        bounds[0] = 0.5;
+        d.0.insert(zpdf_core::PdfName("Bounds".into()), arr(&bounds));
+        let f = PdfFunction::parse(&d, None, &mut no_resolve()).unwrap();
+        assert_eq!(f.eval(&[0.5]).unwrap(), vec![0.0]);
+        assert_eq!(f.eval(&[0.75]).unwrap(), vec![0.5]);
+        assert_eq!(f.eval(&[1.0]).unwrap(), vec![1.0]);
+        assert_eq!(f.eval(&[2.0]).unwrap(), vec![1.0]);
+        // One ramp, one stitch and log2(width) bound comparisons.
+        assert_eq!(f.eval_work_estimate(), 2 + u64::from(width.ilog2()));
     }
 
     #[test]

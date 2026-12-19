@@ -11,9 +11,9 @@
 //! - **Type 7** — tensor-product patch mesh: 16 control points (12 boundary + 4
 //!   interior); a bicubic tensor Bézier surface.
 //!
-//! [`decode_mesh`] returns triangles in **shading space** with per-vertex RGB
-//! already resolved (via the caller's `resolve` closure, which applies any
-//! `/Function` then the colour space). The interpreter transforms the vertices
+//! [`decode_mesh`] returns triangles in **shading space**. The caller's
+//! `resolve` closure supplies RGB or preserves the scalar `/Function` input
+//! in the first channel for interpolation. The interpreter transforms the vertices
 //! to page space and wraps them in a [`crate::shading::ShadingDef`]; both
 //! backends then consume the rasterized image identically.
 //!
@@ -23,7 +23,7 @@
 //! `pdf.js`/`pdfium` skip some of these and only stay correct on byte-multiple
 //! field widths.
 
-/// Shading-space mesh vertex: `(x, y, rgb)` with `rgb` already device-resolved.
+/// Shading-space vertex with RGB or a scalar parameter in the first channel.
 type Sv = (f64, f64, [f32; 3]);
 /// A shading-space triangle.
 type STri = [Sv; 3];

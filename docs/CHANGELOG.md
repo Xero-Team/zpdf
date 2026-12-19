@@ -6,8 +6,7 @@
 
 - **Breaking (`zpdf-content`, pre-1.0):** `shading::ShadingDef` adds
   `background: Option<[f32; 3]>` and `shading::ShadingKind::Mesh` adds
-  `parametric: Option<MeshParametricEval>`. `shading::rasterize_with_background`
-  is added alongside the existing `shading::rasterize` helper. (#162)
+  `parametric: Option<MeshParametricEval>`. (#162)
 
 ### Content and rendering (`zpdf-content`)
 
@@ -18,8 +17,8 @@
   (#162)
 - Honour shading dictionary `/Background` when painted as a `PatternType 2`
   shading pattern (while keeping `sh` unaffected per ISO 32000-1 Table 78 Note
-  1), and ensure `/BBox` clips only the shading layer when `/Background` is
-  active. (#162)
+  1). Apply `/BBox` as an antialiased vector clip to the shading layer,
+  leaving the background visible outside the box. (#162)
 
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)
 
