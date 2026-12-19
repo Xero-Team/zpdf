@@ -363,6 +363,61 @@ fn export_svg(pdf: Vec<u8>) -> String {
     display_list_to_svg(&dl, &fonts, &images, &SvgOptions::default())
 }
 
+#[test]
+fn shading_background_and_image_share_one_svg_stroke_mask() {
+    for (state, expected, masks) in [("", 0, 1), ("/Half gs", 127, 2)] {
+        let content = format!("{state} /Pattern CS /P SCN 8 w 20 20 m 180 180 l S");
+        let svg = export_svg(assemble(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+          /Resources << /Pattern << /P 5 0 R >> /ExtGState << /Half << \
+          /SMask << /S /Luminosity /G 6 0 R >> >> >> >> >>"
+                .to_vec(),
+            stream_obj("", content.as_bytes()),
+            b"<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB \
+            /Coords [0 0 200 0] /Extend [true true] /Background [0 1 0] /BBox [0 0 120 200] \
+            /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >> >>"
+                .to_vec(),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 200] \
+             /Group << /S /Transparency /CS /DeviceGray >>",
+                b"0.5 g 0 0 200 200 re f",
+            ),
+        ]));
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid SVG");
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(200, 200).unwrap();
+        let transform = resvg::tiny_skia::Transform::from_scale(
+            200.0 / tree.size().width(),
+            200.0 / tree.size().height(),
+        );
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        // The red layer completely covers the green background inside /BBox.
+        // Even at fractional coverage, the only other colour is the white page.
+        let mut fractional = 0;
+        for y in 130..170 {
+            let p = pixmap.pixel(50, y).unwrap();
+            assert!(
+                p.red() >= 254 && p.green().abs_diff(p.blue()) <= 1,
+                "fringe at y={y}: {p:?}"
+            );
+            if p.green() > expected + 2 && p.green() < 255 {
+                fractional += 1;
+            }
+        }
+        assert!(fractional > 0, "expected antialiased coverage");
+        let inside = pixmap.pixel(50, 150).unwrap();
+        let outside = pixmap.pixel(150, 50).unwrap();
+        assert!(inside.green().abs_diff(expected) <= 2, "{inside:?}");
+        assert!(
+            outside.red().abs_diff(expected) <= 2 && outside.green() == 255,
+            "{outside:?}"
+        );
+        assert_eq!(svg.matches("mask=\"url(#m").count(), masks);
+    }
+}
+
 /// A repeated image is embedded once and a repeated soft mask defined once;
 /// every draw references the shared def.
 #[test]
