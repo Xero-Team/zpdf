@@ -183,6 +183,54 @@ fn tr2_precedence_default_reset_and_four_channel_array() {
 }
 
 #[test]
+fn failed_sampled_transfer_reports_its_stream_once_and_rejects_partial_output() {
+    let samples: Vec<u8> = (0..=255).collect();
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R \
+          /Resources << /ExtGState << /Inv 5 0 R /Id 6 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", b"0 g /Inv gs /Id gs /Id gs 0 0 20 20 re f"),
+        b"<< /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >>".to_vec(),
+        b"<< /TR 7 0 R >>".to_vec(),
+        stream_obj(
+            "/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [256] /BitsPerSample 8",
+            &samples,
+        ),
+    ]);
+    for limit in [128, 256] {
+        let limits = zpdf::ParseLimits {
+            max_decoded_stream_bytes: limit,
+            ..Default::default()
+        };
+        let doc = PdfDocument::open_with_limits(pdf.clone(), limits).unwrap();
+        let page = zpdf::interpret_page(&doc, 0, Default::default()).unwrap();
+        let diagnostics = page.stats.diagnostics;
+        if limit < 256 {
+            assert!(page.ensure_complete().is_err());
+            assert!(diagnostics.resource_limit_reached);
+            assert_eq!(diagnostics.decode_failures, 1);
+            assert_eq!(diagnostics.first_failed_object, Some(zpdf::ObjectId(7, 0)));
+            assert_eq!(diagnostics.first_affected_page, Some(0));
+        } else {
+            page.ensure_complete().unwrap();
+        }
+        let [RenderCommand::FillPath {
+            paint: Paint::Solid(color),
+            ..
+        }] = page.display_list.commands.as_slice()
+        else {
+            panic!("expected one solid fill");
+        };
+        // A failed update leaves inversion active. At the exact size limit
+        // the sampled identity succeeds and restores the black fill.
+        let expected = if limit < 256 { 1.0 } else { 0.0 };
+        assert_eq!([color.r, color.g, color.b], [expected; 3]);
+    }
+}
+
+#[test]
 fn soft_mask_ignores_page_transfer_but_colored_tiles_inherit_it() {
     // The first two panels share one alpha mask. The last two share a
     // colored pattern. Only the page transfer changes within each pair.

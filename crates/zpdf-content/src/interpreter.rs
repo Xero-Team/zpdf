@@ -157,8 +157,8 @@ pub struct ContentInterpreter<'a> {
     /// that reselects one pattern per path reuses one evaluated shading (and
     /// one mesh tessellation) rather than rebuilding and storing it per fill.
     shading_pattern_cache: HashMap<ShadingPatternKey, Option<ShadingPatternPaint>>,
-    /// Sampled /TR or /TR2 updates for indirect ExtGStates, including resets.
-    transfer_cache: HashMap<ObjectId, TransferUpdate>,
+    /// Sampled /TR or /TR2 updates with a stable object identity, including resets.
+    transfer_cache: HashMap<TransferCacheKey, TransferUpdate>,
     /// Bytes held by the form, pattern and ExtGState transfer caches.
     content_cache_bytes: usize,
     /// Soft masks built outside tiling patterns (which reuse masks across
@@ -1320,6 +1320,16 @@ enum Type3InlineColorKey {
         cs_ref: Option<ObjectId>,
         intent: zpdf_color::RenderIntent,
         transfer: Option<TransferFunctions>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TransferCacheKey {
+    ExtGState(ObjectId),
+    /// Inline ExtGStates can share a reference, but only /TR2 accepts /Default.
+    Reference {
+        id: ObjectId,
+        allow_default: bool,
     },
 }
 
@@ -3514,21 +3524,25 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     /// Parse a PDF function object (with stream data when applicable).
-    fn parse_function(&self, obj: &PdfObject) -> Option<zpdf_color::PdfFunction> {
+    fn parse_function(&mut self, obj: &PdfObject) -> Option<zpdf_color::PdfFunction> {
         let file = self.file?;
-        let mut resolve = |id: zpdf_core::ObjectId| {
-            let o = file.resolve(id).ok()?;
-            let data = if o.as_stream().is_ok() {
-                file.resolve_stream_data(id).ok()
-            } else {
-                None
+        let limit = self.parse_limits.max_decoded_stream_bytes;
+        let mut resolve = |id: ObjectId| {
+            // Record the actual failing object, including a stitching child,
+            // before a caller can cache the unsuccessful parse.
+            let mut report = |error: &zpdf_core::Error| {
+                self.stats.diagnostics.record_object_failure(id, error);
             };
-            // Streams must hand back their dict, not the stream object.
-            let obj = match &o {
-                PdfObject::Stream(s) => PdfObject::Dict(s.dict.clone()),
-                other => other.clone(),
-            };
-            Some((obj, data))
+            match file.resolve(id).inspect_err(&mut report).ok()? {
+                PdfObject::Stream(s) => {
+                    let data = file
+                        .resolve_stream_data_with_limit(id, limit)
+                        .inspect_err(report)
+                        .ok()?;
+                    Some((PdfObject::Dict(s.dict), Some(data)))
+                }
+                other => Some((other, None)),
+            }
         };
         zpdf_color::PdfFunction::parse_object(obj, &mut resolve)
     }
@@ -5561,7 +5575,7 @@ impl<'a> ContentInterpreter<'a> {
     /// Sample one 1-input PDF transfer function into a 256-entry 8-bit LUT.
     /// Returns `None` if the object is neither `/Identity` nor a valid 1-input
     /// function that evaluates on `[0, 1]`.
-    fn sample_transfer_channel(&self, obj: &PdfObject) -> Option<[u8; 256]> {
+    fn sample_transfer_channel(&mut self, obj: &PdfObject) -> Option<[u8; 256]> {
         let identity_lut = || std::array::from_fn(|i| i as u8);
         if matches!(&self.resolve_plain(obj), PdfObject::Name(n) if n.as_str() == "Identity") {
             return Some(identity_lut());
@@ -5589,28 +5603,37 @@ impl<'a> ContentInterpreter<'a> {
         obj: &PdfObject,
         allow_default: bool,
     ) -> TransferUpdate {
-        let Some(id) = gs_id else {
-            return self.parse_ext_gstate_transfer(obj, allow_default);
+        let key = match (gs_id, obj) {
+            (Some(id), _) => TransferCacheKey::ExtGState(id),
+            (None, PdfObject::Ref(id)) => TransferCacheKey::Reference {
+                id: *id,
+                allow_default,
+            },
+            _ => return self.parse_ext_gstate_transfer(obj, allow_default),
         };
-        if let Some(update) = self.transfer_cache.get(&id) {
+        if let Some(update) = self.transfer_cache.get(&key) {
             return update.clone();
         }
         // Retain only the small lookup tables, never the source sample stream.
         // Charge even resets and ignored entries so their count is bounded.
         let update = self.parse_ext_gstate_transfer(obj, allow_default);
-        let bytes = size_of::<(ObjectId, TransferUpdate)>()
+        let bytes = size_of::<(TransferCacheKey, TransferUpdate)>()
             + match &update {
                 Some(Some(tr)) => std::mem::size_of_val(&*tr.rgb) + 2 * size_of::<usize>(),
                 _ => 0,
             };
         if self.reserve_content_cache(bytes) {
-            self.transfer_cache.insert(id, update.clone());
+            self.transfer_cache.insert(key, update.clone());
         }
         update
     }
 
     /// Parse ExtGState `/TR` or `/TR2` (ISO 32000-1 §10.5, Table 58).
-    fn parse_ext_gstate_transfer(&self, obj: &PdfObject, allow_default: bool) -> TransferUpdate {
+    fn parse_ext_gstate_transfer(
+        &mut self,
+        obj: &PdfObject,
+        allow_default: bool,
+    ) -> TransferUpdate {
         match self.resolve_plain(obj) {
             PdfObject::Name(n) if n.as_str() == "Identity" => Some(None),
             PdfObject::Name(n) if allow_default && n.as_str() == "Default" => Some(None),
@@ -13303,14 +13326,60 @@ mod tests {
         assert!(red.data.chunks(4).any(|px| px == [255, 0, 0, 255]));
     }
 
-    #[test]
-    fn indirect_transfer_reuses_sampled_tables_and_identity_within_content_budget() {
-        use zpdf_core::{PdfDict, PdfName};
-        let file = single_object_file(&format!(
+    fn sampled_transfer_file() -> PdfFile {
+        single_object_file(&format!(
             "<< /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [1048576] \
              /BitsPerSample 8 /Length 1048576 >>\nstream\n{}\nendstream",
             "A".repeat(1 << 20)
-        ));
+        ))
+    }
+
+    #[test]
+    fn inline_transfer_reuses_the_referenced_function_within_content_budget() {
+        let file = sampled_transfer_file();
+        let mut resources = ResourceDict::default();
+        let mut gs = PdfDict::new();
+        gs.insert(
+            zpdf_core::PdfName::new("TR"),
+            PdfObject::Ref(ObjectId(1, 0)),
+        );
+        resources.ext_g_state_inline.insert("G".into(), gs);
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_document(&file, &resources);
+        interp.apply_ext_gstate("G");
+        let first = interp.current.transfer_fn.clone().unwrap();
+        let used = interp.content_cache_bytes;
+        for _ in 0..1024 {
+            interp.apply_ext_gstate("G");
+            assert!(std::sync::Arc::ptr_eq(
+                &first.rgb,
+                &interp.current.transfer_fn.as_ref().unwrap().rgb
+            ));
+        }
+        assert!((3 * 256..1024).contains(&used));
+        assert_eq!(interp.content_cache_bytes, used);
+    }
+
+    #[test]
+    fn inline_transfer_distinguishes_tr_and_tr2_for_indirect_default() {
+        let file = single_object_file("/Default");
+        let resources = ResourceDict::default();
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_document(&file, &resources);
+        let reference = PdfObject::Ref(ObjectId(1, 0));
+        for _ in 0..2 {
+            assert_eq!(interp.ext_gstate_transfer(None, &reference, false), None);
+            assert_eq!(
+                interp.ext_gstate_transfer(None, &reference, true),
+                Some(None)
+            );
+        }
+    }
+
+    #[test]
+    fn indirect_transfer_reuses_sampled_tables_and_identity_within_content_budget() {
+        use zpdf_core::{PdfDict, PdfName};
+        let file = sampled_transfer_file();
         let resources = ResourceDict::default();
         let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
             .with_document(&file, &resources);
