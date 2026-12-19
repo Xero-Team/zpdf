@@ -6,6 +6,7 @@
 Cargo.lock
 !tools/save-acl-tests/Cargo.lock
 /tools/save-acl-tests/target
+/tools/diff-hayro/target
 *.swp
 *.swo
 *~

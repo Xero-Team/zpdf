@@ -184,6 +184,15 @@
   - Wired through `zpdf-cli`, `zpdf-wasm`, and `zpdf-benches::pipeline`; output
     at high DPI (device size >= mask size) is unchanged.
 
+### Tooling (`tools/diff-hayro`)
+
+- Check in the detached `zpdf`-vs-`hayro` differential render harness under
+  `tools/diff-hayro/` (excluded from the Cargo workspace so `hayro` never
+  enters normal dependencies): `render <engine> <pdf> <out.png> <dpi>`,
+  `diff <a.png> <b.png>` (composite-on-white largest-channel delta > 48 with
+  optional `[zpdf | hayro | diff]` montage), and `run_corpus.py` with per-file
+  timeouts, memory caps, TSV reports, and triage montages. (#186)
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new
