@@ -53,6 +53,148 @@ fn pixel(img: &zpdf::cpu::RenderedPage, x: u32, y: u32) -> [u8; 4] {
     ]
 }
 
+fn stream(dict: &str, content: &str) -> String {
+    format!(
+        "<< {dict} /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    )
+}
+
+fn calculator(range: &str, program: &str) -> String {
+    stream(
+        &format!("/FunctionType 4 /Domain [0 1 0 1] /Range [{range}]"),
+        program,
+    )
+}
+
+#[test]
+fn type1_requires_exact_geometry_and_function_shapes() {
+    let draw = |entries: &str| {
+        let pdf = build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R \
+             /Resources << /Shading << /S 5 0 R >> >> >>"
+                .into(),
+            stream("", "10 0 0 10 0 0 cm /S sh"),
+            format!("<< /ShadingType 1 /ColorSpace /DeviceRGB {entries} >>"),
+            calculator("0 1 0 1 0 1", "{ pop pop 1 0 0 }"),
+            calculator("0 1", "{ pop pop 0 }"),
+            calculator("0 1", "{ pop pop 1 }"),
+            "[0 1 0 1]".into(),
+            "[1 0 0 1 0 0]".into(),
+            "[8 0 R 7 0 R 7 0 R]".into(),
+        ]);
+        pixel(&render_pdf(&pdf), 5, 5)
+    };
+    assert_eq!(draw("/Function 6 0 R"), [255, 0, 0, 255]);
+    assert_eq!(
+        draw("/Domain 9 0 R /Matrix 10 0 R /Function 11 0 R"),
+        [255, 0, 0, 255]
+    );
+    for invalid in [
+        "/Domain [0 1 0] /Function 6 0 R",
+        "/Domain [0 1 null 0 1] /Function 6 0 R",
+        "/Domain [0 1 0 1 2] /Function 6 0 R",
+        "/Matrix [1 0 0 1 0] /Function 6 0 R",
+        "/Matrix [1 0 /Bad 0 1 0 0] /Function 6 0 R",
+        "/Matrix [1 0 0 1 0 0 0] /Function 6 0 R",
+        "/BBox [0 0 1 null 1] /Function 6 0 R",
+        "/Function [8 0 R null 7 0 R 7 0 R]",
+        "/Function 7 0 R",
+        "/Function [6 0 R]",
+        "/Function [8 0 R 7 0 R]",
+        "/Function [6 0 R 7 0 R 7 0 R]",
+    ] {
+        assert_eq!(draw(invalid), [255; 4], "{invalid}");
+    }
+}
+
+#[test]
+fn type1_sh_and_pattern_resolve_color_in_the_current_form() {
+    // Both forms inherit the same shading and pattern at the same CTM, but
+    // bind the shading's one-component /Local to different spot colours.
+    let form = |rgb: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                      /Resources << /ColorSpace << /Local [/Separation /Spot /DeviceRGB \
+                      << /FunctionType 2 /Domain [0 1] /C0 [{rgb}] /C1 [{rgb}] /N 1 >>] >> >>"
+            ),
+            "q 0 50 100 50 re W n /S sh Q /Pattern cs /P scn 0 0 100 50 re f",
+        )
+    };
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+         /Resources << /XObject << /A 5 0 R /B 6 0 R >> /Shading << /S 7 0 R >> \
+         /Pattern << /P 8 0 R >> >> >>"
+            .into(),
+        stream(
+            "",
+            "q 0 0 50 100 re W n /A Do Q q 50 0 50 100 re W n /B Do Q",
+        ),
+        form("1 0 0"),
+        form("0 0 1"),
+        String::new(),
+        "<< /PatternType 2 /Shading 7 0 R >>".into(),
+        calculator("0 1", "{ pop }"),
+        "[/Indexed /Local 0 <00>]".into(),
+    ];
+    // Exercise a direct name and the same name nested in an indirect space.
+    for space in ["/Local", "10 0 R"] {
+        objects[6] = format!(
+            "<< /ShadingType 1 /ColorSpace {space} /Matrix [100 0 0 100 0 0] /Function 9 0 R >>"
+        );
+        let img = render_pdf(&build_pdf(&objects));
+        for y in [25, 75] {
+            assert_eq!(pixel(&img, 25, y), [255, 0, 0, 255], "{space}, left, y={y}");
+            assert_eq!(
+                pixel(&img, 75, y),
+                [0, 0, 255, 255],
+                "{space}, right, y={y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn type1_standalone_type3_replay_preserves_matrix_and_function_array() {
+    let pdf = build_pdf(&[
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [1 0 0 1 0 0] \
+         /CharProcs << /A 2 0 R >> /Encoding << /Differences [65 /A] >> \
+         /FirstChar 65 /LastChar 65 /Widths [100] \
+         /Resources << /Shading << /S 3 0 R /Bad 7 0 R /Wrong 9 0 R >> >> >>"
+            .into(),
+        stream("", "100 0 d0 /S sh"),
+        "<< /ShadingType 1 /ColorSpace /DeviceRGB /Matrix 6 0 R /Function [4 0 R 5 0 R 5 0 R] >>"
+            .into(),
+        calculator("0 1", "{ pop pop 1 }"),
+        calculator("0 1", "{ pop pop 0 }"),
+        "[50 0 0 50 25 25]".into(),
+        "<< /ShadingType 1 /ColorSpace /DeviceRGB /Function [4 0 R 8 0 R 5 0 R 5 0 R] >>".into(),
+        calculator("0 1", "{ invalid }"),
+        "<< /ShadingType 1 /ColorSpace /DeviceRGB /Function [10 0 R] >>".into(),
+        calculator("0 1 0 1 0 1", "{ pop pop 1 0 0 }"),
+    ]);
+    let file = zpdf::PdfFile::parse(pdf).unwrap();
+    let font = zpdf_document::font_loader::load_single_font(&file, zpdf::ObjectId(1, 0)).unwrap();
+    let mut images = ImageCache::new();
+    let (dl, stats) = ContentInterpreter::new(zpdf::Rect::new(0.0, 0.0, 100.0, 100.0))
+        .for_type3_glyph()
+        .with_type3_resources(font.type3_resources())
+        .with_images(&mut images)
+        .interpret_with_stats(b"/S sh /Bad sh /Wrong sh");
+    let img = CpuRenderer::new()
+        .with_images(&images)
+        .render_display_list(&dl, 1.0)
+        .unwrap();
+    assert_eq!(pixel(&img, 50, 50), [255, 0, 0, 255]);
+    assert_eq!(pixel(&img, 20, 50), [255; 4]);
+    assert_eq!(stats.shading_rasters, 1);
+}
+
 #[test]
 fn type1_shading_type4_postscript_2in_3out_via_sh_operator() {
     // 2-in, 3-out Type 4 PostScript calculator function:

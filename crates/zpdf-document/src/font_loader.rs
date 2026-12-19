@@ -1811,6 +1811,7 @@ fn resolve_type3_shading(
         "BBox",
         "Coords",
         "Domain",
+        "Matrix",
         "Extend",
         "BitsPerCoordinate",
         "BitsPerComponent",
@@ -1825,6 +1826,27 @@ fn resolve_type3_shading(
             );
         }
     }
+    // Resolve an indirect array, but keep stream references for the function
+    // loader. For Type 1, [/F] must have one scalar output even when a bare
+    // /F could provide all the components. Preserve this otherwise ambiguous
+    // case in the budgeted dictionary before flattening the function list.
+    let function = raw_dict.get("Function").map(|obj| match obj {
+        PdfObject::Ref(id) => match file.resolve(*id) {
+            Ok(array @ PdfObject::Array(_)) => array,
+            _ => obj.clone(),
+        },
+        _ => obj.clone(),
+    });
+    if clean_dict.get_i64("ShadingType").ok() == Some(1) {
+        if let Some(PdfObject::Array(items)) = &function {
+            if items.len() == 1 {
+                clean_dict.insert(
+                    zpdf_core::PdfName::new("Function"),
+                    PdfObject::Array(items.clone()),
+                );
+            }
+        }
+    }
     let Some(dict_cost) = zpdf_font::estimated_pdf_dict_bytes_within(&clean_dict, *remaining)
     else {
         rollback(remaining, form_cache, newly_cached_funcs);
@@ -1833,33 +1855,12 @@ fn resolve_type3_shading(
     *remaining -= dict_cost;
 
     let mut functions = Vec::new();
-    if let Some(func_obj) = raw_dict.get("Function") {
-        let resolved_func_obj = match func_obj {
-            PdfObject::Ref(id) => match file.resolve(*id).ok() {
-                Some(PdfObject::Array(arr)) => Some(PdfObject::Array(arr)),
-                _ => Some(func_obj.clone()),
-            },
-            other => Some(other.clone()),
-        };
-        if let Some(PdfObject::Array(arr)) = resolved_func_obj {
-            for item in &arr {
-                let Some((f, _)) = resolve_type3_function_inner(
-                    file,
-                    item,
-                    remaining,
-                    form_cache,
-                    &mut newly_cached_funcs,
-                    0,
-                ) else {
-                    rollback(remaining, form_cache, newly_cached_funcs);
-                    return None;
-                };
-                functions.push(f);
-            }
-        } else if let Some(item) = resolved_func_obj {
+    if let Some(obj) = &function {
+        let items = obj.as_array().unwrap_or_else(|_| std::slice::from_ref(obj));
+        for item in items {
             let Some((f, _)) = resolve_type3_function_inner(
                 file,
-                &item,
+                item,
                 remaining,
                 form_cache,
                 &mut newly_cached_funcs,

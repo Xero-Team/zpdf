@@ -15,15 +15,28 @@ use zpdf_core::{Matrix, Rect};
 /// Evaluates a Type 1 (function-based) shading at domain coordinates `(x, y)`
 /// into display RGB `[r, g, b]` in `0.0..=1.0`, or `None` if evaluation fails.
 #[derive(Clone)]
-pub struct FunctionShadingSampler(Arc<dyn Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync>);
+pub struct FunctionShadingSampler {
+    sample: Arc<dyn Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync>,
+    max_pixels: u64,
+}
 
 impl FunctionShadingSampler {
     pub fn new(f: impl Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
+        Self {
+            sample: Arc::new(f),
+            max_pixels: MAX_RASTER_PIXELS,
+        }
+    }
+
+    /// Charge the full function array and any tint transforms on every
+    /// pixel. Allow for the 4×4 preview even on the first raster.
+    pub(crate) fn with_eval_work(mut self, work: u64) -> Option<Self> {
+        self.max_pixels = (MAX_FUNCTION_WORK / work.max(1)).checked_sub(16)?;
+        (self.max_pixels > 0).then_some(self)
     }
 
     pub fn eval(&self, x: f64, y: f64) -> Option<[f32; 3]> {
-        (self.0)(x, y)
+        (self.sample)(x, y)
     }
 }
 
@@ -37,11 +50,17 @@ impl std::fmt::Debug for FunctionShadingSampler {
 /// shading allocation within the core page-pixel budget and reject arithmetic
 /// overflow before constructing the RGBA buffer.
 const MAX_RASTER_PIXELS: u64 = 64_000_000;
+/// At the interpreter's usual 768² maximum this allows about 108 component
+/// operations or calculator steps per pixel. More complex functions render
+/// at a lower resolution instead of multiplying their cost by the full raster.
+const MAX_FUNCTION_WORK: u64 = 64_000_000;
 
 #[derive(Debug, Clone)]
 pub struct ShadingDef {
     pub kind: ShadingKind,
-    /// 256 RGB samples of the color function over /Domain.
+    /// RGB samples used for the solid-colour approximation. Axial and radial
+    /// shadings have 256 samples. Type 1 keeps up to 16 successful samples
+    /// from a 4×4 grid (black if none succeed). Meshes store one mean colour.
     pub lut: Vec<[f32; 3]>,
     pub extend_start: bool,
     pub extend_end: bool,
@@ -110,12 +129,26 @@ impl ShadingDef {
     pub fn heap_bytes(&self) -> usize {
         let extra = match &self.kind {
             ShadingKind::Mesh { triangles } => {
-                triangles.len() * std::mem::size_of::<MeshTriangle>()
+                triangles.capacity() * std::mem::size_of::<MeshTriangle>()
             }
             ShadingKind::Function { heap_bytes, .. } => *heap_bytes,
             _ => 0,
         };
-        std::mem::size_of::<Self>() + self.lut.len() * std::mem::size_of::<[f32; 3]>() + extra
+        std::mem::size_of::<Self>()
+            .saturating_add(self.lut.capacity() * std::mem::size_of::<[f32; 3]>())
+            .saturating_add(extra)
+    }
+
+    /// Reduce both axes together so an expensive shading still paints the
+    /// full region. Fixed-size rasterize callers are checked independently.
+    pub(crate) fn limit_raster_size(&self, mut w: u32, mut h: u32) -> (u32, u32) {
+        if let ShadingKind::Function { sampler, .. } = &self.kind {
+            while u64::from(w) * u64::from(h) > sampler.max_pixels {
+                w = w.div_ceil(2);
+                h = h.div_ceil(2);
+            }
+        }
+        (w, h)
     }
 
     fn transform_rect_bounds(r: Rect, m: &Matrix) -> Option<Rect> {
@@ -366,7 +399,7 @@ impl ShadingDef {
 
 /// Rasterize the shading into a `w`×`h` premultiplied-RGBA buffer covering
 /// the page-space rect `region` (row 0 = top edge, i.e. `region.y1`).
-/// Returns `None` if the shading-space transform is singular.
+/// Returns `None` for a singular transform or an exceeded pixel or work limit.
 pub fn rasterize(def: &ShadingDef, region: Rect, w: u32, h: u32) -> Option<Vec<u8>> {
     // Mesh shadings carry their own page-space geometry — Gouraud-rasterize the
     // triangles directly instead of inverse-mapping a parametric ramp.
@@ -419,7 +452,11 @@ fn rasterize_function(
     w: u32,
     h: u32,
 ) -> Option<Vec<u8>> {
-    if !domain.iter().all(|v| v.is_finite()) || domain[1] < domain[0] || domain[3] < domain[2] {
+    if u64::from(w) * u64::from(h) > sampler.max_pixels
+        || !domain.iter().all(|v| v.is_finite())
+        || domain[1] <= domain[0]
+        || domain[3] <= domain[2]
+    {
         return None;
     }
     let inv = domain_to_page.inverse()?;
@@ -435,7 +472,7 @@ fn rasterize_function(
             let px = region.x0 + (i as f64 + 0.5) / w as f64 * rw;
             let dx = inv.a * px + inv.c * py + inv.e;
             let dy = inv.b * px + inv.d * py + inv.f;
-            if dx < xmin || dx > xmax || dy < ymin || dy > ymax {
+            if !(xmin..=xmax).contains(&dx) || !(ymin..=ymax).contains(&dy) {
                 continue;
             }
             if let Some(rgb) = sampler.eval(dx, dy) {
