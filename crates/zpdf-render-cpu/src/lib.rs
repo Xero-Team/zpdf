@@ -1010,6 +1010,19 @@ impl<'a> CpuRenderer<'a> {
         style: &StrokeStyle,
         glyph_to_page: Option<&zpdf_core::Matrix>,
     ) -> Option<StrokeGeometry> {
+        if style.width == 0.0 && style.dash.is_some() {
+            let dashed = Self::dash_path_in_viewport(
+                path,
+                style,
+                &glyph_to_page.copied().unwrap_or_default(),
+                self.current_page_bounds(),
+                self.scale.max(self.scale_y),
+            )?;
+            if dashed.is_empty() {
+                return Some(StrokeGeometry::Empty);
+            }
+            return self.build_skia_path(&dashed).map(StrokeGeometry::Hairline);
+        }
         let linear = style.linear_transform().unwrap_or([1.0, 0.0, 0.0, 1.0]);
         let (local, ox, oy) = Self::build_prestroke_skia_path(path, linear)?;
         let [a, b, c, d] = linear;
@@ -3436,9 +3449,6 @@ impl<'a> CpuRenderer<'a> {
 
     fn render_stroke(&mut self, path: &Path, style: &StrokeStyle, paint_spec: &Paint, alpha: f32) {
         let t = self.tick();
-        let Some(skia_path) = self.build_skia_path(path) else {
-            return self.tock(t, |s| &mut s.stroke_ns);
-        };
         let anisotropic = self.scale != self.scale_y || style.linear_transform().is_some();
         let stroke = if anisotropic {
             // Conservative upper-bound stroke width for reachability culling.
@@ -3449,9 +3459,19 @@ impl<'a> CpuRenderer<'a> {
         // The *centerline's* bounds say nothing about how far the ink reaches:
         // joins, caps and miters all extend past it.
         let grow = stroke_overshoot(stroke.width, stroke.miter_limit);
-        if !self.reaches_target(skia_path.bounds(), grow) {
-            return self.tock(t, |s| &mut s.stroke_ns);
-        }
+        // A dashed hairline can have endpoints far beyond the device limits.
+        // Limit and cull its visible runs instead of the uncut centerline.
+        let raw_path = if anisotropic && style.width == 0.0 && style.dash.is_some() {
+            None
+        } else {
+            let Some(line) = self.build_skia_path(path) else {
+                return self.tock(t, |s| &mut s.stroke_ns);
+            };
+            if !self.reaches_target(line.bounds(), grow) {
+                return self.tock(t, |s| &mut s.stroke_ns);
+            }
+            Some(line)
+        };
         let (anisotropic_outline, anisotropic_hairline) = if anisotropic {
             match self.transformed_stroke_geometry(path, style, None) {
                 Some(StrokeGeometry::Outline(outline)) => (Some(outline), None),
@@ -3461,11 +3481,14 @@ impl<'a> CpuRenderer<'a> {
         } else {
             (None, None)
         };
+        let Some(skia_path) = raw_path.as_ref().or(anisotropic_hairline.as_ref()) else {
+            return self.tock(t, |s| &mut s.stroke_ns);
+        };
         if let Paint::Tiling(tiling) = paint_spec {
             if self.tiling_is_backdrop_dependent(tiling) {
                 let painted = self.render_tiling_stroke_backdrop_dependent(
                     path,
-                    &skia_path,
+                    skia_path,
                     style,
                     &stroke,
                     grow,
@@ -3525,7 +3548,7 @@ impl<'a> CpuRenderer<'a> {
                 );
             } else {
                 pixmap.stroke_path(
-                    &skia_path,
+                    skia_path,
                     &paint,
                     &stroke,
                     tiny_skia::Transform::identity(),
@@ -3669,6 +3692,39 @@ impl<'a> CpuRenderer<'a> {
             }
         }
         out
+    }
+
+    /// Bake hairline dashes into destination coordinates, clipping long paths
+    /// before expansion. A valid gap yields an empty path. A rejected expansion
+    /// returns None so a CPU clip can retain the previous mask.
+    #[doc(hidden)]
+    pub fn dash_path_in_viewport(
+        path: &Path,
+        style: &StrokeStyle,
+        placement: &zpdf_core::Matrix,
+        viewport: Option<Rect>,
+        device_scale: f32,
+    ) -> Option<Path> {
+        if !placement.is_finite()
+            || path
+                .points()
+                .iter()
+                .any(|p| !p.x.is_finite() || !p.y.is_finite())
+        {
+            return None;
+        }
+        if style.dash.is_none() {
+            return Some(path.map_points(|p| p.transform(placement)));
+        }
+        let hairline = StrokeStyle {
+            width: 0.0,
+            ..style.clone()
+        };
+        match transform_stroke_to_page(path, &hairline, placement, None, viewport, device_scale) {
+            TransformedStroke::Stroked(line, solid) if solid.dash.is_none() => Some(line),
+            TransformedStroke::Empty => Some(Path::new()),
+            _ => None,
+        }
     }
 
     /// Apply `style`'s dash pattern to `path` in its own user coordinate space.
@@ -4122,14 +4178,19 @@ impl<'a> CpuRenderer<'a> {
             self.clip_stack.push(ClipFrame::Skipped);
             return;
         }
-        let page_path = glyph_to_page.map(|m| Self::type3_path_to_page(path, m));
-        let Some(skia_path) = self.build_skia_path(page_path.as_ref().unwrap_or(path)) else {
-            self.clip_stack.push(ClipFrame::Skipped);
-            return;
-        };
         let anisotropic = glyph_to_page.is_some()
             || self.scale != self.scale_y
             || style.linear_transform().is_some();
+        let raw_path = if anisotropic && style.width == 0.0 && style.dash.is_some() {
+            None
+        } else {
+            let page_path = glyph_to_page.map(|m| Self::type3_path_to_page(path, m));
+            let Some(line) = self.build_skia_path(page_path.as_ref().unwrap_or(path)) else {
+                self.clip_stack.push(ClipFrame::Skipped);
+                return;
+            };
+            Some(line)
+        };
         let (anisotropic_outline, anisotropic_hairline) = if anisotropic {
             match self.transformed_stroke_geometry(path, style, glyph_to_page) {
                 Some(StrokeGeometry::Outline(outline)) => (Some(outline), None),
@@ -4145,6 +4206,10 @@ impl<'a> CpuRenderer<'a> {
             }
         } else {
             (None, None)
+        };
+        let Some(skia_path) = raw_path.as_ref().or(anisotropic_hairline.as_ref()) else {
+            self.clip_stack.push(ClipFrame::Skipped);
+            return;
         };
         let stroke = if anisotropic {
             Self::skia_stroke_bound(style, self.scale.max(self.scale_y), 1.0)
@@ -4203,7 +4268,7 @@ impl<'a> CpuRenderer<'a> {
             );
         } else {
             scratch.stroke_path(
-                &skia_path,
+                skia_path,
                 &paint,
                 &stroke,
                 tiny_skia::Transform::identity(),
@@ -7503,6 +7568,31 @@ pub fn collect_type3_mask_inline_images(
     out
 }
 
+fn map_clip_bounds(r: Rect, matrix: &zpdf_core::Matrix) -> Option<Rect> {
+    if r.width() == 0.0 || r.height() == 0.0 {
+        return Some(Rect::new(0.0, 0.0, 0.0, 0.0));
+    }
+    let mut bounds = Rect::new(
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for x in [r.x0, r.x1] {
+        for y in [r.y0, r.y1] {
+            let p = Point::new(x, y).transform(matrix);
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return None;
+            }
+            bounds.x0 = bounds.x0.min(p.x);
+            bounds.y0 = bounds.y0.min(p.y);
+            bounds.x1 = bounds.x1.max(p.x);
+            bounds.y1 = bounds.y1.max(p.y);
+        }
+    }
+    Some(bounds)
+}
+
 fn clip_segment_to_rect(a: Point, b: Point, r: Rect) -> Option<(f64, f64)> {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
@@ -7722,6 +7812,46 @@ pub fn transform_stroke_to_page(
     const MAX_NORM_COORD: f32 = 1e7;
     const MAX_DASH_REPEATS: f64 = 100_000.0;
 
+    let fallback_stroked = || {
+        zpdf_display_list::TransformedStroke::Stroked(
+            path.map_points(|p| p.transform(matrix)),
+            style.transformed(matrix),
+        )
+    };
+    // Measure clipped prefixes and dash intervals in the same space. A glyph
+    // placement can cancel the pen's anisotropy, but the Form clip is still
+    // in the original glyph coordinates.
+    let pen_path;
+    let pen_style;
+    let pen_to_page;
+    let linear = style.linear_transform();
+    let (path, style, matrix, local_clip) = if let Some(linear @ [a, b, c, d]) = linear {
+        let Some(&origin) = path.points().first() else {
+            return TransformedStroke::Empty;
+        };
+        let scale = StrokeStyle::max_linear_scale(a, b, c, d);
+        let [a, b, c, d] = linear.map(|v| v / scale);
+        let pen = zpdf_core::Matrix::new(a, b, c, d, origin.x, origin.y);
+        let Some(inv) = pen.inverse() else {
+            return fallback_stroked();
+        };
+        pen_to_page = matrix.concat(&pen);
+        pen_path = path.map_points(|p| p.transform(&inv));
+        pen_style = StrokeStyle {
+            width: (style.width as f64 * scale) as f32,
+            dash: style.dash.as_ref().map(|d| DashPattern {
+                array: d.array.iter().map(|&v| (v as f64 * scale) as f32).collect(),
+                phase: (d.phase as f64 * scale) as f32,
+            }),
+            transform: None,
+            ..*style
+        };
+        let clip = local_clip.and_then(|r| map_clip_bounds(r, &inv));
+        (&pen_path, &pen_style, &pen_to_page, clip)
+    } else {
+        (path, style, matrix, local_clip)
+    };
+
     let sx = matrix.a.hypot(matrix.b);
     let sy = matrix.c.hypot(matrix.d);
     let max_scale = CpuRenderer::max_linear_scale_2x2(matrix.a, matrix.b, matrix.c, matrix.d);
@@ -7730,14 +7860,7 @@ pub fn transform_stroke_to_page(
     }
     let dot = matrix.a * matrix.c + matrix.b * matrix.d;
     let is_uniform = (sx - sy).abs() <= 1e-5 * sx.max(sy).max(1.0) && dot.abs() <= 1e-5 * sx * sy;
-    let fallback_stroked = || {
-        let scaled = style.transformed(matrix);
-        zpdf_display_list::TransformedStroke::Stroked(
-            path.map_points(|p| p.transform(matrix)),
-            scaled,
-        )
-    };
-    if is_uniform || style.linear_transform().is_some() {
+    if is_uniform && linear.is_none() && !(style.width == 0.0 && style.dash.is_some()) {
         return fallback_stroked();
     }
 
@@ -8017,24 +8140,7 @@ pub fn transform_stroke_to_page(
                 pr.x1 + page_pad,
                 pr.y1 + page_pad,
             );
-            let corners = [
-                Point::new(padded.x0, padded.y0).transform(&inv),
-                Point::new(padded.x1, padded.y0).transform(&inv),
-                Point::new(padded.x0, padded.y1).transform(&inv),
-                Point::new(padded.x1, padded.y1).transform(&inv),
-            ];
-            let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
-            let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-            for c in corners {
-                if !c.x.is_finite() || !c.y.is_finite() {
-                    return None;
-                }
-                x0 = x0.min(c.x);
-                y0 = y0.min(c.y);
-                x1 = x1.max(c.x);
-                y1 = y1.max(c.y);
-            }
-            Some(Rect::new(x0, y0, x1, y1))
+            map_clip_bounds(padded, &inv)
         });
         let clip_local = local_clip.map(|c| {
             let c = c.normalize();
@@ -8123,7 +8229,21 @@ pub fn transform_stroke_to_page(
             && upper_len.is_finite()
             && (dash_spec.is_none()
                 || (sp_dashes.is_finite() && cumulative_dashes + sp_dashes <= MAX_DASH_REPEATS));
-        let try_clip = !fits_fast || (dash_spec.is_some() && sp_dashes > 1024.0);
+        // Even a handful of very long dashes can exceed device-coordinate
+        // limits. Keep the fast path for centerlines inside the padded view.
+        let crosses_view = || {
+            vis_local.is_some_and(|r| {
+                let outside = |p: Point| p.x < r.x0 || p.x > r.x1 || p.y < r.y0 || p.y > r.y1;
+                outside(sp.start)
+                    || sp.segments.iter().any(|seg| match *seg {
+                        UserSeg::Line(p) => outside(p),
+                        UserSeg::Cubic(a, b, p) => outside(a) || outside(b) || outside(p),
+                    })
+            })
+        };
+        let try_clip = !fits_fast
+            || (dash_spec.is_some()
+                && (sp_dashes > 1024.0 || (!is_positive_width && crosses_view())));
 
         let vis_for_sp = if try_clip {
             match vis_local {
@@ -10048,6 +10168,60 @@ mod tests {
             assert_eq!(px(&page, 8, 30), [0, 0, 0, 255]);
             assert_eq!(px(&page, 24, 30), [255; 4]);
         }
+    }
+
+    #[test]
+    fn long_transformed_hairlines_keep_visible_dashes_and_phase() {
+        for clip in [false, true] {
+            for (start, first) in [(-600_000.0, true), (-600_000.5, false)] {
+                let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+                let path = line_path(20.25, start, 20.25, 600_000.0);
+                let style = StrokeStyle {
+                    width: 0.0,
+                    transform: Some([1.0, 0.0, 0.0, 0.25]),
+                    dash: Some(DashPattern {
+                        array: vec![2.0, 2.0],
+                        phase: 0.0,
+                    }),
+                    ..Default::default()
+                };
+                if clip {
+                    dl.push(RenderCommand::PushClipStroke { path, style });
+                    dl.push(fill_cmd(0.0, 0.0, 100.0, 100.0));
+                    dl.push(RenderCommand::PopClip);
+                } else {
+                    dl.push(stroke_cmd(path, style));
+                }
+                // At 2x zoom both endpoints exceed the device coordinate limit.
+                let page = render(&dl, 2.0);
+                for y in 0..200 {
+                    assert_eq!(
+                        px(&page, 40, 199 - y)[0] < 128,
+                        (y % 2 == 0) == first,
+                        "clip={clip}, start={start}, y={y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_hairline_dashes_also_clip_before_device_limits() {
+        let path = line_path(20.5, -2_000_000.0, 20.5, 2_000_000.0);
+        let style = StrokeStyle {
+            width: 0.0,
+            transform: Some([1.0, 0.0, 0.0, 0.25]),
+            dash: Some(DashPattern {
+                array: vec![8_000_000.0, 8_000_000.0],
+                phase: 0.0,
+            }),
+            ..Default::default()
+        };
+        let mut dl = DisplayList::new(Rect::new(0.0, -50.0, 100.0, 50.0));
+        dl.push(stroke_cmd(path, style));
+        let page = render(&dl, 1.0);
+        assert_eq!(px(&page, 20, 75), [0, 0, 0, 255]);
+        assert_eq!(px(&page, 20, 25), [255; 4]);
     }
 
     #[test]
@@ -13445,8 +13619,12 @@ mod tests {
         //   glyph 'A' (-2,000,000..2,000,000): dashes at glyph [0..16], [32..48], [64..80]
         //     -> page x=[0..8], [16..24], [32..40]; gaps at page x=[8..16], [24..32].
         //   glyph 'B' (-2,000,016..2,000,000): shifted by half period (16) -> swapped!
-        let make_mask = |start_x: i64| -> Type3SoftMask {
-            let stream = format!("1 G 10 w [16 16] 0 d {start_x} 10 m 2000000 10 l S");
+        let make_mask = |start_x: i64, hairline: bool| -> Type3SoftMask {
+            let stream = if hairline {
+                format!("1 G 2 0 0 1 0 0 cm 0 w [16 16] 0 d {start_x} 10.5 m 2000000 10.5 l S")
+            } else {
+                format!("1 G 10 w [16 16] 0 d {start_x} 10 m 2000000 10 l S")
+            };
             let mut form_dict = zpdf_core::PdfDict::new();
             form_dict.insert(
                 zpdf_core::PdfName::new("BBox"),
@@ -13471,21 +13649,31 @@ mod tests {
         let mut t3_res = Type3Resources::default();
         t3_res
             .ext_g_state_smasks
-            .insert("GSDashA".into(), make_mask(-2_000_000));
+            .insert("GSDashA".into(), make_mask(-2_000_000, false));
         t3_res
             .ext_g_state_smasks
-            .insert("GSDashB".into(), make_mask(-2_000_016));
+            .insert("GSDashB".into(), make_mask(-2_000_016, false));
+        t3_res
+            .ext_g_state_smasks
+            .insert("GSDashC".into(), make_mask(-2_000_000, true));
+        t3_res
+            .ext_g_state_smasks
+            .insert("GSDashD".into(), make_mask(-2_000_016, true));
         let charproc_a = b"80 0 d0 /GSDashA gs 1 0 0 rg 0 0 80 20 re f";
         let charproc_b = b"80 0 d0 /GSDashB gs 1 0 0 rg 0 0 80 20 re f";
+        let charproc_c = b"80 0 d0 /GSDashC gs 1 0 0 rg 0 0 80 20 re f";
+        let charproc_d = b"80 0 d0 /GSDashD gs 1 0 0 rg 0 0 80 20 re f";
         let font = LoadedFont::new_with_data(
             PdfFontType::Type3 {
                 font_matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 char_procs: HashMap::from([
                     ("A".into(), Arc::<[u8]>::from(&charproc_a[..])),
                     ("B".into(), Arc::<[u8]>::from(&charproc_b[..])),
+                    ("C".into(), Arc::<[u8]>::from(&charproc_c[..])),
+                    ("D".into(), Arc::<[u8]>::from(&charproc_d[..])),
                 ]),
-                encoding: vec!["A".into(), "B".into()],
-                widths: vec![80.0, 80.0],
+                encoding: vec!["A".into(), "B".into(), "C".into(), "D".into()],
+                widths: vec![80.0; 4],
                 first_char: 0,
             },
             "LongClippedDashMaskCpu".into(),
@@ -13523,6 +13711,14 @@ mod tests {
 
         let page_a = render_glyph(0);
         let page_b = render_glyph(1);
+        // For C and D, the inner 2x scale cancels h_scale. Each on-run
+        // should span 16 page units, with a half-period shift for D.
+        let page_c = render_glyph(2);
+        let page_d = render_glyph(3);
+        for x in [4, 12, 20, 28, 36] {
+            assert_eq!(px(&page_c, x, 9)[1] < 15, x % 32 < 16, "C x={x}");
+            assert_eq!(px(&page_d, x, 9)[1] < 15, x % 32 >= 16, "D x={x}");
+        }
         let is_red = |page: &crate::RenderedPage, x: u32| {
             let idx = ((10 * page.width + x) * 4) as usize;
             page.data[idx] > 240 && page.data[idx + 1] < 15 && page.data[idx + 2] < 15

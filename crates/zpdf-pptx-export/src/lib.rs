@@ -4213,7 +4213,14 @@ impl<'a> SlideConverter<'a> {
                 };
                 (outline, stroke_rgb, None)
             } else {
-                let dashed = zpdf_render_cpu::CpuRenderer::dash_path(path, style, resolution);
+                let dashed = zpdf_render_cpu::CpuRenderer::dash_path_in_viewport(
+                    path,
+                    style,
+                    &zpdf_core::Matrix::identity(),
+                    Some(self.page_rect),
+                    resolution,
+                )
+                .unwrap_or_default();
                 if dashed.is_empty() {
                     return Ok(());
                 }
@@ -7340,6 +7347,23 @@ impl SoftMaskRebaser {
         }
     }
 
+    fn map_hairline(
+        &self,
+        path: &zpdf_display_list::Path,
+        style: &zpdf_display_list::StrokeStyle,
+        dx: f64,
+        dy: f64,
+    ) -> zpdf_display_list::Path {
+        zpdf_render_cpu::CpuRenderer::dash_path_in_viewport(
+            path,
+            style,
+            &self.map_matrix(zpdf_core::Matrix::identity(), dx, dy),
+            self.target_rect,
+            self.render_scale,
+        )
+        .unwrap_or_default()
+    }
+
     fn canonical_bits(v: f64) -> u64 {
         if v == 0.0 {
             0.0f64.to_bits()
@@ -7684,14 +7708,7 @@ impl SoftMaskRebaser {
                     // flattening clamp and avoiding tiny-skia's <=2px hairline
                     // clip-inset early return).
                     let curve_res = self.curve_resolution_scale();
-                    let dashed = if style.dash.is_some() {
-                        Some(zpdf_render_cpu::CpuRenderer::dash_path(
-                            path, style, curve_res,
-                        ))
-                    } else {
-                        None
-                    };
-                    let mapped_centerline = self.map_path(dashed.as_ref().unwrap_or(path), dx, dy);
+                    let mapped_centerline = self.map_hairline(path, style, dx, dy);
                     let mut hairline_style = style.clone();
                     hairline_style.width = 0.0;
                     hairline_style.dash = None;
@@ -7769,14 +7786,7 @@ impl SoftMaskRebaser {
                     }
                 } else if self.is_device_hairline(style) {
                     let curve_res = self.curve_resolution_scale();
-                    let dashed = if style.dash.is_some() {
-                        Some(zpdf_render_cpu::CpuRenderer::dash_path(
-                            path, style, curve_res,
-                        ))
-                    } else {
-                        None
-                    };
-                    let mapped_centerline = self.map_path(dashed.as_ref().unwrap_or(path), dx, dy);
+                    let mapped_centerline = self.map_hairline(path, style, dx, dy);
                     let mut hairline_style = style.clone();
                     hairline_style.width = 0.0;
                     hairline_style.dash = None;
@@ -22942,6 +22952,46 @@ mod export_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pptx_long_transformed_hairlines_bound_dash_output() {
+        use zpdf_display_list::{DashPattern, Path, StrokeStyle};
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut path = Path::new();
+        path.move_to(zpdf_core::Point::new(20.0, -600_000.5));
+        path.line_to(zpdf_core::Point::new(20.0, 600_000.0));
+        dl.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 0.0,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                dash: Some(DashPattern {
+                    array: vec![2.0, 2.0],
+                    phase: 0.0,
+                }),
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let slide = display_list_to_slide(
+            &dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap();
+        let [SlideElement::FreeformPath { path_data, .. }] = slide.elements.as_slice() else {
+            panic!("missing editable dashes");
+        };
+        assert!((100..=120).contains(&path_data.matches("M ").count()));
+        assert!(
+            path_data.contains("M 20.00 99.50 L 20.00 99.00 "),
+            "{path_data}"
+        );
     }
 
     #[test]

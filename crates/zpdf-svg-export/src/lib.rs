@@ -5271,10 +5271,16 @@ impl<'a> SvgWriter<'a> {
         // A hairline has fixed device width, but the dash lengths are
         // measured before both transforms. Bake the runs into the centerline
         // once, then paint it without a second SVG dash array.
-        let dashed;
         let solid;
-        let (path, style) = if !positive && style.dash.is_some() {
-            dashed = CpuRenderer::dash_path(path, style, max_scale as f32);
+        let (d, style) = if !positive && style.dash.is_some() {
+            let dashed = CpuRenderer::dash_path_in_viewport(
+                path,
+                style,
+                glyph_to_page,
+                Some(self.page_rect),
+                self.scale as f32,
+            )
+            .unwrap_or_default();
             if dashed.is_empty() {
                 // Some(empty) keeps stroke clips empty instead of falling
                 // back to a uniformly dashed path or dropping the clip.
@@ -5285,11 +5291,10 @@ impl<'a> SvgWriter<'a> {
                 transform: None,
                 ..style.clone()
             };
-            (&dashed, &solid)
+            (self.path_data(&dashed)?, &solid)
         } else {
-            (path, style)
+            (self.type3_path_data(path, glyph_to_page)?, style)
         };
-        let d = self.type3_path_data(path, glyph_to_page)?;
         let det_scale = (svg_m[0] * svg_m[3] - svg_m[1] * svg_m[2]).abs().sqrt();
         let mut elem = String::with_capacity(d.len() + 96);
         elem.push_str("<path d=\"");
@@ -15334,6 +15339,38 @@ mod tests {
                 .filter(|&y| pixmap.pixel(45, y).unwrap().red() < 128)
                 .count();
             assert!((4..=6).contains(&height), "height={height}: {svg}");
+        }
+    }
+
+    #[test]
+    fn svg_long_transformed_hairlines_bound_dash_output() {
+        for start in [-600_000.0, -100_000.5] {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut path = Path::new();
+            path.move_to(Point::new(20.05, start));
+            path.line_to(Point::new(20.05, -start));
+            dl.push(RenderCommand::StrokePath {
+                path,
+                style: StrokeStyle {
+                    width: 0.0,
+                    transform: Some([1.0, 0.0, 0.0, 0.25]),
+                    dash: Some(zpdf_display_list::DashPattern {
+                        array: vec![2.0, 2.0],
+                        phase: 0.0,
+                    }),
+                    ..Default::default()
+                },
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+            });
+            let svg = to_svg(&dl);
+            let runs = svg.matches('M').count();
+            assert!((100..=120).contains(&runs), "runs={runs}");
+            let pix = render_svg_resvg(&dl, &SvgOptions::default(), 1000, 1000);
+            let first = start == -600_000.0;
+            assert_eq!(pix.pixel(200, 997).unwrap().red() < 128, first);
+            assert_eq!(pix.pixel(200, 992).unwrap().red() < 128, !first);
         }
     }
 
