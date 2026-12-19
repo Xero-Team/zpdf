@@ -3336,20 +3336,16 @@ impl<'a> SlideConverter<'a> {
 
         let fallback_bounds =
             intersect_rect(group_bounds, self.page_rect).unwrap_or(self.page_rect);
-        let mut raw_bounds = match self.compute_commands_bounds_cached(group_cmds)? {
+        let raw_bounds = match self.compute_commands_bounds_cached(group_cmds)? {
             CommandBounds::Empty => return Ok(()),
             CommandBounds::Known(r) => Rect::new(r.x0 - 1.0, r.y0 - 1.0, r.x1 + 1.0, r.y1 + 1.0),
             CommandBounds::Unknown => fallback_bounds,
         };
-        // Tighten to every active caller clip and any leading clip inside the
-        // group first so disjoint clipped artwork exits immediately and missing
-        // mask-font checks are restricted strictly to the clipped source area.
-        for &clip in &self.clip_stack {
-            let Some(tightened) = tighten_rect_to_clip(raw_bounds, clip) else {
-                return Ok(());
-            };
-            raw_bounds = tightened;
-        }
+        // Reject disjoint paint before mask checks or replay. Rectangular
+        // stacks already have a cumulative intersection at the current depth.
+        let Some(mut raw_bounds) = self.tighten_to_current_clips(raw_bounds) else {
+            return Ok(());
+        };
         if let Some(first) = group_cmds.first() {
             if matches!(
                 first,
@@ -4732,6 +4728,8 @@ fn tighten_to_fill_clip(raw_bounds: Rect, clip: Rect) -> Option<Rect> {
 }
 
 fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Rect> {
+    #[cfg(test)]
+    CLIP_BOUNDS_CHECKS.set(CLIP_BOUNDS_CHECKS.get() + 1);
     match clip_cmd {
         RenderCommand::PushClip { path, .. } => {
             if path.is_empty() {
@@ -4769,6 +4767,7 @@ fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Re
 #[cfg(test)]
 thread_local! {
     static RECT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLIP_BOUNDS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Returns `Some(rect)` iff `path` is a single simple non-degenerate
@@ -23345,6 +23344,16 @@ mod export_tests {
         for _ in 0..COUNT {
             dl.push(fill());
         }
+        // A disjoint innermost clip must reject all these paints without
+        // walking the covering prefix again in the rasterization path.
+        dl.push(RenderCommand::PushClip {
+            path: rect(Rect::new(60.0, 60.0, 90.0, 90.0)),
+            rule,
+        });
+        for _ in 0..COUNT {
+            dl.push(fill());
+        }
+        dl.push(RenderCommand::PopClip);
         // Leave one covering clip, then temporarily restrict it. This also
         // checks restoration without rasterizing 10,000 layers of masks.
         for _ in 1..COUNT {
@@ -23359,6 +23368,7 @@ mod export_tests {
         dl.push(fill());
         dl.push(RenderCommand::PopClip);
         RECT_CHECKS.set(0);
+        CLIP_BOUNDS_CHECKS.set(0);
         let slide = display_list_to_slide(
             &dl,
             0,
@@ -23373,7 +23383,8 @@ mod export_tests {
             slide.elements[COUNT + 1],
             SlideElement::Rectangle { .. }
         ));
-        assert_eq!(RECT_CHECKS.get(), COUNT + 1);
+        assert_eq!(RECT_CHECKS.get(), COUNT + 2);
+        assert_eq!(CLIP_BOUNDS_CHECKS.get(), 0);
     }
 
     #[test]
