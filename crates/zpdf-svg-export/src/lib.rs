@@ -4248,12 +4248,8 @@ impl<'a> SvgWriter<'a> {
         }
     }
 
-    /// Format a non-uniformly transformed positive-width stroke as an anchored
-    /// local-space `<path d="..." transform="matrix(...)" .../>` (with
-    /// `vector-effect` left off, so SVG expands widths, caps, joins, and dashes
-    /// in user space and maps the stroked outline by the CTM linear part).
-    /// Any `placement` (`clip-path`/`mask`) is placed on a wrapping `<g>` so
-    /// page-space clips and masks are never warped by the stroke's `transform`.
+    /// Ordinary paths are already in page space. Use the same stroke
+    /// formatter as Type 3 paths, with no further glyph placement.
     fn format_nonuniform_stroke_element(
         &mut self,
         path: &Path,
@@ -4262,74 +4258,45 @@ impl<'a> SvgWriter<'a> {
         stroke_opacity: f32,
         placement: &str,
     ) -> Option<String> {
-        let [a, b, c, d] = style.linear_transform()?;
-        if !style.width.is_finite() || style.width <= 0.0 {
-            return None;
-        }
-        let det = a * d - b * c;
-        let first = path.points().first()?;
-        let (ox, oy) = (first.x, first.y);
-        if !det.is_finite() || det.abs() <= 1e-18 || !ox.is_finite() || !oy.is_finite() {
-            return None;
-        }
-        let sx = self.scale;
-        let (m_a, m_b, m_c, m_d) = (a * sx, -b * sx, c * sx, -d * sx);
-        let tx = (ox - self.x0) * sx;
-        let ty = (self.y1 - oy) * sx;
-        let norm = Self::max_linear_scale_2x2(m_a, m_b, m_c, m_d);
-        if !norm.is_finite()
-            || norm <= 1e-9
-            || ![m_a, m_b, m_c, m_d, tx, ty].iter().all(|v| coord_ok(*v))
-        {
-            return None;
-        }
-        let inv_det = 1.0 / det;
-        let (ia, ib, ic, id) = (d * inv_det, -b * inv_det, -c * inv_det, a * inv_det);
-        let norm_d = self.path_data_with(path, |px, py| {
-            let dx = px - ox;
-            let dy = py - oy;
-            let ux = (ia * dx + ic * dy) * norm;
-            let uy = (ib * dx + id * dy) * norm;
-            (coord_ok(ux) && coord_ok(uy)).then_some((ux, uy))
-        })?;
-        let eff_style = StrokeStyle {
-            width: style.width.max((0.05 / norm) as f32),
-            cap: style.cap,
-            join: style.join,
-            miter_limit: style.miter_limit,
-            dash: style.dash.clone(),
-            transform: None,
-        };
-        let linear = [m_a / norm, m_b / norm, m_c / norm, m_d / norm];
-        let mut elem = String::with_capacity(norm_d.len() + placement.len() + 160);
-        let wrapped = !placement.is_empty();
-        if wrapped {
-            let _ = write!(elem, "<g{placement}>");
-        }
-        elem.push_str("<path d=\"");
-        elem.push_str(&norm_d);
-        elem.push_str("\" transform=\"matrix(");
-        for (i, &v) in linear.iter().enumerate() {
-            if i > 0 {
-                elem.push(' ');
-            }
-            push_matrix_num(&mut elem, v);
-        }
-        elem.push(' ');
-        push_num(&mut elem, tx);
-        elem.push(' ');
-        push_num(&mut elem, ty);
-        elem.push_str(")\" fill=\"none\" stroke=\"");
-        elem.push_str(stroke_attr);
-        elem.push('"');
-        push_opacity(&mut elem, "stroke-opacity", stroke_opacity);
-        push_stroke_attrs(&mut elem, &eff_style, norm);
-        elem.push_str("/>");
-        if wrapped {
-            elem.push_str("</g>");
-        }
-        elem.push('\n');
-        Some(elem)
+        style.linear_transform()?;
+        self.format_matrix_stroke_element(
+            path,
+            style,
+            &zpdf_core::Matrix::identity(),
+            stroke_attr,
+            stroke_opacity,
+            placement,
+        )
+    }
+
+    /// The pattern and blend operation belong in page space. Only its
+    /// coverage mask inherits the pen transform and any active clips.
+    fn masked_pattern_stroke(
+        &mut self,
+        path: &Path,
+        style: &StrokeStyle,
+        pattern: u32,
+        opacity: f32,
+    ) -> Option<String> {
+        let stroke = self.format_nonuniform_stroke_element(
+            path,
+            style,
+            "#ffffff",
+            1.0,
+            &self.placement_attrs(),
+        )?;
+        let id = self.fresh_id();
+        let _ = writeln!(
+            self.defs,
+            "<mask id=\"m{id}\" maskUnits=\"userSpaceOnUse\">{stroke}</mask>"
+        );
+        let mut rect = String::from("<rect x=\"0\" y=\"0\" width=\"");
+        push_num(&mut rect, self.page_width);
+        rect.push_str("\" height=\"");
+        push_num(&mut rect, self.page_height);
+        let _ = write!(rect, "\" fill=\"url(#p{pattern})\" mask=\"url(#m{id})\"");
+        push_opacity(&mut rect, "fill-opacity", opacity);
+        Some(rect)
     }
 
     fn emit_stroke(
@@ -4376,9 +4343,6 @@ impl<'a> SvgWriter<'a> {
                 if opacity <= 0.0 {
                     return;
                 }
-                let has_nonuniform = style.linear_transform().is_some()
-                    && style.width.is_finite()
-                    && style.width > 0.0;
                 let Some(d) = self.path_data(path) else {
                     return;
                 };
@@ -4431,38 +4395,9 @@ impl<'a> SvgWriter<'a> {
                             }
                             self.flush_pending_backdrop();
                         }
-                        if has_nonuniform {
-                            // Keep the tiling pattern in SVG page space by masking
-                            // it with the transformed white stroke.
-                            let clip_attr = self
-                                .clip
-                                .map(|c| format!(" clip-path=\"url(#c{c})\""))
-                                .unwrap_or_default();
-                            if let Some(elem) = self.format_nonuniform_stroke_element(
-                                path, style, "#ffffff", 1.0, &clip_attr,
-                            ) {
-                                let mask_id = self.fresh_id();
-                                let _ = write!(
-                                    self.defs,
-                                    "<mask id=\"m{mask_id}\" maskUnits=\"userSpaceOnUse\">"
-                                );
-                                if let Some(outer) = self.stroke_mask {
-                                    let _ = write!(self.defs, "<g mask=\"url(#m{outer})\">");
-                                }
-                                self.defs.push_str(&elem);
-                                if self.stroke_mask.is_some() {
-                                    self.defs.push_str("</g>");
-                                }
-                                self.defs.push_str("</mask>\n");
-                                self.out.push_str("<rect x=\"0\" y=\"0\" width=\"");
-                                push_num(&mut self.out, self.page_width);
-                                self.out.push_str("\" height=\"");
-                                push_num(&mut self.out, self.page_height);
-                                let _ = write!(self.out, "\" fill=\"url(#p{t_id})\"");
-                                push_opacity(&mut self.out, "fill-opacity", opacity);
-                                let _ = writeln!(self.out, " mask=\"url(#m{mask_id})\"/>");
-                                return;
-                            }
+                        if let Some(rect) = self.masked_pattern_stroke(path, style, t_id, opacity) {
+                            let _ = writeln!(self.out, "{rect}/>");
+                            return;
                         }
                         let placement = self.placement_attrs();
                         let _ = write!(
@@ -4479,7 +4414,7 @@ impl<'a> SvgWriter<'a> {
                             return;
                         }
                         let single_pattern = match ops.as_slice() {
-                            [TilingPlanOp::Pattern { pat_id, blend_mode }] if !has_nonuniform => {
+                            [TilingPlanOp::Pattern { pat_id, blend_mode }] => {
                                 Some((*pat_id, *blend_mode))
                             }
                             _ => None,
@@ -4567,20 +4502,22 @@ impl<'a> SvgWriter<'a> {
                         let Some((id, blend_mode)) = single_pattern else {
                             return;
                         };
+                        let element = self
+                            .masked_pattern_stroke(path, style, id, opacity)
+                            .unwrap_or_else(|| {
+                                let mut elem =
+                                    format!("<path d=\"{d}\" fill=\"none\" stroke=\"url(#p{id})\"");
+                                push_opacity(&mut elem, "stroke-opacity", opacity);
+                                push_stroke_attrs(&mut elem, style, self.scale);
+                                elem.push_str(&self.placement_attrs());
+                                elem
+                            });
                         if depth.is_top_level()
                             && self.pending_backdrop.is_some()
                             && blend_mode != BlendMode::Normal
                         {
                             let ov_id = self.fresh_id();
-                            let placement = self.placement_attrs();
-                            let _ = write!(
-                                self.defs,
-                                "<g id=\"ov{ov_id}\"><path d=\"{d}\" fill=\"none\" stroke=\"url(#p{id})\""
-                            );
-                            push_opacity(&mut self.defs, "stroke-opacity", opacity);
-                            push_stroke_attrs(&mut self.defs, style, self.scale);
-                            self.defs.push_str(&placement);
-                            self.defs.push_str("/></g>\n");
+                            let _ = writeln!(self.defs, "<g id=\"ov{ov_id}\">{element}/></g>");
                             if self.enqueue_backdrop_step(
                                 BackdropStep::BlendOverlay { ov_id, blend_mode },
                                 3,
@@ -4591,17 +4528,10 @@ impl<'a> SvgWriter<'a> {
                             }
                             self.flush_pending_backdrop();
                         }
-                        let placement = self.placement_attrs();
-                        let _ = write!(
-                            self.out,
-                            "<path d=\"{d}\" fill=\"none\" stroke=\"url(#p{id})\""
-                        );
-                        push_opacity(&mut self.out, "stroke-opacity", opacity);
+                        self.out.push_str(&element);
                         if let Some(name) = blend_css(blend_mode) {
                             let _ = write!(self.out, " style=\"mix-blend-mode:{name};\"");
                         }
-                        push_stroke_attrs(&mut self.out, style, self.scale);
-                        self.out.push_str(&placement);
                         self.out.push_str("/>\n");
                     }
                 }
@@ -5248,31 +5178,11 @@ impl<'a> SvgWriter<'a> {
         ]
     }
 
-    fn type3_scaled_path_data(
-        &mut self,
-        path: &Path,
-        glyph_to_page: &zpdf_core::Matrix,
-        norm: f64,
-    ) -> Option<String> {
-        let (x0, y1, scale) = (self.x0, self.y1, self.scale);
-        let map = |gx: f64, gy: f64| -> Option<(f64, f64)> {
-            let p = zpdf_core::Point::new(gx, gy).transform(glyph_to_page);
-            let (sx, sy) = ((p.x - x0) * scale, (y1 - p.y) * scale);
-            let (nx, ny) = (gx * norm, gy * norm);
-            (coord_ok(sx) && coord_ok(sy) && coord_ok(nx) && coord_ok(ny)).then_some((nx, ny))
-        };
-        self.path_data_with(path, map)
-    }
-
-    /// Format a Type 3 stroked path preserving nonuniform glyph-to-SVG scaling
-    /// (via `transform="matrix(...)"` on a norm-scaled glyph-space path so
-    /// coordinates, stroke width, and dash lengths stay at SVG pixel scale) and
-    /// the full stroke style (`stroke-width`, cap, join, miter limit, dash
-    /// array/offset). When `placement` carries an enclosing `clip-path`/`mask`,
-    /// wraps the transformed path in `<g{placement}>` so the clip stays in
-    /// page/SVG space.
+    /// Expand the pen in an anchored local space. Its transform is applied
+    /// before the optional glyph placement. Keep clip and mask attributes on
+    /// a wrapping group so they remain in page coordinates.
     #[allow(clippy::too_many_arguments)]
-    fn format_type3_stroke_element(
+    fn format_matrix_stroke_element(
         &mut self,
         path: &Path,
         style: &StrokeStyle,
@@ -5281,14 +5191,39 @@ impl<'a> SvgWriter<'a> {
         stroke_opacity: f32,
         placement: &str,
     ) -> Option<String> {
-        let svg_m = self.type3_glyph_to_svg_matrix(glyph_to_page);
+        let positive = style.width.is_finite() && style.width > 0.0;
+        let mut to_page = *glyph_to_page;
+        let mut inverse = None;
+        if let Some([a, b, c, d]) = style.linear_transform().filter(|_| positive) {
+            let origin = *path.points().first()?;
+            let inner = zpdf_core::Matrix::new(a, b, c, d, origin.x, origin.y);
+            let det = inner.determinant();
+            if !inner.is_finite() || !det.is_finite() || det.abs() <= 1e-18 {
+                return None;
+            }
+            inverse = Some((origin, d / det, -b / det, -c / det, a / det));
+            to_page = glyph_to_page.concat(&inner);
+        }
+        let svg_m = self.type3_glyph_to_svg_matrix(&to_page);
         let max_scale = Self::max_linear_scale_2x2(svg_m[0], svg_m[1], svg_m[2], svg_m[3]);
         if !max_scale.is_finite() || max_scale <= 1e-9 {
             return None;
         }
-        if style.width.is_finite() && style.width > 0.0 && svg_m.iter().all(|v| coord_ok(*v)) {
+        if positive && svg_m.iter().all(|v| coord_ok(*v)) {
             let norm = max_scale;
-            let norm_d = self.type3_scaled_path_data(path, glyph_to_page, norm)?;
+            let (x0, y1, scale) = (self.x0, self.y1, self.scale);
+            let norm_d = self.path_data_with(path, |x, y| {
+                let p = zpdf_core::Point::new(x, y).transform(glyph_to_page);
+                let (sx, sy) = ((p.x - x0) * scale, (y1 - p.y) * scale);
+                let (u, v) = if let Some((origin, ia, ib, ic, id)) = inverse {
+                    let (dx, dy) = (x - origin.x, y - origin.y);
+                    (ia * dx + ic * dy, ib * dx + id * dy)
+                } else {
+                    (x, y)
+                };
+                let (nx, ny) = (u * norm, v * norm);
+                (coord_ok(sx) && coord_ok(sy) && coord_ok(nx) && coord_ok(ny)).then_some((nx, ny))
+            })?;
             let eff_style = StrokeStyle {
                 width: style.width.max((0.05 / norm) as f32),
                 cap: style.cap,
@@ -5333,6 +5268,27 @@ impl<'a> SvgWriter<'a> {
             elem.push('\n');
             return Some(elem);
         }
+        // A hairline has fixed device width, but the dash lengths are
+        // measured before both transforms. Bake the runs into the centerline
+        // once, then paint it without a second SVG dash array.
+        let dashed;
+        let solid;
+        let (path, style) = if !positive && style.dash.is_some() {
+            dashed = CpuRenderer::dash_path(path, style, max_scale as f32);
+            if dashed.is_empty() {
+                // Some(empty) keeps stroke clips empty instead of falling
+                // back to a uniformly dashed path or dropping the clip.
+                return Some(String::new());
+            }
+            solid = StrokeStyle {
+                dash: None,
+                transform: None,
+                ..style.clone()
+            };
+            (&dashed, &solid)
+        } else {
+            (path, style)
+        };
         let d = self.type3_path_data(path, glyph_to_page)?;
         let det_scale = (svg_m[0] * svg_m[3] - svg_m[1] * svg_m[2]).abs().sqrt();
         let mut elem = String::with_capacity(d.len() + 96);
@@ -5358,7 +5314,7 @@ impl<'a> SvgWriter<'a> {
             .clip
             .map(|c| format!(" clip-path=\"url(#c{c})\""))
             .unwrap_or_default();
-        let Some(stroke_elem) = self.format_type3_stroke_element(
+        let Some(stroke_elem) = self.format_matrix_stroke_element(
             path,
             style,
             glyph_to_page,
@@ -5368,11 +5324,8 @@ impl<'a> SvgWriter<'a> {
         ) else {
             return;
         };
-        let svg_m = self.type3_glyph_to_svg_matrix(glyph_to_page);
-        let max_scale = Self::max_linear_scale_2x2(svg_m[0], svg_m[1], svg_m[2], svg_m[3]);
         let page_path = Self::type3_path_to_page(path, glyph_to_page);
-        let scaled = Self::scale_type3_stroke_style(style, max_scale / self.scale.max(1e-9));
-        let pad = self.stroke_svg_pad(&scaled);
+        let pad = self.stroke_svg_pad(&style.transformed(glyph_to_page));
         let next_bounds = self.path_svg_bounds(&page_path, pad);
         let id = self.fresh_id();
         let _ = write!(
@@ -5390,25 +5343,6 @@ impl<'a> SvgWriter<'a> {
         self.stroke_mask = Some(id);
         if let Some(cb) = next_bounds {
             self.clip_bounds = Some(cb);
-        }
-    }
-
-    fn scale_type3_stroke_style(style: &StrokeStyle, scale: f64) -> StrokeStyle {
-        let s = if scale.is_finite() && scale >= 0.0 {
-            scale as f32
-        } else {
-            0.0
-        };
-        StrokeStyle {
-            width: style.width * s,
-            cap: style.cap,
-            join: style.join,
-            miter_limit: style.miter_limit,
-            dash: style.dash.as_ref().map(|d| zpdf_display_list::DashPattern {
-                array: d.array.iter().map(|v| v * s).collect(),
-                phase: d.phase * s,
-            }),
-            transform: style.transform,
         }
     }
 
@@ -5905,8 +5839,7 @@ impl<'a> SvgWriter<'a> {
                         if !max_scale.is_finite() || !style.width.is_finite() {
                             continue;
                         }
-                        let scaled_style =
-                            Self::scale_type3_stroke_style(style, max_scale / self.scale.max(1e-9));
+                        let scaled_style = style.transformed(&glyph_to_page);
                         let stroke_pad = self.stroke_svg_pad(&scaled_style) + 2.0;
                         let (mut px0, mut py0) = (f64::INFINITY, f64::INFINITY);
                         let (mut px1, mut py1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -5932,7 +5865,7 @@ impl<'a> SvgWriter<'a> {
                                 );
                                 let placement = self.placement_attrs();
                                 let color_hex = hex_color(c);
-                                let Some(elem) = self.format_type3_stroke_element(
+                                let Some(elem) = self.format_matrix_stroke_element(
                                     path,
                                     style,
                                     &glyph_to_page,
@@ -5955,7 +5888,7 @@ impl<'a> SvgWriter<'a> {
                             }
                             Paint::Inherited => {
                                 let placement = self.placement_attrs();
-                                let Some(elem) = self.format_type3_stroke_element(
+                                let Some(elem) = self.format_matrix_stroke_element(
                                     path,
                                     style,
                                     &glyph_to_page,
@@ -6832,7 +6765,7 @@ impl<'a> SvgWriter<'a> {
                             _ => continue,
                         };
                         let placement = self.placement_attrs();
-                        if let Some(elem) = self.format_type3_stroke_element(
+                        if let Some(elem) = self.format_matrix_stroke_element(
                             path,
                             style,
                             &glyph_to_page,
@@ -15213,6 +15146,202 @@ mod tests {
             p2_surviving_blue.blue() > 240 && p2_surviving_blue.red() < 15,
             "placement 2 surviving blue bitmap must stay blue (not reuse red slot 0 PNG), got {p2_surviving_blue:?}"
         );
+    }
+
+    #[test]
+    fn svg_transformed_hairlines_dash_before_solid_pattern_and_clip_paint() {
+        let rect = Rect::new(0.0, 0.0, 20.0, 40.0);
+        let style = StrokeStyle {
+            width: 0.0,
+            dash: Some(DashPattern {
+                array: vec![20.0, 20.0],
+                phase: 0.0,
+            }),
+            transform: Some([1.0, 0.0, 0.0, 0.25]),
+            ..Default::default()
+        };
+        let mut dl = DisplayList::new(rect);
+        for (x, clip, paint) in [
+            (5.05, false, Paint::Solid(Color::black())),
+            (
+                10.05,
+                false,
+                stroke_pattern(Color::black(), BlendMode::Normal),
+            ),
+            (15.05, true, Paint::Solid(Color::black())),
+        ] {
+            let mut path = Path::new();
+            path.move_to(Point::new(x, 0.0));
+            path.line_to(Point::new(x, 40.0));
+            if clip {
+                dl.push(RenderCommand::PushClipStroke {
+                    path,
+                    style: style.clone(),
+                });
+                dl.push(RenderCommand::FillPath {
+                    path: rect_path(0.0, 0.0, 20.0, 40.0),
+                    rule: FillRule::NonZero,
+                    paint,
+                    alpha: 1.0,
+                    overprint: None,
+                });
+                dl.push(RenderCommand::PopClip);
+            } else {
+                dl.push(RenderCommand::StrokePath {
+                    path,
+                    style: style.clone(),
+                    paint,
+                    alpha: 1.0,
+                    overprint: None,
+                });
+            }
+        }
+        let svg = to_svg(&dl);
+        assert!(!svg.contains("stroke-dasharray"), "{svg}");
+        let pixmap = render_svg_resvg(&dl, &SvgOptions::default(), 200, 400);
+        for x in [50, 100, 150] {
+            let dark = |y| pixmap.pixel(x, y).unwrap().red() < 128;
+            assert!(dark(375) && !dark(325) && dark(275), "x={x}: {svg}");
+            assert!(pixmap.pixel(x + 1, 375).unwrap().red() > 240);
+        }
+    }
+
+    fn stroke_pattern(color: Color, mode: BlendMode) -> Paint {
+        let bbox = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut cell = DisplayList::new(bbox);
+        cell.push(RenderCommand::PushBlendGroup {
+            blend_mode: mode,
+            isolated: true,
+            knockout: false,
+            bounds: bbox,
+            alpha: 1.0,
+            mask: None,
+        });
+        cell.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 10.0, 10.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(color),
+            alpha: 1.0,
+            overprint: None,
+        });
+        cell.push(RenderCommand::PopBlendGroup);
+        Paint::Tiling(std::sync::Arc::new(zpdf_display_list::TilingPattern {
+            commands: std::sync::Arc::new(cell),
+            bbox,
+            x_step: 10.0,
+            y_step: 10.0,
+            matrix: Matrix::identity(),
+            tiling_type: 1,
+        }))
+    }
+
+    #[test]
+    fn svg_transformed_single_pattern_blends_with_luminosity_mask_backdrop() {
+        let rect = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let fill = |color| RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 40.0, 40.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(color),
+            alpha: 1.0,
+            overprint: None,
+        };
+        let mut mask = DisplayList::new(rect);
+        mask.push(fill(Color::rgb(0.5, 0.5, 0.5)));
+        let mut path = Path::new();
+        path.move_to(Point::new(0.0, 20.0));
+        path.line_to(Point::new(40.0, 20.0));
+        mask.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 20.0,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                ..Default::default()
+            },
+            paint: stroke_pattern(Color::white(), BlendMode::Multiply),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let mut dl = DisplayList::new(rect);
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Normal,
+            isolated: false,
+            knockout: false,
+            bounds: rect,
+            alpha: 1.0,
+            mask: Some(SoftMask {
+                kind: SoftMaskKind::Luminosity,
+                commands: std::sync::Arc::new(mask),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            }),
+        });
+        dl.push(fill(Color::black()));
+        dl.push(RenderCommand::PopBlendGroup);
+        let svg = to_svg(&dl);
+        assert!(
+            svg.lines().any(|line| line.contains("<rect ")
+                && line.contains("mix-blend-mode:multiply")
+                && line.contains("mask=")),
+            "{svg}"
+        );
+        let pixmap = render_svg_resvg(&dl, &SvgOptions::default(), 40, 40);
+        for y in [5, 20] {
+            let red = pixmap.pixel(15, y).unwrap().red();
+            assert!((123..=132).contains(&red), "y={y}, red={red}: {svg}");
+        }
+    }
+
+    #[test]
+    fn svg_deferred_type3_stroke_composes_inner_pen_and_font_matrix() {
+        let charproc =
+            b"100000000 0 d0 2 0 0 .5 0 0 cm 10000000 w 10000000 50000000 m 40000000 50000000 l S";
+        let font = LoadedFont::new_with_data(
+            zpdf_font::PdfFontType::Type3 {
+                font_matrix: [1e-6, 0.0, 0.0, 1e-6, 0.0, 0.0],
+                char_procs: HashMap::from([(
+                    "A".into(),
+                    std::sync::Arc::<[u8]>::from(&charproc[..]),
+                )]),
+                encoding: vec!["A".into()],
+                widths: vec![1e8],
+                first_char: 0,
+            },
+            "Type3DeferredStroke".into(),
+            Vec::new(),
+            zpdf_font::CidWidths::new(1e8),
+        );
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+        for paint in [
+            Paint::Solid(Color::black()),
+            stroke_pattern(Color::black(), BlendMode::Normal),
+        ] {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 50.0));
+            let mut run = one_glyph_run();
+            run.font_id = font_id;
+            run.font_size = 1.0;
+            run.glyphs[0].glyph_id = 0;
+            run.paint = paint;
+            dl.push(RenderCommand::DrawGlyphRun(run));
+            let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
+            let tree =
+                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+                    .unwrap();
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 50).unwrap();
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(
+                    100.0 / tree.size().width(),
+                    50.0 / tree.size().height(),
+                ),
+                &mut pixmap.as_mut(),
+            );
+            let height = (0..50)
+                .filter(|&y| pixmap.pixel(45, y).unwrap().red() < 128)
+                .count();
+            assert!((4..=6).contains(&height), "height={height}: {svg}");
+        }
     }
 
     #[test]

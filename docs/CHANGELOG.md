@@ -21,7 +21,8 @@
   `StrokeStyle::transform` for non-uniform transforms (leaving uniform
   similarity CTMs as `None`), and CPU, wgpu, SVG (matrix-transformed stroke
   with `vector-effect` off and page-space clips/tiling masks preserved), and
-  PPTX (raster-flattened) backends all expand strokes and dashes in
+  PPTX (editable freeform geometry for standalone solid strokes, raster
+  fallback for clipped or composited artwork) backends expand strokes and dashes in
   pre-transform user space before mapping to device space. (#165)
 
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)

@@ -3840,11 +3840,12 @@ impl<'a> SlideConverter<'a> {
                     self.font_cache,
                     &mut self.tiling_backdrop_cache,
                 );
-                let clipped_artwork = in_artwork_range
+                let transformed_pen = style.linear_transform().is_some();
+                let clipped_artwork = (in_artwork_range || transformed_pen)
                     && self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
                 let raster_artwork = is_tiling
                     || overprint_backdrop
-                    || style.linear_transform().is_some()
+                    || (transformed_pen && !matches!(paint, Paint::Solid(_)))
                     || (in_artwork_range
                         && (effective_alpha < 1.0 - 1e-3
                             || artwork_stroke_needs_raster(path, style, paint)));
@@ -4197,6 +4198,36 @@ impl<'a> SlideConverter<'a> {
             Paint::Solid(c) => Some(color_to_rgb_u8(c)),
             _ => None,
         };
+
+        // DrawingML line widths are scalar. Preserve a transformed pen as
+        // editable custom geometry, bypassing shape recognition so inner
+        // contours and disjoint dash runs survive. A PDF hairline keeps the
+        // native minimum line width after its centerline has been dashed.
+        if style.linear_transform().is_some() {
+            let resolution = MAX_MASK_RASTER_SCALE as f32;
+            let (geometry, fill_rgb, stroke_rgb) = if style.width > 0.0 {
+                let Some(outline) = zpdf_render_cpu::CpuRenderer::stroke_path_to_outline(
+                    path, style, 0.0, resolution,
+                ) else {
+                    return Ok(());
+                };
+                (outline, stroke_rgb, None)
+            } else {
+                let dashed = zpdf_render_cpu::CpuRenderer::dash_path(path, style, resolution);
+                if dashed.is_empty() {
+                    return Ok(());
+                }
+                (dashed, None, stroke_rgb)
+            };
+            let element = SlideElement::FreeformPath {
+                path_data: self.path_to_svg(&geometry),
+                fill_rgb,
+                stroke_rgb,
+                stroke_width_pt: 0.0,
+            };
+            self.elements.push(with_opacity(element, effective_alpha));
+            return Ok(());
+        }
 
         // Check if it's a simple line
         if let Some((p1, p2)) = shape_recognizer::recognize_line(path) {
@@ -7297,7 +7328,7 @@ impl SoftMaskRebaser {
 
     fn is_device_hairline(&self, style: &zpdf_display_list::StrokeStyle) -> bool {
         let device_max_scale = self.render_scale as f64 * self.scale_x.max(self.scale_y);
-        style.width <= 0.0 || (style.width as f64 * device_max_scale) <= 1.0
+        style.width <= 0.0 || (style.page_space_width_bound() as f64 * device_max_scale) <= 1.0
     }
 
     fn min_hairline_user_width(&self) -> f32 {
@@ -7664,6 +7695,7 @@ impl SoftMaskRebaser {
                     let mut hairline_style = style.clone();
                     hairline_style.width = 0.0;
                     hairline_style.dash = None;
+                    hairline_style.transform = None;
                     let hairline_render_width = if self.render_scale > 0.0 {
                         1.0 / self.render_scale
                     } else {
@@ -7748,6 +7780,7 @@ impl SoftMaskRebaser {
                     let mut hairline_style = style.clone();
                     hairline_style.width = 0.0;
                     hairline_style.dash = None;
+                    hairline_style.transform = None;
                     let hairline_render_width = if self.render_scale > 0.0 {
                         1.0 / self.render_scale
                     } else {
@@ -22871,7 +22904,94 @@ mod export_tests {
     }
 
     #[test]
-    fn pptx_non_uniform_ctm_ellipse_stroke_flattens_with_directional_widths() {
+    fn pptx_non_uniform_mask_rebase_respects_pen_width_and_device_hairlines() {
+        use zpdf_display_list::{Path, StrokeStyle};
+        let mut rebaser = SoftMaskRebaser::new(0.0, 0.0, 1.0, 2.0, 1.0);
+        for (width, transform, expected) in [
+            (0.2, [20.0, 0.0, 0.0, 1.0], 4.0),
+            (0.0, [0.25, 0.0, 0.0, 1.0], 1.0),
+        ] {
+            let mut path = Path::new();
+            path.move_to(zpdf_core::Point::new(10.0, 2.0));
+            path.line_to(zpdf_core::Point::new(10.0, 12.0));
+            let style = StrokeStyle {
+                width,
+                transform: Some(transform),
+                ..Default::default()
+            };
+            for cmd in [
+                RenderCommand::StrokePath {
+                    path: path.clone(),
+                    style: style.clone(),
+                    paint: Paint::Solid(Color::black()),
+                    alpha: 1.0,
+                    overprint: None,
+                },
+                RenderCommand::PushClipStroke { path, style },
+            ] {
+                let (mapped, _) = rebaser.translate_render_command(&cmd, 0.0, 0.0);
+                let (RenderCommand::FillPath { path, .. } | RenderCommand::PushClip { path, .. }) =
+                    mapped
+                else {
+                    panic!("expected outlined stroke or clip");
+                };
+                let span = path_control_bounds(&path).unwrap().width();
+                assert!(
+                    (span - expected).abs() < 0.01,
+                    "span={span}, expected={expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pptx_non_uniform_hairline_keeps_editable_directional_dashes() {
+        use zpdf_display_list::{DashPattern, Path, StrokeStyle};
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let mut path = Path::new();
+        path.move_to(zpdf_core::Point::new(10.0, 0.0));
+        path.line_to(zpdf_core::Point::new(10.0, 40.0));
+        dl.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 0.0,
+                dash: Some(DashPattern {
+                    array: vec![20.0, 20.0],
+                    phase: 0.0,
+                }),
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let slide = display_list_to_slide(
+            &dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap();
+        let [SlideElement::FreeformPath {
+            path_data,
+            fill_rgb: None,
+            stroke_rgb: Some((0, 0, 0)),
+            stroke_width_pt: 0.0,
+        }] = slide.elements.as_slice()
+        else {
+            panic!("expected an editable hairline");
+        };
+        assert_eq!(path_data.matches("M ").count(), 4);
+        assert!(
+            path_data.starts_with("M 10.00 40.00 L 10.00 35.00 "),
+            "{path_data}"
+        );
+    }
+
+    #[test]
+    fn pptx_non_uniform_ctm_ellipse_preserves_editable_geometry_and_clipped_widths() {
         let cx = 200.0;
         let cy = 50.0;
         let rx = 100.0;
@@ -22915,6 +23035,60 @@ mod export_tests {
             overprint: None,
         });
 
+        let slide = display_list_to_slide(
+            &dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap();
+        let [SlideElement::FreeformPath {
+            path_data,
+            fill_rgb: Some((0, 0, 0)),
+            stroke_rgb: None,
+            ..
+        }] = slide.elements.as_slice()
+        else {
+            panic!("expected a single editable filled outline");
+        };
+        assert_eq!(
+            path_data.matches("M ").count(),
+            2,
+            "outer and inner contours"
+        );
+        let bytes = PptxWriter::new(PptxPresentation {
+            slides: vec![slide],
+            width_emu: pt_to_emu(400.0),
+            height_emu: pt_to_emu(120.0),
+        })
+        .write_to_bytes()
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let xml = String::from_utf8(zip_entry(&mut archive, "ppt/slides/slide1.xml")).unwrap();
+        assert!(xml.contains("<a:custGeom>") && !xml.contains("<p:pic>"));
+        assert_eq!(xml.matches("<a:moveTo>").count(), 2);
+        assert!(
+            xml.contains(&format!(
+                r#"<a:ext cx="{}" cy="{}"/>"#,
+                pt_to_emu(220.0),
+                pt_to_emu(55.0)
+            )),
+            "{xml}"
+        );
+
+        // A clip that intersects the conservative miter bounds still uses
+        // the raster path. Measure both pole widths in the clipped image.
+        let mut clip = zpdf_display_list::Path::new();
+        clip.rect(Rect::new(75.0, 10.0, 325.0, 90.0));
+        dl.commands.insert(
+            0,
+            RenderCommand::PushClip {
+                path: clip,
+                rule: zpdf_display_list::FillRule::NonZero,
+            },
+        );
+        dl.push(RenderCommand::PopClip);
         let (slide, _) = display_list_to_slide_internal(
             &dl,
             0,
@@ -22933,7 +23107,7 @@ mod export_tests {
                 SlideElement::Image { image_data, .. } => Some(image_data.as_slice()),
                 _ => None,
             })
-            .expect("non-uniform stroke must raster-flatten to SlideElement::Image");
+            .expect("the clipped stroke must retain its raster fallback");
         let img = image::load_from_memory(image_data)
             .expect("valid PNG")
             .to_rgba8();
