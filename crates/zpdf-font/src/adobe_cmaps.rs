@@ -1,8 +1,26 @@
 //! Shared static mappings generated from pinned, licensed Adobe resources.
-//! All reads are bounds checked; no I/O, decompression or per-map allocation.
+//!
+//! Build-time zlib compression keeps the CMap pages and multi-scalar text
+//! pool small. Each is inflated once, only when needed.
 
-const DATA: &[u8] = include_bytes!("../data/adobe-cmaps/maps.bin");
-const TEXT: &[u8] = include_bytes!("../data/adobe-cmaps/text.bin");
+use std::io::Read;
+use std::sync::OnceLock;
+
+const COMPRESSED_DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/maps.bin.zlib"));
+const COMPRESSED_TEXT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/text.bin.zlib"));
+
+fn inflate(compressed: &[u8]) -> Box<[u8]> {
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed)
+        .read_to_end(&mut out)
+        .expect("built-in Adobe CMap resource must inflate");
+    out.into_boxed_slice()
+}
+
+fn data() -> &'static [u8] {
+    static DATA: OnceLock<Box<[u8]>> = OnceLock::new();
+    DATA.get_or_init(|| inflate(COMPRESSED_DATA))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharacterCollection {
@@ -99,12 +117,12 @@ pub(crate) fn predefined(name: &str) -> Option<&'static PredefinedMap> {
 
 fn read_u32(offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
-        DATA.get(offset..offset + 4)?.try_into().ok()?,
+        data().get(offset..offset + 4)?.try_into().ok()?,
     ))
 }
 fn read_u16(offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
-        DATA.get(offset..offset + 2)?.try_into().ok()?,
+        data().get(offset..offset + 2)?.try_into().ok()?,
     ))
 }
 
@@ -115,9 +133,11 @@ fn decode_unicode(value: u32) -> Option<CMapUnicode> {
     if value & 0x80000000 == 0 {
         return char::from_u32(value).map(CMapUnicode::Scalar);
     }
+    static TEXT: OnceLock<Box<[u8]>> = OnceLock::new();
+    let text = TEXT.get_or_init(|| inflate(COMPRESSED_TEXT));
     let offset = (value & 0x7FFFFFFF) as usize;
-    let length = u16::from_le_bytes(TEXT.get(offset..offset + 2)?.try_into().ok()?) as usize;
-    std::str::from_utf8(TEXT.get(offset + 2..offset + 2 + length)?)
+    let length = u16::from_le_bytes(text.get(offset..offset + 2)?.try_into().ok()?) as usize;
+    std::str::from_utf8(text.get(offset + 2..offset + 2 + length)?)
         .ok()
         .map(CMapUnicode::Sequence)
 }
@@ -206,16 +226,17 @@ impl PredefinedMap {
         let position = if descriptor & 0x80000000 != 0 {
             let count = read_u16(page)? as usize;
             let stride = if implicit { 3 } else { 7 };
+            let data = data();
             let (mut low, mut high) = (0, count);
             while low < high {
                 let mid = low + (high - low) / 2;
-                if (*DATA.get(page + 2 + mid * stride)? as usize) < last {
+                if (*data.get(page + 2 + mid * stride)? as usize) < last {
                     low = mid + 1;
                 } else {
                     high = mid;
                 }
             }
-            if low == count || *DATA.get(page + 2 + low * stride)? as usize != last {
+            if low == count || *data.get(page + 2 + low * stride)? as usize != last {
                 return None;
             }
             page + 3 + low * stride

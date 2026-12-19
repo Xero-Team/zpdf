@@ -16,6 +16,15 @@ pub struct PageInterpretOptions {
     /// while within the CPU backend's clip mask-memory and pixel-work budgets;
     /// avoiding redundant masks lets later genuine clips stay within budget.
     pub clip_elision_scale: Option<f32>,
+    /// Optional destination render scale (device pixels per page-space point)
+    /// for DPI-aware shading rasterization (`sh` and `PatternType 2` shading
+    /// patterns). `None` preserves the legacy scale-independent 768 px cap.
+    pub shading_scale: Option<f32>,
+    /// Optional destination render scale (device pixels per page-space point)
+    /// for capping finer `/SMask` and `/Mask` colour-layer upsampling at the
+    /// draw's device-pixel size. This can change pixels near colour edges.
+    /// `None` keeps full mask resolution even when `image_downscale` is set.
+    pub mask_upsample_scale: Option<f32>,
 }
 impl Default for PageInterpretOptions {
     fn default() -> Self {
@@ -23,6 +32,8 @@ impl Default for PageInterpretOptions {
             include_annotations: true,
             image_downscale: None,
             clip_elision_scale: None,
+            shading_scale: None,
+            mask_upsample_scale: None,
         }
     }
 }
@@ -107,6 +118,12 @@ pub fn interpret_page_with_cache(
     }
     if let Some(scale) = options.clip_elision_scale {
         interpreter = interpreter.with_clip_elision_scale(scale);
+    }
+    if let Some(scale) = options.shading_scale {
+        interpreter = interpreter.with_shading_scale(scale);
+    }
+    if let Some(scale) = options.mask_upsample_scale {
+        interpreter = interpreter.with_mask_upsample_scale(scale);
     }
     let (display_list, mut stats) = interpreter.interpret_with_stats(&content);
     stats.diagnostics.merge(diagnostics);

@@ -397,6 +397,10 @@ pub enum LegacyEncoding {
     EucKr,
 }
 
+// Adobe base name and sorted (first code, last code, starting scalar) exceptions.
+type LegacyTable = (&'static str, &'static [(u16, u16, u16)]);
+include!("../data/adobe-cmaps/legacy.rs");
+
 impl LegacyEncoding {
     /// Classify a predefined CMap name; `None` if it is not a supported legacy
     /// byte-encoded CMap (the caller then falls back to Identity).
@@ -439,15 +443,27 @@ impl LegacyEncoding {
         (b <= 0x7F).then_some(b as u32)
     }
 
-    /// Decode a 2-byte code to a Unicode scalar via the baked table.
+    /// Manual legacy maps follow the original codecs. Named CMaps resolve
+    /// directly through their Adobe mapping before reaching this path.
     fn decode_double(self, code: u16) -> Option<char> {
-        match self {
-            LegacyEncoding::EucCn => crate::gb2312::gb2312_to_unicode(code),
-            LegacyEncoding::Gbk => crate::gbk::gbk_to_unicode(code),
-            LegacyEncoding::Big5 => crate::big5::big5_to_unicode(code),
-            LegacyEncoding::ShiftJis => crate::sjis::sjis_to_unicode(code),
-            LegacyEncoding::EucJp => crate::eucjp::eucjp_to_unicode(code),
-            LegacyEncoding::EucKr => crate::ksc::ksc_to_unicode(code),
+        let (name, ranges) = match self {
+            Self::EucCn => LEGACY_GB2312,
+            Self::Gbk => LEGACY_GBK,
+            Self::Big5 => LEGACY_BIG5,
+            Self::ShiftJis => LEGACY_SJIS,
+            Self::EucJp => LEGACY_EUCJP,
+            Self::EucKr => LEGACY_KSC,
+        };
+        let index = ranges.partition_point(|&(_, last, _)| last < code);
+        match ranges.get(index) {
+            // Zero suppresses a mapping present only in the Adobe resource.
+            Some(&(first, _, 0)) if first <= code => None,
+            Some(&(first, _, base)) if first <= code => {
+                char::from_u32(u32::from(base) + u32::from(code - first))
+            }
+            _ => adobe_cmaps::predefined(name)?
+                .lookup_scalar(u32::from(code), 2)
+                .and_then(char::from_u32),
         }
     }
 }
@@ -1702,6 +1718,56 @@ mod tests {
         // mis-routed to the EUC-KR/cp949 table — degrade to Identity instead.
         assert!(CidCMap::predefined("KSC-Johab-H").is_none());
         assert!(CidCMap::predefined("KSC-Johab-V").is_none());
+    }
+
+    #[test]
+    fn manual_legacy_matches_every_original_double_byte_code() {
+        use LegacyEncoding::*;
+        // Only the test binary needs to link all six reference tables.
+        type Decode = fn(u16) -> Option<char>;
+        for (enc, decode) in [
+            (EucCn, crate::gb2312::gb2312_to_unicode as Decode),
+            (Gbk, crate::gbk::gbk_to_unicode),
+            (Big5, crate::big5::big5_to_unicode),
+            (ShiftJis, crate::sjis::sjis_to_unicode),
+            (EucJp, crate::eucjp::eucjp_to_unicode),
+            (EucKr, crate::ksc::ksc_to_unicode),
+        ] {
+            let cm = CidCMap {
+                legacy: Some(enc),
+                ..Default::default()
+            };
+            for code in 0..=u16::MAX {
+                assert_eq!(
+                    cm.decode_to_unicode(u32::from(code), 2),
+                    decode(code).map(u32::from),
+                    "{enc:?} {code:#06x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_legacy_exceptions_leave_named_adobe_maps_unchanged() {
+        use LegacyEncoding::*;
+        for (enc, name, code, manual, adobe) in [
+            (ShiftJis, "90ms-RKSJ-H", 0x8160, Some(0xff5e), Some(0x301c)),
+            (ShiftJis, "90ms-RKSJ-H", 0xf040, Some(0xe000), None),
+            (EucCn, "GBpc-EUC-H", 0xa1a4, Some(0x30fb), Some(0x00b7)),
+            (EucCn, "GBpc-EUC-H", 0xa6d9, None, Some(0xff0c)),
+        ] {
+            let cm = CidCMap {
+                legacy: Some(enc),
+                ..Default::default()
+            };
+            let named = CidCMap::predefined(name).unwrap();
+            assert_eq!(
+                named.decode_to_unicode(code, 2),
+                adobe,
+                "{name} {code:#06x}"
+            );
+            assert_eq!(cm.decode_to_unicode(code, 2), manual, "{enc:?} {code:#06x}");
+        }
     }
 
     #[test]
