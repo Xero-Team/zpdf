@@ -2,7 +2,7 @@
 """Drive the detached `diff-hayro` binary over a PDF corpus.
 
 Renders one page (default: page 1) of each discovered PDF with both `zpdf` and
-`hayro` under a per-invocation wall-clock timeout and optional address-space
+`hayro` under a per-invocation wall-clock timeout and optional memory
 cap, diffs the rendered PNGs after compositing onto white, writes a TSV report,
 and saves `[zpdf | hayro | diff]` triage montages for pages whose diverging
 pixel fraction exceeds `--montage-threshold` (default: 0.05).
@@ -14,6 +14,8 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,12 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Iterable, Sequence
-
-try:
-    import resource
-except ImportError:  # pragma: no cover - Windows
-    resource = None  # type: ignore[assignment]
+from typing import Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TSV_COLUMNS = (
@@ -47,6 +44,10 @@ TSV_COLUMNS = (
     "montage",
     "zpdf_error",
     "hayro_error",
+    "artifact_id",
+    "diff_status",
+    "diff_error",
+    "montage_error",
 )
 
 
@@ -70,6 +71,16 @@ class CorpusRow:
     mean_abs_delta: str = ""
     max_delta: str = ""
     montage: str = ""
+    artifact_id: str = ""
+    diff_status: str = "skipped"
+    diff_error: str = ""
+    montage_error: str = ""
+
+    def exceeds(self, threshold: float) -> bool:
+        # The CLI rounds diff_fraction to six decimal places for display.
+        if self.diff_status != "ok":
+            return False
+        return int(self.diff_pixels) / int(self.total_pixels) > threshold
 
     def to_tsv_line(self) -> str:
         fields = (
@@ -89,6 +100,10 @@ class CorpusRow:
             self.montage,
             self.zpdf.error,
             self.hayro.error,
+            self.artifact_id,
+            self.diff_status,
+            self.diff_error,
+            self.montage_error,
         )
         return "\t".join(_sanitize_tsv(value) for value in fields)
 
@@ -136,32 +151,90 @@ def discover_pdfs(inputs: Sequence[Path]) -> list[tuple[Path, str]]:
     return found
 
 
-def make_artifact_slug(label: str) -> str:
-    """Create a collision-free filesystem stem from a relative PDF label."""
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", label.removesuffix(".pdf")).strip("_")
-    if not stem:
-        stem = "pdf"
-    digest = hashlib.sha1(label.encode("utf-8")).hexdigest()[:8]
+def make_artifact_slug(pdf: Path | str) -> str:
+    """Use the same identity for a file alone, in a directory, or via a symlink."""
+    path = Path(pdf).resolve()
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", path.stem).strip("_") or "pdf"
+    digest = hashlib.sha256(os.fsencode(path)).hexdigest()[:32]
     return f"{stem[:80]}-{digest}"
 
 
-def _make_memory_preexec(mem_limit_mib: int):
-    if mem_limit_mib <= 0 or resource is None or not hasattr(resource, "RLIMIT_AS"):
-        return None
-    limit_bytes = mem_limit_mib * 1024 * 1024
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    def _apply_limit() -> None:
+
+def _cached_hayro(directory: Path, slug: str, pdf: Path, identity: dict) -> Path | None:
+    for name in (f"{slug}.hayro.png", f"{slug}.png", f"{pdf.stem}.png"):
+        png = directory / name
         try:
-            _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-            effective = limit_bytes
-            if hard != resource.RLIM_INFINITY and effective > hard:
-                effective = hard
-            resource.setrlimit(resource.RLIMIT_AS, (effective, hard))
-        except (ValueError, OSError):
-            # Some platforms disallow lowering or setting RLIMIT_AS; proceed without crashing.
-            pass
+            meta = json.loads(png.with_suffix(".png.json").read_text(encoding="utf-8"))
+            if png.is_file() and meta == {**identity, "png_sha256": _sha256(png)}:
+                return png
+        except (OSError, ValueError):
+            # A missing or malformed sidecar cannot vouch for a reference image.
+            continue
+    return None
 
-    return _apply_limit
+
+def _darwin_rss_kib(pid: int, timeout: float) -> int:
+    try:
+        return int(subprocess.check_output(
+            ["/bin/ps", "-p", str(pid), "-o", "rss="], timeout=timeout,
+            stderr=subprocess.PIPE,
+        ))
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        raise OSError(f"cannot read RSS for process {pid}") from exc
+
+
+def _run_darwin(cmd: list[str], timeout_secs: float, mem_limit_mib: int) -> subprocess.CompletedProcess:
+    # Darwin rejects practical RLIMIT_AS values. Sample this single-process
+    # renderer's resident memory while communicate() drains both output pipes.
+    deadline = time.monotonic() + timeout_secs
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+    ) as child:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout_secs)
+                try:
+                    out, err = child.communicate(timeout=min(0.05, remaining))
+                    return subprocess.CompletedProcess(cmd, child.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(cmd, timeout_secs) from None
+                try:
+                    rss = _darwin_rss_kib(child.pid, min(remaining, 2.0))
+                except OSError:
+                    if child.poll() is None:
+                        raise
+                    continue  # The child exited between communicate() and ps.
+                if rss > mem_limit_mib * 1024:
+                    raise OSError(f"RSS exceeded {mem_limit_mib} MiB")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def _run_child(cmd: list[str], timeout_secs: float, mem_limit_mib: int) -> subprocess.CompletedProcess:
+    if mem_limit_mib and sys.platform == "darwin":
+        return _run_darwin(cmd, timeout_secs, mem_limit_mib)
+    if mem_limit_mib:
+        # preexec_fn is unsafe with ThreadPoolExecutor. The launcher replaces
+        # itself with the binary, keeping a single PID for timeout handling.
+        cmd = [
+            sys.executable, "-I", "-S", str(SCRIPT_DIR / "limit_exec.py"),
+            str(mem_limit_mib), *cmd,
+        ]
+    return subprocess.run(
+        cmd, capture_output=True, text=True, errors="replace", timeout=timeout_secs,
+    )
 
 
 def _classify_failure(returncode: int, stderr: str) -> tuple[str, str]:
@@ -190,19 +263,16 @@ def run_engine(
         engine,
         str(pdf),
         str(out_png),
-        f"{dpi:g}",
+        str(dpi),
         "--page",
         str(page),
     ]
     start = time.monotonic()
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_secs,
-            preexec_fn=_make_memory_preexec(mem_limit_mib),
-        )
+        out_png.unlink(missing_ok=True)
+        proc = _run_child(cmd, timeout_secs, mem_limit_mib)
+    except OSError as exc:
+        return EngineResult(status="error", error=str(exc))
     except subprocess.TimeoutExpired:
         elapsed_ms = (time.monotonic() - start) * 1000.0
         return EngineResult(
@@ -217,6 +287,11 @@ def run_engine(
         return EngineResult(status=status, ms=f"{elapsed_ms:.3f}", error=err)
 
     kv = parse_kv_output(proc.stdout)
+    if (
+        kv.get("engine") != engine or kv.get("page") != str(page)
+        or not out_png.is_file() or kv.get("complete") not in ("true", "false")
+    ):
+        return EngineResult(status="error", error="missing render or invalid render metrics")
     width = kv.get("width", "")
     height = kv.get("height", "")
     dims = f"{width}x{height}" if width and height else ""
@@ -235,6 +310,7 @@ def run_diff(
     threshold: int,
     montage_out: Path | None,
     timeout_secs: float,
+    mem_limit_mib: int,
 ) -> tuple[bool, dict[str, str], str]:
     cmd = [
         str(binary),
@@ -244,20 +320,27 @@ def run_diff(
         "--threshold",
         str(threshold),
     ]
-    if montage_out is not None:
-        cmd.extend(["--montage", str(montage_out)])
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_secs,
-        )
+        if montage_out is not None:
+            montage_out.parent.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--montage", str(montage_out)])
+        proc = _run_child(cmd, timeout_secs, mem_limit_mib)
     except subprocess.TimeoutExpired:
         return False, {}, f"diff timed out after {timeout_secs:g}s"
+    except OSError as exc:
+        return False, {}, str(exc)
     if proc.returncode != 0:
         return False, {}, _sanitize_tsv(proc.stderr) or f"diff exit {proc.returncode}"
-    return True, parse_kv_output(proc.stdout), ""
+    if montage_out is not None and not montage_out.is_file():
+        return False, {}, "montage file was not produced"
+    kv = parse_kv_output(proc.stdout)
+    try:
+        total, differing = int(kv["total_pixels"]), int(kv["diff_pixels"])
+        if total <= 0 or not 0 <= differing <= total:
+            raise ValueError
+    except (KeyError, ValueError):
+        return False, {}, "missing or invalid diff pixel counts"
+    return True, kv, ""
 
 
 def process_one(
@@ -274,7 +357,8 @@ def process_one(
     keep_renders: bool,
     reuse_hayro: Path | None,
 ) -> CorpusRow:
-    slug = make_artifact_slug(label)
+    pdf = pdf.resolve()
+    slug = make_artifact_slug(pdf)
     montages_dir = out_dir / "montages"
 
     if keep_renders:
@@ -293,31 +377,47 @@ def process_one(
             binary, "zpdf", pdf, zpdf_png, dpi, page, timeout_secs, mem_limit_mib
         )
 
-        reused_path = None
-        if reuse_hayro is not None:
-            for candidate in (
-                reuse_hayro / f"{slug}.hayro.png",
-                reuse_hayro / f"{slug}.png",
-                reuse_hayro / f"{Path(label).stem}.png",
-            ):
-                if candidate.is_file():
-                    reused_path = candidate
-                    break
-
-        if reused_path is not None:
-            hayro_png = reused_path
-            hayro_res = EngineResult(status="reused")
-        else:
-            hayro_res = run_engine(
-                binary, "hayro", pdf, hayro_png, dpi, page, timeout_secs, mem_limit_mib
+        try:
+            identity = {}
+            if keep_renders or reuse_hayro is not None:
+                identity = {
+                    "engine": "hayro", "pdf": str(pdf), "pdf_sha256": _sha256(pdf),
+                    "page": page, "dpi": dpi,
+                }
+            cached = (
+                _cached_hayro(reuse_hayro, slug, pdf, identity)
+                if reuse_hayro is not None else None
             )
+            sidecar = hayro_png.with_suffix(".png.json")
+            publish = keep_renders and cached != hayro_png
+            if publish:
+                # A failed retry must not leave a previous PNG eligible for reuse.
+                sidecar.unlink(missing_ok=True)
+            if cached is not None:
+                if publish:
+                    shutil.copyfile(cached, hayro_png)
+                else:
+                    hayro_png = cached
+                hayro_res = EngineResult(status="reused", complete="true")
+            else:
+                hayro_res = run_engine(
+                    binary, "hayro", pdf, hayro_png, dpi, page, timeout_secs, mem_limit_mib
+                )
+            if publish and hayro_res.complete == "true":
+                sidecar.write_text(
+                    json.dumps({**identity, "png_sha256": _sha256(hayro_png)}) + "\n",
+                    encoding="utf-8",
+                )
+        except OSError as exc:
+            hayro_res = EngineResult(status="error", error=f"Hayro cache: {exc}")
 
-        row = CorpusRow(rel_file=label, zpdf=zpdf_res, hayro=hayro_res)
+        row = CorpusRow(rel_file=label, zpdf=zpdf_res, hayro=hayro_res, artifact_id=slug)
 
         if zpdf_res.status == "ok" and hayro_res.status in ("ok", "reused"):
-            ok, kv, err = run_diff(
-                binary, zpdf_png, hayro_png, threshold, None, timeout_secs
+            ok, kv, row.diff_error = run_diff(
+                binary, zpdf_png, hayro_png, threshold, None, timeout_secs, mem_limit_mib
             )
+            row.diff_status = "ok" if ok else "error"
             if ok:
                 row.diff_fraction = kv.get("diff_fraction", "")
                 row.diff_pixels = kv.get("diff_pixels", "")
@@ -326,25 +426,19 @@ def process_one(
                 row.max_delta = kv.get("max_delta", "")
                 if not row.hayro.dims and kv.get("dims_b"):
                     row.hayro.dims = kv["dims_b"]
-                try:
-                    frac = float(row.diff_fraction)
-                except ValueError:
-                    frac = 0.0
-                if frac > montage_threshold:
-                    montages_dir.mkdir(parents=True, exist_ok=True)
+                if row.exceeds(montage_threshold):
                     montage_path = montages_dir / f"{slug}.png"
-                    m_ok, _mkv, _merr = run_diff(
+                    m_ok, _, row.montage_error = run_diff(
                         binary,
                         zpdf_png,
                         hayro_png,
                         threshold,
                         montage_path,
                         timeout_secs,
+                        mem_limit_mib,
                     )
                     if m_ok:
                         row.montage = montage_path.relative_to(out_dir).as_posix()
-            else:
-                row.zpdf.error = f"{row.zpdf.error}; {err}".strip("; ")
         return row
     finally:
         if temp_ctx is not None:
@@ -391,19 +485,8 @@ def summarize(rows: Sequence[CorpusRow], montage_threshold: float) -> dict[str, 
     hayro_ok = sum(1 for r in rows if r.hayro.status in ("ok", "reused"))
     hayro_panics = sum(1 for r in rows if r.hayro.status == "panic")
     hayro_timeouts = sum(1 for r in rows if r.hayro.status == "timeout")
-    both_ok = sum(
-        1
-        for r in rows
-        if r.zpdf.status == "ok" and r.hayro.status in ("ok", "reused")
-    )
-    diverging = 0
-    for r in rows:
-        if r.diff_fraction:
-            try:
-                if float(r.diff_fraction) > montage_threshold:
-                    diverging += 1
-            except ValueError:
-                pass
+    compared = sum(r.diff_status == "ok" for r in rows)
+    diverging = sum(r.exceeds(montage_threshold) for r in rows)
     montages = sum(1 for r in rows if r.montage)
     return {
         "total": total,
@@ -414,7 +497,9 @@ def summarize(rows: Sequence[CorpusRow], montage_threshold: float) -> dict[str, 
         "hayro_ok": hayro_ok,
         "hayro_panics": hayro_panics,
         "hayro_timeouts": hayro_timeouts,
-        "both_ok": both_ok,
+        "compared": compared,
+        "diff_errors": sum(r.diff_status == "error" for r in rows),
+        "montage_errors": sum(bool(r.montage_error) for r in rows),
         "diverging": diverging,
         "montages": montages,
     }
@@ -463,13 +548,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=30.0,
-        help="Per-engine wall-clock timeout in seconds (default: 30).",
+        help="Timeout per render, diff or montage in seconds (default: 30).",
     )
     parser.add_argument(
         "--mem-limit-mib",
         type=int,
         default=3072,
-        help="Per-engine RLIMIT_AS cap in MiB on Unix; 0 disables (default: 3072 = 3 GiB).",
+        help="MiB per render, diff or montage (RLIMIT_AS, sampled RSS on macOS, default 3072, 0 disables).",
     )
     parser.add_argument(
         "--threshold",
@@ -507,16 +592,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.dpi <= 0:
-        parser.error("--dpi must be > 0")
+    if not math.isfinite(args.dpi) or args.dpi <= 0:
+        parser.error("--dpi must be finite and > 0")
     if args.page < 1:
         parser.error("--page must be >= 1")
-    if args.timeout <= 0:
-        parser.error("--timeout must be > 0")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be finite and > 0")
+    if args.mem_limit_mib < 0:
+        parser.error("--mem-limit-mib must be >= 0")
+    if not 0 <= args.montage_threshold <= 1:
+        parser.error("--montage-threshold must be between 0 and 1")
     if not (0 <= args.threshold <= 255):
         parser.error("--threshold must be in 0..=255")
     if args.jobs < 1:
         parser.error("--jobs must be >= 1")
+
+    if args.mem_limit_mib and sys.platform == "darwin":
+        try:
+            _darwin_rss_kib(os.getpid(), 2.0)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            parser.error(f"cannot monitor RSS: {exc} (use --mem-limit-mib 0 to disable)")
+        print("macOS memory limit uses sampled RSS and may miss brief peaks.", file=sys.stderr)
 
     pdfs = discover_pdfs(args.inputs)
     if not pdfs:
@@ -569,8 +665,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"{stats['hayro_panics']} panic, {stats['hayro_timeouts']} timeout"
     )
     print(
-        f"  diff:  {stats['both_ok']} compared, "
-        f"{stats['diverging']} diverging >{pct:g}% ({stats['montages']} montages)"
+        f"  diff:  {stats['compared']} compared, "
+        f"{stats['diverging']} diverging >{pct:g}% ({stats['montages']} montages), "
+        f"{stats['diff_errors']} diff errors, {stats['montage_errors']} montage errors"
     )
     return 0
 

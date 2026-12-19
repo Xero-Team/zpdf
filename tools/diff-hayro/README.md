@@ -57,19 +57,41 @@ python3 tools/diff-hayro/run_corpus.py tests/corpus tests/failed \
   --timeout 30 \
   --mem-limit-mib 3072 \
   --montage-threshold 0.05 \
+  --keep-renders \
   --jobs 3
 ```
 
-Outputs:
-- `<out-dir>/report.tsv`: per-file status (`ok`, `error`, `panic`, `timeout`,
-  `signal`, `reused`), completeness flag, wall-clock milliseconds, dimensions,
-  diff metrics, and relative montage path.
-- `<out-dir>/montages/*.png`: `[zpdf | hayro | diff]` triage montages for every
-  page whose `diff_fraction` exceeds `--montage-threshold`.
+Each render, comparison and montage gets its own timeout and memory limit.
+The default limit is 3072 MiB per subprocess. The launcher sets `RLIMIT_AS`
+before starting the binary. On macOS the driver instead samples resident
+memory with `ps` about every 50 ms and stops a process over the limit. This
+can miss brief peaks. If the limit cannot be set or monitored, the operation
+fails. Use `--mem-limit-mib 0` to explicitly disable the limit.
 
-Pass `--reuse-hayro <dir>` to reuse previously rendered `hayro` PNGs across
-iterations, and `--keep-renders` to retain raw per-engine PNGs under
-`<out-dir>/renders/`.
+### Reading the report
+
+`<out-dir>/report.tsv` records each engine's status, timing and dimensions,
+the zpdf completeness flag, pixel counts and a relative montage path. The
+`file` label can repeat. The `artifact_id` uses the PDF stem and a hash of its
+resolved path to distinguish same-named inputs across parallel jobs.
+
+Only rows with `diff_status=ok` count as compared. A failed comparison sets
+`diff_error` and leaves both render results intact. A skipped comparison
+means a render failed. The driver writes a three-panel PNG in
+`<out-dir>/montages/` when `diff_pixels / total_pixels` strictly exceeds
+`--montage-threshold`, even when the displayed fraction rounds to the cutoff.
+If the montage fails, `montage_error` records why and the metrics remain valid.
+
+### Reusing Hayro renders
+
+`--keep-renders` retains both PNGs under `<out-dir>/renders/`. A complete
+Hayro render also gets a `.png.json` sidecar. Pass
+`--reuse-hayro /tmp/diff-hayro-run/renders` on a later run to reuse it.
+The driver checks the engine, absolute PDF path, page, DPI and SHA-256 hashes
+of both the PDF and PNG. All three accepted names (`<artifact_id>.hayro.png`,
+`<artifact_id>.png` and `<pdf-stem>.png`) require matching metadata next to
+the PNG. Missing or stale metadata causes a fresh render. Retrying a retained
+render invalidates the previous sidecar before starting Hayro.
 
 > Note: because `hayro-syntax` enables `flate2`'s `zlib-rs` feature, Cargo
 > feature unification inside this detached binary applies it to `zpdf` as well.
