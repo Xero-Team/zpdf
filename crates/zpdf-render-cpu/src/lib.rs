@@ -155,6 +155,14 @@ pub struct CpuRenderer<'a> {
     /// [`MAX_CACHED_TYPE3_COMMANDS`], [`MAX_CACHED_TYPE3_IMAGE_BYTES`]).
     type3_glyph_commands: usize,
     type3_glyph_image_bytes: u64,
+    /// Optional anti-aliasing coverage threshold (inspired by `hayro`'s
+    /// `RenderSettings::aliasing_threshold`): `None` keeps analytical
+    /// anti-aliasing; `Some(t)` paints pixels whose coverage exceeds `t`.
+    aliasing_threshold: Option<u8>,
+    /// Reusable page-sized coverage mask for `aliasing_threshold` draws,
+    /// cleared over each draw's tight bounds. Always `None` when
+    /// `aliasing_threshold` is `None`.
+    aliasing_mask: Option<tiny_skia::Mask>,
     /// Opt-in per-stage timings. `None` means "not collecting": every [`Self::tick`]
     /// then returns `None` and the hot path pays one branch, no clock read.
     /// See [`zpdf_render::StageStats`] for why collection is opt-in, and for the
@@ -705,9 +713,29 @@ impl<'a> CpuRenderer<'a> {
             type3_glyphs: HashMap::new(),
             type3_glyph_commands: 0,
             type3_glyph_image_bytes: 0,
+            aliasing_threshold: None,
+            aliasing_mask: None,
             stage_stats: None,
             page_start: None,
         }
+    }
+
+    /// Control anti-aliasing for fills, strokes, glyphs, clip/soft masks, and
+    /// pattern tiles (modeled after `hayro`'s `aliasing_threshold`).
+    ///
+    /// `None` (the default) preserves analytical anti-aliasing. `Some(threshold)`
+    /// converts anti-aliased geometry coverage `c` (`0..=255`) into bilevel
+    /// coverage: pixels with `c > threshold` paint at full coverage (`255`) and
+    /// pixels with `c <= threshold` are omitted (`0`). Pattern tiles also switch
+    /// to nearest-neighbor sampling when a threshold is set.
+    pub fn with_aliasing_threshold(mut self, threshold: Option<u8>) -> Self {
+        self.aliasing_threshold = threshold;
+        self
+    }
+
+    /// Configured anti-aliasing coverage threshold (`None` means anti-aliased).
+    pub fn aliasing_threshold(&self) -> Option<u8> {
+        self.aliasing_threshold
     }
 
     /// Enable per-stage timing collection (off by default).
@@ -1264,6 +1292,241 @@ impl<'a> CpuRenderer<'a> {
         self.finish_within_limits(pb)
     }
 
+    #[inline]
+    fn threshold_coverage(cov: u8, threshold: u8) -> u8 {
+        if cov > threshold {
+            255
+        } else {
+            0
+        }
+    }
+
+    /// Borrow or allocate a zeroed `width`×`height` scratch mask for
+    /// `aliasing_threshold` rasterization without consuming the clip-mask
+    /// budget. Returns `None` if the surface exceeds [`MAX_CLIP_MASK_BYTES`].
+    fn take_aliasing_mask(&mut self, width: u32, height: u32) -> Option<tiny_skia::Mask> {
+        if self
+            .aliasing_mask
+            .as_ref()
+            .is_some_and(|m| (m.width(), m.height()) == (width, height))
+        {
+            return self.aliasing_mask.take();
+        }
+        let bytes = width as u64 * height as u64;
+        if bytes > MAX_CLIP_MASK_BYTES {
+            return None;
+        }
+        tiny_skia::Mask::new(width, height)
+    }
+
+    /// Zero the touched `dirty` region of the aliasing scratch mask and park it
+    /// for reuse by the next draw on the same surface.
+    fn put_aliasing_mask(&mut self, mut mask: tiny_skia::Mask, dirty: PaintedBounds) {
+        let width = mask.width() as usize;
+        let height = mask.height() as usize;
+        let (x0, x1) = ((dirty.x0 as usize).min(width), (dirty.x1 as usize).min(width));
+        let data = mask.data_mut();
+        for y in (dirty.y0 as usize).min(height)..(dirty.y1 as usize).min(height) {
+            if x0 < x1 {
+                data[y * width + x0..y * width + x1].fill(0);
+            }
+        }
+        self.aliasing_mask = Some(mask);
+    }
+
+    /// Fill `path` on `self.pixmap`, honoring `self.aliasing_threshold` when set.
+    fn fill_path_with_threshold(
+        &mut self,
+        path: &tiny_skia::Path,
+        paint: &tiny_skia::Paint<'_>,
+        rule: tiny_skia::FillRule,
+    ) -> bool {
+        let Some(threshold) = self.aliasing_threshold else {
+            if let Some(ref mut pixmap) = self.pixmap {
+                pixmap.fill_path(
+                    path,
+                    paint,
+                    rule,
+                    tiny_skia::Transform::identity(),
+                    self.current_clip.as_ref(),
+                );
+                return true;
+            }
+            return false;
+        };
+        if threshold == 255 {
+            return false;
+        }
+        let Some((pw, ph)) = self.pixmap.as_ref().map(|p| (p.width(), p.height())) else {
+            return false;
+        };
+        let full_extent = Self::drawn_extent(path.bounds(), 1.0, pw, ph);
+        let draw_extent = match self.clip_bounds {
+            Some(cb) => full_extent.intersect(cb),
+            None => full_extent,
+        };
+        let Some(draw_rect) = draw_extent.to_rect() else {
+            return false;
+        };
+        let Some(mut mask) = self.take_aliasing_mask(pw, ph) else {
+            if let Some(ref mut pixmap) = self.pixmap {
+                let mut aliased = paint.clone();
+                aliased.anti_alias = false;
+                pixmap.fill_path(
+                    path,
+                    &aliased,
+                    rule,
+                    tiny_skia::Transform::identity(),
+                    self.current_clip.as_ref(),
+                );
+                return true;
+            }
+            return false;
+        };
+        mask.fill_path(path, rule, true, tiny_skia::Transform::identity());
+        let w = pw as usize;
+        let (x0, x1) = (draw_extent.x0 as usize, draw_extent.x1 as usize);
+        let current_data = self.current_clip.as_ref().map(|c| c.data());
+        let mask_data = mask.data_mut();
+        for y in draw_extent.y0 as usize..draw_extent.y1 as usize {
+            let row = y * w;
+            for x in x0..x1 {
+                let i = row + x;
+                let cov = Self::threshold_coverage(mask_data[i], threshold);
+                mask_data[i] = match current_data {
+                    Some(clip) => mul255(cov, clip[i]),
+                    None => cov,
+                };
+            }
+        }
+        let mut rect_paint = paint.clone();
+        rect_paint.anti_alias = false;
+        if let Some(ref mut pixmap) = self.pixmap {
+            pixmap.fill_rect(
+                draw_rect,
+                &rect_paint,
+                tiny_skia::Transform::identity(),
+                Some(&mask),
+            );
+        }
+        self.put_aliasing_mask(mask, full_extent);
+        true
+    }
+
+    /// Stroke `path` on `self.pixmap`, honoring `self.aliasing_threshold` when set.
+    fn stroke_path_with_threshold(
+        &mut self,
+        path: &tiny_skia::Path,
+        paint: &tiny_skia::Paint<'_>,
+        stroke: &tiny_skia::Stroke,
+        grow: f32,
+    ) -> bool {
+        let Some(threshold) = self.aliasing_threshold else {
+            if let Some(ref mut pixmap) = self.pixmap {
+                pixmap.stroke_path(
+                    path,
+                    paint,
+                    stroke,
+                    tiny_skia::Transform::identity(),
+                    self.current_clip.as_ref(),
+                );
+                return true;
+            }
+            return false;
+        };
+        if threshold == 255 {
+            return false;
+        }
+        let Some((pw, ph)) = self.pixmap.as_ref().map(|p| (p.width(), p.height())) else {
+            return false;
+        };
+        let full_extent = Self::drawn_extent(path.bounds(), grow, pw, ph);
+        let draw_extent = match self.clip_bounds {
+            Some(cb) => full_extent.intersect(cb),
+            None => full_extent,
+        };
+        let Some(draw_rect) = draw_extent.to_rect() else {
+            return false;
+        };
+        let rw = draw_extent.x1 - draw_extent.x0;
+        let rh = draw_extent.y1 - draw_extent.y0;
+        let scratch_bytes = rw as u64 * rh as u64 * 4;
+        let scratch = (scratch_bytes <= MAX_BLEND_SURFACE_BYTES)
+            .then(|| tiny_skia::Pixmap::new(rw, rh))
+            .flatten();
+        let Some(mut scratch) = scratch else {
+            if let Some(ref mut pixmap) = self.pixmap {
+                let mut aliased = paint.clone();
+                aliased.anti_alias = false;
+                pixmap.stroke_path(
+                    path,
+                    &aliased,
+                    stroke,
+                    tiny_skia::Transform::identity(),
+                    self.current_clip.as_ref(),
+                );
+                return true;
+            }
+            return false;
+        };
+        let Some(mut mask) = self.take_aliasing_mask(pw, ph) else {
+            if let Some(ref mut pixmap) = self.pixmap {
+                let mut aliased = paint.clone();
+                aliased.anti_alias = false;
+                pixmap.stroke_path(
+                    path,
+                    &aliased,
+                    stroke,
+                    tiny_skia::Transform::identity(),
+                    self.current_clip.as_ref(),
+                );
+                return true;
+            }
+            return false;
+        };
+        let mut white = tiny_skia::Paint::default();
+        white.set_color(tiny_skia::Color::WHITE);
+        white.anti_alias = true;
+        scratch.stroke_path(
+            path,
+            &white,
+            stroke,
+            tiny_skia::Transform::from_translate(-(draw_extent.x0 as f32), -(draw_extent.y0 as f32)),
+            None,
+        );
+        let w = pw as usize;
+        let sw = rw as usize;
+        let x0 = draw_extent.x0 as usize;
+        let y0 = draw_extent.y0 as usize;
+        let current_data = self.current_clip.as_ref().map(|c| c.data());
+        let pixels = scratch.pixels();
+        let mask_data = mask.data_mut();
+        for ly in 0..rh as usize {
+            let dst_row = (y0 + ly) * w + x0;
+            let src_row = ly * sw;
+            for lx in 0..sw {
+                let cov = Self::threshold_coverage(pixels[src_row + lx].alpha(), threshold);
+                let i = dst_row + lx;
+                mask_data[i] = match current_data {
+                    Some(clip) => mul255(cov, clip[i]),
+                    None => cov,
+                };
+            }
+        }
+        let mut rect_paint = paint.clone();
+        rect_paint.anti_alias = false;
+        if let Some(ref mut pixmap) = self.pixmap {
+            pixmap.fill_rect(
+                draw_rect,
+                &rect_paint,
+                tiny_skia::Transform::identity(),
+                Some(&mask),
+            );
+        }
+        self.put_aliasing_mask(mask, draw_extent);
+        true
+    }
+
     fn color_to_paint(color: &Color, alpha: f32) -> tiny_skia::Paint<'static> {
         let mut paint = tiny_skia::Paint::default();
         paint.set_color_rgba8(
@@ -1445,7 +1708,7 @@ impl<'a> CpuRenderer<'a> {
             && (m.d - 1.0).abs() < 1e-4
             && (m.e - m.e.round()).abs() < 1e-4
             && (m.f - m.f.round()).abs() < 1e-4;
-        let quality = if exact_1to1 {
+        let quality = if exact_1to1 || self.aliasing_threshold.is_some() {
             tiny_skia::FilterQuality::Nearest
         } else {
             tiny_skia::FilterQuality::Bilinear
@@ -1562,6 +1825,8 @@ impl<'a> CpuRenderer<'a> {
                 type3_glyphs: HashMap::new(),
                 type3_glyph_commands: 0,
                 type3_glyph_image_bytes: 0,
+                aliasing_threshold: self.aliasing_threshold,
+                aliasing_mask: None,
                 stage_stats: None,
                 page_start: None,
             };
@@ -1748,7 +2013,7 @@ impl<'a> CpuRenderer<'a> {
             && (m.d - 1.0).abs() < 1e-4
             && (m.e - m.e.round()).abs() < 1e-4
             && (m.f - m.f.round()).abs() < 1e-4;
-        let quality = if exact_1to1 {
+        let quality = if exact_1to1 || self.aliasing_threshold.is_some() {
             tiny_skia::FilterQuality::Nearest
         } else {
             tiny_skia::FilterQuality::Bilinear
@@ -1866,6 +2131,8 @@ impl<'a> CpuRenderer<'a> {
             type3_glyphs: HashMap::new(),
             type3_glyph_commands: 0,
             type3_glyph_image_bytes: 0,
+            aliasing_threshold: self.aliasing_threshold,
+            aliasing_mask: None,
             stage_stats: None,
             page_start: None,
         };
@@ -2396,7 +2663,12 @@ impl<'a> CpuRenderer<'a> {
                     let s_row = ly as usize * bw_usize;
                     let c_row = (by0 + ly) as usize * page_w;
                     for lx in 0..cur_w {
-                        if s_data[(s_row + lx as usize) * 4 + 3] == 0 {
+                        let raw_a = s_data[(s_row + lx as usize) * 4 + 3];
+                        let s_a = match self.aliasing_threshold {
+                            Some(t) => Self::threshold_coverage(raw_a, t),
+                            None => raw_a,
+                        };
+                        if s_a == 0 {
                             continue;
                         }
                         if let Some(ref cm) = saved_clip {
@@ -2456,7 +2728,11 @@ impl<'a> CpuRenderer<'a> {
                         let d_row = (by0 + ly) as usize * page_w;
                         for lx in active_local.x0..active_local.x1 {
                             let s_base = (s_row + lx as usize) * 4;
-                            let s_a = s_data[s_base + 3];
+                            let raw_a = s_data[s_base + 3];
+                            let s_a = match self.aliasing_threshold {
+                                Some(t) => Self::threshold_coverage(raw_a, t),
+                                None => raw_a,
+                            };
                             if s_a == 0 {
                                 continue;
                             }
@@ -3151,16 +3427,12 @@ impl<'a> CpuRenderer<'a> {
                         anti_alias: true,
                         ..Default::default()
                     };
-                    if let Some(ref mut target) = self.pixmap {
-                        target.fill_path(
-                            skia_path,
-                            &paint,
-                            fill_rule,
-                            tiny_skia::Transform::identity(),
-                            self.current_clip.as_ref(),
-                        );
+                    if self.fill_path_with_threshold(skia_path, &paint, fill_rule) {
                         self.mark_painted(skia_path.bounds(), 1.0);
                         return true;
+                    }
+                    if self.pixmap.is_some() {
+                        return false;
                     }
                 }
             }
@@ -3298,19 +3570,25 @@ impl<'a> CpuRenderer<'a> {
                         anti_alias: true,
                         ..Default::default()
                     };
-                    if let Some(ref mut target) = self.pixmap {
-                        draw_stroke_shape(
-                            target,
-                            &paint,
-                            tiny_skia::Transform::identity(),
-                            self.current_clip.as_ref(),
-                        );
+                    let painted = if let Some(outline) = anisotropic_outline {
+                        self.fill_path_with_threshold(outline, &paint, tiny_skia::FillRule::Winding)
+                    } else if let Some(hairline) = anisotropic_hairline {
+                        let mut hairline_stroke = Self::skia_stroke(style, 1.0, 1.0);
+                        hairline_stroke.dash = None;
+                        self.stroke_path_with_threshold(hairline, &paint, &hairline_stroke, grow)
+                    } else {
+                        self.stroke_path_with_threshold(skia_path, &paint, stroke, grow)
+                    };
+                    if painted {
                         if let Some(outline) = anisotropic_outline {
                             self.mark_painted(outline.bounds(), 1.0);
                         } else {
                             self.mark_painted(skia_path.bounds(), grow);
                         }
                         return true;
+                    }
+                    if self.pixmap.is_some() {
+                        return false;
                     }
                 }
             }
@@ -3480,17 +3758,7 @@ impl<'a> CpuRenderer<'a> {
             _ => return self.tock(t, |s| &mut s.fill_ns),
         };
         let fill_rule = Self::fill_rule_to_skia(rule);
-        let mut painted = false;
-        if let Some(ref mut pixmap) = self.pixmap {
-            pixmap.fill_path(
-                &skia_path,
-                &paint,
-                fill_rule,
-                tiny_skia::Transform::identity(),
-                self.current_clip.as_ref(),
-            );
-            painted = true;
-        }
+        let painted = self.fill_path_with_threshold(&skia_path, &paint, fill_rule);
         if painted {
             self.mark_painted(skia_path.bounds(), 1.0);
         }
@@ -3581,37 +3849,15 @@ impl<'a> CpuRenderer<'a> {
             }
             _ => return self.tock(t, |s| &mut s.stroke_ns),
         };
-        let mut painted = false;
-        if let Some(ref mut pixmap) = self.pixmap {
-            if let Some(ref outline) = anisotropic_outline {
-                pixmap.fill_path(
-                    outline,
-                    &paint,
-                    tiny_skia::FillRule::Winding,
-                    tiny_skia::Transform::identity(),
-                    self.current_clip.as_ref(),
-                );
-            } else if let Some(ref hairline) = anisotropic_hairline {
-                let mut hairline_stroke = Self::skia_stroke(style, 1.0, 1.0);
-                hairline_stroke.dash = None;
-                pixmap.stroke_path(
-                    hairline,
-                    &paint,
-                    &hairline_stroke,
-                    tiny_skia::Transform::identity(),
-                    self.current_clip.as_ref(),
-                );
-            } else {
-                pixmap.stroke_path(
-                    skia_path,
-                    &paint,
-                    &stroke,
-                    tiny_skia::Transform::identity(),
-                    self.current_clip.as_ref(),
-                );
-            }
-            painted = true;
-        }
+        let painted = if let Some(ref outline) = anisotropic_outline {
+            self.fill_path_with_threshold(outline, &paint, tiny_skia::FillRule::Winding)
+        } else if let Some(ref hairline) = anisotropic_hairline {
+            let mut hairline_stroke = Self::skia_stroke(style, 1.0, 1.0);
+            hairline_stroke.dash = None;
+            self.stroke_path_with_threshold(hairline, &paint, &hairline_stroke, grow)
+        } else {
+            self.stroke_path_with_threshold(skia_path, &paint, &stroke, grow)
+        };
         if painted {
             if let Some(ref outline) = anisotropic_outline {
                 self.mark_painted(outline.bounds(), 1.0);
@@ -4101,30 +4347,33 @@ impl<'a> CpuRenderer<'a> {
             mask.fill_path(
                 skia_path,
                 Self::fill_rule_to_skia(rule),
-                true, // anti-alias clip edges (fills/strokes are AA'd too)
+                true, // anti-alias clip edges (thresholded below when `aliasing_threshold` is set)
                 tiny_skia::Transform::identity(),
             );
-        }
-
-        // Intersect with the current clip, but only across the new clip path's
-        // device bbox: outside it the new mask is already 0, so the intersection
-        // there is 0 too and need not be touched. This turns the per-clip
-        // intersection from O(raster) into O(clip bbox).
-        if let (Some(current), Some(skia_path)) = (&self.current_clip, &skia_path) {
-            let b = skia_path.bounds();
+            let clip_extent = Self::drawn_extent(skia_path.bounds(), 1.0, pw, ph);
             let w = pw as usize;
-            let h = ph as usize;
-            let x0 = (b.left().floor().max(0.0) as usize).min(w);
-            let x1 = (b.right().ceil().max(0.0) as usize).min(w);
-            let y0 = (b.top().floor().max(0.0) as usize).min(h);
-            let y1 = (b.bottom().ceil().max(0.0) as usize).min(h);
-            let current_data = current.data();
+            let (x0, x1) = (clip_extent.x0 as usize, clip_extent.x1 as usize);
+            let current_data = self.current_clip.as_ref().map(|c| c.data());
             let mask_data = mask.data_mut();
-            for y in y0..y1 {
-                let row = y * w;
-                for x in x0..x1 {
-                    let i = row + x;
-                    mask_data[i] = mul255(mask_data[i], current_data[i]);
+            if let Some(threshold) = self.aliasing_threshold {
+                for y in clip_extent.y0 as usize..clip_extent.y1 as usize {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        let i = row + x;
+                        let cov = Self::threshold_coverage(mask_data[i], threshold);
+                        mask_data[i] = match current_data {
+                            Some(current) => mul255(cov, current[i]),
+                            None => cov,
+                        };
+                    }
+                }
+            } else if let Some(current) = current_data {
+                for y in clip_extent.y0 as usize..clip_extent.y1 as usize {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        let i = row + x;
+                        mask_data[i] = mul255(mask_data[i], current[i]);
+                    }
                 }
             }
         }
@@ -4417,7 +4666,11 @@ impl<'a> CpuRenderer<'a> {
             let row = y * w;
             for x in x0..x1 {
                 let i = row + x;
-                let coverage = pixels[i].alpha();
+                let raw_cov = pixels[i].alpha();
+                let coverage = match self.aliasing_threshold {
+                    Some(t) => Self::threshold_coverage(raw_cov, t),
+                    None => raw_cov,
+                };
                 mask_data[i] = match current_data {
                     Some(current) => mul255(coverage, current[i]),
                     None => coverage,
@@ -6086,6 +6339,8 @@ impl<'a> CpuRenderer<'a> {
             type3_glyphs: HashMap::new(),
             type3_glyph_commands: 0,
             type3_glyph_image_bytes: 0,
+            aliasing_threshold: self.aliasing_threshold,
+            aliasing_mask: None,
             // The sub-renderer's work is attributed to the *parent's*
             // `soft_mask_ns` bucket (the parent times this whole call), so
             // collecting here too would double-count it.
@@ -6518,18 +6773,8 @@ impl<'a> CpuRenderer<'a> {
                 glyph.y,
             );
             if let Some(path) = skia_path {
-                let painted = if let Some(ref mut pixmap) = self.pixmap {
-                    pixmap.fill_path(
-                        &path,
-                        paint,
-                        tiny_skia::FillRule::Winding,
-                        tiny_skia::Transform::identity(),
-                        self.current_clip.as_ref(),
-                    );
-                    true
-                } else {
-                    false
-                };
+                let painted =
+                    self.fill_path_with_threshold(&path, paint, tiny_skia::FillRule::Winding);
                 if painted {
                     // Marked from the *transformed* outline's own bounds rather
                     // than an em-box estimate: advance widths, italic overshoot
@@ -7033,16 +7278,13 @@ impl<'a> CpuRenderer<'a> {
                         tm,
                         (glyph.x, glyph.y),
                     ) {
-                        if let Some(ref mut pixmap) = self.pixmap {
-                            pixmap.fill_path(
-                                &skia_path,
-                                draw_paint,
-                                Self::fill_rule_to_skia(rule),
-                                tiny_skia::Transform::identity(),
-                                self.current_clip.as_ref(),
-                            );
+                        if self.fill_path_with_threshold(
+                            &skia_path,
+                            draw_paint,
+                            Self::fill_rule_to_skia(rule),
+                        ) {
+                            self.mark_painted(skia_path.bounds(), 1.0);
                         }
-                        self.mark_painted(skia_path.bounds(), 1.0);
                     }
                 }
                 RenderCommand::StrokePath {
@@ -7087,31 +7329,22 @@ impl<'a> CpuRenderer<'a> {
                     match self.transformed_stroke_geometry(path, style, Some(&glyph_to_page)) {
                         Some(StrokeGeometry::Empty) | None => {}
                         Some(StrokeGeometry::Outline(skia_path)) => {
-                            if let Some(ref mut pixmap) = self.pixmap {
-                                pixmap.fill_path(
-                                    &skia_path,
-                                    draw_paint,
-                                    tiny_skia::FillRule::Winding,
-                                    tiny_skia::Transform::identity(),
-                                    self.current_clip.as_ref(),
-                                );
+                            if self.fill_path_with_threshold(
+                                &skia_path,
+                                draw_paint,
+                                tiny_skia::FillRule::Winding,
+                            ) {
+                                self.mark_painted(skia_path.bounds(), 1.0);
                             }
-                            self.mark_painted(skia_path.bounds(), 1.0);
                         }
                         Some(StrokeGeometry::Hairline(skia_path)) => {
                             let mut hairline = Self::skia_stroke(style, 0.0, 0.5);
                             hairline.dash = None;
-                            if let Some(ref mut pixmap) = self.pixmap {
-                                pixmap.stroke_path(
-                                    &skia_path,
-                                    draw_paint,
-                                    &hairline,
-                                    tiny_skia::Transform::identity(),
-                                    self.current_clip.as_ref(),
-                                );
-                            }
                             let grow = stroke_overshoot(hairline.width, hairline.miter_limit);
-                            self.mark_painted(skia_path.bounds(), grow);
+                            if self.stroke_path_with_threshold(&skia_path, draw_paint, &hairline, grow)
+                            {
+                                self.mark_painted(skia_path.bounds(), grow);
+                            }
                         }
                     }
                 }
@@ -9424,6 +9657,7 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         self.clip_pixel_spent = 0;
         self.clip_mask_bytes = 0;
         self.mask_pool.clear();
+        self.aliasing_mask = None;
         self.over_budget = false;
         self.soft_mask_depth = 0;
         self.clear_soft_mask_cache();
@@ -9620,6 +9854,7 @@ impl<'a> RenderBackend for CpuRenderer<'a> {
         self.deferred_clip_bounds = None;
         self.clip_mask_bytes = 0;
         self.mask_pool.clear();
+        self.aliasing_mask = None;
         self.clear_soft_mask_cache();
         self.tiling_cache.clear();
         self.tiling_cache_bytes = 0;
@@ -14705,5 +14940,331 @@ mod tests {
         );
         assert!(r_tight.soft_mask_cache_bytes <= first_bytes + 16);
         let _ = r_tight.end_page().expect("end_page");
+    }
+
+    #[test]
+    fn aliasing_threshold_eliminates_seams_and_produces_bilevel_fills() {
+        let count_grays_and_blacks = |data: &[u8]| -> (usize, usize) {
+            let mut grays = 0usize;
+            let mut blacks = 0usize;
+            for px in data.as_chunks::<4>().0 {
+                if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+                    blacks += 1;
+                } else if !(px[0] == 255 && px[1] == 255 && px[2] == 255) {
+                    grays += 1;
+                }
+            }
+            (grays, blacks)
+        };
+
+        // Two abutting black triangles filling a 64x64 page along a slanted seam.
+        let mut tri1 = Path::new();
+        tri1.move_to(Point::new(0.0, 0.0));
+        tri1.line_to(Point::new(64.0, 0.0));
+        tri1.line_to(Point::new(50.3, 64.0));
+        tri1.line_to(Point::new(0.0, 64.0));
+        tri1.close();
+
+        let mut tri2 = Path::new();
+        tri2.move_to(Point::new(64.0, 0.0));
+        tri2.line_to(Point::new(64.0, 64.0));
+        tri2.line_to(Point::new(50.3, 64.0));
+        tri2.close();
+
+        let mut seam_dl = DisplayList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+        for p in [&tri1, &tri2] {
+            seam_dl.push(RenderCommand::FillPath {
+                path: p.clone(),
+                rule: FillRule::NonZero,
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+            });
+        }
+
+        // Default AA exposes an anti-aliased gray seam along the shared edge.
+        let aa_page = CpuRenderer::new()
+            .render_display_list(&seam_dl, 1.0)
+            .expect("aa render");
+        let (aa_grays, aa_blacks) = count_grays_and_blacks(&aa_page.data);
+        assert!(
+            aa_grays > 0,
+            "default AA should exhibit gray seam pixels on slanted abutment"
+        );
+        assert!(aa_blacks < 64 * 64);
+
+        // Threshold 0 paints every pixel with coverage > 0: zero seam, 100% black.
+        let t0_page = CpuRenderer::new()
+            .with_aliasing_threshold(Some(0))
+            .render_display_list(&seam_dl, 1.0)
+            .expect("t0 render");
+        let (t0_grays, t0_blacks) = count_grays_and_blacks(&t0_page.data);
+        assert_eq!(t0_grays, 0, "threshold 0 must emit no anti-aliased grays");
+        assert_eq!(
+            t0_blacks,
+            64 * 64,
+            "threshold 0 must eliminate seams between abutting fills"
+        );
+
+        // Single slanted triangle across thresholds: strictly bilevel and monotonic.
+        let mut single_dl = DisplayList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+        single_dl.push(RenderCommand::FillPath {
+            path: tri2,
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let (g0, b0) = count_grays_and_blacks(
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(0))
+                .render_display_list(&single_dl, 1.0)
+                .unwrap()
+                .data,
+        );
+        let (g127, b127) = count_grays_and_blacks(
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(127))
+                .render_display_list(&single_dl, 1.0)
+                .unwrap()
+                .data,
+        );
+        let (g200, b200) = count_grays_and_blacks(
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(200))
+                .render_display_list(&single_dl, 1.0)
+                .unwrap()
+                .data,
+        );
+        let (g255, b255) = count_grays_and_blacks(
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(255))
+                .render_display_list(&single_dl, 1.0)
+                .unwrap()
+                .data,
+        );
+        assert_eq!((g0, g127, g200, g255), (0, 0, 0, 0));
+        assert!(b0 > b127 && b127 > b200 && b200 > 0);
+        assert_eq!(b255, 0, "threshold 255 paints only coverage > 255 (none)");
+    }
+
+    #[test]
+    fn aliasing_threshold_applies_to_strokes_masks_glyphs_and_tiling() {
+        let assert_bilevel_and_nonempty = |label: &str, data: &[u8]| {
+            let mut grays = 0usize;
+            let mut blacks = 0usize;
+            for px in data.as_chunks::<4>().0 {
+                if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+                    blacks += 1;
+                } else if !(px[0] == 255 && px[1] == 255 && px[2] == 255) {
+                    grays += 1;
+                }
+            }
+            assert_eq!(grays, 0, "{label}: expected bilevel output, found {grays} gray pixels");
+            assert!(blacks > 0, "{label}: expected visible black pixels");
+        };
+
+        let mut diag_line = Path::new();
+        diag_line.move_to(Point::new(4.0, 6.0));
+        diag_line.line_to(Point::new(58.0, 54.0));
+
+        let mut diag_tri = Path::new();
+        diag_tri.move_to(Point::new(4.0, 4.0));
+        diag_tri.line_to(Point::new(60.0, 12.0));
+        diag_tri.line_to(Point::new(20.0, 58.0));
+        diag_tri.close();
+
+        // 1. Diagonal stroke.
+        let mut stroke_dl = DisplayList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+        stroke_dl.push(RenderCommand::StrokePath {
+            path: diag_line.clone(),
+            style: StrokeStyle {
+                width: 3.0,
+                ..StrokeStyle::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        assert_bilevel_and_nonempty(
+            "stroke",
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(127))
+                .render_display_list(&stroke_dl, 1.0)
+                .unwrap()
+                .data,
+        );
+
+        // 2. Diagonal clip mask + subsequent unclipped fill verifying scratch mask cleanup.
+        let mut clip_dl = DisplayList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+        clip_dl.push(RenderCommand::PushClip {
+            path: diag_tri.clone(),
+            rule: FillRule::NonZero,
+        });
+        clip_dl.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 64.0, 64.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        clip_dl.push(RenderCommand::PopClip);
+        assert_bilevel_and_nonempty(
+            "clip mask",
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(127))
+                .render_display_list(&clip_dl, 1.0)
+                .unwrap()
+                .data,
+        );
+
+        // 3. Diagonal stroke clip mask.
+        let mut stroke_clip_dl = DisplayList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+        stroke_clip_dl.push(RenderCommand::PushClipStroke {
+            path: diag_line,
+            style: StrokeStyle {
+                width: 4.0,
+                ..StrokeStyle::default()
+            },
+        });
+        stroke_clip_dl.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 64.0, 64.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        stroke_clip_dl.push(RenderCommand::PopClip);
+        assert_bilevel_and_nonempty(
+            "stroke clip mask",
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(127))
+                .render_display_list(&stroke_clip_dl, 1.0)
+                .unwrap()
+                .data,
+        );
+
+        // 4. Soft mask containing a diagonal shape.
+        let mut mask_cmds = DisplayList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+        mask_cmds.push(RenderCommand::FillPath {
+            path: diag_tri.clone(),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::white()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let mut smask_dl = DisplayList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+        smask_dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Normal,
+            isolated: true,
+            knockout: false,
+            alpha: 1.0,
+            mask: Some(SoftMask {
+                kind: SoftMaskKind::Alpha,
+                commands: Arc::new(mask_cmds),
+                backdrop_luma: 0.0,
+                offset: (0.0, 0.0),
+                transfer: None,
+            }),
+            bounds: Rect::new(0.0, 0.0, 64.0, 64.0),
+        });
+        smask_dl.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 64.0, 64.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        smask_dl.push(RenderCommand::PopBlendGroup);
+        assert_bilevel_and_nonempty(
+            "soft mask",
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(127))
+                .render_display_list(&smask_dl, 1.0)
+                .unwrap()
+                .data,
+        );
+
+        // 5. Rotated tiling pattern with a diagonal bar inside each tile.
+        let mut cell = DisplayList::new(Rect::new(0.0, 0.0, 16.0, 16.0));
+        let mut tile_bar = Path::new();
+        tile_bar.move_to(Point::new(0.0, 2.0));
+        tile_bar.line_to(Point::new(14.0, 16.0));
+        tile_bar.line_to(Point::new(16.0, 14.0));
+        tile_bar.line_to(Point::new(2.0, 0.0));
+        tile_bar.close();
+        cell.push(RenderCommand::FillPath {
+            path: tile_bar,
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let tiling = TilingPattern {
+            bbox: Rect::new(0.0, 0.0, 16.0, 16.0),
+            x_step: 16.0,
+            y_step: 16.0,
+            matrix: zpdf_core::Matrix::new(0.9, 0.3, -0.3, 0.9, 0.0, 0.0),
+            commands: Arc::new(cell),
+            tiling_type: 1,
+        };
+        let mut tiling_dl = DisplayList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+        tiling_dl.push(RenderCommand::FillPath {
+            path: diag_tri,
+            rule: FillRule::NonZero,
+            paint: Paint::Tiling(Arc::new(tiling)),
+            alpha: 1.0,
+            overprint: None,
+        });
+        assert_bilevel_and_nonempty(
+            "tiling pattern",
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(127))
+                .render_display_list(&tiling_dl, 1.0)
+                .unwrap()
+                .data,
+        );
+
+        // 6. Outline glyph run.
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+        let mut glyph_dl = DisplayList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+        glyph_dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+            font_id,
+            font_size: 48.0,
+            glyphs: vec![PositionedGlyph {
+                glyph_id: gid_a,
+                code_len: 1,
+                code: b'A' as u32,
+                x: 10.0,
+                y: 10.0,
+                advance: 30.0,
+                x_scale: 1.0,
+            }],
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+            transform: zpdf_core::Matrix::identity(),
+            h_scale: 1.0,
+        }));
+        assert_bilevel_and_nonempty(
+            "glyph run",
+            &CpuRenderer::new()
+                .with_aliasing_threshold(Some(127))
+                .with_fonts(&fonts)
+                .render_display_list(&glyph_dl, 1.0)
+                .unwrap()
+                .data,
+        );
     }
 }
