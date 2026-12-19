@@ -891,6 +891,26 @@ impl StrokeStyle {
         Some([a, b, c, d])
     }
 
+    /// Factor a validated pen into a unit-scale matrix and its local stroke
+    /// lengths. Invert the matrix only after moving its absolute scale into
+    /// the width, dash array and phase. The returned style has no transform.
+    #[doc(hidden)]
+    pub fn normalized_pen(&self) -> Option<([f64; 4], Self)> {
+        let linear @ [a, b, c, d] = self.linear_transform()?;
+        let scale = Self::max_linear_scale(a, b, c, d);
+        let length = |v: f32| (f64::from(v) * scale) as f32;
+        let style = Self {
+            width: length(self.width),
+            dash: self.dash.as_ref().map(|dash| DashPattern {
+                array: dash.array.iter().copied().map(length).collect(),
+                phase: length(dash.phase),
+            }),
+            transform: None,
+            ..*self
+        };
+        Some((linear.map(|v| v / scale), style))
+    }
+
     /// Conservative maximum page-space stroke width (equals `self.width` for
     /// uniform styles and normalized CTM transforms, or `self.width * max_sv`
     /// when a caller supplies an unnormalized `transform`).
@@ -3740,6 +3760,26 @@ mod tiling_backdrop_tests {
         );
         acct.commit(d_mask2);
         assert_eq!(acct.delta_for_soft_mask(&mask2).added_bytes, 0);
+    }
+
+    #[test]
+    fn normalized_pen_preserves_relative_width_intervals_and_phase() {
+        let style = StrokeStyle {
+            width: 2e10,
+            transform: Some([5e-10, 0.0, 0.0, 2.5e-10]),
+            dash: Some(DashPattern {
+                array: vec![2e10, 1e10],
+                phase: -5e9,
+            }),
+            ..Default::default()
+        };
+        let (linear, local) = style.normalized_pen().unwrap();
+        assert_eq!(linear, [1.0, 0.0, 0.0, 0.5]);
+        assert!(local.transform.is_none());
+        assert_eq!(local.width, 10.0);
+        let dash = local.dash.unwrap();
+        assert_eq!(dash.array, [10.0, 5.0]);
+        assert_eq!(dash.phase, -2.5);
     }
 
     #[test]

@@ -123,7 +123,7 @@ pub(crate) fn stroke_mesh_transformed_with_min_width(
     map: &PageMap,
     min_width: f32,
 ) -> Option<Mesh> {
-    if let Some([a, b, c, d]) = style.linear_transform() {
+    if let Some(([a, b, c, d], local_style)) = style.normalized_pen() {
         let det = a * d - b * c;
         let first = path.points().first()?;
         let (ox, oy) = (first.x, first.y);
@@ -138,8 +138,6 @@ pub(crate) fn stroke_mesh_transformed_with_min_width(
             zpdf_core::Point::new(ia * dx + ic * dy, ib * dx + id * dy)
         });
         let eff_ctm = ctm.concat(&zpdf_core::Matrix::new(a, b, c, d, ox, oy));
-        let mut local_style = style.clone();
-        local_style.transform = None;
         return stroke_mesh_transformed_with_min_width(
             &local_path,
             &local_style,

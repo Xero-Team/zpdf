@@ -5194,7 +5194,8 @@ impl<'a> SvgWriter<'a> {
         let positive = style.width.is_finite() && style.width > 0.0;
         let mut to_page = *glyph_to_page;
         let mut inverse = None;
-        if let Some([a, b, c, d]) = style.linear_transform().filter(|_| positive) {
+        let pen = positive.then(|| style.normalized_pen()).flatten();
+        let style = if let Some(([a, b, c, d], ref local_style)) = pen {
             let origin = *path.points().first()?;
             let inner = zpdf_core::Matrix::new(a, b, c, d, origin.x, origin.y);
             let det = inner.determinant();
@@ -5203,7 +5204,10 @@ impl<'a> SvgWriter<'a> {
             }
             inverse = Some((origin, d / det, -b / det, -c / det, a / det));
             to_page = glyph_to_page.concat(&inner);
-        }
+            local_style
+        } else {
+            style
+        };
         let svg_m = self.type3_glyph_to_svg_matrix(&to_page);
         let max_scale = Self::max_linear_scale_2x2(svg_m[0], svg_m[1], svg_m[2], svg_m[3]);
         if !max_scale.is_finite() || max_scale <= 1e-9 {
@@ -15343,6 +15347,32 @@ mod tests {
     }
 
     #[test]
+    fn svg_hairline_dash_budget_keeps_a_bounded_centerline() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut path = Path::new();
+        path.move_to(Point::new(20.0, -600_000.0));
+        path.line_to(Point::new(20.0, 600_000.0));
+        dl.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 0.0,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                dash: Some(zpdf_display_list::DashPattern {
+                    array: vec![0.001, 0.001],
+                    phase: 0.0,
+                }),
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let svg = to_svg(&dl);
+        assert_eq!(svg.matches("M20 ").count(), 1);
+        assert!(!svg.contains("600000") && !svg.contains("stroke-dasharray"));
+    }
+
+    #[test]
     fn svg_long_transformed_hairlines_bound_dash_output() {
         for start in [-600_000.0, -100_000.5] {
             let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
@@ -15372,6 +15402,37 @@ mod tests {
             assert_eq!(pix.pixel(200, 997).unwrap().red() < 128, first);
             assert_eq!(pix.pixel(200, 992).unwrap().red() < 128, !first);
         }
+    }
+
+    #[test]
+    fn svg_tiny_pen_scales_width_and_dash_lengths() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut path = Path::new();
+        path.move_to(Point::new(10.0, 50.5));
+        path.line_to(Point::new(90.0, 50.5));
+        dl.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 2e10,
+                transform: Some([5e-10, 0.0, 0.0, 2.5e-10]),
+                dash: Some(zpdf_display_list::DashPattern {
+                    array: vec![2e10, 2e10],
+                    phase: 0.0,
+                }),
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let pix = render_svg_resvg(&dl, &SvgOptions::default(), 100, 100);
+        let thickness = |x| {
+            (0..100)
+                .filter(|&y| pix.pixel(x, y).unwrap().red() < 128)
+                .count()
+        };
+        assert_eq!(thickness(15), 5);
+        assert_eq!(thickness(25), 0);
     }
 
     #[test]

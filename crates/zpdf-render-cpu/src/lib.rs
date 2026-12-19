@@ -1023,10 +1023,14 @@ impl<'a> CpuRenderer<'a> {
             }
             return self.build_skia_path(&dashed).map(StrokeGeometry::Hairline);
         }
-        let linear = style.linear_transform().unwrap_or([1.0, 0.0, 0.0, 1.0]);
-        let (local, ox, oy) = Self::build_prestroke_skia_path(path, linear)?;
+        let pen = style.normalized_pen();
+        let (linear, local_style) = match &pen {
+            Some((linear, local)) => (*linear, local),
+            None => ([1.0, 0.0, 0.0, 1.0], style),
+        };
+        let origin = path.points().first()?;
         let [a, b, c, d] = linear;
-        let inner = zpdf_core::Matrix::new(a, b, c, d, ox, oy);
+        let inner = zpdf_core::Matrix::new(a, b, c, d, origin.x, origin.y);
         let to_page = glyph_to_page.map_or(inner, |m| m.concat(&inner));
         let xf = self.stroke_to_device(&to_page)?;
         let max_scale =
@@ -1036,8 +1040,27 @@ impl<'a> CpuRenderer<'a> {
             return None;
         }
         let res_scale = max_scale.clamp(0.01, 1024.0);
-        let min_width = if glyph_to_page.is_some() { 0.5 } else { 1.0 };
-        let mut stroke = Self::skia_stroke(style, 1.0, min_width / max_scale);
+        let min_width = (if glyph_to_page.is_some() { 0.5 } else { 1.0 }) / max_scale;
+        let placement = glyph_to_page.copied().unwrap_or_default();
+        if let Some(view) =
+            Self::dash_clip_view(path, style, &placement, self.current_page_bounds())
+        {
+            let outline = Self::clipped_outline(
+                path,
+                style,
+                &placement,
+                view,
+                min_width,
+                self.scale.max(self.scale_y),
+            )?;
+            if outline.is_empty() {
+                return Some(StrokeGeometry::Empty);
+            }
+            return self.build_skia_path(&outline).map(StrokeGeometry::Outline);
+        }
+        let (local, _, _) = Self::build_prestroke_skia_path(path, linear)?;
+        let style = local_style;
+        let mut stroke = Self::skia_stroke(style, 1.0, min_width);
         let centerline = if let Some(dash) = stroke.dash.take() {
             let Some(dashed) = local.dash(&dash, res_scale) else {
                 return Self::dash_within_limit(&local, style.dash.as_ref()?)
@@ -3459,9 +3482,9 @@ impl<'a> CpuRenderer<'a> {
         // The *centerline's* bounds say nothing about how far the ink reaches:
         // joins, caps and miters all extend past it.
         let grow = stroke_overshoot(stroke.width, stroke.miter_limit);
-        // A dashed hairline can have endpoints far beyond the device limits.
+        // A dashed stroke can have endpoints far beyond the device limits.
         // Limit and cull its visible runs instead of the uncut centerline.
-        let raw_path = if anisotropic && style.width == 0.0 && style.dash.is_some() {
+        let raw_path = if anisotropic && style.dash.is_some() {
             None
         } else {
             let Some(line) = self.build_skia_path(path) else {
@@ -3481,7 +3504,11 @@ impl<'a> CpuRenderer<'a> {
         } else {
             (None, None)
         };
-        let Some(skia_path) = raw_path.as_ref().or(anisotropic_hairline.as_ref()) else {
+        let Some(skia_path) = raw_path
+            .as_ref()
+            .or(anisotropic_hairline.as_ref())
+            .or(anisotropic_outline.as_ref())
+        else {
             return self.tock(t, |s| &mut s.stroke_ns);
         };
         if let Paint::Tiling(tiling) = paint_spec {
@@ -3695,8 +3722,8 @@ impl<'a> CpuRenderer<'a> {
     }
 
     /// Bake hairline dashes into destination coordinates, clipping long paths
-    /// before expansion. A valid gap yields an empty path. A rejected expansion
-    /// returns None so a CPU clip can retain the previous mask.
+    /// before expansion. Over-budget hairlines retain a solid centerline for
+    /// the remaining subpaths. A gap yields an empty path, a rejection None.
     #[doc(hidden)]
     pub fn dash_path_in_viewport(
         path: &Path,
@@ -3733,15 +3760,16 @@ impl<'a> CpuRenderer<'a> {
     /// pattern, or an empty [`Path`] if dashing yields no visible segments.
     #[doc(hidden)]
     pub fn dash_path(path: &Path, style: &StrokeStyle, resolution_scale: f32) -> Path {
+        let pen = style.normalized_pen();
+        let style = pen.as_ref().map_or(style, |(_, local)| local);
         let Some(dash) = Self::stroke_dash(style, 1.0) else {
             return path.clone();
         };
-        if let Some([a, b, c, d]) = style.linear_transform() {
+        if let Some(([a, b, c, d], _)) = pen {
             let Some((local, ox, oy)) = Self::build_prestroke_skia_path(path, [a, b, c, d]) else {
                 return Path::new();
             };
-            let max_s = StrokeStyle::max_linear_scale(a, b, c, d) as f32;
-            let res = (resolution_scale * max_s).clamp(0.25, 1024.0);
+            let res = resolution_scale.clamp(0.25, 1024.0);
             let Some(dashed) = local.dash(&dash, res) else {
                 return Path::new();
             };
@@ -3758,6 +3786,79 @@ impl<'a> CpuRenderer<'a> {
         Self::skia_path_to_display_list(&dashed)
     }
 
+    // Keep ordinary in-view strokes on the direct tiny-skia path. For long
+    // dashes, bound the work before narrowing coordinates or expanding runs.
+    fn dash_clip_view(
+        path: &Path,
+        style: &StrokeStyle,
+        placement: &zpdf_core::Matrix,
+        viewport: Option<Rect>,
+    ) -> Option<Rect> {
+        let view = viewport?.normalize();
+        (style.width > 0.0
+            && style.dash.is_some()
+            && path.points().iter().any(|p| {
+                let p = p.transform(placement);
+                p.x < view.x0 || p.x > view.x1 || p.y < view.y0 || p.y > view.y1
+            }))
+        .then_some(view)
+    }
+
+    fn clipped_outline(
+        path: &Path,
+        style: &StrokeStyle,
+        placement: &zpdf_core::Matrix,
+        view: Rect,
+        min_width: f32,
+        resolution_scale: f32,
+    ) -> Option<Path> {
+        if path
+            .points()
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite())
+        {
+            return None;
+        }
+        match transform_stroke_impl(
+            path,
+            style,
+            placement,
+            None,
+            Some(view),
+            resolution_scale,
+            Some(min_width),
+        ) {
+            TransformedStroke::Filled(outline) => Some(outline),
+            TransformedStroke::Empty => Some(Path::new()),
+            TransformedStroke::Stroked(..) => None,
+        }
+    }
+
+    /// Expand a stroke for a bounded destination, preserving the dash phase
+    /// over invisible prefixes and padding the viewport for caps and joins.
+    #[doc(hidden)]
+    pub fn stroke_path_to_outline_in_viewport(
+        path: &Path,
+        style: &StrokeStyle,
+        min_width: f32,
+        resolution_scale: f32,
+        viewport: Rect,
+    ) -> Option<Path> {
+        let identity = zpdf_core::Matrix::identity();
+        if let Some(view) = Self::dash_clip_view(path, style, &identity, Some(viewport)) {
+            return Self::clipped_outline(
+                path,
+                style,
+                &identity,
+                view,
+                min_width,
+                resolution_scale,
+            )
+            .filter(|outline| !outline.is_empty());
+        }
+        Self::stroke_path_to_outline(path, style, min_width, resolution_scale)
+    }
+
     /// Expand a display-list path stroke (including caps, joins, miter limit,
     /// and dashes) into a filled outline in the path's own user coordinate
     /// space.
@@ -3771,15 +3872,11 @@ impl<'a> CpuRenderer<'a> {
         min_width: f32,
         resolution_scale: f32,
     ) -> Option<Path> {
-        if let Some(linear @ [a, b, c, d]) = style.linear_transform() {
-            // The pen has already passed the relative conditioning check.
-            // Move its absolute scale into the stroke lengths before inversion.
-            let scale = StrokeStyle::max_linear_scale(a, b, c, d);
-            let normalized = linear.map(|v| v / scale);
+        if let Some((normalized, local_style)) = style.normalized_pen() {
             let (local, ox, oy) = Self::build_prestroke_skia_path(path, normalized)?;
             let [a, b, c, d] = normalized;
             let res = resolution_scale.clamp(0.25, 1024.0);
-            let skia_stroke = Self::skia_stroke(style, scale as f32, min_width.max(0.0));
+            let skia_stroke = Self::skia_stroke(&local_style, 1.0, min_width.max(0.0));
             let dashed_path;
             let path_to_stroke = if let Some(ref dash) = skia_stroke.dash {
                 dashed_path = local.dash(dash, res)?;
@@ -4181,7 +4278,7 @@ impl<'a> CpuRenderer<'a> {
         let anisotropic = glyph_to_page.is_some()
             || self.scale != self.scale_y
             || style.linear_transform().is_some();
-        let raw_path = if anisotropic && style.width == 0.0 && style.dash.is_some() {
+        let raw_path = if anisotropic && style.dash.is_some() {
             None
         } else {
             let page_path = glyph_to_page.map(|m| Self::type3_path_to_page(path, m));
@@ -4207,7 +4304,11 @@ impl<'a> CpuRenderer<'a> {
         } else {
             (None, None)
         };
-        let Some(skia_path) = raw_path.as_ref().or(anisotropic_hairline.as_ref()) else {
+        let Some(skia_path) = raw_path
+            .as_ref()
+            .or(anisotropic_hairline.as_ref())
+            .or(anisotropic_outline.as_ref())
+        else {
             self.clip_stack.push(ClipFrame::Skipped);
             return;
         };
@@ -7809,6 +7910,28 @@ pub fn transform_stroke_to_page(
     page_rect: Option<Rect>,
     device_scale: f32,
 ) -> zpdf_display_list::TransformedStroke {
+    transform_stroke_impl(
+        path,
+        style,
+        matrix,
+        local_clip,
+        page_rect,
+        device_scale,
+        None,
+    )
+}
+
+// Some(min_width) requests an explicit outline with a width floor measured
+// in normalized pen coordinates, even when glyph placement cancels the pen.
+fn transform_stroke_impl(
+    path: &Path,
+    style: &StrokeStyle,
+    matrix: &zpdf_core::Matrix,
+    local_clip: Option<Rect>,
+    page_rect: Option<Rect>,
+    device_scale: f32,
+    min_width: Option<f32>,
+) -> TransformedStroke {
     const MAX_NORM_COORD: f32 = 1e7;
     const MAX_DASH_REPEATS: f64 = 100_000.0;
 
@@ -7822,32 +7945,21 @@ pub fn transform_stroke_to_page(
     // placement can cancel the pen's anisotropy, but the Form clip is still
     // in the original glyph coordinates.
     let pen_path;
-    let pen_style;
     let pen_to_page;
-    let linear = style.linear_transform();
-    let (path, style, matrix, local_clip) = if let Some(linear @ [a, b, c, d]) = linear {
+    let normalized = style.normalized_pen();
+    let (path, style, matrix, local_clip) = if let Some(([a, b, c, d], ref pen_style)) = normalized
+    {
         let Some(&origin) = path.points().first() else {
             return TransformedStroke::Empty;
         };
-        let scale = StrokeStyle::max_linear_scale(a, b, c, d);
-        let [a, b, c, d] = linear.map(|v| v / scale);
         let pen = zpdf_core::Matrix::new(a, b, c, d, origin.x, origin.y);
         let Some(inv) = pen.inverse() else {
             return fallback_stroked();
         };
         pen_to_page = matrix.concat(&pen);
         pen_path = path.map_points(|p| p.transform(&inv));
-        pen_style = StrokeStyle {
-            width: (style.width as f64 * scale) as f32,
-            dash: style.dash.as_ref().map(|d| DashPattern {
-                array: d.array.iter().map(|&v| (v as f64 * scale) as f32).collect(),
-                phase: (d.phase as f64 * scale) as f32,
-            }),
-            transform: None,
-            ..*style
-        };
         let clip = local_clip.and_then(|r| map_clip_bounds(r, &inv));
-        (&pen_path, &pen_style, &pen_to_page, clip)
+        (&pen_path, pen_style, &pen_to_page, clip)
     } else {
         (path, style, matrix, local_clip)
     };
@@ -7860,7 +7972,11 @@ pub fn transform_stroke_to_page(
     }
     let dot = matrix.a * matrix.c + matrix.b * matrix.d;
     let is_uniform = (sx - sy).abs() <= 1e-5 * sx.max(sy).max(1.0) && dot.abs() <= 1e-5 * sx * sy;
-    if is_uniform && linear.is_none() && !(style.width == 0.0 && style.dash.is_some()) {
+    if min_width.is_none()
+        && is_uniform
+        && normalized.is_none()
+        && !(style.width == 0.0 && style.dash.is_some())
+    {
         return fallback_stroked();
     }
 
@@ -7960,6 +8076,7 @@ pub fn transform_stroke_to_page(
     }
 
     let is_positive_width = style.width.is_finite() && style.width > 0.0;
+    let width = style.width.max(min_width.unwrap_or(0.0));
     let dash_user = style
         .dash
         .as_ref()
@@ -7988,10 +8105,15 @@ pub fn transform_stroke_to_page(
         });
 
     let mut norm_scale = max_scale;
-    if let Some((_, period_user, _)) = dash_user {
+    if let Some((ref array, period_user, _)) = dash_user {
+        // Zero-length on-runs have no ink with butt caps. Do not turn them
+        // into a solid stroke or a nonempty clip when the budget runs out.
+        if style.cap == LineCap::Butt && array.iter().step_by(2).all(|&v| v == 0.0) {
+            return TransformedStroke::Empty;
+        }
         if period_user.is_finite() && period_user > 0.0 && period_user * norm_scale < 1e-2 {
             let max_for_width = if is_positive_width {
-                (MAX_NORM_COORD as f64) / (style.width as f64).max(1e-12)
+                (MAX_NORM_COORD as f64) / (width as f64).max(1e-12)
             } else {
                 MAX_NORM_COORD as f64
             };
@@ -8002,7 +8124,7 @@ pub fn transform_stroke_to_page(
         }
     }
     if is_positive_width {
-        let w_norm = (style.width as f64 * norm_scale) as f32;
+        let w_norm = (width as f64 * norm_scale) as f32;
         if !w_norm.is_finite() || w_norm <= 0.0 || w_norm > MAX_NORM_COORD {
             return fallback_stroked();
         }
@@ -8038,7 +8160,8 @@ pub fn transform_stroke_to_page(
     if !inv_norm.is_finite() {
         return fallback_stroked();
     }
-    let mut glyph_stroke = CpuRenderer::skia_stroke(style, norm_scale as f32, 0.0);
+    let mut glyph_stroke =
+        CpuRenderer::skia_stroke(style, norm_scale as f32, (width as f64 * norm_scale) as f32);
     glyph_stroke.dash = None;
     let make_post = |origin: Point| -> zpdf_core::Matrix {
         zpdf_core::Matrix::new(
@@ -8123,7 +8246,7 @@ pub fn transform_stroke_to_page(
         _ => std::f64::consts::SQRT_2,
     };
     let width_local = if is_positive_width {
-        style.width as f64
+        width as f64
     } else {
         1.0 / max_scale.max(1e-9)
     };
@@ -8182,6 +8305,9 @@ pub fn transform_stroke_to_page(
 
     let mut out = Path::new();
     let mut cumulative_dashes = 0.0f64;
+    // Count each on/off pair in a period, including odd arrays doubled above.
+    let max_repeats =
+        MAX_DASH_REPEATS / dash_spec.as_ref().map_or(1, |(array, ..)| array.len() / 2) as f64;
 
     for sp in &subpaths {
         let mut pb = tiny_skia::PathBuilder::new();
@@ -8228,7 +8354,7 @@ pub fn transform_stroke_to_page(
         let fits_fast = !exceeded_norm
             && upper_len.is_finite()
             && (dash_spec.is_none()
-                || (sp_dashes.is_finite() && cumulative_dashes + sp_dashes <= MAX_DASH_REPEATS));
+                || (sp_dashes.is_finite() && cumulative_dashes + sp_dashes <= max_repeats));
         // Even a handful of very long dashes can exceed device-coordinate
         // limits. Keep the fast path for centerlines inside the padded view.
         let crosses_view = || {
@@ -8241,14 +8367,17 @@ pub fn transform_stroke_to_page(
                     })
             })
         };
-        let try_clip = !fits_fast
-            || (dash_spec.is_some()
-                && (sp_dashes > 1024.0 || (!is_positive_width && crosses_view())));
+        let try_clip =
+            !fits_fast || (dash_spec.is_some() && (sp_dashes > 1024.0 || crosses_view()));
 
         let vis_for_sp = if try_clip {
             match vis_local {
                 Some(r) => Some(r),
-                None if fits_fast => None,
+                None if fits_fast
+                    || (!is_positive_width && !exceeded_norm && upper_len.is_finite()) =>
+                {
+                    None
+                }
                 None => return fallback_stroked(),
             }
         } else {
@@ -8260,7 +8389,11 @@ pub fn transform_stroke_to_page(
             let Some(norm_path) = pb.finish() else {
                 continue;
             };
-            if let Some((_, _, _, phase_user)) = dash_spec {
+            if !fits_fast {
+                // No viewport was supplied. Keep this hairline at input
+                // complexity once the dash budget has been exhausted.
+                emit_norm_path(&norm_path, sp.start, &mut out);
+            } else if let Some((_, _, _, phase_user)) = dash_spec {
                 let Some(skia_dash) = make_skia_dash(phase_user) else {
                     return fallback_stroked();
                 };
@@ -8298,23 +8431,25 @@ pub fn transform_stroke_to_page(
             continue;
         }
 
-        let period_user = dash_spec.as_ref().map(|&(_, _, pu, _)| pu);
+        let period_user = dash_spec
+            .as_ref()
+            .map(|&(_, _, pu, _)| pu)
+            .filter(|_| cumulative_dashes <= max_repeats);
         let initial_phase = dash_spec.as_ref().map(|&(_, _, _, ph)| ph).unwrap_or(0.0);
         let phase_tol = period_user.map_or(1.0, |p| (p * 1e-4).max(1e-9));
 
-        struct ClipCtx<'a> {
+        struct ClipCtx {
             vis: Rect,
             period_user: Option<f64>,
             phase_tol: f64,
-            max_dash_repeats: f64,
             phase: f64,
-            cumulative_dashes: &'a mut f64,
+            visible_dashes: f64,
             any_clipped: bool,
             at_subpath_start: bool,
             active_run: Option<ClippedRun>,
             visible_runs: Vec<ClippedRun>,
         }
-        impl<'a> ClipCtx<'a> {
+        impl ClipCtx {
             fn push_line(&mut self, a: Point, b: Point) -> Result<(), ()> {
                 let seg_len = (b.x - a.x).hypot(b.y - a.y);
                 if !seg_len.is_finite() {
@@ -8327,12 +8462,7 @@ pub fn transform_stroke_to_page(
                     let p0 = Point::new(a.x + t0 * (b.x - a.x), a.y + t0 * (b.y - a.y));
                     let p1 = Point::new(a.x + t1 * (b.x - a.x), a.y + t1 * (b.y - a.y));
                     if let Some(pu) = self.period_user {
-                        *self.cumulative_dashes += ((t1 - t0) * seg_len) / pu;
-                        if !self.cumulative_dashes.is_finite()
-                            || *self.cumulative_dashes > self.max_dash_repeats
-                        {
-                            return Err(());
-                        }
+                        self.visible_dashes += ((t1 - t0) * seg_len) / pu;
                     }
                     if t0 > 0.0 || self.active_run.is_none() {
                         if let Some(prev) = self.active_run.take() {
@@ -8407,12 +8537,7 @@ pub fn transform_stroke_to_page(
                 {
                     let len = if let Some(pu) = self.period_user {
                         let l = cubic_arc_length(p0, c1, c2, p3, self.phase_tol).ok_or(())?;
-                        *self.cumulative_dashes += l / pu;
-                        if !self.cumulative_dashes.is_finite()
-                            || *self.cumulative_dashes > self.max_dash_repeats
-                        {
-                            return Err(());
-                        }
+                        self.visible_dashes += l / pu;
                         Some((l, pu))
                     } else {
                         None
@@ -8450,9 +8575,8 @@ pub fn transform_stroke_to_page(
             vis: vis_rect,
             period_user,
             phase_tol,
-            max_dash_repeats: MAX_DASH_REPEATS,
             phase: initial_phase,
-            cumulative_dashes: &mut cumulative_dashes,
+            visible_dashes: 0.0,
             any_clipped: false,
             at_subpath_start: true,
             active_run: None,
@@ -8496,6 +8620,15 @@ pub fn transform_stroke_to_page(
             ctx.visible_runs.push(last);
         }
 
+        // Charge only visible runs. Never discard earlier hairlines or skip
+        // their clip when the next subpath would exceed the expansion budget.
+        cumulative_dashes += ctx.visible_dashes;
+        if !cumulative_dashes.is_finite() || (is_positive_width && cumulative_dashes > max_repeats)
+        {
+            return fallback_stroked();
+        }
+        let dash_runs = dash_spec.is_some() && cumulative_dashes <= max_repeats;
+
         // If a partially clipped closed contour ends at `sp.start` AND its first
         // run starts at `sp.start`, merge the tail run into the head run when
         // undashed or join the dashed contours around the corner so the closing
@@ -8503,7 +8636,7 @@ pub fn transform_stroke_to_page(
         let mut runs = ctx.visible_runs;
         if sp.closed && runs.len() >= 2 && runs[0].starts_at_subpath_start {
             if let Some(tail) = runs.pop_if(|last| last.ends_at_subpath_start) {
-                if dash_spec.is_none() {
+                if !dash_runs {
                     let head = runs.remove(0);
                     let mut merged = tail.segments;
                     merged.extend(head.segments);
@@ -8578,6 +8711,25 @@ pub fn transform_stroke_to_page(
         }
 
         for run in &runs {
+            if !dash_runs && !is_positive_width {
+                // Map directly in f64. The normalization used to distinguish
+                // tiny dash intervals can itself exceed tiny-skia's limits.
+                out.move_to(run.start.transform(matrix));
+                for &seg in &run.segments {
+                    match seg {
+                        UserSeg::Line(p) => out.line_to(p.transform(matrix)),
+                        UserSeg::Cubic(a, b, p) => out.curve_to(
+                            a.transform(matrix),
+                            b.transform(matrix),
+                            p.transform(matrix),
+                        ),
+                    }
+                }
+                if run.closed {
+                    out.close();
+                }
+                continue;
+            }
             let Ok(maybe_sk) = build_skia_path(run.start, run.start, &run.segments, run.closed)
             else {
                 return fallback_stroked();
@@ -8585,7 +8737,7 @@ pub fn transform_stroke_to_page(
             let Some(sk) = maybe_sk else {
                 continue;
             };
-            if dash_spec.is_some() {
+            if dash_runs {
                 let Some(skia_dash) = make_skia_dash(run.start_phase_user) else {
                     return fallback_stroked();
                 };
@@ -10167,6 +10319,102 @@ mod tests {
             assert_eq!(px(&page, 8, 16), [255; 4], "width={width}");
             assert_eq!(px(&page, 8, 30), [0, 0, 0, 255]);
             assert_eq!(px(&page, 24, 30), [255; 4]);
+        }
+    }
+
+    #[test]
+    fn hairline_dash_budget_preserves_earlier_runs_and_limits_the_clip() {
+        let mut path = Path::new();
+        for i in 0..201 {
+            let x = 2.5 + 4.0 * i as f64;
+            path.move_to(Point::new(x, 0.0));
+            path.line_to(Point::new(x, 1000.0));
+        }
+        let style = StrokeStyle {
+            width: 0.0,
+            transform: Some([1.0, 0.0, 0.0, 0.25]),
+            dash: Some(DashPattern {
+                array: vec![4.0, 4.0],
+                phase: 0.0,
+            }),
+            ..Default::default()
+        };
+        for clip in [false, true] {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 1000.0, 1000.0));
+            if clip {
+                dl.push(RenderCommand::PushClipStroke {
+                    path: path.clone(),
+                    style: style.clone(),
+                });
+                dl.push(fill_cmd(0.0, 0.0, 1000.0, 1000.0));
+                dl.push(RenderCommand::PopClip);
+            } else {
+                dl.push(stroke_cmd(path.clone(), style.clone()));
+            }
+            let page = render(&dl, 1.0);
+            for x in [2, 798] {
+                assert_eq!(px(&page, x, 999)[0], 0, "clip={clip} x={x}");
+                assert_eq!(px(&page, x, 998)[0], 255, "clip={clip} x={x}");
+            }
+            assert_eq!(px(&page, 802, 999)[0], 0, "last line must survive");
+            assert_eq!(px(&page, 801, 999)[0], 255, "must not leak between lines");
+            assert_eq!(px(&page, 900, 500)[0], 255, "must not leak across the page");
+        }
+    }
+
+    #[test]
+    fn hairline_dash_budget_keeps_zero_length_butt_runs_empty() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        dl.push(RenderCommand::PushClipStroke {
+            path: line_path(20.5, 0.0, 20.5, 100.0),
+            style: StrokeStyle {
+                width: 0.0,
+                cap: LineCap::Butt,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                dash: Some(DashPattern {
+                    array: vec![0.0, 0.001],
+                    phase: 0.0,
+                }),
+                ..Default::default()
+            },
+        });
+        dl.push(fill_cmd(0.0, 0.0, 100.0, 100.0));
+        dl.push(RenderCommand::PopClip);
+        let page = render(&dl, 1.0);
+        assert_eq!(px(&page, 20, 50), [255; 4]);
+        assert_eq!(px(&page, 50, 50), [255; 4]);
+    }
+
+    #[test]
+    fn deferred_positive_dashes_clip_before_outlining() {
+        for (start, first) in [(-1_200_000, true), (-1_200_001, false)] {
+            let content = format!("2 0 0 .5 0 0 cm 2 w [1 1] 0 d 10 {start} m 10 1200000 l S");
+            let dl = zpdf_content::interpreter::ContentInterpreter::new(Rect::new(
+                0.0, 0.0, 100.0, 100.0,
+            ))
+            .with_anisotropic_stroke_point_limit(0)
+            .interpret(content.as_bytes());
+            let [RenderCommand::StrokePath { path, style, .. }] = dl.commands.as_slice() else {
+                panic!("expected a deferred stroke");
+            };
+            let mut clipped = DisplayList::new(dl.page_rect);
+            clipped.push(RenderCommand::PushClipStroke {
+                path: path.clone(),
+                style: style.clone(),
+            });
+            clipped.push(fill_cmd(0.0, 0.0, 100.0, 100.0));
+            clipped.push(RenderCommand::PopClip);
+            for list in [&dl, &clipped] {
+                let page = render(list, 2.0);
+                for y in 0..200 {
+                    assert_eq!(
+                        px(&page, 40, 199 - y)[0] < 128,
+                        (y % 2 == 0) == first,
+                        "start={start} y={y}"
+                    );
+                    assert_eq!(px(&page, 45, 199 - y), [255; 4]);
+                }
+            }
         }
     }
 

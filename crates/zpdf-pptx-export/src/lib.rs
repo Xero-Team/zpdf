@@ -4206,9 +4206,15 @@ impl<'a> SlideConverter<'a> {
         if style.linear_transform().is_some() {
             let resolution = MAX_MASK_RASTER_SCALE as f32;
             let (geometry, fill_rgb, stroke_rgb) = if style.width > 0.0 {
-                let Some(outline) = zpdf_render_cpu::CpuRenderer::stroke_path_to_outline(
-                    path, style, 0.0, resolution,
-                ) else {
+                let Some(outline) =
+                    zpdf_render_cpu::CpuRenderer::stroke_path_to_outline_in_viewport(
+                        path,
+                        style,
+                        0.0,
+                        resolution,
+                        self.page_rect,
+                    )
+                else {
                     return Ok(());
                 };
                 (outline, stroke_rgb, None)
@@ -22950,6 +22956,56 @@ mod export_tests {
                     (span - expected).abs() < 0.01,
                     "span={span}, expected={expected}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn pptx_deferred_positive_dashes_and_hairline_dash_budget() {
+        use zpdf_display_list::{DashPattern, Path, StrokeStyle};
+        for (width, interval) in [(4.0, 2.0), (0.0, 0.001)] {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut path = Path::new();
+            path.move_to(zpdf_core::Point::new(20.0, -600_000.5));
+            path.line_to(zpdf_core::Point::new(20.0, 600_000.0));
+            dl.push(RenderCommand::StrokePath {
+                path,
+                style: StrokeStyle {
+                    width,
+                    transform: Some([1.0, 0.0, 0.0, 0.25]),
+                    dash: Some(DashPattern {
+                        array: vec![interval, interval],
+                        phase: 0.0,
+                    }),
+                    ..Default::default()
+                },
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+            });
+            let slide = display_list_to_slide(
+                &dl,
+                0,
+                &FontCache::new(),
+                &ImageCache::new(),
+                &ConversionOptions::default(),
+            )
+            .unwrap();
+            let [SlideElement::FreeformPath {
+                path_data,
+                fill_rgb,
+                ..
+            }] = slide.elements.as_slice()
+            else {
+                panic!("expected editable stroke for width={width}");
+            };
+            assert!(!path_data.contains("600000"));
+            if width > 0.0 {
+                assert!(fill_rgb.is_some());
+                assert!((100..=150).contains(&path_data.matches("M ").count()));
+                assert!(path_data.contains("18.00 99.50") && path_data.contains("22.00 99.00"));
+            } else {
+                assert_eq!(path_data.matches("M ").count(), 1);
             }
         }
     }

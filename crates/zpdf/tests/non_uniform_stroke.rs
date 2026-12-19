@@ -308,6 +308,40 @@ fn non_uniform_ctm_dashes_scale_directionally_cpu() {
     );
 }
 
+fn tiny_pen_stroke() -> DisplayList {
+    use zpdf::display_list::{Color, DashPattern, Paint};
+    let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut path = Path::new();
+    path.move_to(Point::new(10.0, 50.5));
+    path.line_to(Point::new(90.0, 50.5));
+    dl.push(RenderCommand::StrokePath {
+        path,
+        style: StrokeStyle {
+            width: 2e10,
+            transform: Some([5e-10, 0.0, 0.0, 2.5e-10]),
+            dash: Some(DashPattern {
+                array: vec![2e10, 2e10],
+                phase: 0.0,
+            }),
+            ..Default::default()
+        },
+        paint: Paint::Solid(Color::black()),
+        alpha: 1.0,
+        overprint: None,
+    });
+    dl
+}
+
+#[cfg(feature = "cpu-render")]
+#[test]
+fn tiny_pen_keeps_width_and_dashes_on_cpu() {
+    let img = CpuRenderer::new()
+        .render_display_list(&tiny_pen_stroke(), 1.0)
+        .unwrap();
+    assert_eq!(dark_count_vertical(&img.data, img.width, 15, 30, 70), 5);
+    assert_eq!(dark_count_vertical(&img.data, img.width, 25, 30, 70), 0);
+}
+
 #[cfg(feature = "gpu-render")]
 #[test]
 fn non_uniform_ctm_ellipse_and_dashes_match_on_gpu() {
@@ -370,6 +404,22 @@ fn non_uniform_ctm_ellipse_and_dashes_match_on_gpu() {
         dark(87) && !dark(82) && dark(77),
         "expected 5px vertical dashes"
     );
+
+    let sparse = interpret_page(&minimal_pdf(
+        100.0,
+        100.0,
+        "2 0 0 .5 .5 0 cm 0 w [2 .001 2 16] 0 d 10 20 m 10 180 l S",
+    ));
+    let img = gpu.render_display_list(&sparse, 1.0).unwrap();
+    let dark = |y: u32| img.data[((y * img.width + 20) * 4) as usize] < 128;
+    assert!(
+        dark(89) && !dark(85) && dark(79),
+        "expected sparse 8px gaps"
+    );
+
+    let img = gpu.render_display_list(&tiny_pen_stroke(), 1.0).unwrap();
+    assert_eq!(dark_count_vertical(&img.data, img.width, 15, 30, 70), 5);
+    assert_eq!(dark_count_vertical(&img.data, img.width, 25, 30, 70), 0);
 }
 
 #[cfg(feature = "cpu-render")]
