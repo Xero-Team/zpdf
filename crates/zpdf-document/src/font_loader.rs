@@ -1500,6 +1500,95 @@ fn resolve_pdf_obj_shallow(file: &PdfFile, obj: &PdfObject, depth: u8) -> PdfObj
     }
 }
 
+/// Keep stream-backed tint transforms usable after detaching the font from
+/// its file. Decode while the reference is available. The enclosing shading
+/// or named colour space charges the resulting stream and dictionary once.
+fn resolve_type3_color_space(
+    file: &PdfFile,
+    obj: &PdfObject,
+    remaining: u64,
+    depth: u8,
+) -> Option<PdfObject> {
+    if depth >= 4 {
+        return Some(obj.clone());
+    }
+    let shared;
+    let space = match obj {
+        PdfObject::Ref(id) => {
+            shared = file.resolve_shared(*id).ok()?;
+            shared.as_ref()
+        }
+        other => other,
+    };
+    let PdfObject::Array(items) = space else {
+        return Some(resolve_pdf_obj_shallow(file, space, depth));
+    };
+    let kind = items.first().and_then(|o| o.as_name().ok());
+    let mut resolved = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        resolved.push(match (kind, i) {
+            (Some("Indexed" | "I"), 1) => {
+                resolve_type3_color_space(file, item, remaining, depth + 1)?
+            }
+            (Some("Separation" | "DeviceN"), 3) => {
+                // Use the same stream decoding, sharing and depth limits as
+                // the shading's /Function. Keep this cache local until the
+                // enclosing resource is accepted and charged.
+                let mut decode_room = remaining;
+                let (tint, _) = resolve_type3_function_inner(
+                    file,
+                    item,
+                    &mut decode_room,
+                    &mut Type3FormCache::default(),
+                    &mut Vec::new(),
+                    0,
+                )?;
+                let mut inline_room = remaining;
+                inline_type3_tint(&tint, &mut inline_room)?
+            }
+            _ => resolve_pdf_obj_shallow(file, item, depth + 1),
+        });
+    }
+    Some(PdfObject::Array(resolved))
+}
+
+/// Rebuild the decoded tint as an inline object for detached colour-space
+/// resolution. Bound expansion separately because repeated references in the
+/// function graph become separate dictionary entries in the inline tree.
+fn inline_type3_tint(tint: &zpdf_font::Type3Function, room: &mut u64) -> Option<PdfObject> {
+    use zpdf_font::Type3Function;
+    let dict = match tint {
+        Type3Function::Dict { dict, .. } | Type3Function::Stream { dict, .. } => dict,
+    };
+    *room -= zpdf_font::estimated_pdf_dict_bytes_within(dict, *room)?;
+    let mut dict = dict.clone();
+    match tint {
+        Type3Function::Stream { data, .. } => {
+            *room = room.checked_sub(data.len() as u64)?;
+            for key in ["Filter", "DecodeParms", "DP", "Length"] {
+                dict.0.remove(key);
+            }
+            Some(PdfObject::Stream(zpdf_core::PdfStream {
+                dict,
+                data: data.clone().into(),
+            }))
+        }
+        Type3Function::Dict { children, .. } => {
+            if !children.is_empty() {
+                let mut items = Vec::new();
+                for child in children {
+                    items.push(inline_type3_tint(child, room)?);
+                }
+                dict.insert(
+                    zpdf_core::PdfName::new("Functions"),
+                    PdfObject::Array(items),
+                );
+            }
+            Some(PdfObject::Dict(dict))
+        }
+    }
+}
+
 fn resolve_type3_image_metadata(file: &PdfFile, dict: &zpdf_core::PdfDict) -> zpdf_core::PdfDict {
     let mut out = dict.clone();
     for key in [
@@ -1820,13 +1909,20 @@ fn resolve_type3_shading(
     };
 
     let mut clean_dict = zpdf_core::PdfDict::new();
+    if let Some(cs) = raw_dict.get("ColorSpace") {
+        let Some(space) = resolve_type3_color_space(file, cs, *remaining, 0) else {
+            rollback(remaining, form_cache, newly_cached_funcs);
+            return None;
+        };
+        clean_dict.insert(zpdf_core::PdfName::new("ColorSpace"), space);
+    }
     for key in [
         "ShadingType",
-        "ColorSpace",
         "Background",
         "BBox",
         "Coords",
         "Domain",
+        "Matrix",
         "Extend",
         "BitsPerCoordinate",
         "BitsPerComponent",
@@ -1841,6 +1937,27 @@ fn resolve_type3_shading(
             );
         }
     }
+    // Resolve an indirect array, but keep stream references for the function
+    // loader. For Type 1, [/F] must have one scalar output even when a bare
+    // /F could provide all the components. Preserve this otherwise ambiguous
+    // case in the budgeted dictionary before flattening the function list.
+    let function = raw_dict.get("Function").map(|obj| match obj {
+        PdfObject::Ref(id) => match file.resolve(*id) {
+            Ok(array @ PdfObject::Array(_)) => array,
+            _ => obj.clone(),
+        },
+        _ => obj.clone(),
+    });
+    if clean_dict.get_i64("ShadingType").ok() == Some(1) {
+        if let Some(PdfObject::Array(items)) = &function {
+            if items.len() == 1 {
+                clean_dict.insert(
+                    zpdf_core::PdfName::new("Function"),
+                    PdfObject::Array(items.clone()),
+                );
+            }
+        }
+    }
     let Some(dict_cost) = zpdf_font::estimated_pdf_dict_bytes_within(&clean_dict, *remaining)
     else {
         rollback(remaining, form_cache, newly_cached_funcs);
@@ -1849,33 +1966,12 @@ fn resolve_type3_shading(
     *remaining -= dict_cost;
 
     let mut functions = Vec::new();
-    if let Some(func_obj) = raw_dict.get("Function") {
-        let resolved_func_obj = match func_obj {
-            PdfObject::Ref(id) => match file.resolve(*id).ok() {
-                Some(PdfObject::Array(arr)) => Some(PdfObject::Array(arr)),
-                _ => Some(func_obj.clone()),
-            },
-            other => Some(other.clone()),
-        };
-        if let Some(PdfObject::Array(arr)) = resolved_func_obj {
-            for item in &arr {
-                let Some((f, _)) = resolve_type3_function_inner(
-                    file,
-                    item,
-                    remaining,
-                    form_cache,
-                    &mut newly_cached_funcs,
-                    0,
-                ) else {
-                    rollback(remaining, form_cache, newly_cached_funcs);
-                    return None;
-                };
-                functions.push(f);
-            }
-        } else if let Some(item) = resolved_func_obj {
+    if let Some(obj) = &function {
+        let items = obj.as_array().unwrap_or_else(|_| std::slice::from_ref(obj));
+        for item in items {
             let Some((f, _)) = resolve_type3_function_inner(
                 file,
-                &item,
+                item,
                 remaining,
                 form_cache,
                 &mut newly_cached_funcs,
@@ -2116,7 +2212,9 @@ fn resolve_type3_resources(
             let Some(after_entry) = remaining.checked_sub(entry_cost) else {
                 continue;
             };
-            let resolved = resolve_pdf_obj_shallow(file, obj, 0);
+            let Some(resolved) = resolve_type3_color_space(file, obj, after_entry, 0) else {
+                continue;
+            };
             let Some(val_cost) =
                 zpdf_font::estimated_pdf_object_bytes_within(&resolved, after_entry)
             else {
@@ -3232,6 +3330,36 @@ mod tests {
             !tiny_has_fade,
             "oversized shading resource must be omitted under tight font budget"
         );
+    }
+
+    #[test]
+    fn type3_shading_charges_decoded_tint_stream_and_rolls_back_on_rejection() {
+        // Each run expands to 128 identical samples. The encoded stream fits
+        // the small budget, but the 4096-byte table cannot be retained.
+        let encoded = format!("{}80>", "8141".repeat(32));
+        let pdf = crate::test_util::build_pdf(&[
+            "<< /ShadingType 1 /ColorSpace [/Separation /Spot /DeviceGray 2 0 R] \
+             /Function 3 0 R >>",
+            &format!("<< /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [4096] \
+                      /BitsPerSample 8 /Filter [/ASCIIHexDecode /RunLengthDecode] \
+                      /Length {} >>\nstream\n{encoded}\nendstream", encoded.len()),
+            "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1] /Length 7 >>\nstream\n{ pop }\nendstream",
+        ]);
+        let file = PdfFile::parse(pdf).unwrap();
+        let mut cache = Type3FormCache::default();
+        let obj = PdfObject::Ref(ObjectId(1, 0));
+        let mut small = 3072;
+        assert!(resolve_type3_shading(&file, &obj, &mut small, &mut cache).is_none());
+        assert_eq!(small, 3072);
+        assert!(cache.shadings.is_empty() && cache.functions.is_empty());
+
+        let mut remaining = 16_384;
+        let shading = resolve_type3_shading(&file, &obj, &mut remaining, &mut cache).unwrap();
+        let cs = shading.dict.get_array("ColorSpace").unwrap();
+        let tint = cs[3].as_stream().unwrap();
+        assert_eq!(tint.data.as_ref(), &[0x41; 4096]);
+        assert!(tint.dict.get("Filter").is_none());
+        assert!(16_384 - remaining >= 4096);
     }
 
     #[test]
