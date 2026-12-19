@@ -11349,7 +11349,6 @@ impl<'a> ContentInterpreter<'a> {
     /// Keep optional fallback and clipping state off the main decoding stack.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn paint_positioned_text(
         &mut self,
         bytes: &[u8],
@@ -11728,6 +11727,7 @@ impl<'a> ContentInterpreter<'a> {
             }
         }
         let mut ids: Option<Vec<FontId>> = None;
+        let mut reassigned: Option<Vec<bool>> = None;
         let mut offset = 0;
         let mut previous = None;
         let mut run_loaded_companion: Option<std::sync::Arc<zpdf_font::LoadedFont>> = None;
@@ -11874,45 +11874,77 @@ impl<'a> ContentInterpreter<'a> {
             };
             if drawing != original && ids.is_none() {
                 ids = Some(vec![font_id; index]);
+                reassigned = Some(vec![false; index]);
             }
             if drawing != original {
                 glyph.glyph_id = drawing.glyph_id;
-                glyph.x_scale = if !vertical
-                    && font_size.is_finite()
-                    && h_scale.is_finite()
-                    && font_size != 0.0
-                    && h_scale != 0.0
-                {
-                    cache
-                        .get(drawing.font_id)
-                        .filter(|f| f.is_substitute && !f.is_type3())
-                        .map(|f| {
-                            let pdf_adv_em =
-                                glyph.advance as f64 / (font_size as f64 * h_scale as f64);
-                            zpdf_font::substitute_width_scale(
-                                pdf_adv_em,
-                                f.native_glyph_advance_em(drawing.glyph_id),
-                            )
-                        })
-                        .unwrap_or(1.0)
-                } else {
-                    1.0
-                };
             }
             if let Some(ids) = &mut ids {
                 ids.push(drawing.font_id);
             }
-        }
-        let ids = ids?;
-        let mut runs: Vec<(FontId, Vec<PositionedGlyph>)> = Vec::new();
-        for (id, glyph) in ids.into_iter().zip(std::mem::take(glyphs)) {
-            if let Some((_, current)) = runs.last_mut().filter(|(previous, _)| *previous == id) {
-                current.push(glyph);
-            } else {
-                runs.push((id, vec![glyph]));
+            if let Some(flags) = &mut reassigned {
+                flags.push(drawing != original);
             }
         }
-        Some(runs)
+        let ids = ids?;
+        let reassigned = reassigned.unwrap_or_default();
+        let can_scale_fallback = !vertical
+            && font_size.is_finite()
+            && h_scale.is_finite()
+            && font_size != 0.0
+            && h_scale != 0.0;
+        let denom = (font_size as f64) * (h_scale as f64);
+
+        // Group into contiguous drawing-font runs first, then build one
+        // `SubstituteAdvanceLookup` per run so long fallback runs parse each
+        // fallback face once instead of once per glyph.
+        let mut runs: Vec<(FontId, Vec<(PositionedGlyph, bool)>)> = Vec::new();
+        for ((id, glyph), changed) in ids.into_iter().zip(std::mem::take(glyphs)).zip(reassigned) {
+            if let Some((_, current)) = runs.last_mut().filter(|(previous, _)| *previous == id) {
+                current.push((glyph, changed));
+            } else {
+                runs.push((id, vec![(glyph, changed)]));
+            }
+        }
+        let cache = self.font_cache.as_deref();
+        let out = runs
+            .into_iter()
+            .map(|(run_font_id, mut items)| {
+                if items.iter().any(|(_, changed)| *changed) {
+                    let lookup = if can_scale_fallback {
+                        cache
+                            .and_then(|c| c.get(run_font_id))
+                            .filter(|f| f.is_substitute && !f.is_type3())
+                            .map(|f| f.substitute_advance_lookup())
+                    } else {
+                        None
+                    };
+                    for (glyph, changed) in &mut items {
+                        if *changed {
+                            glyph.x_scale = match &lookup {
+                                Some(sub) => {
+                                    // `glyph.advance = adv_units / div * (font_size * h_scale)`
+                                    // preserves the sign of `font_size * h_scale`; dividing by
+                                    // `denom` recovers the positive PDF advance in em units for
+                                    // both positive and negative `font_size`/`h_scale`.
+                                    let pdf_adv_em = glyph.advance as f64 / denom;
+                                    zpdf_font::substitute_width_scale(
+                                        pdf_adv_em,
+                                        sub.native_advance_em(glyph.glyph_id),
+                                    )
+                                }
+                                None => 1.0,
+                            };
+                        }
+                    }
+                }
+                (
+                    run_font_id,
+                    items.into_iter().map(|(g, _)| g).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        Some(out)
     }
 
     /// At `ET`, fold any text-clip accumulated during the block (render modes

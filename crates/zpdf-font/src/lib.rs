@@ -170,8 +170,10 @@ impl<'a> SubstituteAdvanceLookup<'a> {
 }
 
 /// Compute the horizontal stretch ratio `pdf_advance_em / native_advance_em`
-/// so a substituted glyph's outline fits the PDF's declared `/Widths` (or
-/// `/W` / `/DW` / Standard-14 metrics).
+/// so a substituted glyph's outline fits the PDF's authoritative declared
+/// widths per ISO 32000-1 §9.2.4 (Glyph Positioning and Metrics), §9.6.2
+/// (Type 1 / TrueType `/Widths`), §9.7.4.3 (CIDFont `/W` and `/DW`), and
+/// §14.8.2 (font substitution width fidelity).
 ///
 /// Returns `1.0` when either advance is missing, non-positive, or non-finite,
 /// or when the ratio is already within `1e-3` of `1.0`.
@@ -7735,5 +7737,25 @@ mod tests {
         // coverage-primary.ttf has UPEM=1000 and non-space hmtx advance=1000.
         assert!((adv_em - 1.0).abs() < 1e-6, "got {adv_em}");
         assert_eq!(font.native_glyph_advance_em(gid_a), Some(adv_em));
+
+        // Also assert glyphs with native advances distinct from 1.0 em so a
+        // hard-coded 1.0 implementation cannot pass (noto-sans-sc-subset.ttf
+        // has UPEM=1000 with GID 1 advance=224 and GID 2 advance=608).
+        let cjk = include_bytes!("../tests/fixtures/noto-sans-sc-subset.ttf");
+        let cjk_font = LoadedFont::new_substitute(
+            PdfFontType::TrueType,
+            "NotoSansSCSubset".into(),
+            Arc::from(cjk.as_slice()),
+            0,
+            CidWidths::new(1000.0),
+        )
+        .expect("substitute CJK font");
+        let cjk_lookup = cjk_font.substitute_advance_lookup();
+        let adv1 = cjk_lookup.native_advance_em(1).expect("GID 1 advance");
+        let adv2 = cjk_lookup.native_advance_em(2).expect("GID 2 advance");
+        assert!((adv1 - 0.224).abs() < 1e-6, "expected 0.224 em, got {adv1}");
+        assert!((adv2 - 0.608).abs() < 1e-6, "expected 0.608 em, got {adv2}");
+        assert_eq!(cjk_font.native_glyph_advance_em(1), Some(adv1));
+        assert_eq!(cjk_font.native_glyph_advance_em(2), Some(adv2));
     }
 }

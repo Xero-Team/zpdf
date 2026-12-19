@@ -3981,6 +3981,14 @@ impl<'a> SlideConverter<'a> {
         if glyph_run.glyphs.is_empty() {
             return Ok(None);
         }
+        if require_verified_all
+            && glyph_run
+                .glyphs
+                .iter()
+                .any(|g| (g.effective_x_scale() - 1.0).abs() >= 1e-3)
+        {
+            return Ok(None);
+        }
         let effective_alpha = resolved_paint_override
             .map(|(_, a)| a)
             .unwrap_or_else(|| effective_paint_alpha(&glyph_run.paint, glyph_run.alpha));
@@ -6633,14 +6641,52 @@ fn native_text_ink_bounds(
             max_y = max_y.max(gy1);
         }
     } else {
+        let upem = font.units_per_em as f32;
+        let has_valid_upem = upem.is_finite() && upem > 0.0;
         for g in &run.glyphs {
             if !g.advance.is_finite() || g.advance == 0.0 {
                 return None;
             }
-            let gx0 = g.x.min(g.x + g.advance);
-            let gx1 = g.x.max(g.x + g.advance);
-            let gy0 = g.y.min(g.y + run.font_size) - desc;
-            let gy1 = g.y.max(g.y + run.font_size);
+            let scale = g.effective_x_scale();
+            let mut gx0 = g.x.min(g.x + g.advance);
+            let mut gx1 = g.x.max(g.x + g.advance);
+            let mut gy0 = g.y.min(g.y + run.font_size) - desc;
+            let mut gy1 = g.y.max(g.y + run.font_size);
+            if (scale - 1.0).abs() >= 1e-3 && has_valid_upem {
+                if let Some(outline) = font.glyph_outline(g.glyph_id) {
+                    let glyph_h_scale = run.h_scale * scale;
+                    for oc in &outline.commands {
+                        let mut include = |ox: f64, oy: f64| {
+                            let tx = ox as f32 / upem * run.font_size * glyph_h_scale + g.x;
+                            let ty = oy as f32 / upem * run.font_size + g.y;
+                            if tx.is_finite() && ty.is_finite() {
+                                gx0 = gx0.min(tx);
+                                gx1 = gx1.max(tx);
+                                gy0 = gy0.min(ty);
+                                gy1 = gy1.max(ty);
+                            }
+                        };
+                        match *oc {
+                            zpdf_font::OutlineCommand::MoveTo(x, y)
+                            | zpdf_font::OutlineCommand::LineTo(x, y) => include(x, y),
+                            zpdf_font::OutlineCommand::QuadTo(x1, y1, x, y) => {
+                                include(x1, y1);
+                                include(x, y);
+                            }
+                            zpdf_font::OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
+                                include(x1, y1);
+                                include(x2, y2);
+                                include(x, y);
+                            }
+                            zpdf_font::OutlineCommand::Close => {}
+                        }
+                    }
+                } else if scale > 1.0 {
+                    let scaled_adv = g.advance * scale;
+                    gx0 = gx0.min(g.x + scaled_adv);
+                    gx1 = gx1.max(g.x + scaled_adv);
+                }
+            }
             min_x = min_x.min(gx0);
             max_x = max_x.max(gx1);
             min_y = min_y.min(gy0);
@@ -22984,6 +23030,38 @@ mod export_tests {
         assert!(
             w_stretched > w_native * 1.6,
             "2x stretched PPTX flattened glyph width ({w_stretched}) must reflect x_scale vs native ({w_native})"
+        );
+
+        // `native_text_ink_bounds` must expand to cover a stretched outline
+        // overhang beyond `g.advance`: with advance=10 and x_scale=3.0, the
+        // stretched outline extends well past both x+advance=20 and the
+        // unstretched x_scale=1.0 bounds.
+        let unstretched_run = GlyphRun {
+            font_id,
+            font_size: 40.0,
+            glyphs: vec![PositionedGlyph {
+                glyph_id: gid_a,
+                code_len: 1,
+                code: b'A' as u32,
+                x: 10.0,
+                y: 20.0,
+                advance: 10.0,
+                x_scale: 1.0,
+            }],
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+            transform: Matrix::identity(),
+            h_scale: 1.0,
+        };
+        let mut overhang_run = unstretched_run.clone();
+        overhang_run.glyphs[0].x_scale = 3.0;
+        let ink_base = native_text_ink_bounds(&unstretched_run, &fonts).expect("base ink bounds");
+        let ink_stretched =
+            native_text_ink_bounds(&overhang_run, &fonts).expect("stretched ink bounds");
+        assert!(
+            ink_stretched.x1 > ink_base.x1 + 10.0,
+            "native_text_ink_bounds must expand for stretched overhang ({ink_stretched:?} vs base {ink_base:?})"
         );
     }
 }
