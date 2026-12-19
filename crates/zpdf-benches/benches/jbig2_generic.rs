@@ -8,7 +8,7 @@
 use std::hint::black_box;
 use std::time::Duration;
 
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use zpdf_core::{PdfDict, PdfName, PdfObject};
 use zpdf_parser::filters::decode_stream;
 

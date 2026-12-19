@@ -29,9 +29,8 @@ use crate::filters::DecodeBudget;
 /// CCITT decoder and the ParseLimits::max_stream_bytes default).
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 /// Hard cap on any single bitmap's pixel count (page, region, or symbol).
-/// Internal bitmaps spend one byte per pixel, so this also bounds working
-/// memory. `ParseLimits::max_image_pixels` tightens it per decode
-/// ([`PixelLimits`]).
+/// `ParseLimits::max_image_pixels` tightens it per decode. [`PixelLimits`]
+/// accounts for retained storage separately, including row padding.
 const MAX_BITMAP_PIXELS: usize = 1 << 28;
 /// Region drawing (halftone pattern placement, text-region symbol placement)
 /// may composite at most this many passes over the largest page or region
@@ -158,7 +157,7 @@ struct PixelLimits {
     charged: HashSet<usize>,
 }
 
-/// Bytes charged per retained bitmap on top of its pixels: the `Bitmap`
+/// Bytes charged per retained bitmap on top of its storage: the `Bitmap`
 /// header and its `Rc` allocation.
 const RETAINED_BITMAP_OVERHEAD: u64 = 64;
 
@@ -244,17 +243,17 @@ impl PixelLimits {
 
     /// Account for an owned bitmap kept alive for later segments.
     fn retain_bitmap(&mut self, bm: &Bitmap, what: &str) -> Result<()> {
-        self.retain(bm.pixel_count() as u64 + RETAINED_BITMAP_OVERHEAD, what)
+        self.retain(Bitmap::retention_bytes(bm.width, bm.height), what)
     }
 
     /// Account for a dictionary's list of shared bitmaps: one pointer slot per
-    /// entry, plus each bitmap's pixels the first time it is retained. (A
+    /// entry, plus each bitmap's storage the first time it is retained. (A
     /// failure aborts the whole decode, so marking before the check is fine.)
     fn retain_shared(&mut self, bitmaps: &[Rc<Bitmap>], what: &str) -> Result<()> {
         let mut bytes = std::mem::size_of_val(bitmaps) as u64;
         for bm in bitmaps {
             if self.charged.insert(Rc::as_ptr(bm) as usize) {
-                bytes += bm.pixel_count() as u64 + RETAINED_BITMAP_OVERHEAD;
+                bytes = bytes.saturating_add(Bitmap::retention_bytes(bm.width, bm.height));
             }
         }
         self.retain(bytes, what)
@@ -272,6 +271,27 @@ impl PixelLimits {
             )));
         }
         Ok(())
+    }
+}
+
+/// All newly decoded symbols stay live until the export flags are read.
+/// Check their cumulative pixel and storage limits independently.
+#[derive(Default)]
+struct SymbolBudget {
+    pixels: usize,
+    bytes: u64,
+}
+
+impl SymbolBudget {
+    fn reserve(&mut self, limits: &PixelLimits, width: usize, height: usize) -> Result<()> {
+        self.pixels = self.pixels.saturating_add(width.saturating_mul(height));
+        if self.pixels > limits.max_pixels {
+            return Err(err("symbol dictionary exceeds the pixel limit"));
+        }
+        self.bytes = self
+            .bytes
+            .saturating_add(Bitmap::retention_bytes(width, height));
+        limits.reserve(self.bytes, "symbol dictionary")
     }
 }
 
@@ -303,12 +323,27 @@ struct Bitmap {
 }
 
 impl Bitmap {
+    fn words_per_row(width: usize) -> usize {
+        width.div_ceil(WORD_BITS)
+    }
+
+    /// Keep the one-byte-per-pixel budget floor, but cover the full padded
+    /// word when a row is narrower than eight pixels. Dimensions can come
+    /// from an unvalidated region header, before allocation.
+    fn retention_bytes(width: usize, height: usize) -> u64 {
+        let row_bytes = Self::words_per_row(width) as u64 * std::mem::size_of::<u64>() as u64;
+        row_bytes
+            .max(width as u64)
+            .saturating_mul(height as u64)
+            .saturating_add(RETAINED_BITMAP_OVERHEAD)
+    }
+
     fn new(width: usize, height: usize, fill: u8) -> Result<Self> {
         let _pixels = width
             .checked_mul(height)
             .filter(|&p| p <= MAX_BITMAP_PIXELS)
             .ok_or_else(|| err(format!("bitmap {width}x{height} exceeds the pixel limit")))?;
-        let stride = width.div_ceil(WORD_BITS);
+        let stride = Self::words_per_row(width);
         let word_count = stride.saturating_mul(height);
         let mut words = if fill == 0 {
             vec![0u64; word_count]
@@ -2336,12 +2371,12 @@ fn parse_region_info(r: &mut Reader, limits: &PixelLimits) -> Result<RegionInfo>
     })
 }
 
-/// Width × height from a region segment's information field, read without
+/// Retention charge from a region segment's information field, read without
 /// validating the rest of the segment.
-fn declared_region_area(data: &[u8]) -> Option<u64> {
+fn declared_region_bytes(data: &[u8]) -> Option<u64> {
     let width = u32::from_be_bytes(data.get(0..4)?.try_into().ok()?);
     let height = u32::from_be_bytes(data.get(4..8)?.try_into().ok()?);
-    Some(u64::from(width) * u64::from(height))
+    Some(Bitmap::retention_bytes(width as usize, height as usize))
 }
 
 // ---------------------------------------------------------------------------
@@ -2436,9 +2471,8 @@ impl<'a> Decoder<'a> {
         // An intermediate region is kept for later segments: refuse it before
         // decoding (and allocating) when it cannot fit the retention budget.
         if matches!(h.seg_type, 4 | 20 | 36 | 40) {
-            if let Some(area) = declared_region_area(data) {
-                self.pixels
-                    .reserve(area + RETAINED_BITMAP_OVERHEAD, "intermediate region")?;
+            if let Some(bytes) = declared_region_bytes(data) {
+                self.pixels.reserve(bytes, "intermediate region")?;
             }
         }
         match h.seg_type {
@@ -2978,7 +3012,7 @@ impl<'a> Decoder<'a> {
             Vec::new()
         };
         let mut hc_height: i64 = 0;
-        let mut total_area: usize = 0;
+        let mut symbols = SymbolBudget::default();
         let mut iterations = 0usize;
         // Total decode_int budget: each symbol needs ~2 decode_int calls (DH, DW),
         // plus some for export flags. Cap at 10K total IAx calls for tiny payloads.
@@ -3011,15 +3045,7 @@ impl<'a> Decoder<'a> {
                 if new_syms.len() >= num_new {
                     return Err(err("more symbols coded than declared"));
                 }
-                total_area = total_area.saturating_add((sym_width * hc_height) as usize);
-                if total_area > self.pixels.max_pixels {
-                    return Err(err("symbol dictionary exceeds the pixel limit"));
-                }
-                // Every new symbol is alive until the export flags are read.
-                self.pixels.reserve(
-                    total_area as u64 + (new_syms.len() as u64 + 1) * RETAINED_BITMAP_OVERHEAD,
-                    "symbol dictionary",
-                )?;
+                symbols.reserve(&self.pixels, sym_width as usize, hc_height as usize)?;
                 let bm = if sd_refagg {
                     // REFAGG: IAAI counts the aggregate instances (T.88 6.5.8.2).
                     let n_inst = decode_int(&mut mq, &mut iaai)?
@@ -3154,7 +3180,7 @@ impl<'a> Decoder<'a> {
         let mut br = BitReader::new(payload);
         let mut new_syms: Vec<Rc<Bitmap>> = Vec::with_capacity(num_new.min(1024));
         let mut hc_height: i64 = 0;
-        let mut total_area: usize = 0;
+        let mut symbols = SymbolBudget::default();
         let mut iterations = 0usize;
         while new_syms.len() < num_new {
             iterations += 1;
@@ -3191,16 +3217,7 @@ impl<'a> Decoder<'a> {
                 }
                 totwidth += sym_width;
                 widths.push(sym_width as usize);
-                total_area = total_area.saturating_add((sym_width * hc_height) as usize);
-                if total_area > self.pixels.max_pixels {
-                    return Err(err("symbol dictionary exceeds the pixel limit"));
-                }
-                // Every new symbol is alive until the export flags are read.
-                self.pixels.reserve(
-                    total_area as u64
-                        + (new_syms.len() + widths.len()) as u64 * RETAINED_BITMAP_OVERHEAD,
-                    "symbol dictionary",
-                )?;
+                symbols.reserve(&self.pixels, sym_width as usize, hc_height as usize)?;
             }
             if totwidth <= 0 {
                 continue;
@@ -3680,8 +3697,10 @@ impl<'a> Decoder<'a> {
         }
         // The patterns are retained; the collective bitmap they are sliced
         // from is alive alongside them until this returns.
+        let slices = Bitmap::retention_bytes(hdpw, hdph).saturating_mul(n_patterns as u64);
+        let collective_bytes = Bitmap::retention_bytes(collective_w, hdph);
         self.pixels.reserve(
-            2 * pixels as u64 + n_patterns as u64 * RETAINED_BITMAP_OVERHEAD,
+            slices.saturating_add(collective_bytes),
             "pattern dictionary",
         )?;
 
@@ -5446,10 +5465,7 @@ mod tests {
                     1_000_000,
                 )
                 .unwrap();
-                assert_eq!(
-                    out, target,
-                    "template {template} offset ({dx},{dy})"
-                );
+                assert_eq!(out, target, "template {template} offset ({dx},{dy})");
             }
         }
     }
@@ -6684,10 +6700,7 @@ mod tests {
             let mut got = dst.clone();
             let mut pixels = PixelLimits::new(u64::MAX);
             draw_clipped(&mut got, &src, x0, y0, op, &mut pixels).unwrap();
-            assert_eq!(
-                got, want,
-                "{sw}x{sh} at ({x0},{y0}) on {dw}x{dh}, op {op}"
-            );
+            assert_eq!(got, want, "{sw}x{sh} at ({x0},{y0}) on {dw}x{dh}, op {op}");
             let overlap = |a: i64, len: usize, max: usize| {
                 (a + len as i64)
                     .min(max as i64)
@@ -6939,6 +6952,72 @@ mod tests {
         assert!(e.to_string().contains("would exceed"), "{e}");
     }
 
+    #[test]
+    fn narrow_intermediate_region_reserves_and_retains_padded_rows() {
+        let bm = checker_bitmap(1, 1024);
+        let stream = segment(1, 36, &[], 1, &generic_region_payload(&bm, 0, false));
+        let mut budget = crate::filters::DecodeBudget::new(u64::MAX);
+        let mut dec = Decoder::new(&mut budget, 1024);
+
+        dec.pixels.retained_limit = 2048;
+        let e = dec.process_segments(&stream).unwrap_err();
+        assert!(
+            e.to_string().contains("retained intermediate region"),
+            "{e}"
+        );
+        assert_eq!(dec.pixels.region_work, 0);
+
+        dec.pixels.retained_limit = 8192 + RETAINED_BITMAP_OVERHEAD;
+        dec.process_segments(&stream).unwrap();
+        assert_eq!(dec.pixels.retained, dec.pixels.retained_limit);
+        assert_eq!(dec.pixels.region_work, 1024 + 1024); // pixels + rows
+    }
+
+    #[test]
+    fn narrow_symbols_reserve_each_padded_bitmap_before_export() {
+        let sym = checker_bitmap(1, 128);
+        let cost = 2 * (128 * 8 + RETAINED_BITMAP_OVERHEAD);
+        let slots = 2 * std::mem::size_of::<Rc<Bitmap>>() as u64;
+        for payload in [
+            symbol_dict_payload(&[&sym, &sym]),
+            huff_symbol_dict_payload(&[1, 1], 128, &[0xff; 16]), // 128 white MMR rows
+        ] {
+            let stream = segment(1, 0, &[], 1, &payload);
+            let mut budget = crate::filters::DecodeBudget::new(u64::MAX);
+            let mut dec = Decoder::new(&mut budget, 256);
+            // An over-budget dictionary is rejected during decoding, before export.
+            dec.pixels.retained_limit = cost - 1;
+            dec.process_segments(&stream).unwrap();
+            assert!(dec.symbol_dicts[&1].is_none());
+            assert_eq!(dec.pixels.retained, 0);
+
+            dec.pixels.retained_limit = cost + slots;
+            dec.process_segments(&stream).unwrap();
+            assert_eq!(dec.pixels.retained, cost + slots);
+        }
+    }
+
+    #[test]
+    fn narrow_patterns_reserve_both_slices_and_collective_bitmap() {
+        let pat = checker_bitmap(1, 128);
+        let stream = segment(1, 16, &[], 1, &pattern_dict_payload(&[&pat, &pat]));
+        let mut budget = crate::filters::DecodeBudget::new(u64::MAX);
+        let mut dec = Decoder::new(&mut budget, 256);
+        // Both 1-pixel slices and the 2-pixel collective use one word per row.
+        let cost = 128 * 8 + RETAINED_BITMAP_OVERHEAD;
+        dec.pixels.retained_limit = 3 * cost - 1;
+        dec.process_segments(&stream).unwrap();
+        assert!(dec.pattern_dicts[&1].is_none());
+        assert_eq!(dec.pixels.retained, 0);
+
+        dec.pixels.retained_limit = 3 * cost;
+        dec.process_segments(&stream).unwrap();
+        assert_eq!(
+            dec.pixels.retained,
+            2 * (cost + std::mem::size_of::<Rc<Bitmap>>() as u64)
+        );
+    }
+
     /// Arithmetic symbol dictionary that imports `n` symbols and re-exports
     /// all of them without coding new ones.
     fn reexport_dict_payload(n: usize) -> Vec<u8> {
@@ -7160,12 +7239,12 @@ mod tests {
             for y in 0..height {
                 for x in 0..width {
                     let black = match y {
-                        0..=2 => false,                        // all-white MPS runs
-                        3..=5 => true,                         // all-black MPS runs
+                        0..=2 => false, // all-white MPS runs
+                        3..=5 => true,  // all-black MPS runs
                         6 => (70..width - 5).contains(&x) || x == 0,
-                        7 => (x % 17) < 3,                     // dense transitions
-                        8 => (60..=132).contains(&x),          // straddles word 0/1/2
-                        _ => (x % 2) == 1,                     // alternating pixels
+                        7 => (x % 17) < 3,            // dense transitions
+                        8 => (60..=132).contains(&x), // straddles word 0/1/2
+                        _ => (x % 2) == 1,            // alternating pixels
                     };
                     if black {
                         bm.set(x, y, 1);
@@ -7223,11 +7302,7 @@ mod tests {
                 for sy in 0..src.height as i64 {
                     for sx in 0..src.width as i64 {
                         let (px, py) = (x0 + sx, 2 + sy);
-                        if px < 0
-                            || py < 0
-                            || px >= dst.width as i64
-                            || py >= dst.height as i64
-                        {
+                        if px < 0 || py < 0 || px >= dst.width as i64 || py >= dst.height as i64 {
                             continue;
                         }
                         let s = src.get(sx, sy);
