@@ -92,7 +92,7 @@ pub struct ContentInterpreter<'a> {
     /// `None` ⇒ every conversion keeps the SWOP polynomial (byte-identical to
     /// pre-output-intent behaviour).
     output_intent_cmyk: Option<std::sync::Arc<zpdf_color::IccTransform>>,
-    /// Maps an image XObject's object id and stored size to its entry in
+    /// Maps an image XObject's object id and requested footprint to its entry in
     /// `image_cache`, so an image drawn many times (e.g. a map symbol repeated
     /// thousands of times) is decoded — colour-converted, soft-mask-folded — only
     /// once instead of per `Do`. Without [`Self::with_image_downscale`] every
@@ -106,7 +106,7 @@ pub struct ContentInterpreter<'a> {
     image_mask_cache: HashMap<(ObjectId, [u8; 3], u32, u32), zpdf_display_list::ImageId>,
     /// Decoded size of each stencil in `image_mask_cache`.
     image_mask_sizes: HashMap<ObjectId, (u32, u32)>,
-    /// Full size of each image XObject, its first capped mask copy if any,
+    /// Full size of each image XObject, its first reduced copy if any,
     /// and its pixels while they are retained to filter further footprints.
     image_sources: HashMap<ObjectId, ImageSource>,
     /// Bytes of the sources retained in `image_sources`. They count against
@@ -442,19 +442,24 @@ struct ImageSource {
     /// The source is in the image cache; draws without a cached footprint
     /// use it, and the CPU backend filters it on draw.
     unfiltered: bool,
-    /// The first draw may have folded the mask at a reduced resolution.
-    /// Keep that copy separate from footprints filtered from the full source.
-    capped_copy: Option<CappedMaskCopy>,
+    /// Preserve a first draw with special sampling rules across promotion.
+    initial_copy: Option<InitialImageCopy>,
     /// The decoded pixels, kept from the second decode on so that further
     /// footprints need no decode. Counted against the image byte limit.
     retained: Option<zpdf_image::DecodedImage>,
 }
 
 #[derive(Clone, Copy)]
-struct CappedMaskCopy {
-    cap: MaskUpsampleCap,
-    size: (u32, u32),
-    image_id: zpdf_image::ImageId,
+enum InitialImageCopy {
+    /// A wavelet level may be larger than the requested cache key.
+    Jpx { requested: (u32, u32) },
+    /// External masks disable JPX reduction. A capped mask has different
+    /// pixels from a full source filtered to the same dimensions.
+    CappedMask {
+        cap: MaskUpsampleCap,
+        size: (u32, u32),
+        image_id: zpdf_image::ImageId,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -652,7 +657,7 @@ enum Stored {
 
 /// Bytes of an RGBA image of `size`.
 fn rgba_bytes(size: (u32, u32)) -> u64 {
-    size.0 as u64 * size.1 as u64 * 4
+    (u64::from(size.0) * u64::from(size.1)).saturating_mul(4)
 }
 
 /// Stable identity of one pushed `/Resources` scope on `form_resources`.
@@ -2343,14 +2348,12 @@ impl<'a> ContentInterpreter<'a> {
     /// samples) is stored already filtered to that draw's footprint, so the
     /// image cache does not retain a scan far larger than the area it fills.
     ///
-    /// Defined output: while no image is dropped for the image byte limit, the
-    /// CPU backend rendering the display list at `render_scale` produces the
-    /// same pixels as without this option. A copy is stored only if the
-    /// backend samples it directly; every copy is filtered from the decoded
-    /// source and cached by its size, so an image drawn under several
-    /// transforms never reuses or refilters another draw's copy. Draws that
-    /// cannot use a filtered copy use the source, which the backend filters on
-    /// draw as it would without this option.
+    /// Box filtering produces the same CPU pixels at `render_scale` as
+    /// filtering on draw, provided the image byte limit admits all images.
+    /// JPEG 2000 can instead decode a coarser wavelet level that covers the
+    /// requested footprint. This can differ from box filtering. Palettes,
+    /// tints, external masks and embedded alpha keep native samples through
+    /// colour conversion and premultiplication before filtering.
     ///
     /// Memory: an image's filtered copies never exceed its source size; once
     /// they would, or a draw is not minified, its source is cached and serves
@@ -6937,28 +6940,7 @@ impl<'a> ContentInterpreter<'a> {
                 &self.parse_limits,
             ) {
                 Ok(Some(scan)) => {
-                    let size = (scan.image.width, scan.image.height);
-                    self.image_sources.insert(
-                        obj_id,
-                        ImageSource {
-                            width: scan.source_width,
-                            height: scan.source_height,
-                            bytes: rgba_bytes((scan.source_width, scan.source_height)),
-                            intent,
-                            decodes: 1,
-                            filtered_bytes: 0,
-                            unfiltered: false,
-                            capped_copy: None,
-                            retained: None,
-                        },
-                    );
-                    let bytes = scan.image.data.capacity() as u64;
-                    if let Some(image_id) = self.cache_filtered(obj_id, size, scan.image) {
-                        self.emit_image_draw(image_id, transform, false);
-                    } else {
-                        self.warn_image_dropped(bytes);
-                        self.rejected_image_objects.insert(obj_id);
-                    }
+                    self.emit_first_footprint(obj_id, transform, scan, intent, None);
                     return;
                 }
                 Ok(None) => {}
@@ -6971,12 +6953,24 @@ impl<'a> ContentInterpreter<'a> {
         }
         // A soft mask's `/Matte` is a colour in this space.
         let matte_colorspace = smask_ref.and_then(|_| colorspace.clone());
-        let mut image = match zpdf_image::decode_image_xobject_resolved_with_limits(
+        // On the first decode of a JPX XObject with `with_image_downscale`
+        // active, pass the draw's device-pixel footprint as `target_resolution`
+        // so hayro-jpeg2000 can skip higher wavelet levels. If a later draw on
+        // the same page needs a larger footprint (`image_sources` already has
+        // an entry), decode at full resolution once so the retained source
+        // serves every draw without decoding a third time.
+        let jpx_target = if !embed_type3_inline && !self.image_sources.contains_key(&obj_id) {
+            Self::image_device_size(&transform, self.image_downscale_scale)
+        } else {
+            None
+        };
+        let mut decoded = match zpdf_image::decode_image_xobject_for_draw(
             &decoded_data,
             &image_dict,
             self.fill_rgb_u8(),
             colorspace,
             &self.parse_limits,
+            jpx_target,
         ) {
             Ok(img) => img,
             Err(e) => {
@@ -6986,6 +6980,14 @@ impl<'a> ContentInterpreter<'a> {
                 return;
             }
         };
+        // Wavelet reduction is reported against the native codestream, never
+        // the PDF dictionary. The decoder excludes stencils and external masks.
+        if let Some(target) = jpx_target.filter(|_| decoded.is_reduced()) {
+            decoded.image = self.fit_image_to_footprint(decoded.image, &transform);
+            self.emit_first_footprint(obj_id, transform, decoded, intent, Some(target));
+            return;
+        }
+        let mut image = decoded.image;
 
         // /SMask (soft mask) decodes through the full image path — filters,
         // predictors, any bpc, /Decode — and its gray level becomes the alpha.
@@ -7002,7 +7004,7 @@ impl<'a> ContentInterpreter<'a> {
             && !embed_type3_inline
             && !self.image_sources.contains_key(&obj_id)
         {
-            self.mask_device_size(&transform).filter(|&(w, h)| {
+            Self::image_device_size(&transform, self.mask_upsample_scale).filter(|&(w, h)| {
                 // The colour layer is the lower bound on the intermediate
                 // size. If it would be filtered again, fold at full resolution.
                 self.samples_mask_directly(&transform, (w.max(image.width), h.max(image.height)))
@@ -7078,6 +7080,41 @@ impl<'a> ContentInterpreter<'a> {
         self.emit_image_draw(image_id, transform, false);
     }
 
+    /// Keep the original dimensions for all future lookups. A JPX wavelet
+    /// level is a filtered copy, even if it needed no further box filtering.
+    fn emit_first_footprint(
+        &mut self,
+        obj_id: ObjectId,
+        transform: Matrix,
+        scan: zpdf_image::FootprintScan,
+        intent: zpdf_color::RenderIntent,
+        reduced_footprint: Option<(u32, u32)>,
+    ) {
+        let key = reduced_footprint.unwrap_or((scan.image.width, scan.image.height));
+        self.image_sources.insert(
+            obj_id,
+            ImageSource {
+                width: scan.source_width,
+                height: scan.source_height,
+                bytes: rgba_bytes((scan.source_width, scan.source_height)),
+                intent,
+                decodes: 1,
+                filtered_bytes: 0,
+                unfiltered: false,
+                initial_copy: reduced_footprint
+                    .map(|requested| InitialImageCopy::Jpx { requested }),
+                retained: None,
+            },
+        );
+        let bytes = scan.image.data.capacity() as u64;
+        if let Some(image_id) = self.cache_filtered(obj_id, key, scan.image) {
+            self.emit_image_draw(image_id, transform, false);
+        } else {
+            self.warn_image_dropped(bytes);
+            self.rejected_image_objects.insert(obj_id);
+        }
+    }
+
     /// The size an image of `width`×`height` samples is stored at for a draw
     /// under `transform`: with [`Self::with_image_downscale`], the size the CPU
     /// backend would box-filter the source to; otherwise the decoded size.
@@ -7116,13 +7153,13 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
-    /// Device-pixel extent of a unit-square image draw under `transform` for
-    /// capping finer-mask upsampling, or `None` when no target scale is active.
-    fn mask_device_size(&self, transform: &Matrix) -> Option<(u32, u32)> {
-        if self.mask_upsample_scale <= 0.0 {
+    /// Device-pixel extent of a unit-square image at the caller's scale.
+    /// Image downscaling and mask upsampling can be enabled independently.
+    fn image_device_size(transform: &Matrix, scale: f32) -> Option<(u32, u32)> {
+        if !(scale.is_finite() && scale > 0.0) {
             return None;
         }
-        let s = f64::from(self.mask_upsample_scale);
+        let s = f64::from(scale);
         let dev_w = (transform.a.hypot(transform.b) * s).ceil();
         let dev_h = (transform.c.hypot(transform.d) * s).ceil();
         if !dev_w.is_finite() || !dev_h.is_finite() || dev_w <= 0.0 || dev_h <= 0.0 {
@@ -7149,11 +7186,34 @@ impl<'a> ContentInterpreter<'a> {
     /// or the source once the source is in the image cache.
     fn stored_image(&self, obj_id: ObjectId, transform: &Matrix) -> Option<zpdf_image::ImageId> {
         let source = self.image_sources.get(&obj_id)?;
-        if let Some(copy) = source.capped_copy {
-            if copy.cap.target_size(self.mask_device_size(transform)) == copy.size
-                && self.samples_mask_directly(transform, copy.size)
+        // At exactly half scale the CPU's box filter uses the full source,
+        // but JPX can decode one level down. Look up its request separately.
+        if let Some(InitialImageCopy::Jpx { requested: (w, h) }) = source.initial_copy {
+            if let Some(needed) = Self::image_device_size(transform, self.image_downscale_scale) {
+                let &id = self.image_obj_cache.get(&(obj_id, w, h))?;
+                // The wavelet level covers nearby sizes until the full source
+                // is available. If the source didn't fit after promotion, this
+                // copy can still serve those draws without a third decode.
+                if needed == (w, h)
+                    || (!source.unfiltered
+                        && source.retained.is_none()
+                        && self.image_cache.as_deref()?.get(id).is_some_and(|image| {
+                            needed.0 <= image.width && needed.1 <= image.height
+                        }))
+                {
+                    return Some(id);
+                }
+            }
+        } else if let Some(InitialImageCopy::CappedMask {
+            cap,
+            size,
+            image_id,
+        }) = source.initial_copy
+        {
+            if cap.target_size(Self::image_device_size(transform, self.mask_upsample_scale)) == size
+                && self.samples_mask_directly(transform, size)
             {
-                return Some(copy.image_id);
+                return Some(image_id);
             }
         }
         let (width, height) = self.image_footprint(transform, source.width, source.height);
@@ -7199,7 +7259,7 @@ impl<'a> ContentInterpreter<'a> {
                     decodes: 1,
                     filtered_bytes: bytes,
                     unfiltered: false,
-                    capped_copy: Some(CappedMaskCopy {
+                    initial_copy: Some(InitialImageCopy::CappedMask {
                         cap,
                         size: (width, height),
                         image_id,
@@ -7211,11 +7271,11 @@ impl<'a> ContentInterpreter<'a> {
         }
         // Decoding is deterministic; a different size means the earlier
         // entry no longer describes this stream.
-        let (decodes, filtered_bytes, capped_copy) = match self.image_sources.get(&obj_id) {
+        let (decodes, filtered_bytes, initial_copy) = match self.image_sources.get(&obj_id) {
             Some(source) if (source.width, source.height) == (width, height) => (
                 source.decodes.saturating_add(1),
                 source.filtered_bytes,
-                source.capped_copy,
+                source.initial_copy,
             ),
             _ => (1, 0, None),
         };
@@ -7229,7 +7289,7 @@ impl<'a> ContentInterpreter<'a> {
                 decodes,
                 filtered_bytes,
                 unfiltered: false,
-                capped_copy,
+                initial_copy,
                 retained: None,
             },
         );
@@ -13126,6 +13186,7 @@ fn resolve_image_metadata(file: &PdfFile, dict: &zpdf_core::PdfDict) -> zpdf_cor
         "Height",
         "BitsPerComponent",
         "ImageMask",
+        "SMaskInData",
         "Decode",
         "ColorSpace",
         // zpdf-image sniffs /Filter (DCT/JPX detection); an indirect filter
@@ -14396,6 +14457,61 @@ mod tests {
             .with_document(file, resources)
             .with_images(cache)
             .with_image_downscale(1.0)
+    }
+
+    #[test]
+    fn wavelet_copy_keeps_its_request_and_actual_cost_after_promotion() {
+        let id = ObjectId(1, 0);
+        let mut cache = ImageCache::new();
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 128.0, 128.0))
+            .with_images(&mut cache)
+            .with_image_downscale(1.0)
+            .with_image_cache_limit(11_000);
+        let pixels = |side: u32| zpdf_image::DecodedImage {
+            width: side,
+            height: side,
+            data: vec![255; (side * side * 4) as usize],
+            has_alpha: false,
+            is_image_mask: false,
+            premultiplied: false,
+        };
+        let intent = zpdf_color::RenderIntent::default();
+        let first = Matrix::scale(20.0, 20.0);
+        interp.emit_first_footprint(
+            id,
+            first,
+            zpdf_image::FootprintScan {
+                image: pixels(32),
+                source_width: 128,
+                source_height: 128,
+            },
+            intent,
+            Some((20, 20)),
+        );
+        let initial = interp.stored_image(id, &first).unwrap();
+        assert_eq!(
+            interp.stored_image(id, &Matrix::scale(25.0, 25.0)),
+            Some(initial)
+        );
+        let larger = Matrix::scale(40.0, 40.0);
+        assert_eq!(interp.stored_image(id, &larger), None);
+        interp
+            .store_decoded_image(id, pixels(128), &larger, intent, None)
+            .unwrap();
+        let source = &interp.image_sources[&id];
+        assert_eq!(source.decodes, 2);
+        assert!(source.retained.is_none());
+        assert_eq!(source.filtered_bytes, (32 * 32 + 40 * 40) * 4);
+        assert_eq!(
+            source.filtered_bytes,
+            interp.image_cache.as_deref().unwrap().bytes_used()
+        );
+        assert_eq!(interp.stored_image(id, &first), Some(initial));
+        assert_eq!(
+            interp.stored_image(id, &Matrix::scale(25.0, 25.0)),
+            Some(initial)
+        );
+        assert_eq!(interp.stored_image(id, &Matrix::scale(33.0, 33.0)), None);
     }
 
     #[test]

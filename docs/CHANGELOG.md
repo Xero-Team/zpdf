@@ -4,6 +4,11 @@
 
 ### Compatibility
 
+- **Additive:** `zpdf_image::decode_image_xobject_resolved_with_limits_and_target_resolution`
+  accepts an optional `(u32, u32)` device-pixel target resolution hint for
+  `JPXDecode` wavelet level skipping without changing existing decode signatures.
+  `decode_image_xobject_for_draw` also reports native dimensions and
+  `FootprintScan::is_reduced()` indicates whether decoding used fewer samples. (#169)
 - **Breaking:** exhaustive `zpdf_display_list::PositionedGlyph` struct literals
   must add `x_scale: 1.0` or use `..PositionedGlyph::default()`. `Default`
   initializes `x_scale` to `1.0`, and `PositionedGlyph::effective_x_scale()`
@@ -77,6 +82,23 @@
   shading layer, leaving the background visible outside the box. Apply the
   outer shape coverage and fill or stroke opacity once to the composed
   pattern. (#162)
+
+### Images (`zpdf-image`, `zpdf-content`)
+
+- Decode JPEG 2000 (`JPXDecode`, ISO 32000-1 §7.4.9) images at reduced
+  resolution for small draws by passing the draw's device-pixel footprint into
+  `hayro-jpeg2000`'s `DecodeSettings::target_resolution` when
+  `ContentInterpreter::with_image_downscale` is active. (#169)
+  - Checks the native codestream against `max_image_pixels` before choosing
+    a wavelet level. Strict decoding continues to reject truncated streams.
+  - Keeps full resolution for JP2 `pclr` palettes, PDF `/Indexed` images,
+    Separation and DeviceN tints, external masks and embedded alpha
+    (`/SMaskInData 1` or `2`). Retries strict native decoding if a tile
+    offers fewer wavelet levels than the main header specifies.
+  - Caches a reduced image by its requested footprint, charges the actual
+    buffer size and preserves the first copy when a larger draw requires
+    a second, full-resolution decode. The copy can still serve nearby
+    sizes if the full source does not fit in the cache.
 
 ### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
 
