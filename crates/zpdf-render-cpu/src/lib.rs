@@ -1002,8 +1002,8 @@ impl<'a> CpuRenderer<'a> {
 
     /// Dash and expand in the pen's own coordinate system, then apply the
     /// inner stroke transform, optional Type 3 placement and device mapping.
-    /// A valid path entirely inside a dash gap yields empty coverage. Rejected
-    /// paths instead return None so clip pushes retain their budget semantics.
+    /// A dash gap or a zero-length butt-capped stroke yields empty coverage.
+    /// Rejected paths return None so clip pushes retain their budget semantics.
     fn transformed_stroke_geometry(
         &self,
         path: &Path,
@@ -1035,7 +1035,13 @@ impl<'a> CpuRenderer<'a> {
             local
         };
         if style.width.is_finite() && style.width > 0.0 {
-            let outline = centerline.stroke(&stroke, res_scale)?;
+            let Some(outline) = centerline.stroke(&stroke, res_scale) else {
+                // tiny-skia drops zero-length butt-capped segments. Each dash
+                // can be a point even when their combined bounds span the page.
+                return (style.cap == LineCap::Butt
+                    && Self::control_polygon_within(&centerline, 0.0))
+                .then_some(StrokeGeometry::Empty);
+            };
             self.check_path_limits(outline.transform(xf)?)
                 .map(StrokeGeometry::Outline)
         } else {
@@ -1048,9 +1054,13 @@ impl<'a> CpuRenderer<'a> {
     /// one million dashes. Only on failure, bound the same count using the
     /// control polygon length. Doubling odd arrays leaves the ratio unchanged.
     fn dash_within_limit(path: &tiny_skia::Path, dash: &DashPattern) -> bool {
-        use tiny_skia::PathSegment::*;
         let period = dash.array.iter().map(|&v| f64::from(v)).sum::<f64>();
-        let mut remaining = 1_000_000.0 * period * 2.0 / dash.array.len() as f64;
+        Self::control_polygon_within(path, 1_000_000.0 * period * 2.0 / dash.array.len() as f64)
+    }
+
+    /// Bound the total length of the control polygons, excluding pen-up moves.
+    fn control_polygon_within(path: &tiny_skia::Path, mut remaining: f64) -> bool {
+        use tiny_skia::PathSegment::*;
         let mut first = tiny_skia::Point::zero();
         let mut prev = first;
         for segment in path.segments() {
@@ -1065,9 +1075,12 @@ impl<'a> CpuRenderer<'a> {
                 Close => (prev.distance(first), first),
             };
             remaining -= f64::from(length);
+            if remaining < 0.0 {
+                return false;
+            }
             prev = end;
         }
-        remaining.is_finite() && remaining >= 0.0
+        remaining.is_finite()
     }
 
     /// Record that the current target surface may have been painted inside
@@ -10037,7 +10050,68 @@ mod tests {
     }
 
     #[test]
-    fn rejected_dash_work_keeps_the_previous_clip() {
+    fn transformed_zero_length_butt_clip_is_empty() {
+        assert_empty_butt_clip(&line_path(10.0, 10.0, 10.0, 10.0), None);
+    }
+
+    #[test]
+    fn transformed_zero_length_butt_dashes_clip_to_nothing() {
+        assert_empty_butt_clip(
+            &line_path(2.0, 10.0, 30.0, 10.0),
+            Some(DashPattern {
+                array: vec![0.0, 4.0],
+                phase: 0.0,
+            }),
+        );
+    }
+
+    fn assert_empty_butt_clip(path: &Path, dash: Option<DashPattern>) {
+        let style = StrokeStyle {
+            width: 4.0,
+            cap: LineCap::Butt,
+            transform: Some([1.0, 0.0, 0.0, 0.25]),
+            dash,
+            ..Default::default()
+        };
+        for glyph in [None, Some(Matrix::scale(0.5, 1.5))] {
+            let mut renderer = CpuRenderer::new();
+            renderer
+                .begin_page(&PageRenderInfo {
+                    page_rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+                    scale: 1.0,
+                    background: Color::white(),
+                })
+                .unwrap();
+            renderer.push_clip(&rect_path(0.0, 0.0, 16.0, 32.0), &FillRule::NonZero);
+            renderer.push_transformed_clip_stroke(path, &style, glyph.as_ref());
+            assert!(renderer
+                .current_clip
+                .as_ref()
+                .unwrap()
+                .data()
+                .iter()
+                .all(|&a| a == 0));
+            renderer.execute(&fill_cmd(0.0, 0.0, 32.0, 32.0)).unwrap();
+            renderer.pop_clip();
+            renderer.execute(&fill_cmd(0.0, 0.0, 32.0, 4.0)).unwrap();
+            renderer.pop_clip();
+            let page = renderer.end_page().unwrap();
+            assert_eq!(px(&page, 8, 16), [255; 4], "glyph={glyph:?}");
+            assert_eq!(px(&page, 8, 30), [0, 0, 0, 255]);
+            assert_eq!(px(&page, 24, 30), [255; 4]);
+        }
+        let round = StrokeStyle {
+            cap: LineCap::Round,
+            ..style
+        };
+        assert!(matches!(
+            CpuRenderer::new().transformed_stroke_geometry(path, &round, None),
+            Some(StrokeGeometry::Outline(_))
+        ));
+    }
+
+    #[test]
+    fn rejected_stroke_geometry_keeps_the_previous_clip() {
         let mut renderer = CpuRenderer::new();
         renderer
             .begin_page(&PageRenderInfo {
@@ -10047,6 +10121,20 @@ mod tests {
             })
             .unwrap();
         renderer.push_clip(&rect_path(0.0, 0.0, 16.0, 32.0), &FillRule::NonZero);
+        // A drawable centerline with an out-of-range outline must be skipped.
+        renderer.push_clip_stroke(
+            &line_path(0.0, 16.0, 32.0, 16.0),
+            &StrokeStyle {
+                width: 1e8,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            renderer.clip_stack.last(),
+            Some(ClipFrame::Skipped)
+        ));
+        renderer.pop_clip();
         renderer.push_clip_stroke(
             &line_path(0.0, 16.0, 32.0, 16.0),
             &StrokeStyle {
