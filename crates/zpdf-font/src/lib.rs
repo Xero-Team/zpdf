@@ -138,6 +138,61 @@ impl CidWidths {
     }
 }
 
+/// Lightweight per-run handle for reading a substituted font's native glyph
+/// advances (in em units) without re-parsing the OpenType header per glyph.
+pub struct SubstituteAdvanceLookup<'a> {
+    font: &'a LoadedFont,
+    face: Option<ttf_parser::Face<'a>>,
+}
+
+impl<'a> SubstituteAdvanceLookup<'a> {
+    /// Native horizontal advance of `glyph_id` in em units (`advance / upem`),
+    /// resolving `glyph_id` through the same mapping [`LoadedFont::glyph_outline`]
+    /// uses. Returns `None` when the font program has no usable horizontal
+    /// advance for this glyph.
+    pub fn native_advance_em(&self, glyph_id: u16) -> Option<f64> {
+        let upem = self.font.units_per_em;
+        if !upem.is_finite() || upem <= 0.0 {
+            return None;
+        }
+        if let Some(face) = &self.face {
+            let actual_gid = self.font.drawing_gid_with_face(glyph_id, face)?;
+            let adv = face.glyph_hor_advance(ttf_parser::GlyphId(actual_gid))? as f64;
+            return (adv.is_finite() && adv > 0.0).then_some(adv / upem);
+        }
+        if let Some(t1) = &self.font.type1 {
+            let outline = t1.glyph_outline_by_gid(glyph_id)?;
+            let adv = outline.advance_width;
+            return (adv.is_finite() && adv > 0.0).then_some(adv / upem);
+        }
+        None
+    }
+}
+
+/// Compute the horizontal stretch ratio `pdf_advance_em / native_advance_em`
+/// so a substituted glyph's outline fits the PDF's authoritative declared
+/// widths per ISO 32000-1 §9.2.4 (Glyph Positioning and Metrics), §9.6.2
+/// (Type 1 / TrueType `/Widths`), §9.7.4.3 (CIDFont `/W` and `/DW`), and
+/// §14.8.2 (font substitution width fidelity).
+///
+/// Returns `1.0` when either advance is missing, non-positive, or non-finite,
+/// or when the ratio is already within `1e-3` of `1.0`.
+pub fn substitute_width_scale(pdf_advance_em: f64, native_advance_em: Option<f64>) -> f32 {
+    let Some(native) = native_advance_em else {
+        return 1.0;
+    };
+    if !pdf_advance_em.is_finite() || !native.is_finite() || pdf_advance_em <= 0.0 || native <= 0.0
+    {
+        return 1.0;
+    }
+    let ratio = pdf_advance_em / native;
+    if !ratio.is_finite() || ratio <= 0.0 || (ratio - 1.0).abs() < 1e-3 {
+        1.0
+    } else {
+        ratio as f32
+    }
+}
+
 /// A loaded font with embedded TrueType/CFF data.
 pub struct LoadedFont {
     pub font_type: PdfFontType,
@@ -2044,6 +2099,25 @@ impl LoadedFont {
             }
         }
         self.cid_widths.get(code) / 1000.0 * self.units_per_em
+    }
+
+    /// Build a per-run lookup for querying native glyph horizontal advances
+    /// (in em units, i.e., `hmtx_advance / units_per_em`) of a substituted
+    /// font without re-parsing the OpenType header on every glyph.
+    pub fn substitute_advance_lookup(&self) -> SubstituteAdvanceLookup<'_> {
+        let face = self.font_data.as_deref().and_then(|data| {
+            let mut face = ttf_parser::Face::parse(data, self.face_index).ok()?;
+            self.apply_variations(&mut face);
+            Some(face)
+        });
+        SubstituteAdvanceLookup { font: self, face }
+    }
+
+    /// Native horizontal advance of `glyph_id` in em units (`advance / upem`)
+    /// from the loaded font program itself (ignoring PDF `/Widths`), used to
+    /// stretch substituted glyphs to the PDF's declared widths.
+    pub fn native_glyph_advance_em(&self, glyph_id: u16) -> Option<f64> {
+        self.substitute_advance_lookup().native_advance_em(glyph_id)
     }
 
     /// Decode a show-text byte string to Unicode for text extraction.
@@ -7627,5 +7701,61 @@ mod tests {
             costs.iter().all(|&c| c == costs[0]),
             "all equivalent alias orderings must produce identical admission cost, got {costs:?}"
         );
+    }
+
+    #[test]
+    fn substitute_width_scale_ratios_and_guardrails() {
+        assert!((substitute_width_scale(1.0, Some(0.5)) - 2.0).abs() < 1e-6);
+        assert!((substitute_width_scale(0.5, Some(1.0)) - 0.5).abs() < 1e-6);
+        // Ratios within 1e-3 snap to 1.0 to avoid fragmenting glyph atlases.
+        assert_eq!(substitute_width_scale(0.5002, Some(0.5)), 1.0);
+        // Zero, negative, missing, or non-finite values fall back safely to 1.0.
+        assert_eq!(substitute_width_scale(0.0, Some(0.5)), 1.0);
+        assert_eq!(substitute_width_scale(-0.5, Some(0.5)), 1.0);
+        assert_eq!(substitute_width_scale(0.5, Some(0.0)), 1.0);
+        assert_eq!(substitute_width_scale(0.5, None), 1.0);
+        assert_eq!(substitute_width_scale(f64::NAN, Some(0.5)), 1.0);
+        assert_eq!(substitute_width_scale(0.5, Some(f64::INFINITY)), 1.0);
+    }
+
+    #[test]
+    fn substitute_advance_lookup_reads_native_hmtx_advance_in_em() {
+        let bytes = include_bytes!("../tests/fixtures/coverage-primary.ttf");
+        let font = LoadedFont::new_substitute(
+            PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            Arc::from(bytes.as_slice()),
+            0,
+            CidWidths::new(500.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid for 'A'");
+        let lookup = font.substitute_advance_lookup();
+        let adv_em = lookup
+            .native_advance_em(gid_a)
+            .expect("native advance for 'A'");
+        // coverage-primary.ttf has UPEM=1000 and non-space hmtx advance=1000.
+        assert!((adv_em - 1.0).abs() < 1e-6, "got {adv_em}");
+        assert_eq!(font.native_glyph_advance_em(gid_a), Some(adv_em));
+
+        // Also assert glyphs with native advances distinct from 1.0 em so a
+        // hard-coded 1.0 implementation cannot pass (noto-sans-sc-subset.ttf
+        // has UPEM=1000 with GID 1 advance=224 and GID 2 advance=608).
+        let cjk = include_bytes!("../tests/fixtures/noto-sans-sc-subset.ttf");
+        let cjk_font = LoadedFont::new_substitute(
+            PdfFontType::TrueType,
+            "NotoSansSCSubset".into(),
+            Arc::from(cjk.as_slice()),
+            0,
+            CidWidths::new(1000.0),
+        )
+        .expect("substitute CJK font");
+        let cjk_lookup = cjk_font.substitute_advance_lookup();
+        let adv1 = cjk_lookup.native_advance_em(1).expect("GID 1 advance");
+        let adv2 = cjk_lookup.native_advance_em(2).expect("GID 2 advance");
+        assert!((adv1 - 0.224).abs() < 1e-6, "expected 0.224 em, got {adv1}");
+        assert!((adv2 - 0.608).abs() < 1e-6, "expected 0.608 em, got {adv2}");
+        assert_eq!(cjk_font.native_glyph_advance_em(1), Some(adv1));
+        assert_eq!(cjk_font.native_glyph_advance_em(2), Some(adv2));
     }
 }
