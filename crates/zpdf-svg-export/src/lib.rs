@@ -326,6 +326,10 @@ struct SvgWriter<'a> {
     /// Retains each source `Arc<DisplayList>` so pointer keys never alias freed
     /// allocations (e.g. temporary lifted nested cells from `blend_segments()`).
     pattern_defs: HashMap<PatternDefKey, (std::sync::Arc<DisplayList>, u32)>,
+    /// Native `<linearGradient>` / `<radialGradient>` defs already written,
+    /// deduplicated per page (retaining `Arc<GradientPaint>` so pointer keys
+    /// never alias freed allocations).
+    gradient_defs: HashMap<GradientDefKey, (std::sync::Arc<zpdf_display_list::GradientPaint>, u32)>,
     /// Per-export memo of `TilingPattern::is_backdrop_dependent()`, keeping each
     /// cell `Arc<DisplayList>` alive so pointer keys stay unique.
     tiling_backdrop_cache: HashMap<usize, (std::sync::Arc<DisplayList>, bool)>,
@@ -439,6 +443,12 @@ fn matrix_key_bits(m: &zpdf_core::Matrix) -> [u64; 6] {
         canonical_f64_bits(m.e),
         canonical_f64_bits(m.f),
     ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GradientDefKey {
+    ptr: usize,
+    origin_scale: [u64; 3],
 }
 
 /// Identity of a tiling-pattern `<pattern>` def.
@@ -733,6 +743,7 @@ impl<'a> SvgWriter<'a> {
             retained_mask_accounting: zpdf_display_list::RetainedMaskAccounting::default(),
             active_type3_mask_images: None,
             pattern_defs: HashMap::new(),
+            gradient_defs: HashMap::new(),
             tiling_backdrop_cache: HashMap::new(),
             glyph_outlines: HashMap::new(),
             glyph_outline_commands: 0,
@@ -4230,6 +4241,159 @@ impl<'a> SvgWriter<'a> {
         }
     }
 
+    /// Emit `<linearGradient id="gr{id}">` or `<radialGradient id="gr{id}">`
+    /// once per `(gradient, origin_scale)` into `<defs>`, returning the def id.
+    fn emit_gradient_def(
+        &mut self,
+        grad: &std::sync::Arc<zpdf_display_list::GradientPaint>,
+    ) -> Option<u32> {
+        if grad.stops.is_empty() {
+            return None;
+        }
+        let m = &grad.transform;
+        let s = self.scale;
+        let svg_m = [
+            m.a * s,
+            -m.b * s,
+            m.c * s,
+            -m.d * s,
+            (m.e - self.x0) * s,
+            (self.y1 - m.f) * s,
+        ];
+        if svg_m.iter().any(|v| !coord_ok(*v)) {
+            return None;
+        }
+        let det = svg_m[0] * svg_m[3] - svg_m[1] * svg_m[2];
+        if !det.is_finite() || det.abs() < 1e-18 {
+            return None;
+        }
+        let key = GradientDefKey {
+            ptr: std::sync::Arc::as_ptr(grad) as usize,
+            origin_scale: [
+                canonical_f64_bits(self.x0),
+                canonical_f64_bits(self.y1),
+                canonical_f64_bits(self.scale),
+            ],
+        };
+        if let Some(&(_, id)) = self.gradient_defs.get(&key) {
+            return Some(id);
+        }
+        let id = self.fresh_id();
+        match grad.kind {
+            zpdf_display_list::GradientKind::Linear { x0, y0, x1, y1 } => {
+                if ![x0, y0, x1, y1].iter().all(|v| coord_ok(*v)) {
+                    return None;
+                }
+                let _ = write!(
+                    self.defs,
+                    "<linearGradient id=\"gr{id}\" gradientUnits=\"userSpaceOnUse\" x1=\""
+                );
+                push_num(&mut self.defs, x0);
+                self.defs.push_str("\" y1=\"");
+                push_num(&mut self.defs, y0);
+                self.defs.push_str("\" x2=\"");
+                push_num(&mut self.defs, x1);
+                self.defs.push_str("\" y2=\"");
+                push_num(&mut self.defs, y1);
+                self.defs.push_str("\" gradientTransform=\"matrix(");
+                for (i, &v) in svg_m[..4].iter().enumerate() {
+                    if i > 0 {
+                        self.defs.push(' ');
+                    }
+                    push_matrix_num(&mut self.defs, v);
+                }
+                self.defs.push(' ');
+                push_num(&mut self.defs, svg_m[4]);
+                self.defs.push(' ');
+                push_num(&mut self.defs, svg_m[5]);
+                self.defs.push_str(")\">\n");
+                for stop in &grad.stops {
+                    let off = if stop.offset.is_finite() {
+                        (stop.offset as f64).clamp(0.0, 1.0)
+                    } else {
+                        continue;
+                    };
+                    self.defs.push_str("<stop offset=\"");
+                    push_matrix_num(&mut self.defs, (off * 10_000.0).round() / 10_000.0);
+                    self.defs.push_str("\" stop-color=\"");
+                    self.defs.push_str(&hex_color(&stop.color));
+                    self.defs.push('"');
+                    let sa = if stop.color.a.is_finite() {
+                        stop.color.a.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    push_opacity(&mut self.defs, "stop-opacity", sa);
+                    self.defs.push_str("/>\n");
+                }
+                self.defs.push_str("</linearGradient>\n");
+            }
+            zpdf_display_list::GradientKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            } => {
+                if ![x0, y0, r0, x1, y1, r1].iter().all(|v| coord_ok(*v)) || r1 <= 0.0 {
+                    return None;
+                }
+                let _ = write!(
+                    self.defs,
+                    "<radialGradient id=\"gr{id}\" gradientUnits=\"userSpaceOnUse\" cx=\""
+                );
+                push_num(&mut self.defs, x1);
+                self.defs.push_str("\" cy=\"");
+                push_num(&mut self.defs, y1);
+                self.defs.push_str("\" r=\"");
+                push_num(&mut self.defs, r1);
+                self.defs.push_str("\" fx=\"");
+                push_num(&mut self.defs, x0);
+                self.defs.push_str("\" fy=\"");
+                push_num(&mut self.defs, y0);
+                if r0 > 0.0 {
+                    self.defs.push_str("\" fr=\"");
+                    push_num(&mut self.defs, r0);
+                }
+                self.defs.push_str("\" gradientTransform=\"matrix(");
+                for (i, &v) in svg_m[..4].iter().enumerate() {
+                    if i > 0 {
+                        self.defs.push(' ');
+                    }
+                    push_matrix_num(&mut self.defs, v);
+                }
+                self.defs.push(' ');
+                push_num(&mut self.defs, svg_m[4]);
+                self.defs.push(' ');
+                push_num(&mut self.defs, svg_m[5]);
+                self.defs.push_str(")\">\n");
+                for stop in &grad.stops {
+                    let off = if stop.offset.is_finite() {
+                        (stop.offset as f64).clamp(0.0, 1.0)
+                    } else {
+                        continue;
+                    };
+                    self.defs.push_str("<stop offset=\"");
+                    push_matrix_num(&mut self.defs, (off * 10_000.0).round() / 10_000.0);
+                    self.defs.push_str("\" stop-color=\"");
+                    self.defs.push_str(&hex_color(&stop.color));
+                    self.defs.push('"');
+                    let sa = if stop.color.a.is_finite() {
+                        stop.color.a.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    push_opacity(&mut self.defs, "stop-opacity", sa);
+                    self.defs.push_str("/>\n");
+                }
+                self.defs.push_str("</radialGradient>\n");
+            }
+        }
+        self.gradient_defs.insert(key, (std::sync::Arc::clone(grad), id));
+        Some(id)
+    }
+
     fn emit_fill(
         &mut self,
         path: &Path,
@@ -4252,6 +4416,30 @@ impl<'a> SvgWriter<'a> {
                 self.out.push_str("\" fill=\"");
                 self.out.push_str(&hex_color(color));
                 self.out.push('"');
+                if *rule == FillRule::EvenOdd {
+                    self.out.push_str(" fill-rule=\"evenodd\"");
+                }
+                push_opacity(&mut self.out, "fill-opacity", opacity);
+                let placement = self.placement_attrs();
+                self.out.push_str(&placement);
+                self.out.push_str("/>\n");
+            }
+            Paint::Gradient(grad) => {
+                let opacity = if alpha.is_finite() {
+                    alpha.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if opacity <= 0.0 {
+                    return;
+                }
+                let Some(gid) = self.emit_gradient_def(grad) else {
+                    return;
+                };
+                let Some(d) = self.path_data(path) else {
+                    return;
+                };
+                let _ = write!(self.out, "<path d=\"{d}\" fill=\"url(#gr{gid})\"");
                 if *rule == FillRule::EvenOdd {
                     self.out.push_str(" fill-rule=\"evenodd\"");
                 }
@@ -4373,6 +4561,49 @@ impl<'a> SvgWriter<'a> {
                 self.out.push_str("\" fill=\"none\" stroke=\"");
                 self.out.push_str(&color_hex);
                 self.out.push('"');
+                push_opacity(&mut self.out, "stroke-opacity", opacity);
+                push_stroke_attrs(&mut self.out, style, self.scale);
+                self.out.push_str(&placement);
+                self.out.push_str("/>\n");
+            }
+            Paint::Gradient(grad) => {
+                let opacity = if alpha.is_finite() {
+                    alpha.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if opacity <= 0.0 {
+                    return;
+                }
+                let Some(gid) = self.emit_gradient_def(grad) else {
+                    return;
+                };
+                let placement = self.placement_attrs();
+                if let Some(stroke_mask_elem) = self.format_nonuniform_stroke_element(
+                    path,
+                    style,
+                    "#ffffff",
+                    1.0,
+                    &placement,
+                ) {
+                    let mid = self.fresh_id();
+                    let _ = writeln!(
+                        self.defs,
+                        "<mask id=\"m{mid}\" maskUnits=\"userSpaceOnUse\">{stroke_mask_elem}</mask>"
+                    );
+                    self.out.push_str("<rect x=\"0\" y=\"0\" width=\"");
+                    push_num(&mut self.out, self.page_width);
+                    self.out.push_str("\" height=\"");
+                    push_num(&mut self.out, self.page_height);
+                    let _ = write!(self.out, "\" fill=\"url(#gr{gid})\" mask=\"url(#m{mid})\"");
+                    push_opacity(&mut self.out, "fill-opacity", opacity);
+                    self.out.push_str("/>\n");
+                    return;
+                }
+                let Some(d) = self.path_data(path) else {
+                    return;
+                };
+                let _ = write!(self.out, "<path d=\"{d}\" fill=\"none\" stroke=\"url(#gr{gid})\"");
                 push_opacity(&mut self.out, "stroke-opacity", opacity);
                 push_stroke_attrs(&mut self.out, style, self.scale);
                 self.out.push_str(&placement);
@@ -4998,6 +5229,27 @@ impl<'a> SvgWriter<'a> {
                     self.emit_type3_run(run, font, color, opacity, depth);
                 } else {
                     self.emit_outline_run(run, font, color, opacity);
+                }
+            }
+            Paint::Gradient(grad) => {
+                let opacity = if run.alpha.is_finite() {
+                    run.alpha.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if opacity <= 0.0 {
+                    return;
+                }
+                if !font.is_type3() {
+                    if let (Some(gid), Some((d, _))) =
+                        (self.emit_gradient_def(grad), self.outline_run_path_data(run, font))
+                    {
+                        let _ = write!(self.out, "<path d=\"{d}\" fill=\"url(#gr{gid})\"");
+                        push_opacity(&mut self.out, "fill-opacity", opacity);
+                        let placement = self.placement_attrs();
+                        self.out.push_str(&placement);
+                        self.out.push_str("/>\n");
+                    }
                 }
             }
             Paint::Tiling(tiling) => {
@@ -15758,6 +16010,107 @@ mod tests {
         assert_eq!(
             right_clipped, 0,
             "page-space clip at x=0..250 must clip right pole cleanly"
+        );
+    }
+
+    #[test]
+    fn svg_native_linear_and_radial_gradients_match_cpu_oracle() {
+        use zpdf_display_list::{GradientKind, GradientPaint, GradientStop};
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 100.0));
+        let lin = std::sync::Arc::new(GradientPaint {
+            kind: GradientKind::Linear {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 100.0,
+                y1: 0.0,
+            },
+            transform: Matrix::identity(),
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Color::rgb(1.0, 0.0, 0.0),
+                },
+                GradientStop {
+                    offset: 0.5,
+                    color: Color::rgb(0.0, 1.0, 0.0),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Color::rgb(0.0, 0.0, 1.0),
+                },
+            ],
+        });
+        dl.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 100.0, 100.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Gradient(lin),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let rad = std::sync::Arc::new(GradientPaint {
+            kind: GradientKind::Radial {
+                x0: 150.0,
+                y0: 50.0,
+                r0: 5.0,
+                x1: 150.0,
+                y1: 50.0,
+                r1: 45.0,
+            },
+            transform: Matrix::identity(),
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Color::rgb(1.0, 1.0, 0.0),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Color::rgb(0.0, 0.2, 0.8),
+                },
+            ],
+        });
+        dl.push(RenderCommand::FillPath {
+            path: rect_path(100.0, 0.0, 200.0, 100.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Gradient(rad),
+            alpha: 0.85,
+            overprint: None,
+        });
+
+        let (fonts, images) = empty_caches();
+        let svg = display_list_to_svg(&dl, &fonts, &images, &SvgOptions::default());
+        assert!(svg.contains("<linearGradient id=\"gr"), "{svg}");
+        assert!(svg.contains("<radialGradient id=\"gr"), "{svg}");
+        assert!(!svg.contains("<image "), "native gradients must not embed PNGs: {svg}");
+
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid gradient SVG");
+        let mut svg_pix = resvg::tiny_skia::Pixmap::new(200, 100).expect("pixmap");
+        svg_pix.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                200.0 / tree.size().width(),
+                100.0 / tree.size().height(),
+            ),
+            &mut svg_pix.as_mut(),
+        );
+
+        let mut cpu = zpdf_render_cpu::CpuRenderer::new();
+        let cpu_page = cpu.render_display_list(&dl, 1.0).expect("cpu render");
+        let mismatched = svg_pix
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu_page.data.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+            })
+            .count();
+        assert_eq!(
+            mismatched, 0,
+            "SVG native linear/radial gradients diverged from CPU on {mismatched} pixels"
         );
     }
 }

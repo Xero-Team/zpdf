@@ -1264,6 +1264,83 @@ impl<'a> CpuRenderer<'a> {
         self.finish_within_limits(pb)
     }
 
+    fn prepare_gradient_paint(
+        &self,
+        gradient: &GradientPaint,
+        alpha: f32,
+    ) -> Option<tiny_skia::Paint<'static>> {
+        let opacity = unit(alpha);
+        if opacity <= 0.0 || gradient.stops.is_empty() {
+            return None;
+        }
+        let page_to_dev = zpdf_core::Matrix::new(
+            self.scale as f64,
+            0.0,
+            0.0,
+            -(self.scale_y as f64),
+            -(self.rect_x0 as f64) * self.scale as f64 - self.dev_origin_x as f64,
+            (self.rect_y1 as f64) * self.scale_y as f64 - self.dev_origin_y as f64,
+        );
+        let m = page_to_dev.concat(&gradient.transform);
+        let transform = tiny_skia::Transform::from_row(
+            m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32,
+        );
+        if !transform.is_finite() || transform.invert().is_none() {
+            return None;
+        }
+        let stops: Vec<tiny_skia::GradientStop> = gradient
+            .stops
+            .iter()
+            .filter_map(|s| {
+                let pos = if s.offset.is_finite() {
+                    s.offset.clamp(0.0, 1.0)
+                } else {
+                    return None;
+                };
+                let c = tiny_skia::Color::from_rgba(
+                    unit(s.color.r),
+                    unit(s.color.g),
+                    unit(s.color.b),
+                    unit(s.color.a) * opacity,
+                )?;
+                Some(tiny_skia::GradientStop::new(pos, c))
+            })
+            .collect();
+        if stops.is_empty() {
+            return None;
+        }
+        let shader = match gradient.kind {
+            GradientKind::Linear { x0, y0, x1, y1 } => tiny_skia::LinearGradient::new(
+                tiny_skia::Point::from_xy(x0 as f32, y0 as f32),
+                tiny_skia::Point::from_xy(x1 as f32, y1 as f32),
+                stops,
+                tiny_skia::SpreadMode::Pad,
+                transform,
+            )?,
+            GradientKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            } => tiny_skia::RadialGradient::new(
+                tiny_skia::Point::from_xy(x0 as f32, y0 as f32),
+                r0 as f32,
+                tiny_skia::Point::from_xy(x1 as f32, y1 as f32),
+                r1 as f32,
+                stops,
+                tiny_skia::SpreadMode::Pad,
+                transform,
+            )?,
+        };
+        Some(tiny_skia::Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        })
+    }
+
     fn color_to_paint(color: &Color, alpha: f32) -> tiny_skia::Paint<'static> {
         let mut paint = tiny_skia::Paint::default();
         paint.set_color_rgba8(
@@ -3456,6 +3533,12 @@ impl<'a> CpuRenderer<'a> {
         let tile_guard: Arc<tiny_skia::Pixmap>;
         let paint = match paint_spec {
             Paint::Solid(c) => Self::color_to_paint(c, alpha),
+            Paint::Gradient(grad) => {
+                let Some(paint) = self.prepare_gradient_paint(grad, alpha) else {
+                    return self.tock(t, |s| &mut s.fill_ns);
+                };
+                paint
+            }
             Paint::Tiling(tiling) => {
                 let Some((pixmap, transform, quality, opacity)) =
                     self.prepare_tiling_paint(tiling, alpha)
@@ -3560,6 +3643,12 @@ impl<'a> CpuRenderer<'a> {
         let tile_guard: Arc<tiny_skia::Pixmap>;
         let paint = match paint_spec {
             Paint::Solid(c) => Self::color_to_paint(c, alpha),
+            Paint::Gradient(grad) => {
+                let Some(paint) = self.prepare_gradient_paint(grad, alpha) else {
+                    return self.tock(t, |s| &mut s.stroke_ns);
+                };
+                paint
+            }
             Paint::Tiling(tiling) => {
                 let Some((pixmap, transform, quality, opacity)) =
                     self.prepare_tiling_paint(tiling, alpha)
@@ -4023,6 +4112,12 @@ impl<'a> CpuRenderer<'a> {
         let tile_guard: Arc<tiny_skia::Pixmap>;
         let paint = match &run.paint {
             Paint::Solid(c) => Self::color_to_paint(c, alpha_override),
+            Paint::Gradient(grad) => {
+                let Some(paint) = self.prepare_gradient_paint(grad, alpha_override) else {
+                    return;
+                };
+                paint
+            }
             Paint::Tiling(tiling) => {
                 let Some((pixmap, transform, quality, opacity)) =
                     self.prepare_tiling_paint(tiling, alpha_override)

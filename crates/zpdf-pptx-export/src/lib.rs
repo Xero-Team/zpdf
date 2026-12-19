@@ -29,9 +29,37 @@ pub struct PptxSlide {
     pub elements: Vec<SlideElement>,
 }
 
+/// One colour stop inside a native PowerPoint [`GradientFill`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PptxGradientStop {
+    /// Stop position in DrawingML thousandths of a percent (`0..=100_000`).
+    pub position_100000: u32,
+    /// Stop colour in sRGB.
+    pub rgb: (u8, u8, u8),
+    /// Stop opacity (`0.0..=1.0`).
+    pub alpha: f32,
+}
+
+/// Native DrawingML linear gradient fill (`<a:gradFill>`) for an editable shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradientFill {
+    /// Gradient direction in 60,000ths of a degree (`0..21_600_000`, clockwise
+    /// from left-to-right in DrawingML Y-down coordinates).
+    pub angle_60000: i32,
+    /// Ordered colour stops mapped onto the shape's bounding box (`0..=100_000`).
+    pub stops: Vec<PptxGradientStop>,
+}
+
 /// An element on a PowerPoint slide.
 #[derive(Debug, Clone)]
 pub enum SlideElement {
+    /// Native DrawingML gradient fill (`<a:gradFill>`) applied to an editable
+    /// shape (`Rectangle`, `Ellipse`, or `FreeformPath`), overriding its solid
+    /// fill. Existing element constructors are unchanged.
+    GradientFill {
+        element: Box<SlideElement>,
+        fill: GradientFill,
+    },
     /// Rotation/reflection about an element's center. Existing untransformed
     /// element constructors are unchanged; consumers should handle this variant.
     Transformed {
@@ -109,7 +137,9 @@ impl SlideElement {
         let mut element = self;
         loop {
             match element {
-                Self::Transformed { element: inner, .. } | Self::Opacity { element: inner, .. } => {
+                Self::Transformed { element: inner, .. }
+                | Self::Opacity { element: inner, .. }
+                | Self::GradientFill { element: inner, .. } => {
                     element = inner
                 }
                 _ => return element,
@@ -120,7 +150,9 @@ impl SlideElement {
         let mut element = self;
         loop {
             match element {
-                Self::Transformed { element: inner, .. } | Self::Opacity { element: inner, .. } => {
+                Self::Transformed { element: inner, .. }
+                | Self::Opacity { element: inner, .. }
+                | Self::GradientFill { element: inner, .. } => {
                     element = inner
                 }
                 _ => return element,
@@ -3727,7 +3759,7 @@ impl<'a> SlideConverter<'a> {
                     .font_cache
                     .get(glyph_run.font_id)
                     .is_some_and(|f| f.has_font_data());
-                let is_tiling = matches!(glyph_run.paint, Paint::Tiling(_));
+                let is_tiling = matches!(glyph_run.paint, Paint::Tiling(_) | Paint::Gradient(_));
                 let overprint_backdrop = command_has_renderable_overprint(cmd, self.font_cache);
                 let tiling_backdrop = command_uses_tiling_backdrop(
                     cmd,
@@ -3806,6 +3838,14 @@ impl<'a> SlideConverter<'a> {
                     return Ok(());
                 }
                 let is_tiling = matches!(paint, Paint::Tiling(_));
+                let native_linear_gradient = match paint {
+                    Paint::Gradient(grad) if !in_artwork_range => {
+                        linear_gradient_fill_for_path(grad, path)
+                    }
+                    _ => None,
+                };
+                let unsupported_gradient =
+                    matches!(paint, Paint::Gradient(_)) && native_linear_gradient.is_none();
                 let overprint_backdrop = overprint.is_some_and(|op| op.active != 0);
                 let tiling_backdrop = command_uses_tiling_backdrop(
                     cmd,
@@ -3815,6 +3855,7 @@ impl<'a> SlideConverter<'a> {
                 let clipped_artwork =
                     self.clip_stack_constrains_commands(std::slice::from_ref(cmd));
                 let raster_artwork = is_tiling
+                    || unsupported_gradient
                     || overprint_backdrop
                     || (in_artwork_range
                         && (effective_alpha < 1.0 - 1e-3
@@ -3832,7 +3873,13 @@ impl<'a> SlideConverter<'a> {
                         backdrop,
                     )?;
                 } else {
-                    self.convert_fill_path(path, paint, effective_alpha, in_artwork_range)?;
+                    self.convert_fill_path(
+                        path,
+                        paint,
+                        native_linear_gradient,
+                        effective_alpha,
+                        in_artwork_range,
+                    )?;
                     if self.native_only_texts.is_active() {
                         match self.clipped_command_bounds(cmd) {
                             CommandBounds::Empty => {}
@@ -3876,7 +3923,7 @@ impl<'a> SlideConverter<'a> {
                 if effective_alpha <= 0.0 || overprint.is_some_and(|op| op.active == 0) {
                     return Ok(());
                 }
-                let is_tiling = matches!(paint, Paint::Tiling(_));
+                let is_tiling = matches!(paint, Paint::Tiling(_) | Paint::Gradient(_));
                 let overprint_backdrop = overprint.is_some_and(|op| op.active != 0);
                 let tiling_backdrop = command_uses_tiling_backdrop(
                     cmd,
@@ -4227,6 +4274,7 @@ impl<'a> SlideConverter<'a> {
         &mut self,
         path: &zpdf_display_list::Path,
         paint: &zpdf_display_list::Paint,
+        gradient_fill: Option<GradientFill>,
         effective_alpha: f32,
         in_artwork_range: bool,
     ) -> Result<()> {
@@ -4235,6 +4283,16 @@ impl<'a> SlideConverter<'a> {
         let fill_rgb = match paint {
             Paint::Solid(c) => Some(color_to_rgb_u8(c)),
             _ => None,
+        };
+        let wrap_fill = |element: SlideElement| {
+            let element = match gradient_fill {
+                Some(fill) => SlideElement::GradientFill {
+                    element: Box::new(element),
+                    fill,
+                },
+                None => element,
+            };
+            with_opacity(element, effective_alpha)
         };
 
         // Try to recognize simple shapes (glyph artwork requires an exact
@@ -4257,7 +4315,7 @@ impl<'a> SlideConverter<'a> {
                     stroke_rgb: None,
                     stroke_width_pt: 0.0,
                 };
-                self.elements.push(with_opacity(element, effective_alpha));
+                self.elements.push(wrap_fill(element));
                 return Ok(());
             }
         }
@@ -4274,7 +4332,7 @@ impl<'a> SlideConverter<'a> {
                     stroke_rgb: None,
                     stroke_width_pt: 0.0,
                 };
-                self.elements.push(with_opacity(element, effective_alpha));
+                self.elements.push(wrap_fill(element));
                 return Ok(());
             }
         }
@@ -4287,7 +4345,7 @@ impl<'a> SlideConverter<'a> {
             stroke_rgb: None,
             stroke_width_pt: 0.0,
         };
-        self.elements.push(with_opacity(element, effective_alpha));
+        self.elements.push(wrap_fill(element));
 
         Ok(())
     }
@@ -7281,6 +7339,151 @@ fn pass1_touches_rect(
     false
 }
 
+fn sample_gradient_stops_rgba(
+    stops: &[zpdf_display_list::GradientStop],
+    t: f64,
+) -> ((u8, u8, u8), f32) {
+    let t = t.clamp(0.0, 1.0) as f32;
+    if t <= stops[0].offset {
+        let c = stops[0].color;
+        return (color_to_rgb_u8(&c), c.a.clamp(0.0, 1.0));
+    }
+    let last = stops.last().unwrap();
+    if t >= last.offset {
+        return (color_to_rgb_u8(&last.color), last.color.a.clamp(0.0, 1.0));
+    }
+    for pair in stops.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if t >= a.offset && t <= b.offset {
+            let span = b.offset - a.offset;
+            let f = if span > 1e-6 {
+                ((t - a.offset) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let lerp = |u: f32, v: f32| u + (v - u) * f;
+            let c = zpdf_display_list::Color::rgba(
+                lerp(a.color.r, b.color.r),
+                lerp(a.color.g, b.color.g),
+                lerp(a.color.b, b.color.b),
+                lerp(a.color.a, b.color.a),
+            );
+            return (color_to_rgb_u8(&c), c.a.clamp(0.0, 1.0));
+        }
+    }
+    (color_to_rgb_u8(&last.color), last.color.a.clamp(0.0, 1.0))
+}
+
+/// Map a linear [`zpdf_display_list::GradientPaint`] onto `path`'s page-space
+/// bounding box as a native DrawingML [`GradientFill`], preserving arbitrary
+/// affine transforms (rotation, non-uniform scale, shear) by projecting the
+/// linear gradient covector onto the shape's corners.
+fn linear_gradient_fill_for_path(
+    grad: &zpdf_display_list::GradientPaint,
+    path: &zpdf_display_list::Path,
+) -> Option<GradientFill> {
+    let zpdf_display_list::GradientKind::Linear { x0, y0, x1, y1 } = grad.kind else {
+        return None;
+    };
+    if grad.stops.len() < 2 {
+        return None;
+    }
+    let inv = grad.transform.inverse()?;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = dx * dx + dy * dy;
+    if ![x0, y0, x1, y1, len_sq].iter().all(|v| v.is_finite()) || len_sq <= 1e-12 {
+        return None;
+    }
+    let gx = (inv.a * dx + inv.b * dy) / len_sq;
+    let gy = (inv.c * dx + inv.d * dy) / len_sq;
+    let g0 = ((inv.e - x0) * dx + (inv.f - y0) * dy) / len_sq;
+    if !gx.is_finite() || !gy.is_finite() || !g0.is_finite() || gx.hypot(gy) <= 1e-12 {
+        return None;
+    }
+
+    // Compute exact page-space path bounding box.
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for elem in path.iter() {
+        let mut pts = [zpdf_core::Point::new(0.0, 0.0); 3];
+        let count = match elem {
+            zpdf_display_list::PathElement::MoveTo(p)
+            | zpdf_display_list::PathElement::LineTo(p) => {
+                pts[0] = p;
+                1
+            }
+            zpdf_display_list::PathElement::CurveTo(p1, p2, p3) => {
+                pts = [p1, p2, p3];
+                3
+            }
+            zpdf_display_list::PathElement::Close => 0,
+        };
+        for p in &pts[..count] {
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+    }
+    if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+
+    let corners = [
+        (min_x, min_y),
+        (max_x, min_y),
+        (max_x, max_y),
+        (min_x, max_y),
+    ];
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for (cx, cy) in corners {
+        let t = gx * cx + gy * cy + g0;
+        t_min = t_min.min(t);
+        t_max = t_max.max(t);
+    }
+    let t_span = t_max - t_min;
+    if !t_span.is_finite() || t_span <= 1e-12 {
+        return None;
+    }
+
+    let ang_deg = (-gy).atan2(gx).to_degrees().rem_euclid(360.0);
+    let angle_60000 = ((ang_deg * 60_000.0).round() as i32).rem_euclid(21_600_000);
+
+    let mut stops = Vec::with_capacity(grad.stops.len() + 2);
+    let (start_rgb, start_alpha) = sample_gradient_stops_rgba(&grad.stops, t_min);
+    stops.push(PptxGradientStop {
+        position_100000: 0,
+        rgb: start_rgb,
+        alpha: start_alpha,
+    });
+    for s in &grad.stops {
+        let off = s.offset as f64;
+        if off > t_min + 1e-6 && off < t_max - 1e-6 {
+            let pos = (((off - t_min) / t_span) * 100_000.0)
+                .round()
+                .clamp(0.0, 100_000.0) as u32;
+            stops.push(PptxGradientStop {
+                position_100000: pos,
+                rgb: color_to_rgb_u8(&s.color),
+                alpha: s.color.a.clamp(0.0, 1.0),
+            });
+        }
+    }
+    let (end_rgb, end_alpha) = sample_gradient_stops_rgba(&grad.stops, t_max);
+    stops.push(PptxGradientStop {
+        position_100000: 100_000,
+        rgb: end_rgb,
+        alpha: end_alpha,
+    });
+
+    Some(GradientFill { angle_60000, stops })
+}
+
 fn color_to_rgb_u8(c: &zpdf_display_list::Color) -> (u8, u8, u8) {
     let ch = |v: f32| {
         if v.is_finite() {
@@ -7897,6 +8100,13 @@ impl SoftMaskRebaser {
                     y_step: tiling.y_step,
                     matrix: self.map_matrix(tiling.matrix, dx, dy),
                     tiling_type: tiling.tiling_type,
+                }))
+            }
+            Paint::Gradient(grad) => {
+                Paint::Gradient(std::sync::Arc::new(zpdf_display_list::GradientPaint {
+                    kind: grad.kind,
+                    transform: self.map_matrix(grad.transform, dx, dy),
+                    stops: grad.stops.clone(),
                 }))
             }
             other => other.clone(),
@@ -23995,6 +24205,127 @@ mod export_tests {
         assert!(
             vert_span > 0 && horiz_span as f64 / vert_span as f64 > 3.2,
             "PPTX flattened ellipse stroke horizontal thickness ({horiz_span}) must be ~4x vertical ({vert_span})"
+        );
+    }
+
+    #[test]
+    fn pptx_emits_native_grad_fill_for_linear_gradient_and_flattens_radial() {
+        use zpdf_display_list::{FillRule, GradientKind, GradientPaint, GradientStop, Path};
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 100.0));
+        let mut rect = Path::new();
+        rect.rect(Rect::new(10.0, 10.0, 190.0, 90.0));
+        let lin_grad = std::sync::Arc::new(GradientPaint {
+            kind: GradientKind::Linear {
+                x0: 10.0,
+                y0: 50.0,
+                x1: 190.0,
+                y1: 50.0,
+            },
+            transform: zpdf_core::Matrix::identity(),
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Color::rgb(1.0, 0.0, 0.0),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Color::rgb(0.0, 0.0, 1.0),
+                },
+            ],
+        });
+        dl.push(RenderCommand::FillPath {
+            path: rect,
+            rule: FillRule::NonZero,
+            paint: Paint::Gradient(lin_grad),
+            alpha: 1.0,
+            overprint: None,
+        });
+
+        let (slide, _) = display_list_to_slide_internal(
+            &dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+            Some(zpdf_render_cpu::DEFAULT_RENDER_BUDGET),
+            None,
+        )
+        .expect("convert");
+        assert!(
+            matches!(
+                &slide.elements[0],
+                SlideElement::GradientFill { element, fill }
+                    if matches!(element.as_ref(), SlideElement::Rectangle { .. })
+                        && fill.angle_60000 == 0
+                        && fill.stops.len() == 2
+                        && fill.stops[0].rgb == (255, 0, 0)
+                        && fill.stops[1].rgb == (0, 0, 255)
+            ),
+            "linear gradient rectangle must export as native SlideElement::GradientFill, got {:?}",
+            slide.elements
+        );
+
+        let bytes = PptxWriter::new(PptxPresentation {
+            slides: vec![slide],
+            width_emu: pt_to_emu(200.0),
+            height_emu: pt_to_emu(100.0),
+        })
+        .write_to_bytes()
+        .expect("pptx zip");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("zip");
+        let xml = String::from_utf8(zip_entry(&mut archive, "ppt/slides/slide1.xml")).unwrap();
+        assert!(xml.contains("<a:gradFill"), "expected native <a:gradFill> in {xml}");
+        assert!(xml.contains("<a:lin ang=\"0\" scaled=\"0\"/>"), "{xml}");
+        assert!(xml.contains("val=\"FF0000\"") && xml.contains("val=\"0000FF\""), "{xml}");
+
+        // Radial gradient routes cleanly to raster fallback without error.
+        let mut rad_dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut sq = Path::new();
+        sq.rect(Rect::new(0.0, 0.0, 100.0, 100.0));
+        rad_dl.push(RenderCommand::FillPath {
+            path: sq,
+            rule: FillRule::NonZero,
+            paint: Paint::Gradient(std::sync::Arc::new(GradientPaint {
+                kind: GradientKind::Radial {
+                    x0: 50.0,
+                    y0: 50.0,
+                    r0: 0.0,
+                    x1: 50.0,
+                    y1: 50.0,
+                    r1: 50.0,
+                },
+                transform: zpdf_core::Matrix::identity(),
+                stops: vec![
+                    GradientStop {
+                        offset: 0.0,
+                        color: Color::rgb(1.0, 0.0, 0.0),
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: Color::rgb(0.0, 0.0, 1.0),
+                    },
+                ],
+            })),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let (rad_slide, _) = display_list_to_slide_internal(
+            &rad_dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+            Some(zpdf_render_cpu::DEFAULT_RENDER_BUDGET),
+            None,
+        )
+        .expect("convert radial");
+        assert!(
+            rad_slide
+                .elements
+                .iter()
+                .any(|e| matches!(e.base(), SlideElement::Image { .. })),
+            "radial gradient should flatten to raster image in PPTX"
         );
     }
 }

@@ -4299,6 +4299,7 @@ impl<'a> ContentInterpreter<'a> {
                     heap_bytes: 0,
                 },
                 lut: Vec::new(),
+                stops: Vec::new(),
                 extend_start: false,
                 extend_end: false,
                 to_page,
@@ -4383,6 +4384,7 @@ impl<'a> ContentInterpreter<'a> {
                 heap_bytes,
             },
             lut,
+            stops: Vec::new(),
             extend_start: false,
             extend_end: false,
             to_page,
@@ -4478,9 +4480,7 @@ impl<'a> ContentInterpreter<'a> {
             })
             .unwrap_or([0.0, 1.0]);
 
-        let mut lut = Vec::with_capacity(256);
-        for i in 0..256 {
-            let t = domain[0] + (i as f64 / 255.0) * (domain[1] - domain[0]);
+        let eval_rgb = |t: f64| -> [f32; 3] {
             let mut comps: Vec<f64> = Vec::new();
             if funcs.len() == 1 {
                 comps = funcs[0].eval(&[t]).unwrap_or_default();
@@ -4490,8 +4490,26 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
             let c = self.components_to_rgb(&cs, &comps);
-            lut.push([c.r, c.g, c.b]);
+            [c.r, c.g, c.b]
+        };
+
+        let mut lut = Vec::with_capacity(256);
+        for i in 0..256 {
+            let t = domain[0] + (i as f64 / 255.0) * (domain[1] - domain[0]);
+            lut.push(eval_rgb(t));
         }
+
+        let mut stitching_bounds = Vec::new();
+        for f in &funcs {
+            stitching_bounds.extend(f.stitching_bounds());
+        }
+        let stops = crate::shading::approximate_gradient_stops(
+            eval_rgb,
+            domain,
+            &stitching_bounds,
+            crate::shading::GRADIENT_STOP_TOLERANCE,
+        )
+        .unwrap_or_default();
 
         let (extend_start, extend_end) = dict
             .get_array("Extend")
@@ -4511,6 +4529,7 @@ impl<'a> ContentInterpreter<'a> {
         Some(ShadingDef {
             kind,
             lut,
+            stops,
             extend_start,
             extend_end,
             to_page,
@@ -4659,6 +4678,7 @@ impl<'a> ContentInterpreter<'a> {
         Some(ShadingDef {
             kind,
             lut,
+            stops: Vec::new(),
             extend_start,
             extend_end,
             to_page,
@@ -4843,6 +4863,7 @@ impl<'a> ContentInterpreter<'a> {
                 parametric,
             },
             lut: vec![mean],
+            stops: Vec::new(),
             extend_start: false,
             extend_end: false,
             to_page,
@@ -5291,7 +5312,69 @@ impl<'a> ContentInterpreter<'a> {
                 d
             }
         };
-        self.emit_shading_image(&def, region);
+        if !self.emit_shading_gradient_in_region(&def, region, self.current.fill_alpha) {
+            self.emit_shading_image(&def, region);
+        }
+    }
+
+    /// Try to emit a native [`Paint::Gradient`] fill over `region` (used by
+    /// `sh` and pattern-clipped text/regions). Returns `true` when emitted (or
+    /// when `/BBox` clips the shading to empty), `false` to fall back to the
+    /// rasterizer.
+    fn emit_shading_gradient_in_region(
+        &mut self,
+        def: &crate::shading::ShadingDef,
+        region: Rect,
+        alpha: f32,
+    ) -> bool {
+        if self.type3_glyph || self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
+            return false;
+        }
+        let mut target = region;
+        let mut bbox_clip_path: Option<Path> = None;
+        if let Some(sb) = def.bbox {
+            if sb.width() <= 0.0 || sb.height() <= 0.0 {
+                return true;
+            }
+            let mut p = Path::new();
+            p.rect(sb);
+            let mapped = p.map_points(|pt| pt.transform(&def.to_page));
+            let Some(bb) = Self::path_bounds(&mapped) else {
+                return true;
+            };
+            let x0 = target.x0.max(bb.x0);
+            let y0 = target.y0.max(bb.y0);
+            let x1 = target.x1.min(bb.x1);
+            let y1 = target.y1.min(bb.y1);
+            if x1 <= x0 || y1 <= y0 {
+                return true;
+            }
+            target = Rect::new(x0, y0, x1, y1);
+            bbox_clip_path = Some(mapped);
+        }
+        let Some(grad) = def.as_gradient_paint(target) else {
+            return false;
+        };
+        let clipped = bbox_clip_path.is_some();
+        if let Some(clip) = bbox_clip_path {
+            self.display_list.push(RenderCommand::PushClip {
+                path: clip,
+                rule: FillRule::NonZero,
+            });
+        }
+        let mut rect_path = Path::new();
+        rect_path.rect(target);
+        self.emit_painted(RenderCommand::FillPath {
+            path: rect_path,
+            rule: FillRule::NonZero,
+            paint: Paint::Gradient(grad),
+            alpha,
+            overprint: None,
+        });
+        if clipped {
+            self.display_list.push(RenderCommand::PopClip);
+        }
+        true
     }
 
     /// Rasterize `def` over `region` (in the current display list's coordinate
@@ -9825,6 +9908,19 @@ impl<'a> ContentInterpreter<'a> {
                         && (self.image_cache.is_some() || !self.active_type3_glyphs.is_empty())
                     {
                         if let Some(bounds) = Self::path_bounds(&outline) {
+                            if !self.type3_glyph && def.bbox.is_none() {
+                                if let Some(grad) = def.as_gradient_paint(bounds) {
+                                    let cmd = RenderCommand::FillPath {
+                                        path: outline,
+                                        rule: FillRule::NonZero,
+                                        paint: Paint::Gradient(grad),
+                                        alpha: self.current.stroke_alpha,
+                                        overprint: None,
+                                    };
+                                    self.emit_painted(cmd);
+                                    return;
+                                }
+                            }
                             let clip_idx = self.display_list.commands.len();
                             self.display_list.push(RenderCommand::PushClip {
                                 path: outline.clone(),
@@ -9913,6 +10009,19 @@ impl<'a> ContentInterpreter<'a> {
                         && (self.image_cache.is_some() || !self.active_type3_glyphs.is_empty())
                     {
                         if let Some(bounds) = Self::stroke_region_bounds(&page_path, &style) {
+                            if !self.type3_glyph && def.bbox.is_none() {
+                                if let Some(grad) = def.as_gradient_paint(bounds) {
+                                    let cmd = RenderCommand::StrokePath {
+                                        path: page_path,
+                                        style,
+                                        paint: Paint::Gradient(grad),
+                                        alpha: self.current.stroke_alpha,
+                                        overprint: None,
+                                    };
+                                    self.emit_painted(cmd);
+                                    return;
+                                }
+                            }
                             let clip_idx = self.display_list.commands.len();
                             self.display_list.push(RenderCommand::PushClipStroke {
                                 path: page_path.clone(),
@@ -10026,6 +10135,62 @@ impl<'a> ContentInterpreter<'a> {
                         && (self.image_cache.is_some() || !self.active_type3_glyphs.is_empty())
                     {
                         if let Some(bounds) = Self::path_bounds(&page_path) {
+                            // Native gradient fill when no /Background needs to
+                            // show outside /BBox and /Extend covers the shape.
+                            if !self.type3_glyph
+                                && (def.bbox.is_none() || def.background.is_none())
+                            {
+                                let mut target_bounds = bounds;
+                                let mut bbox_clip: Option<Path> = None;
+                                let mut bbox_empty = false;
+                                if let Some(sb) = def.bbox {
+                                    if sb.width() <= 0.0 || sb.height() <= 0.0 {
+                                        bbox_empty = true;
+                                    } else {
+                                        let mut p = Path::new();
+                                        p.rect(sb);
+                                        let mapped = p.map_points(|pt| pt.transform(&def.to_page));
+                                        if let Some(bb) = Self::path_bounds(&mapped) {
+                                            let x0 = target_bounds.x0.max(bb.x0);
+                                            let y0 = target_bounds.y0.max(bb.y0);
+                                            let x1 = target_bounds.x1.min(bb.x1);
+                                            let y1 = target_bounds.y1.min(bb.y1);
+                                            if x1 <= x0 || y1 <= y0 {
+                                                bbox_empty = true;
+                                            } else {
+                                                target_bounds = Rect::new(x0, y0, x1, y1);
+                                                bbox_clip = Some(mapped);
+                                            }
+                                        } else {
+                                            bbox_empty = true;
+                                        }
+                                    }
+                                }
+                                if bbox_empty {
+                                    return;
+                                }
+                                if let Some(grad) = def.as_gradient_paint(target_bounds) {
+                                    let has_bbox = bbox_clip.is_some();
+                                    if let Some(clip) = bbox_clip {
+                                        self.display_list.push(RenderCommand::PushClip {
+                                            path: clip,
+                                            rule: FillRule::NonZero,
+                                        });
+                                    }
+                                    let cmd = RenderCommand::FillPath {
+                                        path: page_path,
+                                        rule,
+                                        paint: Paint::Gradient(grad),
+                                        alpha: self.current.fill_alpha,
+                                        overprint: None,
+                                    };
+                                    self.emit_painted(cmd);
+                                    if has_bbox {
+                                        self.display_list.push(RenderCommand::PopClip);
+                                    }
+                                    return;
+                                }
+                            }
                             let push_clip = !self.clip_path_covers_current_bounds(&page_path);
                             let saved_elision_bounds = self.current.clip_elision_bounds;
                             let clip_idx = self.display_list.commands.len();
@@ -10090,6 +10255,17 @@ impl<'a> ContentInterpreter<'a> {
                     || (self.image_cache.is_none() && self.active_type3_glyphs.is_empty())
                 {
                     return false;
+                }
+                if def.bbox.is_none() || def.background.is_none() {
+                    let padded = Rect::new(
+                        bounds.x0.floor() - 1.0,
+                        bounds.y0.floor() - 1.0,
+                        bounds.x1.ceil() + 1.0,
+                        bounds.y1.ceil() + 1.0,
+                    );
+                    if self.emit_shading_gradient_in_region(def, padded, self.current.fill_alpha) {
+                        return true;
+                    }
                 }
                 self.emit_shading_image_for_pattern(def, bounds, self.current.fill_alpha)
             }
@@ -12272,7 +12448,25 @@ impl<'a> ContentInterpreter<'a> {
                             path: clip_path,
                             rule: FillRule::NonZero,
                         });
-                        self.emit_shading_image_for_pattern(&def, bounds, self.current.fill_alpha);
+                        let padded = Rect::new(
+                            bounds.x0.floor() - 1.0,
+                            bounds.y0.floor() - 1.0,
+                            bounds.x1.ceil() + 1.0,
+                            bounds.y1.ceil() + 1.0,
+                        );
+                        let emitted = (def.bbox.is_none() || def.background.is_none())
+                            && self.emit_shading_gradient_in_region(
+                                &def,
+                                padded,
+                                self.current.fill_alpha,
+                            );
+                        if !emitted {
+                            self.emit_shading_image_for_pattern(
+                                &def,
+                                bounds,
+                                self.current.fill_alpha,
+                            );
+                        }
                         self.display_list.push(RenderCommand::PopClip);
                         true
                     }
@@ -16372,6 +16566,7 @@ mod tests {
                 parametric: None,
             },
             lut: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+            stops: Vec::new(),
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),

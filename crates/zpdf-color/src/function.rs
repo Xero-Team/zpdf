@@ -539,6 +539,76 @@ impl PdfFunction {
         Some(out)
     }
 
+    /// Collect finite 1-D stitching breakpoints (in this function's input
+    /// domain) so gradient stop approximation honors piece boundaries and
+    /// discontinuities (including nested Type 3 stitching functions, capped at
+    /// 256 breakpoints).
+    pub fn stitching_bounds(&self) -> Vec<f64> {
+        const MAX_BREAKPOINTS: usize = 256;
+        let mut out = Vec::new();
+        self.collect_stitching_bounds(&mut out, MAX_BREAKPOINTS, 0);
+        out.retain(|v| v.is_finite());
+        out.sort_by(f64::total_cmp);
+        out.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+        out.truncate(MAX_BREAKPOINTS);
+        out
+    }
+
+    fn collect_stitching_bounds(&self, out: &mut Vec<f64>, limit: usize, depth: u32) {
+        if depth >= MAX_FUNCTION_DEPTH || out.len() >= limit {
+            return;
+        }
+        let FunctionKind::Stitching {
+            functions,
+            bounds,
+            encode,
+        } = &self.kind
+        else {
+            return;
+        };
+        let Some(&[d0, d1]) = self.domain.first() else {
+            return;
+        };
+        for &b in bounds {
+            if out.len() >= limit {
+                return;
+            }
+            if b.is_finite() && b > d0 && b < d1 {
+                out.push(b);
+            }
+        }
+        for (k, sub) in functions.iter().enumerate() {
+            if out.len() >= limit {
+                return;
+            }
+            let lo = if k == 0 { d0 } else { bounds[k - 1] };
+            let hi = if k == functions.len() - 1 {
+                d1
+            } else {
+                bounds[k]
+            };
+            let [e0, e1] = encode[k];
+            let de = e1 - e0;
+            if !lo.is_finite() || !hi.is_finite() || !de.is_finite() || de.abs() < f64::EPSILON {
+                continue;
+            }
+            let mut sub_bounds = Vec::new();
+            sub.collect_stitching_bounds(&mut sub_bounds, limit - out.len(), depth + 1);
+            for sb in sub_bounds {
+                if out.len() >= limit {
+                    return;
+                }
+                let u = (sb - e0) / de;
+                if u > 0.0 && u < 1.0 {
+                    let mapped = lo + u * (hi - lo);
+                    if mapped.is_finite() && mapped > d0 && mapped < d1 {
+                        out.push(mapped);
+                    }
+                }
+            }
+        }
+    }
+
     /// Approximate heap bytes owned by this function (including sampled lookup
     /// buffers, PostScript opcodes, and deduplicated shared stitching
     /// sub-functions). Used by content caches to enforce memory budgets.

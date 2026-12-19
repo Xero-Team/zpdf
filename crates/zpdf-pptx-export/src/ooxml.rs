@@ -221,6 +221,28 @@ impl PptxWriter {
     fn generate_shape_xml_with_alpha(&self, elem: &SlideElement, id: usize, alpha: f32) -> String {
         let alpha_pct = alpha_to_ooxml_pct(alpha);
         match elem {
+            SlideElement::GradientFill { element, fill } => {
+                let mut gs_xml = String::new();
+                for stop in &fill.stops {
+                    let stop_alpha = if stop.alpha.is_finite() {
+                        (alpha * stop.alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let stop_pct = alpha_to_ooxml_pct(stop_alpha);
+                    gs_xml.push_str(&format!(
+                        "              <a:gs pos=\"{}\">{}</a:gs>\n",
+                        stop.position_100000.min(100_000),
+                        srgb_clr_xml(stop.rgb, stop_pct)
+                    ));
+                }
+                let grad_xml = format!(
+                    "          <a:gradFill rotWithShape=\"1\">\n            <a:gsLst>\n{gs_xml}            </a:gsLst>\n            <a:lin ang=\"{}\" scaled=\"0\"/>\n          </a:gradFill>\n",
+                    fill.angle_60000.rem_euclid(21_600_000)
+                );
+                self.generate_shape_xml_with_alpha(element, id, alpha)
+                    .replacen("          <a:noFill/>\n", &grad_xml, 1)
+            }
             SlideElement::Transformed {
                 element,
                 rotation_degrees,
