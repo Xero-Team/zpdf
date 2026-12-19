@@ -14,6 +14,11 @@
   patterns must include the new field or use `..`. (#159)
 - Exhaustive matches on `zpdf_content::shading::ShadingKind` must handle
   the new `Function` variant for Type 1 shadings. (#161)
+- **Breaking (`zpdf-content`, pre-1.0):** `shading::ShadingDef` adds
+  `background: Option<[f32; 3]>` and `shading::ShadingKind::Mesh` adds
+  `parametric: Option<MeshParametricEval>`. Replace `MeshVertex { rgb, .. }`
+  with `MeshVertex { color: MeshColor::Rgb(rgb), .. }` for Gouraud colours
+  or use `MeshColor::Parameter(t)` for a decoded `f64` input. (#162)
 
 ### Content and rendering (`zpdf-content`)
 
@@ -28,6 +33,17 @@
   opacity. Type 3 glyphs retain stream-backed tint transforms, including
   stitching functions, for standalone replay. Separation and
   DeviceN spaces with only `/None` colorants produce no marks. (#161)
+- Interpolate the scalar `/Function` parameter `t` across mesh shadings
+  (Types 4–7) and evaluate `/Function` per rasterized pixel (with a per-row
+  cache) instead of pre-resolving vertex RGBs, preserving intermediate colours
+  for stitching and non-linear functions per ISO 32000-1 §8.7.4.5.5–§8.7.4.5.8.
+  Scale expensive meshes to fit the evaluation budget. (#162)
+- Honour shading dictionary `/Background` when painted as a `PatternType 2`
+  shading pattern (while keeping `sh` unaffected per ISO 32000-1 Table 78 Note
+  1). For Types 2–7, apply `/BBox` as an antialiased vector clip to the
+  shading layer, leaving the background visible outside the box. Apply the
+  outer shape coverage and fill or stroke opacity once to the composed
+  pattern. (#162)
 
 ### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
 

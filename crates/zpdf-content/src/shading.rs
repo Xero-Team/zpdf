@@ -4,13 +4,84 @@
 //! A [`ShadingDef`] is built by the interpreter (which resolves the PDF
 //! objects and colorspace) and holds either a pre-sampled 256-entry RGB lookup
 //! (for axial/radial shadings), a 2-input function sampler (for Type 1
-//! function-based shadings), or page-space Gouraud triangles (for Types 4–7
-//! meshes). [`rasterize`] renders it into an RGBA buffer covering a page-space
-//! rectangle, which the backends draw through the ordinary image pipeline.
+//! function-based shadings), or mesh triangles with RGB colours or
+//! function parameters (Types 4–7). [`rasterize`] renders it into an RGBA
+//! buffer covering a page-space rectangle, which the backends draw through
+//! the ordinary image pipeline.
 
 use std::sync::Arc;
 
 use zpdf_core::{Matrix, Rect};
+
+/// Evaluates a 1-input mesh shading `/Function` + color space at an
+/// interpolated parametric value `t` into display RGB `[r, g, b]` in `0.0..=1.0`.
+#[derive(Clone)]
+pub struct MeshParametricEval {
+    func: Arc<dyn Fn(f64) -> [f32; 3] + Send + Sync>,
+    heap_bytes: usize,
+    work_per_eval: u64,
+}
+
+impl MeshParametricEval {
+    pub fn new(f: impl Fn(f64) -> [f32; 3] + Send + Sync + 'static) -> Self {
+        Self::with_accounting(f, 0, 1)
+    }
+
+    pub fn with_accounting(
+        f: impl Fn(f64) -> [f32; 3] + Send + Sync + 'static,
+        heap_bytes: usize,
+        work_per_eval: u64,
+    ) -> Self {
+        Self {
+            func: Arc::new(f),
+            heap_bytes,
+            work_per_eval: work_per_eval.max(1),
+        }
+    }
+
+    pub fn eval(&self, t: f64) -> [f32; 3] {
+        (self.func)(t)
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.heap_bytes
+            .saturating_add(std::mem::size_of_val(self.func.as_ref()))
+    }
+
+    pub fn work_per_eval(&self) -> u64 {
+        self.work_per_eval
+    }
+
+    /// The solid fallback is only an approximation. Sample evenly across
+    /// the mesh, bounding both sample count and work before rasterization.
+    pub(crate) fn sampled_mean(&self, triangles: &[MeshTriangle]) -> [f32; 3] {
+        const MAX_SAMPLES: u64 = 256;
+        const MAX_WORK: u64 = 65_536;
+        let vertices = triangles.len() as u64 * 3;
+        let count = vertices.min(MAX_SAMPLES).min(MAX_WORK / self.work_per_eval);
+        if count == 0 {
+            return [0.5; 3];
+        }
+        let mut sum = [0.0f64; 3];
+        for i in 0..count {
+            let index = ((2 * i + 1) * triangles.len() as u64 / (2 * count)) as usize;
+            // Rotate corners so a regular stride cannot always hit vertex 0.
+            let MeshColor::Parameter(t) = triangles[index].v[i as usize % 3].color else {
+                return [0.5; 3];
+            };
+            for (total, channel) in sum.iter_mut().zip(self.eval(t)) {
+                *total += f64::from(channel);
+            }
+        }
+        sum.map(|v| (v / count as f64) as f32)
+    }
+}
+
+impl std::fmt::Debug for MeshParametricEval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MeshParametricEval(..)")
+    }
+}
 
 type SampleFn = dyn Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync;
 
@@ -22,8 +93,6 @@ pub struct FunctionShadingSampler {
     // may trigger a solid fallback.
     sample: Option<Arc<SampleFn>>,
     max_samples: u64,
-    /// Pattern-only `/Background` converted to display RGB.
-    pub(crate) background: Option<[f32; 3]>,
 }
 
 impl FunctionShadingSampler {
@@ -31,7 +100,6 @@ impl FunctionShadingSampler {
         Self {
             sample: Some(Arc::new(f)),
             max_samples: MAX_RASTER_PIXELS,
-            background: None,
         }
     }
 
@@ -39,7 +107,6 @@ impl FunctionShadingSampler {
         Self {
             sample: None,
             max_samples: MAX_RASTER_PIXELS,
-            background: None,
         }
     }
 
@@ -126,6 +193,10 @@ pub struct ShadingDef {
     /// in the shading's own coordinate space (mapped by `to_page` when
     /// painted as a temporary clipping boundary).
     pub bbox: Option<Rect>,
+    /// Optional `/Background` RGB colour from the shading dictionary
+    /// (ISO 32000-1 Table 78). Applied only when the shading is painted as part
+    /// of a shading pattern (`PatternType 2`), never for direct `sh`.
+    pub background: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,21 +226,32 @@ pub enum ShadingKind {
         r1: f64,
     },
     /// Types 4–7 (free-form/lattice Gouraud meshes, Coons/tensor patches):
-    /// pre-tessellated triangles already transformed into **page space**, each
-    /// vertex carrying its resolved RGB. Rasterized by Gouraud interpolation
-    /// rather than the LUT path (`lut` holds the mean colour for the
-    /// pattern-stroke fallback; `to_page`/`extend_*` are unused).
+    /// pre-tessellated triangles already transformed into **page space**.
+    /// When `parametric` is `None`, each vertex carries resolved RGB and
+    /// rasterization Gouraud-interpolates RGB. When `parametric` is `Some`,
+    /// each vertex carries its decoded scalar parameter `t` and
+    /// rasterization interpolates `t` per pixel before evaluating `/Function`
+    /// (ISO 32000-1 §8.7.4.5.5–§8.7.4.5.8).
     Mesh {
         triangles: Vec<MeshTriangle>,
+        parametric: Option<MeshParametricEval>,
     },
 }
 
-/// A mesh-shading vertex: page-space position with resolved RGB.
+/// All vertices of a mesh use the same variant, selected by its `/Function`.
+#[derive(Debug, Clone, Copy)]
+pub enum MeshColor {
+    Rgb([f32; 3]),
+    /// Preserve decoded precision at discontinuities in stitching functions.
+    Parameter(f64),
+}
+
+/// A mesh-shading vertex with page-space position and colour or parameter.
 #[derive(Debug, Clone, Copy)]
 pub struct MeshVertex {
     pub x: f32,
     pub y: f32,
-    pub rgb: [f32; 3],
+    pub color: MeshColor,
 }
 
 /// A mesh-shading triangle (three Gouraud-shaded vertices).
@@ -179,22 +261,55 @@ pub struct MeshTriangle {
 }
 
 impl ShadingDef {
+    /// Size the image for one full pass of a parametric mesh. Overlapping
+    /// triangles still pay the per-evaluation cost during rasterization.
+    pub(crate) fn fit_raster_to_budget(&self, w: u32, h: u32) -> (u32, u32) {
+        let ShadingKind::Mesh {
+            parametric: Some(eval),
+            ..
+        } = &self.kind
+        else {
+            return (w, h);
+        };
+        let samples = (MAX_MESH_PARAMETRIC_WORK / eval.work_per_eval()).max(1);
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels <= samples {
+            return (w, h);
+        }
+        let scale = (samples as f64 / pixels as f64).sqrt();
+        // If the shorter axis rounds up to one pixel, the longer axis alone
+        // must fit the sample allowance.
+        let fit = |n: u32| ((f64::from(n) * scale) as u32).clamp(1, samples as u32);
+        (fit(w), fit(h))
+    }
+
     pub(crate) fn produces_no_marks(&self) -> bool {
         matches!(&self.kind, ShadingKind::Function { sampler, .. } if sampler.sample.is_none())
     }
 
-    /// Approximate heap bytes held: the colour LUT plus any mesh triangles or
-    /// Type 1 function data.
+    /// Approximate bytes retained by the LUT, mesh triangles and function samplers.
     pub fn heap_bytes(&self) -> usize {
         let extra = match &self.kind {
-            ShadingKind::Mesh { triangles } => {
-                triangles.capacity() * std::mem::size_of::<MeshTriangle>()
-            }
+            ShadingKind::Mesh {
+                triangles,
+                parametric,
+            } => triangles
+                .capacity()
+                .saturating_mul(std::mem::size_of::<MeshTriangle>())
+                .saturating_add(
+                    parametric
+                        .as_ref()
+                        .map_or(0, MeshParametricEval::heap_bytes),
+                ),
             ShadingKind::Function { heap_bytes, .. } => *heap_bytes,
             _ => 0,
         };
         std::mem::size_of::<Self>()
-            .saturating_add(self.lut.capacity() * std::mem::size_of::<[f32; 3]>())
+            .saturating_add(
+                self.lut
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<[f32; 3]>()),
+            )
             .saturating_add(extra)
     }
 
@@ -216,7 +331,7 @@ impl ShadingDef {
                 h = h.div_ceil(2);
             }
         }
-        (w, h)
+        self.fit_raster_to_budget(w, h)
     }
 
     fn transform_rect_bounds(r: Rect, m: &Matrix) -> Option<Rect> {
@@ -245,9 +360,7 @@ impl ShadingDef {
     /// the paint, padded slightly to keep a transparent outer border.
     pub fn finite_geometry_bounds(&self) -> Option<Rect> {
         let raw = match &self.kind {
-            ShadingKind::Function { sampler, .. } if sampler.background.is_none() => {
-                self.coords_bounds()?
-            }
+            ShadingKind::Function { .. } if self.background.is_none() => self.coords_bounds()?,
             ShadingKind::Radial {
                 x0,
                 y0,
@@ -270,7 +383,7 @@ impl ShadingDef {
                 );
                 Self::transform_rect_bounds(local, &self.to_page)?
             }
-            ShadingKind::Mesh { triangles } => {
+            ShadingKind::Mesh { triangles, .. } => {
                 let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
                 let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
                 for tri in triangles {
@@ -457,12 +570,18 @@ impl ShadingDef {
 
 /// Rasterize the shading into a `w`×`h` premultiplied-RGBA buffer covering
 /// the page-space rect `region` (row 0 = top edge, i.e. `region.y1`).
+/// The interpreter paints pattern backgrounds and clips the shading to its
+/// `/BBox` in the display list so edges are antialiased at device resolution.
 /// Returns `None` for a singular transform or an exceeded pixel or work limit.
 pub fn rasterize(def: &ShadingDef, region: Rect, w: u32, h: u32) -> Option<Vec<u8>> {
-    // Mesh shadings carry their own page-space geometry — Gouraud-rasterize the
+    // Mesh shadings carry their own page-space geometry — rasterize the
     // triangles directly instead of inverse-mapping a parametric ramp.
-    if let ShadingKind::Mesh { triangles } = &def.kind {
-        return rasterize_mesh(triangles, region, w, h);
+    if let ShadingKind::Mesh {
+        triangles,
+        parametric,
+    } = &def.kind
+    {
+        return rasterize_mesh(triangles, parametric.as_ref(), region, w, h);
     }
     // Function-based (Type 1) shadings map pixel centers through
     // `(to_page * matrix)^-1` into `/Domain` and evaluate the 2-input function.
@@ -473,7 +592,15 @@ pub fn rasterize(def: &ShadingDef, region: Rect, w: u32, h: u32) -> Option<Vec<u
         ..
     } = &def.kind
     {
-        return rasterize_function(*domain, &def.to_page.concat(matrix), sampler, region, w, h);
+        return rasterize_function(
+            *domain,
+            &def.to_page.concat(matrix),
+            sampler,
+            def.background,
+            region,
+            w,
+            h,
+        );
     }
     let inv = def.to_page.inverse()?;
     let mut buf = vec![0u8; rgba_len(w, h)?];
@@ -527,6 +654,7 @@ fn rasterize_function(
     domain: [f64; 4],
     domain_to_page: &Matrix,
     sampler: &FunctionShadingSampler,
+    background: Option<[f32; 3]>,
     region: Rect,
     w: u32,
     h: u32,
@@ -545,7 +673,7 @@ fn rasterize_function(
     for (pixel, input) in pixels.iter_mut().zip(inputs) {
         let rgb = match input {
             Some((x, y)) => sampler.eval(x, y),
-            None => sampler.background,
+            None => background,
         };
         if let Some(rgb) = rgb {
             pixel[0] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -557,19 +685,25 @@ fn rasterize_function(
     Some(buf)
 }
 
-/// Gouraud-rasterize page-space `triangles` into a `w`×`h` premultiplied-RGBA
-/// buffer covering page-space `region` (row 0 = top). Every covered pixel is
-/// opaque, so straight RGB equals premultiplied.
-fn rasterize_mesh(triangles: &[MeshTriangle], region: Rect, w: u32, h: u32) -> Option<Vec<u8>> {
+/// Gouraud- or parametric-rasterize page-space `triangles` into a `w`×`h`
+/// premultiplied-RGBA buffer covering page-space `region` (row 0 = top). Every
+/// covered pixel is opaque, so straight RGB equals premultiplied.
+fn rasterize_mesh(
+    triangles: &[MeshTriangle],
+    parametric: Option<&MeshParametricEval>,
+    region: Rect,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; rgba_len(w, h)?];
     let (rw, rh) = (region.width(), region.height());
     if rw <= 0.0 || rh <= 0.0 || w == 0 || h == 0 {
         return Some(buf);
     }
-    let to_px = |x: f32, y: f32| -> (f32, f32) {
+    let to_px = |x: f32, y: f32| {
         (
-            ((x as f64 - region.x0) / rw * w as f64) as f32,
-            ((region.y1 - y as f64) / rh * h as f64) as f32,
+            (x as f64 - region.x0) / rw * w as f64,
+            (region.y1 - y as f64) / rh * h as f64,
         )
     };
     // Each triangle scans its clipped bounding box, so a mesh of large
@@ -577,8 +711,17 @@ fn rasterize_mesh(triangles: &[MeshTriangle], region: Rect, w: u32, h: u32) -> O
     // Real meshes cover the raster a few times over; stop past a budget.
     let budget = u64::from(w) * u64::from(h) * MESH_COVERAGE_BUDGET;
     let mut scanned = 0u64;
+    let mut remaining_work = MAX_MESH_PARAMETRIC_WORK;
     for tri in triangles {
-        scanned = scanned.saturating_add(raster_triangle(&mut buf, w, h, tri, &to_px));
+        let Some(tri_scanned) =
+            raster_triangle(&mut buf, w, h, tri, parametric, &mut remaining_work, &to_px)
+        else {
+            tracing::warn!(
+                "mesh shading exceeded parametric evaluation work budget ({MAX_MESH_PARAMETRIC_WORK}); dropping"
+            );
+            return None;
+        };
+        scanned = scanned.saturating_add(tri_scanned);
         if scanned > budget {
             tracing::warn!(
                 "mesh shading scanned over {MESH_COVERAGE_BUDGET}x its raster; dropping"
@@ -591,6 +734,9 @@ fn rasterize_mesh(triangles: &[MeshTriangle], region: Rect, w: u32, h: u32) -> O
 
 /// Times a mesh shading may scan its raster in total (see [`rasterize_mesh`]).
 const MESH_COVERAGE_BUDGET: u64 = 64;
+/// Aggregate weighted evaluation-work ceiling for parametric `/Function` mesh
+/// shadings so adversarial Type 4 calculator functions cannot stall rasterization.
+const MAX_MESH_PARAMETRIC_WORK: u64 = 16_000_000;
 
 fn rgba_len(w: u32, h: u32) -> Option<usize> {
     let pixels = u64::from(w).checked_mul(u64::from(h))?;
@@ -600,59 +746,56 @@ fn rgba_len(w: u32, h: u32) -> Option<usize> {
     usize::try_from(pixels.checked_mul(4)?).ok()
 }
 
-/// Scanline-fill one triangle with barycentric RGB interpolation. The top-left
-/// fill rule ensures pixels on a shared edge are painted by exactly one of the
-/// two adjacent triangles (no seams, no double blend). Returns the number of
-/// pixels scanned (the triangle's bounding box within the raster).
+/// Scanline-fill one triangle with barycentric RGB or parametric `/Function`
+/// interpolation. The top-left fill rule ensures pixels on a shared edge are
+/// painted by exactly one of the two adjacent triangles (no seams, no double
+/// blend). Returns the number of pixels scanned (the triangle's bounding box
+/// within the raster).
 fn raster_triangle(
     buf: &mut [u8],
     w: u32,
     h: u32,
     tri: &MeshTriangle,
-    to_px: &impl Fn(f32, f32) -> (f32, f32),
-) -> u64 {
-    let p = [
-        to_px(tri.v[0].x, tri.v[0].y),
-        to_px(tri.v[1].x, tri.v[1].y),
-        to_px(tri.v[2].x, tri.v[2].y),
-    ];
-    let c = [tri.v[0].rgb, tri.v[1].rgb, tri.v[2].rgb];
-    let minx = p
-        .iter()
-        .map(|q| q.0)
-        .fold(f32::INFINITY, f32::min)
-        .floor()
-        .max(0.0) as i32;
-    let maxx = p
-        .iter()
-        .map(|q| q.0)
-        .fold(f32::NEG_INFINITY, f32::max)
-        .ceil()
-        .min(w as f32) as i32;
-    let miny = p
-        .iter()
-        .map(|q| q.1)
-        .fold(f32::INFINITY, f32::min)
-        .floor()
-        .max(0.0) as i32;
-    let maxy = p
-        .iter()
-        .map(|q| q.1)
-        .fold(f32::NEG_INFINITY, f32::max)
-        .ceil()
-        .min(h as f32) as i32;
+    parametric: Option<&MeshParametricEval>,
+    remaining_work: &mut u64,
+    to_px: &impl Fn(f32, f32) -> (f64, f64),
+) -> Option<u64> {
+    use MeshColor::{Parameter, Rgb};
+    let p = tri.v.map(|v| to_px(v.x, v.y));
+    let (c, parameters) = match (tri.v.map(|v| v.color), parametric) {
+        ([Rgb(a), Rgb(b), Rgb(c)], None) => ([a, b, c], None),
+        ([Parameter(a), Parameter(b), Parameter(c)], Some(eval)) => {
+            ([[0.0; 3]; 3], Some((eval, a, b - a, c - a)))
+        }
+        _ => return Some(0), // Inconsistent vertex data in a caller-built mesh.
+    };
+    // Scan only pixels whose centres lie in the closed bounding box.
+    // Rounding out to whole pixels charges every subpixel triangle at
+    // least once, even when a resized raster cannot sample it at all.
+    let candidates = |a: f64, b: f64, c: f64, limit: u32| {
+        let first = (a.min(b).min(c) - 0.5).ceil();
+        let end = (a.max(b).max(c) - 0.5).floor() + 1.0;
+        (first as u32).min(limit)..(end as u32).min(limit)
+    };
+    let xs = candidates(p[0].0, p[1].0, p[2].0, w);
+    let ys = candidates(p[0].1, p[1].1, p[2].1, h);
     let area = edge(p[0], p[1], p[2]);
-    if area.abs() < 1e-7 {
-        return 0; // degenerate
+    if xs.is_empty() || ys.is_empty() || !area.is_finite() || area.abs() < 1e-7 {
+        return Some(0);
     }
-    let scanned = (maxx - minx).max(0) as u64 * (maxy - miny).max(0) as u64;
+    let scanned = xs.len() as u64 * ys.len() as u64;
     let inv = 1.0 / area;
-    // An edge a→b is a "top or left" edge (its zero-coverage pixels are filled).
-    let tl = |a: (f32, f32), b: (f32, f32)| -> bool { a.1 > b.1 || (a.1 == b.1 && a.0 < b.0) };
+    // Account for opposite winding so only one triangle owns a shared edge.
+    let tl = |a: (f64, f64), b: (f64, f64)| -> bool {
+        (a.1 > b.1 || (a.1 == b.1 && a.0 < b.0)) == (area > 0.0)
+    };
     let (tl0, tl1, tl2) = (tl(p[1], p[2]), tl(p[2], p[0]), tl(p[0], p[1]));
-    for y in miny..maxy {
-        for x in minx..maxx {
-            let s = (x as f32 + 0.5, y as f32 + 0.5);
+    for y in ys {
+        // One-entry per-row cache avoids re-evaluating `/Function` on constant
+        // parameter spans.
+        let mut row_cache: Option<(u64, [f32; 3])> = None;
+        for x in xs.clone() {
+            let s = (x as f64 + 0.5, y as f64 + 0.5);
             let w0 = edge(p[1], p[2], s);
             let w1 = edge(p[2], p[0], s);
             let w2 = edge(p[0], p[1], s);
@@ -668,10 +811,30 @@ fn raster_triangle(
             if !inside {
                 continue;
             }
-            let (b0, b1, b2) = (w0 * inv, w1 * inv, w2 * inv);
-            let r = b0 * c[0][0] + b1 * c[1][0] + b2 * c[2][0];
-            let g = b0 * c[0][1] + b1 * c[1][1] + b2 * c[2][1];
-            let bl = b0 * c[0][2] + b1 * c[1][2] + b2 * c[2][2];
+            let [r, g, bl] = if let Some((eval, base, d1, d2)) = parameters {
+                let t = base + (w1 * inv) * d1 + (w2 * inv) * d2;
+                let bits = t.to_bits();
+                match row_cache {
+                    Some((prev_bits, rgb)) if prev_bits == bits => rgb,
+                    _ => {
+                        let cost = eval.work_per_eval();
+                        if *remaining_work < cost {
+                            return None;
+                        }
+                        *remaining_work -= cost;
+                        let rgb = eval.eval(t);
+                        row_cache = Some((bits, rgb));
+                        rgb
+                    }
+                }
+            } else {
+                let [b0, b1, b2] = [w0, w1, w2].map(|w| (w * inv) as f32);
+                [
+                    b0 * c[0][0] + b1 * c[1][0] + b2 * c[2][0],
+                    b0 * c[0][1] + b1 * c[1][1] + b2 * c[2][1],
+                    b0 * c[0][2] + b1 * c[1][2] + b2 * c[2][2],
+                ]
+            };
             let o = ((y as usize) * (w as usize) + x as usize) * 4;
             buf[o] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
             buf[o + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -679,12 +842,12 @@ fn raster_triangle(
             buf[o + 3] = 255;
         }
     }
-    scanned
+    Some(scanned)
 }
 
 /// Signed area (×2) of triangle `a,b,c` — the edge function for `c` against `a→b`.
 #[inline]
-fn edge(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+fn edge(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
     (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
 }
 
@@ -707,6 +870,7 @@ mod tests {
             extend_end: extend.1,
             to_page: Matrix::identity(),
             bbox: None,
+            background: None,
         }
     }
 
@@ -807,29 +971,31 @@ mod tests {
                 MeshVertex {
                     x: 0.0,
                     y: 0.0,
-                    rgb: [1.0, 0.0, 0.0],
+                    color: MeshColor::Rgb([1.0, 0.0, 0.0]),
                 },
                 MeshVertex {
                     x: 1.0,
                     y: 0.0,
-                    rgb: [0.0, 1.0, 0.0],
+                    color: MeshColor::Rgb([0.0, 1.0, 0.0]),
                 },
                 MeshVertex {
                     x: 0.0,
                     y: 1.0,
-                    rgb: [0.0, 0.0, 1.0],
+                    color: MeshColor::Rgb([0.0, 0.0, 1.0]),
                 },
             ],
         };
         let def = ShadingDef {
             kind: ShadingKind::Mesh {
                 triangles: vec![tri],
+                parametric: None,
             },
             lut: vec![[0.33, 0.33, 0.33]],
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
             bbox: None,
+            background: None,
         };
         let buf = rasterize(&def, Rect::new(0.0, 0.0, 1.0, 1.0), 4, 4).unwrap();
         // Bottom-left pixel (page near (0,0)) sits by the red corner: opaque & red-dominant.
@@ -843,6 +1009,70 @@ mod tests {
     }
 
     #[test]
+    fn mesh_fallback_samples_the_whole_mesh_with_bounded_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tri = |t| MeshTriangle {
+            v: [MeshVertex {
+                x: 0.0,
+                y: 0.0,
+                color: MeshColor::Parameter(t),
+            }; 3],
+        };
+        let mut mesh = vec![tri(0.0); 1_024];
+        mesh[512..].fill(tri(1.0));
+        for (cost, expected_calls) in [(1, 256), (8_192, 8), (u64::MAX, 0)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            let eval = MeshParametricEval::with_accounting(
+                move |t| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    [t as f32; 3]
+                },
+                0,
+                cost,
+            );
+            assert_eq!(eval.sampled_mean(&mesh), [0.5; 3]);
+            assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
+        }
+
+        let mut repeated = tri(0.0);
+        repeated.v[0].color = MeshColor::Parameter(1.0);
+        mesh.fill(repeated);
+        let eval = MeshParametricEval::new(|t| [t as f32; 3]);
+        assert!((eval.sampled_mean(&mesh)[0] - 1.0 / 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn thin_mesh_fits_the_work_budget_but_overdraw_still_stops() {
+        let tri = MeshTriangle {
+            v: [(-1.0, -1.0), (4.0, -1.0), (-1.0, 4.0)].map(|(x, y)| MeshVertex {
+                x,
+                y,
+                color: MeshColor::Parameter(f64::from(x)),
+            }),
+        };
+        let eval =
+            MeshParametricEval::with_accounting(|_| [1.0; 3], 0, MAX_MESH_PARAMETRIC_WORK / 4);
+        let mut def = ramp_def(
+            ShadingKind::Mesh {
+                triangles: vec![tri],
+                parametric: Some(eval),
+            },
+            (false, false),
+        );
+        assert_eq!(def.fit_raster_to_budget(768, 1), (4, 1));
+        assert_eq!(def.fit_raster_to_budget(1, 768), (1, 4));
+        assert_eq!(def.fit_raster_to_budget(2, 2), (2, 2));
+        let region = Rect::new(0.0, 0.0, 1.0, 1.0);
+        assert!(rasterize(&def, region, 4, 1).is_some());
+        if let ShadingKind::Mesh { triangles, .. } = &mut def.kind {
+            triangles.push(tri);
+        }
+        assert!(rasterize(&def, region, 4, 1).is_none());
+    }
+
+    #[test]
     fn mesh_rasterization_stops_at_its_coverage_budget() {
         // Every triangle covers the whole raster; the first 65 (the budget is
         // exceeded by the 65th) are red, the rest green.
@@ -851,29 +1081,33 @@ mod tests {
                 MeshVertex {
                     x: -10.0,
                     y: -10.0,
-                    rgb,
+                    color: MeshColor::Rgb(rgb),
                 },
                 MeshVertex {
                     x: 30.0,
                     y: -10.0,
-                    rgb,
+                    color: MeshColor::Rgb(rgb),
                 },
                 MeshVertex {
                     x: -10.0,
                     y: 30.0,
-                    rgb,
+                    color: MeshColor::Rgb(rgb),
                 },
             ],
         };
         let mut triangles = vec![tri([1.0, 0.0, 0.0]); MESH_COVERAGE_BUDGET as usize + 1];
         triangles.extend(std::iter::repeat_n(tri([0.0, 1.0, 0.0]), 100_000));
         let def = ShadingDef {
-            kind: ShadingKind::Mesh { triangles },
+            kind: ShadingKind::Mesh {
+                triangles,
+                parametric: None,
+            },
             lut: vec![[0.0, 0.0, 0.0]],
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
             bbox: None,
+            background: None,
         };
         assert!(rasterize(&def, Rect::new(0.0, 0.0, 1.0, 1.0), 16, 16).is_none());
     }
@@ -941,7 +1175,6 @@ mod tests {
             Some([0.0, 0.0, 1.0])
         });
         sampler.max_samples = 8;
-        sampler.background = Some([1.0, 0.0, 0.0]);
         // A diagonal strip covers eight pixel centres in the 8×8 grid,
         // even though its axis-aligned bounds cover the entire region.
         let mut def = ramp_def(
@@ -953,6 +1186,7 @@ mod tests {
             },
             (false, false),
         );
+        def.background = Some([1.0, 0.0, 0.0]);
         def.to_page = Matrix::translate(2.0, 3.0);
         let region = Rect::new(2.0, 3.0, 10.0, 11.0);
         assert_eq!(def.limit_raster_size(region, 16, 16), (8, 8));
@@ -986,6 +1220,7 @@ mod tests {
             extend_end: false,
             to_page: Matrix::identity(),
             bbox: None,
+            background: None,
         };
         let buf = rasterize(&def, Rect::new(0.0, 0.0, 100.0, 100.0), 100, 100).unwrap();
         let px = |x: usize, y: usize| -> [u8; 4] {
