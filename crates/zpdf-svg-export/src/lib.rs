@@ -138,6 +138,50 @@ pub fn display_list_to_svg(
     svg
 }
 
+/// An already isolated group can carry its inherited clip and stroke mask
+/// once, after its children have been composited. Non-isolated groups leave
+/// them on each draw so blend modes still see the page backdrop.
+#[derive(Clone, Copy, Default)]
+struct GroupPlacement {
+    inherited: Option<(Option<u32>, Option<u32>)>,
+    soft_mask: Option<u32>,
+}
+
+impl GroupPlacement {
+    fn take(writer: &mut SvgWriter<'_>, isolated: bool, soft_mask: Option<u32>) -> Self {
+        Self {
+            inherited: isolated.then(|| (writer.clip.take(), writer.stroke_mask.take())),
+            soft_mask,
+        }
+    }
+
+    fn restore(self, writer: &mut SvgWriter<'_>) {
+        if let Some((clip, stroke)) = self.inherited {
+            writer.clip = clip;
+            writer.stroke_mask = stroke;
+        }
+    }
+
+    /// Finish an open group tag. SVG permits only one mask attribute per
+    /// element, so an extra group carries the stroke when both masks exist.
+    fn write_body(self, out: &mut String, body: &str) {
+        let (clip, stroke) = self.inherited.unwrap_or_default();
+        if let Some(id) = clip {
+            let _ = write!(out, " clip-path=\"url(#c{id})\"");
+        }
+        if let Some(id) = self.soft_mask.or(stroke) {
+            let _ = write!(out, " mask=\"url(#m{id})\"");
+        }
+        out.push_str(">\n");
+        if let (Some(_), Some(id)) = (self.soft_mask, stroke) {
+            let _ = writeln!(out, "<g mask=\"url(#m{id})\">{body}</g>");
+        } else {
+            out.push_str(body);
+        }
+        out.push_str("</g>\n");
+    }
+}
+
 /// A structural frame opened by a Push* command.
 ///
 /// Clips are NOT emitted as `<g clip-path>` wrappers: in CSS/SVG compositing a
@@ -146,7 +190,8 @@ pub fn display_list_to_svg(
 /// page — PDF clips don't isolate. Instead the active clip is tracked as a
 /// chain of `<clipPath>` defs (intersected via `clip-path` on the `clipPath`
 /// element itself) and referenced from every painted element, which keeps
-/// blend groups siblings of their true backdrop. Clip frames record the state
+/// blend groups siblings of their true backdrop. Already isolated groups take
+/// their inherited clip via [`GroupPlacement`]. Clip frames record the state
 /// to restore on the matching pop.
 enum Frame<'a> {
     Clip {
@@ -160,7 +205,7 @@ enum Frame<'a> {
         blend_mode: BlendMode,
         isolated: bool,
         alpha: f32,
-        mask_id: Option<u32>,
+        placement: GroupPlacement,
         prev_out: String,
         prev_pending: Option<PendingBackdrop>,
         prev_non_isolated_depth: usize,
@@ -288,6 +333,11 @@ struct SvgWriter<'a> {
     /// (`MAX_CACHED_OUTLINE_COMMANDS`).
     glyph_outlines: HashMap<(FontId, u16), Option<Rc<GlyphOutline>>>,
     glyph_outline_commands: usize,
+    /// `<path id="g{id}"/>` defs already written for outline glyphs in font
+    /// units (`None` when the glyph has no paintable or finite outline).
+    /// Each repeated draw references the def with `<use>` (mirroring
+    /// `hayro-svg`'s `glyph.rs` deduplication).
+    glyph_defs: HashMap<(FontId, u16), Option<GlyphDef>>,
     /// Type 3 glyph programs, interpreted once each
     /// (`MAX_CACHED_TYPE3_COMMANDS`, `MAX_CACHED_TYPE3_IMAGE_BYTES`).
     type3_glyphs: HashMap<(FontId, u16), Option<Rc<Type3Glyph>>>,
@@ -439,6 +489,25 @@ const MAX_BACKDROP_FANOUT: usize = 32;
 /// on opaque backdrops, 5 on translucent backdrops) instead of retaining one
 /// `<feImage>` buffer per pass inside an SVG `<filter>`.
 const FLAT_BLEND_GROUP_OP_THRESHOLD: usize = 64;
+
+/// A reusable outline and its unclipped font-unit bounds, including curve controls.
+#[derive(Clone, Copy)]
+struct GlyphDef {
+    id: u32,
+    bounds: zpdf_core::Rect,
+}
+
+impl GlyphDef {
+    /// An affine map reaches each coordinate extremum at a corner of the box.
+    fn fits(&self, [a, b, c, d, e, f]: [f64; 6]) -> bool {
+        let r = self.bounds;
+        [r.x0, r.x1].into_iter().all(|x| {
+            [r.y0, r.y1]
+                .into_iter()
+                .all(|y| coord_ok(a * x + c * y + e) && coord_ok(b * x + d * y + f))
+        })
+    }
+}
 
 /// Integer-snapped SVG user-space bounding box clamped to the page viewport.
 #[derive(Clone, Copy, Debug)]
@@ -691,6 +760,7 @@ impl<'a> SvgWriter<'a> {
             tiling_backdrop_cache: HashMap::new(),
             glyph_outlines: HashMap::new(),
             glyph_outline_commands: 0,
+            glyph_defs: HashMap::new(),
             type3_glyphs: HashMap::new(),
             type3_glyph_commands: 0,
             type3_glyph_image_bytes: 0,
@@ -928,7 +998,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode: BlendMode::Normal,
                             isolated: false,
                             alpha: 1.0,
-                            mask_id: None,
+                            placement: GroupPlacement::default(),
                             prev_out: String::new(),
                             prev_pending: None,
                             prev_non_isolated_depth: 0,
@@ -975,7 +1045,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode: *blend_mode,
                             isolated: *isolated,
                             alpha: eff_alpha,
-                            mask_id,
+                            placement: GroupPlacement::take(self, *isolated, mask_id),
                             prev_out,
                             prev_pending,
                             prev_non_isolated_depth,
@@ -1011,7 +1081,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode,
                             isolated,
                             alpha,
-                            mask_id,
+                            placement,
                             prev_out,
                             prev_pending,
                             prev_non_isolated_depth,
@@ -1028,7 +1098,7 @@ impl<'a> SvgWriter<'a> {
                                 blend_mode,
                                 isolated,
                                 alpha,
-                                mask_id,
+                                placement,
                                 prev_out,
                                 prev_pending,
                                 prev_non_isolated_depth,
@@ -1068,7 +1138,7 @@ impl<'a> SvgWriter<'a> {
                     blend_mode,
                     isolated,
                     alpha,
-                    mask_id,
+                    placement,
                     prev_out,
                     prev_pending,
                     prev_non_isolated_depth,
@@ -1084,7 +1154,7 @@ impl<'a> SvgWriter<'a> {
                         blend_mode,
                         isolated,
                         alpha,
-                        mask_id,
+                        placement,
                         prev_out,
                         prev_pending,
                         prev_non_isolated_depth,
@@ -1116,8 +1186,7 @@ impl<'a> SvgWriter<'a> {
     }
 
     /// `clip-path`/`mask` attributes referencing the active clip chain,
-    /// appended to every painted element (never to a wrapping `<g>`, which
-    /// would create an isolated compositing group — see [`Frame`]).
+    /// appended to each paint unless already applied to an isolated group.
     fn placement_attrs(&self) -> String {
         let mut s = String::new();
         if let Some(c) = self.clip {
@@ -2297,7 +2366,7 @@ impl<'a> SvgWriter<'a> {
     }
 
     fn stroke_svg_pad(&self, style: &StrokeStyle) -> f64 {
-        let width = (style.width as f64 * self.scale).max(0.05);
+        let width = (style.page_space_width_bound() as f64 * self.scale).max(0.05);
         let half = width * 0.5;
         let max_pad = self.page_width.max(self.page_height);
         let miter = match style.join {
@@ -4248,6 +4317,57 @@ impl<'a> SvgWriter<'a> {
         }
     }
 
+    /// Ordinary paths are already in page space. Use the same stroke
+    /// formatter as Type 3 paths, with no further glyph placement.
+    fn format_nonuniform_stroke_element(
+        &mut self,
+        path: &Path,
+        style: &StrokeStyle,
+        stroke_attr: &str,
+        stroke_opacity: f32,
+        placement: &str,
+    ) -> Option<String> {
+        style.linear_transform()?;
+        self.format_matrix_stroke_element(
+            path,
+            style,
+            &zpdf_core::Matrix::identity(),
+            stroke_attr,
+            stroke_opacity,
+            placement,
+        )
+    }
+
+    /// The pattern and blend operation belong in page space. Only its
+    /// coverage mask inherits the pen transform and any active clips.
+    fn masked_pattern_stroke(
+        &mut self,
+        path: &Path,
+        style: &StrokeStyle,
+        pattern: u32,
+        opacity: f32,
+    ) -> Option<String> {
+        let stroke = self.format_nonuniform_stroke_element(
+            path,
+            style,
+            "#ffffff",
+            1.0,
+            &self.placement_attrs(),
+        )?;
+        let id = self.fresh_id();
+        let _ = writeln!(
+            self.defs,
+            "<mask id=\"m{id}\" maskUnits=\"userSpaceOnUse\">{stroke}</mask>"
+        );
+        let mut rect = String::from("<rect x=\"0\" y=\"0\" width=\"");
+        push_num(&mut rect, self.page_width);
+        rect.push_str("\" height=\"");
+        push_num(&mut rect, self.page_height);
+        let _ = write!(rect, "\" fill=\"url(#p{pattern})\" mask=\"url(#m{id})\"");
+        push_opacity(&mut rect, "fill-opacity", opacity);
+        Some(rect)
+    }
+
     fn emit_stroke(
         &mut self,
         path: &Path,
@@ -4262,17 +4382,24 @@ impl<'a> SvgWriter<'a> {
                 if opacity <= 0.0 {
                     return;
                 }
+                let placement = self.placement_attrs();
+                let color_hex = hex_color(color);
+                if let Some(elem) = self
+                    .format_nonuniform_stroke_element(path, style, &color_hex, opacity, &placement)
+                {
+                    self.out.push_str(&elem);
+                    return;
+                }
                 let Some(d) = self.path_data(path) else {
                     return;
                 };
                 self.out.push_str("<path d=\"");
                 self.out.push_str(&d);
                 self.out.push_str("\" fill=\"none\" stroke=\"");
-                self.out.push_str(&hex_color(color));
+                self.out.push_str(&color_hex);
                 self.out.push('"');
                 push_opacity(&mut self.out, "stroke-opacity", opacity);
                 push_stroke_attrs(&mut self.out, style, self.scale);
-                let placement = self.placement_attrs();
                 self.out.push_str(&placement);
                 self.out.push_str("/>\n");
             }
@@ -4298,14 +4425,20 @@ impl<'a> SvgWriter<'a> {
                         if depth.is_top_level() {
                             let shape_id = self.fresh_id();
                             let placement = self.placement_attrs();
-                            let _ = write!(
-                                self.defs,
-                                "<g id=\"s{shape_id}\"><path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
-                            );
-                            push_opacity(&mut self.defs, "stroke-opacity", opacity);
-                            push_stroke_attrs(&mut self.defs, style, self.scale);
-                            self.defs.push_str(&placement);
-                            self.defs.push_str("/></g>\n");
+                            if let Some(elem) = self.format_nonuniform_stroke_element(
+                                path, style, "#ffffff", opacity, &placement,
+                            ) {
+                                let _ = writeln!(self.defs, "<g id=\"s{shape_id}\">{elem}</g>");
+                            } else {
+                                let _ = write!(
+                                    self.defs,
+                                    "<g id=\"s{shape_id}\"><path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
+                                );
+                                push_opacity(&mut self.defs, "stroke-opacity", opacity);
+                                push_stroke_attrs(&mut self.defs, style, self.scale);
+                                self.defs.push_str(&placement);
+                                self.defs.push_str("/></g>\n");
+                            }
                             let affine_prims = if self.non_isolated_ga_depth > 0 {
                                 18
                             } else {
@@ -4331,6 +4464,10 @@ impl<'a> SvgWriter<'a> {
                             }
                             self.flush_pending_backdrop();
                         }
+                        if let Some(rect) = self.masked_pattern_stroke(path, style, t_id, opacity) {
+                            let _ = writeln!(self.out, "{rect}/>");
+                            return;
+                        }
                         let placement = self.placement_attrs();
                         let _ = write!(
                             self.out,
@@ -4354,16 +4491,24 @@ impl<'a> SvgWriter<'a> {
                         if single_pattern.is_none() {
                             if depth.is_top_level() {
                                 let placement = self.placement_attrs();
-                                let mut shape_body =
-                                    String::with_capacity(d.len() + placement.len() + 96);
-                                let _ = write!(
-                                    shape_body,
-                                    "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
-                                );
-                                push_opacity(&mut shape_body, "stroke-opacity", opacity);
-                                push_stroke_attrs(&mut shape_body, style, self.scale);
-                                shape_body.push_str(&placement);
-                                shape_body.push_str("/>");
+                                let shape_body = if let Some(elem) = self
+                                    .format_nonuniform_stroke_element(
+                                        path, style, "#ffffff", opacity, &placement,
+                                    ) {
+                                    elem
+                                } else {
+                                    let mut body =
+                                        String::with_capacity(d.len() + placement.len() + 96);
+                                    let _ = write!(
+                                        body,
+                                        "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
+                                    );
+                                    push_opacity(&mut body, "stroke-opacity", opacity);
+                                    push_stroke_attrs(&mut body, style, self.scale);
+                                    body.push_str(&placement);
+                                    body.push_str("/>");
+                                    body
+                                };
                                 if self.emit_tiling_multi_pass_backdrop(
                                     &ops,
                                     &shape_body,
@@ -4384,6 +4529,10 @@ impl<'a> SvgWriter<'a> {
                                 self.flush_pending_backdrop();
                             }
                             let mask_id = self.fresh_id();
+                            let clip_attr = self
+                                .clip
+                                .map(|c| format!(" clip-path=\"url(#c{c})\""))
+                                .unwrap_or_default();
                             let _ = write!(
                                 self.defs,
                                 "<mask id=\"m{mask_id}\" maskUnits=\"userSpaceOnUse\">"
@@ -4391,15 +4540,19 @@ impl<'a> SvgWriter<'a> {
                             if let Some(outer) = self.stroke_mask {
                                 let _ = write!(self.defs, "<g mask=\"url(#m{outer})\">");
                             }
-                            let _ = write!(
-                                self.defs,
-                                "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
-                            );
-                            push_stroke_attrs(&mut self.defs, style, self.scale);
-                            if let Some(c) = self.clip {
-                                let _ = write!(self.defs, " clip-path=\"url(#c{c})\"");
+                            if let Some(elem) = self.format_nonuniform_stroke_element(
+                                path, style, "#ffffff", 1.0, &clip_attr,
+                            ) {
+                                self.defs.push_str(&elem);
+                            } else {
+                                let _ = write!(
+                                    self.defs,
+                                    "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
+                                );
+                                push_stroke_attrs(&mut self.defs, style, self.scale);
+                                self.defs.push_str(&clip_attr);
+                                self.defs.push_str("/>");
                             }
-                            self.defs.push_str("/>");
                             if self.stroke_mask.is_some() {
                                 self.defs.push_str("</g>");
                             }
@@ -4418,20 +4571,22 @@ impl<'a> SvgWriter<'a> {
                         let Some((id, blend_mode)) = single_pattern else {
                             return;
                         };
+                        let element = self
+                            .masked_pattern_stroke(path, style, id, opacity)
+                            .unwrap_or_else(|| {
+                                let mut elem =
+                                    format!("<path d=\"{d}\" fill=\"none\" stroke=\"url(#p{id})\"");
+                                push_opacity(&mut elem, "stroke-opacity", opacity);
+                                push_stroke_attrs(&mut elem, style, self.scale);
+                                elem.push_str(&self.placement_attrs());
+                                elem
+                            });
                         if depth.is_top_level()
                             && self.pending_backdrop.is_some()
                             && blend_mode != BlendMode::Normal
                         {
                             let ov_id = self.fresh_id();
-                            let placement = self.placement_attrs();
-                            let _ = write!(
-                                self.defs,
-                                "<g id=\"ov{ov_id}\"><path d=\"{d}\" fill=\"none\" stroke=\"url(#p{id})\""
-                            );
-                            push_opacity(&mut self.defs, "stroke-opacity", opacity);
-                            push_stroke_attrs(&mut self.defs, style, self.scale);
-                            self.defs.push_str(&placement);
-                            self.defs.push_str("/></g>\n");
+                            let _ = writeln!(self.defs, "<g id=\"ov{ov_id}\">{element}/></g>");
                             if self.enqueue_backdrop_step(
                                 BackdropStep::BlendOverlay { ov_id, blend_mode },
                                 3,
@@ -4442,17 +4597,10 @@ impl<'a> SvgWriter<'a> {
                             }
                             self.flush_pending_backdrop();
                         }
-                        let placement = self.placement_attrs();
-                        let _ = write!(
-                            self.out,
-                            "<path d=\"{d}\" fill=\"none\" stroke=\"url(#p{id})\""
-                        );
-                        push_opacity(&mut self.out, "stroke-opacity", opacity);
+                        self.out.push_str(&element);
                         if let Some(name) = blend_css(blend_mode) {
                             let _ = write!(self.out, " style=\"mix-blend-mode:{name};\"");
                         }
-                        push_stroke_attrs(&mut self.out, style, self.scale);
-                        self.out.push_str(&placement);
                         self.out.push_str("/>\n");
                     }
                 }
@@ -4497,8 +4645,19 @@ impl<'a> SvgWriter<'a> {
     /// a white stroke is exactly the coverage the CPU backend rasterizes. The
     /// def bakes in the enclosing clip and mask so intersection nests.
     fn push_clip_stroke(&mut self, path: &Path, style: &StrokeStyle) {
-        let Some(d) = self.path_data(path) else {
-            return;
+        let clip_attr = self
+            .clip
+            .map(|c| format!(" clip-path=\"url(#c{c})\""))
+            .unwrap_or_default();
+        let transformed_elem =
+            self.format_nonuniform_stroke_element(path, style, "#ffffff", 1.0, &clip_attr);
+        let d = if transformed_elem.is_none() {
+            match self.path_data(path) {
+                Some(d) => Some(d),
+                None => return,
+            }
+        } else {
+            None
         };
         let pad = self.stroke_svg_pad(style);
         let next_bounds = self.path_svg_bounds(path, pad);
@@ -4510,15 +4669,17 @@ impl<'a> SvgWriter<'a> {
         if let Some(outer) = self.stroke_mask {
             let _ = write!(self.defs, "<g mask=\"url(#m{outer})\">");
         }
-        let _ = write!(
-            self.defs,
-            "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
-        );
-        push_stroke_attrs(&mut self.defs, style, self.scale);
-        if let Some(c) = self.clip {
-            let _ = write!(self.defs, " clip-path=\"url(#c{c})\"");
+        if let Some(elem) = transformed_elem {
+            self.defs.push_str(&elem);
+        } else if let Some(d) = d {
+            let _ = write!(
+                self.defs,
+                "<path d=\"{d}\" fill=\"none\" stroke=\"#ffffff\""
+            );
+            push_stroke_attrs(&mut self.defs, style, self.scale);
+            self.defs.push_str(&clip_attr);
+            self.defs.push_str("/>");
         }
-        self.defs.push_str("/>");
         if self.stroke_mask.is_some() {
             self.defs.push_str("</g>");
         }
@@ -4536,7 +4697,7 @@ impl<'a> SvgWriter<'a> {
         blend_mode: BlendMode,
         isolated: bool,
         alpha: f32,
-        mask_id: Option<u32>,
+        placement: GroupPlacement,
         inner_body: &str,
     ) {
         self.out.push_str("<g");
@@ -4556,12 +4717,7 @@ impl<'a> SvgWriter<'a> {
             }
             self.out.push('"');
         }
-        if let Some(id) = mask_id {
-            let _ = write!(self.out, " mask=\"url(#m{id})\"");
-        }
-        self.out.push_str(">\n");
-        self.out.push_str(inner_body);
-        self.out.push_str("</g>\n");
+        placement.write_body(&mut self.out, inner_body);
     }
 
     fn close_non_isolated_filter_group(
@@ -4615,7 +4771,7 @@ impl<'a> SvgWriter<'a> {
         blend_mode: BlendMode,
         isolated: bool,
         alpha: f32,
-        mask_id: Option<u32>,
+        placement: GroupPlacement,
         prev_out: String,
         prev_pending: Option<PendingBackdrop>,
         prev_non_isolated_depth: usize,
@@ -4632,6 +4788,7 @@ impl<'a> SvgWriter<'a> {
         self.flush_pending_backdrop();
         self.flush_disjoint_backdrop();
         let inner_body = std::mem::replace(&mut self.out, prev_out);
+        placement.restore(self);
         self.pending_backdrop = prev_pending;
         self.non_isolated_filter_depth = prev_non_isolated_depth;
         self.non_isolated_ga_depth = prev_non_isolated_ga_depth;
@@ -4658,12 +4815,7 @@ impl<'a> SvgWriter<'a> {
                 push_num(&mut self.defs, alpha as f64);
                 self.defs.push('"');
             }
-            if let Some(id) = mask_id {
-                let _ = write!(self.defs, " mask=\"url(#m{id})\"");
-            }
-            self.defs.push_str(">\n");
-            self.defs.push_str(&inner_body);
-            self.defs.push_str("</g>\n");
+            placement.write_body(&mut self.defs, &inner_body);
             let ov_prims = if self.non_isolated_ga_depth > 0 { 3 } else { 2 };
             if self.enqueue_backdrop_step(
                 BackdropStep::BlendOverlay { ov_id, blend_mode },
@@ -4675,7 +4827,7 @@ impl<'a> SvgWriter<'a> {
             }
             self.flush_pending_backdrop();
         }
-        self.write_blend_group_tag(blend_mode, isolated, alpha, mask_id, &inner_body);
+        self.write_blend_group_tag(blend_mode, isolated, alpha, placement, &inner_body);
     }
 
     /// Emit an ExtGState soft mask as an SVG `<mask>` def and return its id.
@@ -4923,10 +5075,10 @@ impl<'a> SvgWriter<'a> {
         let (x0, y1, scale) = (self.x0, self.y1, self.scale);
         let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
         let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        let mut record_bounds = |pts: &[(f64, f64)], off: (f32, f32)| {
+        let mut record_bounds = |pts: &[(f64, f64)], off: (f32, f32), glyph_h_scale: f64| {
             let tm = &run.transform;
             for &(gx, gy) in pts {
-                let tx = gx / upem * run.font_size as f64 * run.h_scale as f64 + off.0 as f64;
+                let tx = gx / upem * run.font_size as f64 * glyph_h_scale + off.0 as f64;
                 let ty = gy / upem * run.font_size as f64 + off.1 as f64;
                 let px = tm.a * tx + tm.c * ty + tm.e;
                 let py = tm.b * tx + tm.d * ty + tm.f;
@@ -4947,6 +5099,7 @@ impl<'a> SvgWriter<'a> {
                 continue;
             };
             let off = (glyph.x, glyph.y);
+            let glyph_h_scale = (run.h_scale * glyph.effective_x_scale()) as f64;
             let mut ok = true;
             let mut part = String::new();
             for cmd in &outline.commands {
@@ -4956,12 +5109,28 @@ impl<'a> SvgWriter<'a> {
                 }
                 match *cmd {
                     OutlineCommand::MoveTo(x, y) => {
-                        ok &= self.push_glyph_point(&mut part, 'M', &[(x, y)], upem, run, off);
-                        record_bounds(&[(x, y)], off);
+                        ok &= self.push_glyph_point(
+                            &mut part,
+                            'M',
+                            &[(x, y)],
+                            upem,
+                            run,
+                            off,
+                            glyph_h_scale,
+                        );
+                        record_bounds(&[(x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::LineTo(x, y) => {
-                        ok &= self.push_glyph_point(&mut part, 'L', &[(x, y)], upem, run, off);
-                        record_bounds(&[(x, y)], off);
+                        ok &= self.push_glyph_point(
+                            &mut part,
+                            'L',
+                            &[(x, y)],
+                            upem,
+                            run,
+                            off,
+                            glyph_h_scale,
+                        );
+                        record_bounds(&[(x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::QuadTo(x1, y1, x, y) => {
                         ok &= self.push_glyph_point(
@@ -4971,8 +5140,9 @@ impl<'a> SvgWriter<'a> {
                             upem,
                             run,
                             off,
+                            glyph_h_scale,
                         );
-                        record_bounds(&[(x1, y1), (x, y)], off);
+                        record_bounds(&[(x1, y1), (x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
                         ok &= self.push_glyph_point(
@@ -4982,8 +5152,9 @@ impl<'a> SvgWriter<'a> {
                             upem,
                             run,
                             off,
+                            glyph_h_scale,
                         );
-                        record_bounds(&[(x1, y1), (x2, y2), (x, y)], off);
+                        record_bounds(&[(x1, y1), (x2, y2), (x, y)], off, glyph_h_scale);
                     }
                     OutlineCommand::Close => part.push('Z'),
                 }
@@ -5010,20 +5181,267 @@ impl<'a> SvgWriter<'a> {
         Some((d, bounds))
     }
 
-    /// Outline fonts: all glyphs of the run merge into one nonzero-filled path.
+    /// Outline fonts: emit each distinct glyph outline once into `<defs>` in
+    /// font units and place instances with `<use>`.
     fn emit_outline_run(&mut self, run: &GlyphRun, font: &LoadedFont, color: &Color, opacity: f32) {
-        let Some((d, _)) = self.outline_run_path_data(run, font) else {
+        let upem = font.units_per_em;
+        let font_size = run.font_size as f64;
+        let h_scale = run.h_scale as f64;
+        if !(upem.is_finite() && upem > 0.0)
+            || !font_size.is_finite()
+            || font_size == 0.0
+            || !h_scale.is_finite()
+            || h_scale == 0.0
+            || run.glyphs.is_empty()
+        {
             return;
+        }
+
+        let tm = &run.transform;
+        let s = self.scale;
+        let fs = font_size / upem;
+        let fx = fs * h_scale;
+        let m_run = [
+            tm.a * fx * s,
+            -tm.b * fx * s,
+            tm.c * fs * s,
+            -tm.d * fs * s,
+            (tm.e - self.x0) * s,
+            (self.y1 - tm.f) * s,
+        ];
+
+        // Single-glyph run: one `<use>` with its full matrix avoids an extra `<g>`.
+        if run.glyphs.len() == 1 {
+            if self.check_over_budget() {
+                return;
+            }
+            let glyph = &run.glyphs[0];
+            let Some((def_id, m)) = self.glyph_placement(run, font, glyph, fx, fs) else {
+                return;
+            };
+            let placement = self.placement_attrs();
+            let wrapped = !placement.is_empty();
+            if wrapped {
+                let _ = write!(self.out, "<g{placement}>");
+            }
+            let _ = write!(self.out, "<use href=\"#g{def_id}\" fill=\"");
+            self.out.push_str(&hex_color(color));
+            self.out.push('"');
+            push_opacity(&mut self.out, "fill-opacity", opacity);
+            self.out.push_str(" transform=\"");
+            push_svg_glyph_matrix(&mut self.out, &m);
+            self.out.push_str("\"/>");
+            if wrapped {
+                self.out.push_str("</g>");
+            }
+            self.out.push('\n');
+            return;
+        }
+
+        // Hoist the shared run transform onto `<g>` whenever the run matrix is
+        // valid, linear scale stays <= 2 so 3-decimal font-unit offsets keep
+        // sub-0.001 px accuracy, and every valid-origin glyph fits within
+        // `MAX_COORD` in font units so each `<use>` carries only `x`/`y` (or a
+        // local `scale`).
+        let mut can_hoist =
+            m_run.iter().all(|v| coord_ok(*v)) && m_run[..4].iter().all(|v| v.abs() <= 2.0);
+        if can_hoist {
+            for glyph in &run.glyphs {
+                if self.check_over_budget() {
+                    return;
+                }
+                let (gx, gy) = (glyph.x as f64, glyph.y as f64);
+                let px0 = tm.a * gx + tm.c * gy + tm.e;
+                let py0 = tm.b * gx + tm.d * gy + tm.f;
+                let (sx0, sy0) = self.map(px0, py0);
+                if !coord_ok(sx0) || !coord_ok(sy0) {
+                    // Corrupt glyph origin will be skipped either way.
+                    continue;
+                }
+                if !coord_ok(gx / fx) || !coord_ok(gy / fs) {
+                    can_hoist = false;
+                    break;
+                }
+            }
+        }
+
+        let mut uses = String::new();
+        if can_hoist {
+            for glyph in &run.glyphs {
+                if self.check_over_budget() {
+                    break;
+                }
+                // Check the full placement even though the SVG splits it
+                // between the parent group and the individual use.
+                let Some((def_id, _)) = self.glyph_placement(run, font, glyph, fx, fs) else {
+                    if self.over_budget {
+                        break;
+                    }
+                    continue;
+                };
+                let dx = glyph.x as f64 / fx;
+                let dy = glyph.y as f64 / fs;
+                let kx = glyph.effective_x_scale() as f64;
+                if !coord_ok(dx) || !coord_ok(dy) || !coord_ok(kx) {
+                    continue;
+                }
+                let _ = write!(uses, "<use href=\"#g{def_id}\"");
+                let has_dx = dx.abs() >= 0.0005;
+                let has_dy = dy.abs() >= 0.0005;
+                if (kx - 1.0).abs() <= 1e-6 {
+                    if has_dx {
+                        uses.push_str(" x=\"");
+                        push_num(&mut uses, dx);
+                        uses.push('"');
+                    }
+                    if has_dy {
+                        uses.push_str(" y=\"");
+                        push_num(&mut uses, dy);
+                        uses.push('"');
+                    }
+                } else {
+                    uses.push_str(" transform=\"");
+                    if has_dx || has_dy {
+                        uses.push_str("translate(");
+                        push_pair(&mut uses, dx, dy);
+                        uses.push_str(") ");
+                    }
+                    uses.push_str("scale(");
+                    push_glyph_matrix_num(&mut uses, kx);
+                    uses.push_str(" 1)\"");
+                }
+                uses.push_str("/>\n");
+            }
+            if uses.is_empty() {
+                return;
+            }
+            let placement = self.placement_attrs();
+            let wrapped = !placement.is_empty();
+            if wrapped {
+                let _ = write!(self.out, "<g{placement}>");
+            }
+            self.out.push_str("<g fill=\"");
+            self.out.push_str(&hex_color(color));
+            self.out.push('"');
+            push_opacity(&mut self.out, "fill-opacity", opacity);
+            self.out.push_str(" transform=\"");
+            push_svg_glyph_matrix(&mut self.out, &m_run);
+            self.out.push_str("\">\n");
+            self.out.push_str(&uses);
+            self.out.push_str("</g>");
+            if wrapped {
+                self.out.push_str("</g>");
+            }
+            self.out.push('\n');
+        } else {
+            for glyph in &run.glyphs {
+                if self.check_over_budget() {
+                    break;
+                }
+                let Some((def_id, m)) = self.glyph_placement(run, font, glyph, fx, fs) else {
+                    if self.over_budget {
+                        break;
+                    }
+                    continue;
+                };
+                let _ = write!(uses, "<use href=\"#g{def_id}\" transform=\"");
+                push_svg_glyph_matrix(&mut uses, &m);
+                uses.push_str("\"/>\n");
+            }
+            if uses.is_empty() {
+                return;
+            }
+            let placement = self.placement_attrs();
+            let _ = write!(self.out, "<g{placement} fill=\"");
+            self.out.push_str(&hex_color(color));
+            self.out.push('"');
+            push_opacity(&mut self.out, "fill-opacity", opacity);
+            self.out.push_str(">\n");
+            self.out.push_str(&uses);
+            self.out.push_str("</g>\n");
+        }
+    }
+
+    fn glyph_placement(
+        &mut self,
+        run: &GlyphRun,
+        font: &LoadedFont,
+        glyph: &zpdf_display_list::PositionedGlyph,
+        fx: f64,
+        fs: f64,
+    ) -> Option<(u32, [f64; 6])> {
+        let tm = &run.transform;
+        let s = self.scale;
+        let gx_fx = fx * glyph.effective_x_scale() as f64;
+        let tx0 = glyph.x as f64;
+        let ty0 = glyph.y as f64;
+        let px0 = tm.a * tx0 + tm.c * ty0 + tm.e;
+        let py0 = tm.b * tx0 + tm.d * ty0 + tm.f;
+        let m = [
+            tm.a * gx_fx * s,
+            -tm.b * gx_fx * s,
+            tm.c * fs * s,
+            -tm.d * fs * s,
+            (px0 - self.x0) * s,
+            (self.y1 - py0) * s,
+        ];
+        if !m.iter().all(|v| coord_ok(*v)) {
+            return None;
+        }
+        let def = self.glyph_def(run.font_id, font, glyph.glyph_id)?;
+        // A bad placement must not invalidate the definition for other uses.
+        def.fits(m).then_some((def.id, m))
+    }
+
+    /// Emit `<path id="g{id}" d="..."/>` in raw font units once per
+    /// `(font_id, glyph_id)` into `<defs>`, returning the id and bounds.
+    fn glyph_def(&mut self, font_id: FontId, font: &LoadedFont, glyph_id: u16) -> Option<GlyphDef> {
+        if let Some(&cached) = self.glyph_defs.get(&(font_id, glyph_id)) {
+            return cached;
+        }
+        let Some(outline) = self.glyph_outline(font_id, font, glyph_id) else {
+            self.glyph_defs.insert((font_id, glyph_id), None);
+            return None;
         };
-        self.out.push_str("<path d=\"");
-        self.out.push_str(&d);
-        self.out.push_str("\" fill=\"");
-        self.out.push_str(&hex_color(color));
-        self.out.push('"');
-        push_opacity(&mut self.out, "fill-opacity", opacity);
-        let placement = self.placement_attrs();
-        self.out.push_str(&placement);
-        self.out.push_str("/>\n");
+        let mut d = String::new();
+        let mut bounds = None;
+        for cmd in &outline.commands {
+            if self.check_over_budget() {
+                // Never emit or cache an unfinished glyph def.
+                return None;
+            }
+            let ok = match *cmd {
+                OutlineCommand::MoveTo(x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'M', &[(x, y)])
+                }
+                OutlineCommand::LineTo(x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'L', &[(x, y)])
+                }
+                OutlineCommand::QuadTo(x1, y1, x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'Q', &[(x1, y1), (x, y)])
+                }
+                OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'C', &[(x1, y1), (x2, y2), (x, y)])
+                }
+                OutlineCommand::Close => {
+                    d.push('Z');
+                    true
+                }
+            };
+            if !ok {
+                self.glyph_defs.insert((font_id, glyph_id), None);
+                return None;
+            }
+        }
+        let Some(bounds) = bounds else {
+            self.glyph_defs.insert((font_id, glyph_id), None);
+            return None;
+        };
+        let id = self.fresh_id();
+        let _ = writeln!(self.defs, "<path id=\"g{id}\" d=\"{d}\"/>");
+        let def = GlyphDef { id, bounds };
+        self.glyph_defs.insert((font_id, glyph_id), Some(def));
+        Some(def)
     }
 
     fn type3_glyph_to_page(
@@ -5086,31 +5504,11 @@ impl<'a> SvgWriter<'a> {
         ]
     }
 
-    fn type3_scaled_path_data(
-        &mut self,
-        path: &Path,
-        glyph_to_page: &zpdf_core::Matrix,
-        norm: f64,
-    ) -> Option<String> {
-        let (x0, y1, scale) = (self.x0, self.y1, self.scale);
-        let map = |gx: f64, gy: f64| -> Option<(f64, f64)> {
-            let p = zpdf_core::Point::new(gx, gy).transform(glyph_to_page);
-            let (sx, sy) = ((p.x - x0) * scale, (y1 - p.y) * scale);
-            let (nx, ny) = (gx * norm, gy * norm);
-            (coord_ok(sx) && coord_ok(sy) && coord_ok(nx) && coord_ok(ny)).then_some((nx, ny))
-        };
-        self.path_data_with(path, map)
-    }
-
-    /// Format a Type 3 stroked path preserving nonuniform glyph-to-SVG scaling
-    /// (via `transform="matrix(...)"` on a norm-scaled glyph-space path so
-    /// coordinates, stroke width, and dash lengths stay at SVG pixel scale) and
-    /// the full stroke style (`stroke-width`, cap, join, miter limit, dash
-    /// array/offset). When `placement` carries an enclosing `clip-path`/`mask`,
-    /// wraps the transformed path in `<g{placement}>` so the clip stays in
-    /// page/SVG space.
+    /// Expand the pen in an anchored local space. Its transform is applied
+    /// before the optional glyph placement. Keep clip and mask attributes on
+    /// a wrapping group so they remain in page coordinates.
     #[allow(clippy::too_many_arguments)]
-    fn format_type3_stroke_element(
+    fn format_matrix_stroke_element(
         &mut self,
         path: &Path,
         style: &StrokeStyle,
@@ -5119,20 +5517,50 @@ impl<'a> SvgWriter<'a> {
         stroke_opacity: f32,
         placement: &str,
     ) -> Option<String> {
-        let svg_m = self.type3_glyph_to_svg_matrix(glyph_to_page);
+        let positive = style.width.is_finite() && style.width > 0.0;
+        let mut to_page = *glyph_to_page;
+        let mut inverse = None;
+        let pen = positive.then(|| style.normalized_pen()).flatten();
+        let style = if let Some(([a, b, c, d], ref local_style)) = pen {
+            let origin = *path.points().first()?;
+            let inner = zpdf_core::Matrix::new(a, b, c, d, origin.x, origin.y);
+            let det = inner.determinant();
+            if !inner.is_finite() || !det.is_finite() || det.abs() <= 1e-18 {
+                return None;
+            }
+            inverse = Some((origin, d / det, -b / det, -c / det, a / det));
+            to_page = glyph_to_page.concat(&inner);
+            local_style
+        } else {
+            style
+        };
+        let svg_m = self.type3_glyph_to_svg_matrix(&to_page);
         let max_scale = Self::max_linear_scale_2x2(svg_m[0], svg_m[1], svg_m[2], svg_m[3]);
         if !max_scale.is_finite() || max_scale <= 1e-9 {
             return None;
         }
-        if style.width.is_finite() && style.width > 0.0 && svg_m.iter().all(|v| coord_ok(*v)) {
+        if positive && svg_m.iter().all(|v| coord_ok(*v)) {
             let norm = max_scale;
-            let norm_d = self.type3_scaled_path_data(path, glyph_to_page, norm)?;
+            let (x0, y1, scale) = (self.x0, self.y1, self.scale);
+            let norm_d = self.path_data_with(path, |x, y| {
+                let p = zpdf_core::Point::new(x, y).transform(glyph_to_page);
+                let (sx, sy) = ((p.x - x0) * scale, (y1 - p.y) * scale);
+                let (u, v) = if let Some((origin, ia, ib, ic, id)) = inverse {
+                    let (dx, dy) = (x - origin.x, y - origin.y);
+                    (ia * dx + ic * dy, ib * dx + id * dy)
+                } else {
+                    (x, y)
+                };
+                let (nx, ny) = (u * norm, v * norm);
+                (coord_ok(sx) && coord_ok(sy) && coord_ok(nx) && coord_ok(ny)).then_some((nx, ny))
+            })?;
             let eff_style = StrokeStyle {
                 width: style.width.max((0.05 / norm) as f32),
                 cap: style.cap,
                 join: style.join,
                 miter_limit: style.miter_limit,
                 dash: style.dash.clone(),
+                transform: None,
             };
             let linear = [
                 svg_m[0] / norm,
@@ -5170,7 +5598,33 @@ impl<'a> SvgWriter<'a> {
             elem.push('\n');
             return Some(elem);
         }
-        let d = self.type3_path_data(path, glyph_to_page)?;
+        // A hairline has fixed device width, but the dash lengths are
+        // measured before both transforms. Bake the runs into the centerline
+        // once, then paint it without a second SVG dash array.
+        let solid;
+        let (d, style) = if !positive && style.dash.is_some() {
+            let dashed = CpuRenderer::dash_path_in_viewport(
+                path,
+                style,
+                glyph_to_page,
+                Some(self.page_rect),
+                self.scale as f32,
+            )
+            .unwrap_or_default();
+            if dashed.is_empty() {
+                // Some(empty) keeps stroke clips empty instead of falling
+                // back to a uniformly dashed path or dropping the clip.
+                return Some(String::new());
+            }
+            solid = StrokeStyle {
+                dash: None,
+                transform: None,
+                ..style.clone()
+            };
+            (self.path_data(&dashed)?, &solid)
+        } else {
+            (self.type3_path_data(path, glyph_to_page)?, style)
+        };
         let det_scale = (svg_m[0] * svg_m[3] - svg_m[1] * svg_m[2]).abs().sqrt();
         let mut elem = String::with_capacity(d.len() + 96);
         elem.push_str("<path d=\"");
@@ -5195,7 +5649,7 @@ impl<'a> SvgWriter<'a> {
             .clip
             .map(|c| format!(" clip-path=\"url(#c{c})\""))
             .unwrap_or_default();
-        let Some(stroke_elem) = self.format_type3_stroke_element(
+        let Some(stroke_elem) = self.format_matrix_stroke_element(
             path,
             style,
             glyph_to_page,
@@ -5205,11 +5659,8 @@ impl<'a> SvgWriter<'a> {
         ) else {
             return;
         };
-        let svg_m = self.type3_glyph_to_svg_matrix(glyph_to_page);
-        let max_scale = Self::max_linear_scale_2x2(svg_m[0], svg_m[1], svg_m[2], svg_m[3]);
         let page_path = Self::type3_path_to_page(path, glyph_to_page);
-        let scaled = Self::scale_type3_stroke_style(style, max_scale / self.scale.max(1e-9));
-        let pad = self.stroke_svg_pad(&scaled);
+        let pad = self.stroke_svg_pad(&style.transformed(glyph_to_page));
         let next_bounds = self.path_svg_bounds(&page_path, pad);
         let id = self.fresh_id();
         let _ = write!(
@@ -5227,24 +5678,6 @@ impl<'a> SvgWriter<'a> {
         self.stroke_mask = Some(id);
         if let Some(cb) = next_bounds {
             self.clip_bounds = Some(cb);
-        }
-    }
-
-    fn scale_type3_stroke_style(style: &StrokeStyle, scale: f64) -> StrokeStyle {
-        let s = if scale.is_finite() && scale >= 0.0 {
-            scale as f32
-        } else {
-            0.0
-        };
-        StrokeStyle {
-            width: style.width * s,
-            cap: style.cap,
-            join: style.join,
-            miter_limit: style.miter_limit,
-            dash: style.dash.as_ref().map(|d| zpdf_display_list::DashPattern {
-                array: d.array.iter().map(|v| v * s).collect(),
-                phase: d.phase * s,
-            }),
         }
     }
 
@@ -5284,7 +5717,7 @@ impl<'a> SvgWriter<'a> {
                 blend_mode: BlendMode,
                 isolated: bool,
                 alpha: f32,
-                mask_id: Option<u32>,
+                placement: GroupPlacement,
                 children: Vec<Type3TilingPart>,
                 bounds: Option<SvgRect>,
             },
@@ -5399,13 +5832,17 @@ impl<'a> SvgWriter<'a> {
             blend_mode: BlendMode,
             isolated: bool,
             alpha: f32,
-            mask_id: Option<u32>,
+            placement: GroupPlacement,
             children: Vec<Type3TilingPart>,
         ) {
             if children.is_empty() {
                 return;
             }
-            if blend_mode == BlendMode::Normal && !isolated && alpha >= 1.0 && mask_id.is_none() {
+            if blend_mode == BlendMode::Normal
+                && !isolated
+                && alpha >= 1.0
+                && placement.soft_mask.is_none()
+            {
                 parts.extend(children);
                 return;
             }
@@ -5414,7 +5851,7 @@ impl<'a> SvgWriter<'a> {
                 blend_mode,
                 isolated,
                 alpha,
-                mask_id,
+                placement,
                 children,
                 bounds,
             });
@@ -5450,7 +5887,7 @@ impl<'a> SvgWriter<'a> {
                         blend_mode,
                         isolated,
                         alpha,
-                        mask_id,
+                        placement,
                         children,
                         ..
                     } => {
@@ -5463,7 +5900,7 @@ impl<'a> SvgWriter<'a> {
                             *blend_mode,
                             *isolated,
                             *alpha,
-                            *mask_id,
+                            *placement,
                             &inner_body,
                         );
                     }
@@ -5540,7 +5977,7 @@ impl<'a> SvgWriter<'a> {
                 blend_mode: BlendMode,
                 isolated: bool,
                 alpha: f32,
-                mask_id: Option<u32>,
+                placement: GroupPlacement,
                 prev_parts: Vec<Type3TilingPart>,
             }
             let mut glyph_clips: Vec<(Option<u32>, Option<u32>, Option<SvgRect>)> = Vec::new();
@@ -5610,7 +6047,7 @@ impl<'a> SvgWriter<'a> {
                             blend_mode: *blend_mode,
                             isolated: *isolated,
                             alpha: eff_alpha,
-                            mask_id,
+                            placement: GroupPlacement::take(self, *isolated, mask_id),
                             prev_parts,
                         });
                     }
@@ -5626,13 +6063,14 @@ impl<'a> SvgWriter<'a> {
                                 &mut max_y,
                                 &mut cur_pad,
                             );
+                            frame.placement.restore(self);
                             let children = std::mem::replace(&mut parts, frame.prev_parts);
                             push_blend_group_part(
                                 &mut parts,
                                 frame.blend_mode,
                                 frame.isolated,
                                 frame.alpha,
-                                frame.mask_id,
+                                frame.placement,
                                 children,
                             );
                         }
@@ -5741,8 +6179,7 @@ impl<'a> SvgWriter<'a> {
                         if !max_scale.is_finite() || !style.width.is_finite() {
                             continue;
                         }
-                        let scaled_style =
-                            Self::scale_type3_stroke_style(style, max_scale / self.scale.max(1e-9));
+                        let scaled_style = style.transformed(&glyph_to_page);
                         let stroke_pad = self.stroke_svg_pad(&scaled_style) + 2.0;
                         let (mut px0, mut py0) = (f64::INFINITY, f64::INFINITY);
                         let (mut px1, mut py1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -5768,7 +6205,7 @@ impl<'a> SvgWriter<'a> {
                                 );
                                 let placement = self.placement_attrs();
                                 let color_hex = hex_color(c);
-                                let Some(elem) = self.format_type3_stroke_element(
+                                let Some(elem) = self.format_matrix_stroke_element(
                                     path,
                                     style,
                                     &glyph_to_page,
@@ -5791,7 +6228,7 @@ impl<'a> SvgWriter<'a> {
                             }
                             Paint::Inherited => {
                                 let placement = self.placement_attrs();
-                                let Some(elem) = self.format_type3_stroke_element(
+                                let Some(elem) = self.format_matrix_stroke_element(
                                     path,
                                     style,
                                     &glyph_to_page,
@@ -5911,13 +6348,14 @@ impl<'a> SvgWriter<'a> {
                     &mut max_y,
                     &mut cur_pad,
                 );
+                frame.placement.restore(self);
                 let children = std::mem::replace(&mut parts, frame.prev_parts);
                 push_blend_group_part(
                     &mut parts,
                     frame.blend_mode,
                     frame.isolated,
                     frame.alpha,
-                    frame.mask_id,
+                    frame.placement,
                     children,
                 );
             }
@@ -6059,7 +6497,7 @@ impl<'a> SvgWriter<'a> {
                         blend_mode,
                         isolated,
                         alpha,
-                        mask_id,
+                        placement,
                         children,
                         ..
                     } => {
@@ -6093,7 +6531,7 @@ impl<'a> SvgWriter<'a> {
                                     *blend_mode,
                                     *isolated,
                                     *alpha,
-                                    *mask_id,
+                                    *placement,
                                     &inner_body,
                                 );
                             }
@@ -6367,6 +6805,7 @@ impl<'a> SvgWriter<'a> {
 
     /// Append one SVG path verb whose points run through the glyph transform.
     /// Returns false (caller drops the glyph) on non-finite/corrupt geometry.
+    #[allow(clippy::too_many_arguments)]
     fn push_glyph_point(
         &self,
         d: &mut String,
@@ -6375,15 +6814,16 @@ impl<'a> SvgWriter<'a> {
         upem: f64,
         run: &GlyphRun,
         off: (f32, f32),
+        glyph_h_scale: f64,
     ) -> bool {
         d.push(verb);
         for (i, &(gx, gy)) in points.iter().enumerate() {
             if i > 0 {
                 d.push(' ');
             }
-            // font units → text space; the shape x carries Th (Tz/100), the
-            // offset already includes it (accumulated advance).
-            let tx = gx / upem * run.font_size as f64 * run.h_scale as f64 + off.0 as f64;
+            // font units → text space; the shape x carries Th * glyph.x_scale,
+            // while the offset already includes Th (accumulated advance).
+            let tx = gx / upem * run.font_size as f64 * glyph_h_scale + off.0 as f64;
             let ty = gy / upem * run.font_size as f64 + off.1 as f64;
             let tm = &run.transform;
             let px = tm.a * tx + tm.c * ty + tm.e;
@@ -6543,7 +6983,7 @@ impl<'a> SvgWriter<'a> {
             let font_matrix = program.font_matrix;
             let glyph_to_page = Self::type3_glyph_to_page(run, glyph, &font_matrix);
             let mut glyph_clips: Vec<(Option<u32>, Option<u32>, Option<SvgRect>)> = Vec::new();
-            let mut glyph_blends: Vec<(BlendMode, bool, f32, Option<u32>, String)> = Vec::new();
+            let mut glyph_blends: Vec<(BlendMode, bool, f32, GroupPlacement, String)> = Vec::new();
 
             for cmd in &program.list.commands {
                 if self.check_over_budget() {
@@ -6595,18 +7035,20 @@ impl<'a> SvgWriter<'a> {
                             )
                         });
                         let prev_out = std::mem::take(&mut self.out);
-                        glyph_blends.push((*blend_mode, *isolated, eff_alpha, mask_id, prev_out));
+                        let placement = GroupPlacement::take(self, *isolated, mask_id);
+                        glyph_blends.push((*blend_mode, *isolated, eff_alpha, placement, prev_out));
                     }
                     RenderCommand::PopBlendGroup => {
-                        if let Some((blend_mode, isolated, group_alpha, mask_id, prev_out)) =
+                        if let Some((blend_mode, isolated, group_alpha, placement, prev_out)) =
                             glyph_blends.pop()
                         {
+                            placement.restore(self);
                             let inner_body = std::mem::replace(&mut self.out, prev_out);
                             self.write_blend_group_tag(
                                 blend_mode,
                                 isolated,
                                 group_alpha,
-                                mask_id,
+                                placement,
                                 &inner_body,
                             );
                         }
@@ -6668,7 +7110,7 @@ impl<'a> SvgWriter<'a> {
                             _ => continue,
                         };
                         let placement = self.placement_attrs();
-                        if let Some(elem) = self.format_type3_stroke_element(
+                        if let Some(elem) = self.format_matrix_stroke_element(
                             path,
                             style,
                             &glyph_to_page,
@@ -6731,11 +7173,18 @@ impl<'a> SvgWriter<'a> {
                     _ => {}
                 }
             }
-            while let Some((blend_mode, isolated, group_alpha, mask_id, prev_out)) =
+            while let Some((blend_mode, isolated, group_alpha, placement, prev_out)) =
                 glyph_blends.pop()
             {
+                placement.restore(self);
                 let inner_body = std::mem::replace(&mut self.out, prev_out);
-                self.write_blend_group_tag(blend_mode, isolated, group_alpha, mask_id, &inner_body);
+                self.write_blend_group_tag(
+                    blend_mode,
+                    isolated,
+                    group_alpha,
+                    placement,
+                    &inner_body,
+                );
             }
             while let Some((clip, stroke_mask, clip_bounds)) = glyph_clips.pop() {
                 self.clip = clip;
@@ -7082,13 +7531,34 @@ fn push_num(out: &mut String, v: f64) {
     }
 }
 
-/// Format a normalized linear matrix entry (magnitude <= 1) with up to 6 decimals.
+/// Round-trip the linear coefficients. A narrow axis can multiply a local
+/// centerline millions of units long, amplifying fixed-decimal rounding.
 fn push_matrix_num(out: &mut String, v: f64) {
-    let r = (v * 1_000_000.0).round() / 1_000_000.0;
+    if v == 0.0 {
+        out.push('0');
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
+/// Format a glyph affine matrix linear entry with up to 9 decimals (or
+/// scientific notation for sub-1e-4 magnitudes) so `font_size / upem` scales
+/// stay sub-pixel accurate even across wide text runs.
+fn push_glyph_matrix_num(out: &mut String, v: f64) {
+    let v = if v == 0.0 { 0.0 } else { v };
+    if v == 0.0 {
+        out.push('0');
+        return;
+    }
+    if v.abs() < 1e-4 {
+        let _ = write!(out, "{v:.8e}");
+        return;
+    }
+    let r = (v * 1_000_000_000.0).round() / 1_000_000_000.0;
     if r == r.trunc() && r.abs() < 1e15 {
         let _ = write!(out, "{}", r as i64);
     } else {
-        let mut s = format!("{r:.6}");
+        let mut s = format!("{r:.9}");
         while s.ends_with('0') {
             s.pop();
         }
@@ -7097,6 +7567,45 @@ fn push_matrix_num(out: &mut String, v: f64) {
         }
         out.push_str(&s);
     }
+}
+
+fn push_svg_glyph_matrix(out: &mut String, m: &[f64; 6]) {
+    out.push_str("matrix(");
+    for (i, &v) in m[..4].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        push_glyph_matrix_num(out, v);
+    }
+    out.push(' ');
+    push_num(out, m[4]);
+    out.push(' ');
+    push_num(out, m[5]);
+    out.push(')');
+}
+
+fn push_raw_glyph_cmd(
+    d: &mut String,
+    bounds: &mut Option<zpdf_core::Rect>,
+    verb: char,
+    points: &[(f64, f64)],
+) -> bool {
+    d.push(verb);
+    for (i, &(gx, gy)) in points.iter().enumerate() {
+        if i > 0 {
+            d.push(' ');
+        }
+        if !coord_ok(gx) || !coord_ok(gy) {
+            return false;
+        }
+        let r = bounds.get_or_insert_with(|| zpdf_core::Rect::new(gx, gy, gx, gy));
+        r.x0 = r.x0.min(gx);
+        r.y0 = r.y0.min(gy);
+        r.x1 = r.x1.max(gx);
+        r.y1 = r.y1.max(gy);
+        push_pair(d, gx, gy);
+    }
+    true
 }
 
 fn push_pair(out: &mut String, x: f64, y: f64) {
@@ -7488,6 +7997,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 1.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -7495,6 +8005,139 @@ mod tests {
             transform: Matrix::identity(),
             h_scale: 1.0,
         }
+    }
+
+    fn cache_square_outline(writer: &mut SvgWriter<'_>) {
+        writer.glyph_outlines.insert(
+            (0, 1),
+            Some(Rc::new(GlyphOutline {
+                commands: vec![
+                    OutlineCommand::MoveTo(0.0, 0.0),
+                    OutlineCommand::LineTo(600.0, 0.0),
+                    OutlineCommand::LineTo(600.0, 600.0),
+                    OutlineCommand::LineTo(0.0, 600.0),
+                    OutlineCommand::Close,
+                ],
+                advance_width: 600.0,
+            })),
+        );
+    }
+
+    #[test]
+    fn svg_glyph_use_rejects_oversized_outline_without_poisoning_the_def() {
+        let (fonts, images) = empty_caches();
+        let mut font = LoadedFont::new_placeholder("Square".into());
+        font.units_per_em = 1000.0;
+        let mut writer = SvgWriter::new(
+            page().page_rect,
+            100.0,
+            200.0,
+            &[],
+            &fonts,
+            &images,
+            &SvgOptions::default(),
+        );
+        cache_square_outline(&mut writer);
+        let mut run = one_glyph_run();
+        run.font_size = 1000.0;
+        // The origin, raw points and matrix are all valid, but the transformed
+        // corner reaches 120,000,000 in both the scaled and sheared cases.
+        for tm in [
+            Matrix::scale(200_000.0, 200_000.0),
+            Matrix::new(100_000.0, 0.0, 100_000.0, 1.0, 0.0, 0.0),
+        ] {
+            run.transform = tm;
+            writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+            assert!(
+                !writer.out.contains("<use"),
+                "out-of-range transform {tm:?}"
+            );
+        }
+        run.transform = Matrix::identity();
+        writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+        assert_eq!(writer.defs.matches("<path id=\"g").count(), 1);
+        assert_eq!(writer.out.matches("<use").count(), 1);
+    }
+
+    #[test]
+    fn svg_glyph_use_checks_siblings_with_shared_and_individual_matrices() {
+        let (fonts, images) = empty_caches();
+        let mut font = LoadedFont::new_placeholder("Square".into());
+        font.units_per_em = 1000.0;
+        for scale in [1.0, 4.0] {
+            let mut writer = SvgWriter::new(
+                page().page_rect,
+                100.0,
+                200.0,
+                &[],
+                &fonts,
+                &images,
+                &SvgOptions::default(),
+            );
+            cache_square_outline(&mut writer);
+            let mut run = one_glyph_run();
+            run.font_size = 1000.0;
+            run.transform = Matrix::scale(scale, scale);
+            let valid = run.glyphs[0];
+            // Both the translated outline and the stretched one overflow.
+            // The last glyph lands exactly on the inclusive coordinate limit.
+            run.glyphs = vec![
+                valid,
+                PositionedGlyph {
+                    x: ((MAX_COORD - 200.0) / scale) as f32,
+                    ..valid
+                },
+                PositionedGlyph {
+                    x_scale: 200_000.0,
+                    ..valid
+                },
+                PositionedGlyph {
+                    x: (MAX_COORD / scale - 600.0) as f32,
+                    ..valid
+                },
+            ];
+            writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+            assert_eq!(writer.defs.matches("<path id=\"g").count(), 1);
+            assert_eq!(
+                writer.out.matches("<use").count(),
+                2,
+                "scale {scale}: {}",
+                writer.out
+            );
+            assert!(!writer.out.contains("scale("));
+        }
+    }
+
+    #[test]
+    fn svg_glyph_use_checks_deadline_during_hoist_scan() {
+        let (fonts, images) = empty_caches();
+        let mut font = LoadedFont::new_placeholder("Budget".into());
+        font.units_per_em = 1000.0;
+        let options = SvgOptions {
+            background: None,
+            budget: Some(std::time::Duration::ZERO),
+        };
+        let mut writer = SvgWriter::new(
+            page().page_rect,
+            100.0,
+            200.0,
+            &[],
+            &fonts,
+            &images,
+            &options,
+        );
+        cache_square_outline(&mut writer);
+        let mut run = one_glyph_run();
+        run.glyphs = vec![run.glyphs[0]; 1024];
+        // Simulate expiry after the first clock read. Check 64 must happen
+        // during the scan, before even a single outline is serialized.
+        writer.budget_checks = 1;
+        writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+        assert!(writer.over_budget);
+        assert_eq!(writer.budget_checks, 64);
+        assert!(writer.glyph_defs.is_empty());
+        assert!(!writer.defs.contains("<path"));
+        assert!(!writer.out.contains("<use"));
     }
 
     #[test]
@@ -7532,7 +8175,8 @@ mod tests {
             writer.budget_checks = 62;
             writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
             assert_eq!(writer.over_budget, budget.is_some());
-            assert_eq!(writer.out.contains("<path"), budget.is_none());
+            assert_eq!(writer.out.contains("<use"), budget.is_none());
+            assert_eq!(writer.defs.contains("<path"), budget.is_none());
 
             let mut writer = SvgWriter::new(
                 page().page_rect,
@@ -7637,6 +8281,7 @@ mod tests {
                     array: vec![3.0],
                     phase: 1.5,
                 }),
+                transform: None,
             },
             paint: Paint::Solid(Color::rgb(0.0, 0.0, 1.0)),
             alpha: 1.0,
@@ -7961,6 +8606,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -11359,6 +12005,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 16.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(dense_red),
             alpha: 1.0,
@@ -11758,6 +12405,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -11766,6 +12414,7 @@ mod tests {
                     x: 20.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 2,
@@ -11774,6 +12423,7 @@ mod tests {
                     x: 40.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -11878,6 +12528,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 40.0,
+                    x_scale: 1.0,
                 }],
                 paint,
                 alpha: 1.0,
@@ -12013,6 +12664,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12021,6 +12673,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12141,6 +12794,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12149,6 +12803,7 @@ mod tests {
                     x: 20.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12240,6 +12895,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint,
                 alpha: 1.0,
@@ -12339,6 +12995,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
                 PositionedGlyph {
                     glyph_id: 1,
@@ -12347,6 +13004,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 0.0,
+                    x_scale: 1.0,
                 },
             ],
             paint: Paint::Tiling(tiling),
@@ -12472,6 +13130,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 8.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Tiling(std::sync::Arc::clone(&tiling)),
                 alpha: 1.0,
@@ -12665,6 +13324,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 20.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -12767,6 +13427,7 @@ mod tests {
             x,
             y: 0.0,
             advance: 20.0,
+            x_scale: 1.0,
         };
         dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
             font_id,
@@ -12989,6 +13650,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 30.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Tiling(Arc::clone(&tiling)),
                 alpha: 1.0,
@@ -13093,6 +13755,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 80.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -13213,6 +13876,7 @@ mod tests {
                 x: (i * 20) as f32,
                 y: 0.0,
                 advance: 20.0,
+                x_scale: 1.0,
             })
             .collect();
         let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 20.0));
@@ -13371,6 +14035,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 80.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::black()),
                 alpha: 1.0,
@@ -13530,6 +14195,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 20.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Tiling(Arc::clone(&tiling)),
                 alpha: 1.0,
@@ -13786,6 +14452,7 @@ mod tests {
                 x: 50.0,
                 y: 0.0,
                 advance: 60.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14095,6 +14762,7 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     advance: 100.0,
+                    x_scale: 1.0,
                 }],
                 paint: Paint::Solid(Color::black()),
                 alpha: 1.0,
@@ -14475,6 +15143,7 @@ mod tests {
                 x: 10.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14497,6 +15166,7 @@ mod tests {
                 x: 70.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14541,6 +15211,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 0.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14558,6 +15229,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14717,6 +15389,7 @@ mod tests {
                 x: 10.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14739,6 +15412,7 @@ mod tests {
                 x: 70.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14957,6 +15631,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -14980,6 +15655,7 @@ mod tests {
                 x: 0.0,
                 y: 20.0,
                 advance: 100.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -15047,6 +15723,780 @@ mod tests {
         assert!(
             p2_surviving_blue.blue() > 240 && p2_surviving_blue.red() < 15,
             "placement 2 surviving blue bitmap must stay blue (not reuse red slot 0 PNG), got {p2_surviving_blue:?}"
+        );
+    }
+
+    #[test]
+    fn svg_honours_per_glyph_x_scale_matching_cpu_oracle() {
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            std::sync::Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 240.0, 200.0));
+        dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+            font_id,
+            font_size: 100.0,
+            glyphs: vec![
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 10.0,
+                    y: 110.0,
+                    advance: 200.0,
+                    x_scale: 2.0,
+                },
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 10.0,
+                    y: 10.0,
+                    advance: 50.0,
+                    x_scale: 0.5,
+                },
+            ],
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+            transform: Matrix::identity(),
+            h_scale: 1.0,
+        }));
+
+        let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid SVG");
+        let mut svg_pix = resvg::tiny_skia::Pixmap::new(240, 200).expect("pixmap");
+        svg_pix.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                240.0 / tree.size().width(),
+                200.0 / tree.size().height(),
+            ),
+            &mut svg_pix.as_mut(),
+        );
+
+        let mut cpu = zpdf_render_cpu::CpuRenderer::new().with_fonts(&fonts);
+        let cpu_page = cpu.render_display_list(&dl, 1.0).expect("cpu render");
+
+        let x_span = |data: &[u8], y0: u32, y1: u32| -> (u32, u32) {
+            let (mut lo, mut hi) = (u32::MAX, 0u32);
+            for y in y0..y1 {
+                for x in 0..240u32 {
+                    let i = ((y * 240 + x) * 4) as usize;
+                    if data[i] < 200 {
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                    }
+                }
+            }
+            (lo, hi)
+        };
+
+        let (svg_wide_0, svg_wide_1) = x_span(svg_pix.data(), 10, 95);
+        let (svg_narrow_0, svg_narrow_1) = x_span(svg_pix.data(), 105, 195);
+        let (cpu_wide_0, cpu_wide_1) = x_span(&cpu_page.data, 10, 95);
+        let (cpu_narrow_0, cpu_narrow_1) = x_span(&cpu_page.data, 105, 195);
+
+        assert!(
+            svg_wide_0.abs_diff(cpu_wide_0) <= 1 && svg_wide_1.abs_diff(cpu_wide_1) <= 1,
+            "SVG 2x stretched glyph ({svg_wide_0}..={svg_wide_1}) must match CPU ({cpu_wide_0}..={cpu_wide_1})"
+        );
+        assert!(
+            svg_narrow_0.abs_diff(cpu_narrow_0) <= 1 && svg_narrow_1.abs_diff(cpu_narrow_1) <= 1,
+            "SVG 0.5x condensed glyph ({svg_narrow_0}..={svg_narrow_1}) must match CPU ({cpu_narrow_0}..={cpu_narrow_1})"
+        );
+        let wide_w = (svg_wide_1 - svg_wide_0 + 1) as f32;
+        let narrow_w = (svg_narrow_1 - svg_narrow_0 + 1) as f32;
+        assert!(
+            (wide_w / narrow_w - 4.0).abs() < 0.3,
+            "2x vs 0.5x stretched glyphs must have ~4:1 width ratio ({wide_w} vs {narrow_w})"
+        );
+    }
+
+    #[test]
+    fn svg_glyph_use_deduplicates_outlines_and_shrinks_text_heavy_output() {
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            std::sync::Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        // Build a synthetic glyph with a detailed 40-segment curved outline so
+        // the size difference mirrors real serif/sans-serif Latin or CJK fonts.
+        let mut detailed_cmds = Vec::with_capacity(42);
+        detailed_cmds.push(OutlineCommand::MoveTo(500.0, 700.0));
+        for i in 1..=40 {
+            let a0 = (i as f64 - 0.5) * std::f64::consts::TAU / 40.0;
+            let a1 = (i as f64) * std::f64::consts::TAU / 40.0;
+            detailed_cmds.push(OutlineCommand::QuadTo(
+                500.0 + 380.0 * a0.cos(),
+                350.0 + 350.0 * a0.sin(),
+                500.0 + 320.0 * a1.cos(),
+                350.0 + 300.0 * a1.sin(),
+            ));
+        }
+        detailed_cmds.push(OutlineCommand::Close);
+        let detailed = Rc::new(GlyphOutline {
+            commands: detailed_cmds,
+            advance_width: 600.0,
+        });
+
+        // 20 lines x 40 repeated glyphs = 800 instances of 1 glyph outline.
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 420.0, 320.0));
+        for line in 0..20 {
+            let mut glyphs = Vec::with_capacity(40);
+            for col in 0..40 {
+                glyphs.push(PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: col as f32 * 9.5,
+                    y: 0.0,
+                    advance: 9.5,
+                    x_scale: 1.0,
+                });
+            }
+            dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+                font_id,
+                font_size: 12.0,
+                glyphs,
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+                transform: Matrix::translate(16.0, 300.0 - line as f64 * 14.0),
+                h_scale: 1.0,
+            }));
+        }
+
+        // Measure deduplicated SVG vs inlined path data on the detailed outline.
+        let opts = SvgOptions::default();
+        let images = ImageCache::new();
+        let mut writer = SvgWriter::new(
+            dl.page_rect,
+            420.0,
+            320.0,
+            &dl.commands,
+            &fonts,
+            &images,
+            &opts,
+        );
+        writer
+            .glyph_outlines
+            .insert((font_id, gid_a), Some(detailed));
+        let mut inlined_bytes = 0usize;
+        for cmd in &dl.commands {
+            if let RenderCommand::DrawGlyphRun(run) = cmd {
+                let f = fonts.get(run.font_id).expect("font");
+                let (d, _) = writer
+                    .outline_run_path_data(run, f)
+                    .expect("inlined path data");
+                inlined_bytes += d.len() + 32;
+            }
+        }
+        writer.emit_commands(&dl.commands, EmitDepth::default());
+        let dedup_svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 320\"><defs>{}</defs>{}</svg>",
+            writer.defs, writer.out
+        );
+
+        assert_eq!(
+            writer.defs.matches("<path id=\"g").count(),
+            1,
+            "repeated glyph must be defined exactly once in <defs>"
+        );
+        assert_eq!(
+            writer.out.matches("<use href=\"#g").count(),
+            800,
+            "every glyph instance must reference the <defs> glyph with <use>"
+        );
+        assert!(
+            dedup_svg.len() * 10 < inlined_bytes,
+            "deduplicated SVG ({} B) should be >10x smaller than inlined paths ({} B)",
+            dedup_svg.len(),
+            inlined_bytes
+        );
+
+        // Also verify real-font SVG output matches the CPU renderer via resvg.
+        let svg = display_list_to_svg(&dl, &fonts, &images, &opts);
+        assert_eq!(svg.matches("<path id=\"g").count(), 1);
+        assert_eq!(svg.matches("<use href=\"#g").count(), 800);
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid deduplicated SVG");
+        let mut svg_pix = resvg::tiny_skia::Pixmap::new(420, 320).expect("pixmap");
+        svg_pix.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                420.0 / tree.size().width(),
+                320.0 / tree.size().height(),
+            ),
+            &mut svg_pix.as_mut(),
+        );
+        let mut cpu = zpdf_render_cpu::CpuRenderer::new().with_fonts(&fonts);
+        let cpu_page = cpu.render_display_list(&dl, 1.0).expect("cpu render");
+        let mismatched = svg_pix
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu_page.data.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+            })
+            .count();
+        assert!(
+            mismatched < 40,
+            "deduplicated glyph SVG diverged from CPU on {mismatched} pixels"
+        );
+    }
+
+    #[test]
+    fn svg_glyph_use_preserves_clip_blend_and_corrupt_sibling_isolation() {
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            std::sync::Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 120.0));
+        // Colored backdrop to verify Multiply blending crosses an active clip.
+        dl.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 200.0, 120.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::rgb(0.2, 0.8, 0.9)),
+            alpha: 1.0,
+            overprint: None,
+        });
+        // Active page-space clip covering only the left half (x = 0..100).
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 100.0, 120.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            alpha: 1.0,
+            isolated: false,
+            knockout: false,
+            mask: None,
+            bounds: Rect::new(0.0, 0.0, 200.0, 120.0),
+        });
+        // Multi-glyph run spanning across the clip edge, plus one corrupt glyph.
+        dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+            font_id,
+            font_size: 72.0,
+            glyphs: vec![
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 20.0,
+                    y: 25.0,
+                    advance: 50.0,
+                    x_scale: 1.0,
+                },
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: f32::NAN,
+                    y: 25.0,
+                    advance: 50.0,
+                    x_scale: 1.0,
+                },
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 115.0,
+                    y: 25.0,
+                    advance: 50.0,
+                    x_scale: 1.0,
+                },
+            ],
+            paint: Paint::Solid(Color::rgb(0.9, 0.3, 0.2)),
+            alpha: 0.7,
+            overprint: None,
+            transform: Matrix::identity(),
+            h_scale: 1.0,
+        }));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+
+        let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
+        assert_eq!(svg.matches("<path id=\"g").count(), 1);
+        assert_eq!(svg.matches("<use href=\"#g").count(), 2);
+
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid clipped blended SVG");
+        let mut svg_pix = resvg::tiny_skia::Pixmap::new(200, 120).expect("pixmap");
+        svg_pix.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                200.0 / tree.size().width(),
+                120.0 / tree.size().height(),
+            ),
+            &mut svg_pix.as_mut(),
+        );
+
+        let mut cpu = zpdf_render_cpu::CpuRenderer::new().with_fonts(&fonts);
+        let cpu_page = cpu.render_display_list(&dl, 1.0).expect("cpu render");
+
+        let mismatched = svg_pix
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu_page.data.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+            })
+            .count();
+        assert!(
+            mismatched < 10,
+            "clipped+blended deduplicated glyph SVG diverged from CPU on {mismatched} pixels"
+        );
+        // Right half (x >= 110) must stay pure backdrop cyan, clipped cleanly.
+        let right_idx = ((60 * 200 + 135) * 4) as usize;
+        let px = &svg_pix.data()[right_idx..right_idx + 4];
+        assert!(
+            px[0] < 70 && px[1] > 190 && px[2] > 210,
+            "glyph outside page-space clip leaked into right half: {px:?}"
+        );
+    }
+
+    #[test]
+    fn svg_transformed_hairlines_dash_before_solid_pattern_and_clip_paint() {
+        let rect = Rect::new(0.0, 0.0, 20.0, 40.0);
+        let style = StrokeStyle {
+            width: 0.0,
+            dash: Some(DashPattern {
+                array: vec![20.0, 20.0],
+                phase: 0.0,
+            }),
+            transform: Some([1.0, 0.0, 0.0, 0.25]),
+            ..Default::default()
+        };
+        let mut dl = DisplayList::new(rect);
+        for (x, clip, paint) in [
+            (5.05, false, Paint::Solid(Color::black())),
+            (
+                10.05,
+                false,
+                stroke_pattern(Color::black(), BlendMode::Normal),
+            ),
+            (15.05, true, Paint::Solid(Color::black())),
+        ] {
+            let mut path = Path::new();
+            path.move_to(Point::new(x, 0.0));
+            path.line_to(Point::new(x, 40.0));
+            if clip {
+                dl.push(RenderCommand::PushClipStroke {
+                    path,
+                    style: style.clone(),
+                });
+                dl.push(RenderCommand::FillPath {
+                    path: rect_path(0.0, 0.0, 20.0, 40.0),
+                    rule: FillRule::NonZero,
+                    paint,
+                    alpha: 1.0,
+                    overprint: None,
+                });
+                dl.push(RenderCommand::PopClip);
+            } else {
+                dl.push(RenderCommand::StrokePath {
+                    path,
+                    style: style.clone(),
+                    paint,
+                    alpha: 1.0,
+                    overprint: None,
+                });
+            }
+        }
+        let svg = to_svg(&dl);
+        assert!(!svg.contains("stroke-dasharray"), "{svg}");
+        let pixmap = render_svg_resvg(&dl, &SvgOptions::default(), 200, 400);
+        for x in [50, 100, 150] {
+            let dark = |y| pixmap.pixel(x, y).unwrap().red() < 128;
+            assert!(dark(375) && !dark(325) && dark(275), "x={x}: {svg}");
+            assert!(pixmap.pixel(x + 1, 375).unwrap().red() > 240);
+        }
+    }
+
+    fn stroke_pattern(color: Color, mode: BlendMode) -> Paint {
+        let bbox = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut cell = DisplayList::new(bbox);
+        cell.push(RenderCommand::PushBlendGroup {
+            blend_mode: mode,
+            isolated: true,
+            knockout: false,
+            bounds: bbox,
+            alpha: 1.0,
+            mask: None,
+        });
+        cell.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 10.0, 10.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(color),
+            alpha: 1.0,
+            overprint: None,
+        });
+        cell.push(RenderCommand::PopBlendGroup);
+        Paint::Tiling(std::sync::Arc::new(zpdf_display_list::TilingPattern {
+            commands: std::sync::Arc::new(cell),
+            bbox,
+            x_step: 10.0,
+            y_step: 10.0,
+            matrix: Matrix::identity(),
+            tiling_type: 1,
+        }))
+    }
+
+    #[test]
+    fn svg_transformed_single_pattern_blends_with_luminosity_mask_backdrop() {
+        let rect = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let fill = |color| RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 40.0, 40.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(color),
+            alpha: 1.0,
+            overprint: None,
+        };
+        let mut mask = DisplayList::new(rect);
+        mask.push(fill(Color::rgb(0.5, 0.5, 0.5)));
+        let mut path = Path::new();
+        path.move_to(Point::new(0.0, 20.0));
+        path.line_to(Point::new(40.0, 20.0));
+        mask.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 20.0,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                ..Default::default()
+            },
+            paint: stroke_pattern(Color::white(), BlendMode::Multiply),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let mut dl = DisplayList::new(rect);
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Normal,
+            isolated: false,
+            knockout: false,
+            bounds: rect,
+            alpha: 1.0,
+            mask: Some(SoftMask {
+                kind: SoftMaskKind::Luminosity,
+                commands: std::sync::Arc::new(mask),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            }),
+        });
+        dl.push(fill(Color::black()));
+        dl.push(RenderCommand::PopBlendGroup);
+        let svg = to_svg(&dl);
+        assert!(
+            svg.lines().any(|line| line.contains("<rect ")
+                && line.contains("mix-blend-mode:multiply")
+                && line.contains("mask=")),
+            "{svg}"
+        );
+        let pixmap = render_svg_resvg(&dl, &SvgOptions::default(), 40, 40);
+        for y in [5, 20] {
+            let red = pixmap.pixel(15, y).unwrap().red();
+            assert!((123..=132).contains(&red), "y={y}, red={red}: {svg}");
+        }
+    }
+
+    #[test]
+    fn svg_deferred_type3_stroke_composes_inner_pen_and_font_matrix() {
+        let charproc =
+            b"100000000 0 d0 2 0 0 .5 0 0 cm 10000000 w 10000000 50000000 m 40000000 50000000 l S";
+        let font = LoadedFont::new_with_data(
+            zpdf_font::PdfFontType::Type3 {
+                font_matrix: [1e-6, 0.0, 0.0, 1e-6, 0.0, 0.0],
+                char_procs: HashMap::from([(
+                    "A".into(),
+                    std::sync::Arc::<[u8]>::from(&charproc[..]),
+                )]),
+                encoding: vec!["A".into()],
+                widths: vec![1e8],
+                first_char: 0,
+            },
+            "Type3DeferredStroke".into(),
+            Vec::new(),
+            zpdf_font::CidWidths::new(1e8),
+        );
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+        for paint in [
+            Paint::Solid(Color::black()),
+            stroke_pattern(Color::black(), BlendMode::Normal),
+        ] {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 50.0));
+            let mut run = one_glyph_run();
+            run.font_id = font_id;
+            run.font_size = 1.0;
+            run.glyphs[0].glyph_id = 0;
+            run.paint = paint;
+            dl.push(RenderCommand::DrawGlyphRun(run));
+            let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
+            let tree =
+                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+                    .unwrap();
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 50).unwrap();
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(
+                    100.0 / tree.size().width(),
+                    50.0 / tree.size().height(),
+                ),
+                &mut pixmap.as_mut(),
+            );
+            let height = (0..50)
+                .filter(|&y| pixmap.pixel(45, y).unwrap().red() < 128)
+                .count();
+            assert!((4..=6).contains(&height), "height={height}: {svg}");
+        }
+    }
+
+    #[test]
+    fn svg_hairline_dash_budget_keeps_a_bounded_centerline() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut path = Path::new();
+        path.move_to(Point::new(20.0, -600_000.0));
+        path.line_to(Point::new(20.0, 600_000.0));
+        dl.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 0.0,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                dash: Some(zpdf_display_list::DashPattern {
+                    array: vec![0.001, 0.001],
+                    phase: 0.0,
+                }),
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let svg = to_svg(&dl);
+        assert_eq!(svg.matches("M20 ").count(), 1);
+        assert!(!svg.contains("600000") && !svg.contains("stroke-dasharray"));
+    }
+
+    #[test]
+    fn svg_long_transformed_hairlines_bound_dash_output() {
+        for start in [-600_000.0, -100_000.5] {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut path = Path::new();
+            path.move_to(Point::new(20.05, start));
+            path.line_to(Point::new(20.05, -start));
+            dl.push(RenderCommand::StrokePath {
+                path,
+                style: StrokeStyle {
+                    width: 0.0,
+                    transform: Some([1.0, 0.0, 0.0, 0.25]),
+                    dash: Some(zpdf_display_list::DashPattern {
+                        array: vec![2.0, 2.0],
+                        phase: 0.0,
+                    }),
+                    ..Default::default()
+                },
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+            });
+            let svg = to_svg(&dl);
+            let runs = svg.matches('M').count();
+            assert!((100..=120).contains(&runs), "runs={runs}");
+            let pix = render_svg_resvg(&dl, &SvgOptions::default(), 1000, 1000);
+            let first = start == -600_000.0;
+            assert_eq!(pix.pixel(200, 997).unwrap().red() < 128, first);
+            assert_eq!(pix.pixel(200, 992).unwrap().red() < 128, !first);
+        }
+    }
+
+    #[test]
+    fn svg_tiny_pen_scales_width_and_dash_lengths() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut path = Path::new();
+        path.move_to(Point::new(10.0, 50.5));
+        path.line_to(Point::new(90.0, 50.5));
+        dl.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 2e10,
+                transform: Some([5e-10, 0.0, 0.0, 2.5e-10]),
+                dash: Some(zpdf_display_list::DashPattern {
+                    array: vec![2e10, 2e10],
+                    phase: 0.0,
+                }),
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let pix = render_svg_resvg(&dl, &SvgOptions::default(), 100, 100);
+        let thickness = |x| {
+            (0..100)
+                .filter(|&y| pix.pixel(x, y).unwrap().red() < 128)
+                .count()
+        };
+        assert_eq!(thickness(15), 5);
+        assert_eq!(thickness(25), 0);
+    }
+
+    #[test]
+    fn svg_narrow_pen_preserves_the_full_centerline() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 40.0, 520.0));
+        let mut path = Path::new();
+        path.move_to(Point::new(20.0, 10.0));
+        path.line_to(Point::new(20.0, 510.0));
+        dl.push(RenderCommand::StrokePath {
+            path,
+            style: StrokeStyle {
+                width: 10.0,
+                transform: Some([1.0, 0.0, 0.0, 0.0000104]),
+                ..Default::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let pixmap = render_svg_resvg(&dl, &SvgOptions::default(), 40, 520);
+        assert!(pixmap.pixel(20, 11).unwrap().red() < 16, "{}", to_svg(&dl));
+        assert!(pixmap.pixel(20, 8).unwrap().red() > 240);
+    }
+
+    #[test]
+    fn svg_non_uniform_ctm_ellipse_stroke_preserves_directional_widths_and_clip() {
+        // Page-space ellipse centered at (200, 50) with rx = 100, ry = 25,
+        // representing a radius-50 circle stroked with width 10 under
+        // CTM [2, 0, 0, 0.5] (normalized width = 20, transform = [1, 0, 0, 0.25]).
+        let cx = 200.0;
+        let cy = 50.0;
+        let rx = 100.0;
+        let ry = 25.0;
+        let kx = rx * 0.552_284_749_8;
+        let ky = ry * 0.552_284_749_8;
+        let mut ellipse = Path::new();
+        ellipse.move_to(Point::new(cx + rx, cy));
+        ellipse.curve_to(
+            Point::new(cx + rx, cy + ky),
+            Point::new(cx + kx, cy + ry),
+            Point::new(cx, cy + ry),
+        );
+        ellipse.curve_to(
+            Point::new(cx - kx, cy + ry),
+            Point::new(cx - rx, cy + ky),
+            Point::new(cx - rx, cy),
+        );
+        ellipse.curve_to(
+            Point::new(cx - rx, cy - ky),
+            Point::new(cx - kx, cy - ry),
+            Point::new(cx, cy - ry),
+        );
+        ellipse.curve_to(
+            Point::new(cx + kx, cy - ry),
+            Point::new(cx + rx, cy - ky),
+            Point::new(cx + rx, cy),
+        );
+        ellipse.close();
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 400.0, 120.0));
+        // Clip to the left half + top/bottom poles (x = 0..250) so we also
+        // verify page-space clip-path is NOT distorted by the stroke transform.
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 250.0, 120.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::StrokePath {
+            path: ellipse,
+            style: StrokeStyle {
+                width: 20.0,
+                transform: Some([1.0, 0.0, 0.0, 0.25]),
+                ..StrokeStyle::default()
+            },
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        });
+        dl.push(RenderCommand::PopClip);
+
+        let svg = to_svg(&dl);
+        assert!(
+            !svg.contains("vector-effect"),
+            "SVG non-uniform stroke must keep vector-effect off: {svg}"
+        );
+        assert!(
+            svg.contains("transform=\"matrix("),
+            "SVG non-uniform stroke must emit matrix transform: {svg}"
+        );
+
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid SVG");
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(400, 120).expect("pixmap");
+        pixmap.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                400.0 / tree.size().width(),
+                120.0 / tree.size().height(),
+            ),
+            &mut pixmap.as_mut(),
+        );
+
+        let is_dark = |x: u32, y: u32| -> bool {
+            let p = pixmap.pixel(x, y).expect("pixel");
+            p.red() < 128 && p.green() < 128 && p.blue() < 128
+        };
+        // Left pole at y = 120 - 50 = 70, x around 100 -> ~20px thick.
+        let left_thickness = (70..130).filter(|&x| is_dark(x, 70)).count();
+        // Top pole at x = 200, y around 120 - 75 = 45 -> ~5px thick.
+        let top_thickness = (25..65).filter(|&y| is_dark(200, y)).count();
+        // Right pole at x = 300 is outside clip x = 0..250 -> must stay white.
+        let right_clipped = (270..330).filter(|&x| is_dark(x, 70)).count();
+
+        assert!(
+            (18..=22).contains(&left_thickness),
+            "SVG horizontal pole thickness must be ~20px, got {left_thickness}"
+        );
+        assert!(
+            (4..=6).contains(&top_thickness),
+            "SVG vertical pole thickness must be ~5px, got {top_thickness}"
+        );
+        assert_eq!(
+            right_clipped, 0,
+            "page-space clip at x=0..250 must clip right pole cleanly"
         );
     }
 }

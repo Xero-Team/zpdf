@@ -5,8 +5,8 @@
 //! subtractive CMYK on both backends; this guards that the wgpu offscreen-layer
 //! + overprint composite shader matches the tiny-skia oracle.
 //!
-//! Gated on `gpu-render`; skips gracefully when no GPU adapter is available.
-#![cfg(feature = "gpu-render")]
+//! Requires both renderers. Skips gracefully when no GPU adapter is available.
+#![cfg(all(feature = "cpu-render", feature = "gpu-render"))]
 
 use zpdf::display_list::{
     Color, DisplayList, FillRule, Overprint, Paint, Path, RenderCommand, StrokeStyle,

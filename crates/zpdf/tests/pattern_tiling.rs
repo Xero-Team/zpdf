@@ -972,6 +972,38 @@ fn overlapping_tiling_cell_soft_mask_rebuilds_per_shifted_origin() {
     );
 }
 
+#[test]
+fn shading_background_padding_preserves_a_magnified_tiling_cell_ramp() {
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+            /Resources << /Pattern << /Tile 5 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", b"/Pattern cs /Tile scn 0 0 200 200 re f"),
+        stream_obj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [0 0 0.001 0.001] /XStep 0.001 /YStep 0.001 \
+             /Matrix [65536 0 0 65536 0 0] /Resources << /Pattern << /Ramp 6 0 R >> >>",
+            b"/Pattern cs /Ramp scn 0 0 0.001 0.001 re f",
+        ),
+        b"<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB \
+            /Coords [0 0 0.001 0] /Background [0 1 0] \
+            /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"
+            .to_vec(),
+    ]);
+    let page = render(pdf);
+    for offset in [0.0, 65.536] {
+        assert_rgbish(px(&page, offset + 3.0, 33.0), [243, 0, 12], "red start");
+        assert_rgbish(
+            px(&page, offset + 32.0, 33.0),
+            [128, 0, 127],
+            "purple midpoint",
+        );
+        assert_rgbish(px(&page, offset + 62.0, 33.0), [12, 0, 243], "blue end");
+    }
+}
+
 /// Regression: a small pattern cell (0.5×0.5 in pattern space) magnified by
 /// `/Matrix [200 0 0 200 0 0]` to 100×100 pt on the page must size any shading
 /// raster inside the cell from the transformed page-space footprint rather than

@@ -135,6 +135,100 @@ fn inverting_tr_turns_black_to_white_for_fills_images_and_shadings() {
 }
 
 #[test]
+fn transferred_shading_patterns_map_both_background_and_foreground_once() {
+    // Type 1 paints the background outside its domain. Axial patterns
+    // paint it under the clipped foreground in a separate blend group.
+    for (geometry, function) in [
+        (
+            "/ShadingType 1 /Matrix [20 0 0 20 10 0]",
+            stream_obj(
+                "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+                b"{ pop pop 0 0 1 }",
+            ),
+        ),
+        (
+            "/ShadingType 2 /Coords [10 0 30 0]",
+            b"<< /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >>".to_vec(),
+        ),
+    ] {
+        let pdf = assemble(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Contents 4 0 R \
+              /Resources << /ExtGState << /Inv << /TR2 5 0 R >> >> /Pattern << /P 6 0 R >> >> >>"
+                .to_vec(),
+            stream_obj("", b"/Pattern cs /P scn /Inv gs 0 0 40 20 re f"),
+            b"<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>".to_vec(),
+            format!(
+                "<< /PatternType 2 /Shading << {geometry} /ColorSpace /DeviceRGB \
+                     /Background [1 0 0] /Function 7 0 R >> >>"
+            )
+            .into_bytes(),
+            function,
+        ]);
+        assert_eq!(
+            render_rgb_at(pdf.clone(), 5, 10),
+            [0, 255, 255, 255],
+            "{geometry}"
+        );
+        assert_eq!(render_rgb_at(pdf, 20, 10), [255, 255, 0, 255], "{geometry}");
+    }
+}
+
+#[test]
+fn reduced_jpx_and_capped_mask_copies_are_specific_to_the_transfer() {
+    // Switch transfers for the same two XObjects, then return to identity.
+    let draws = "q 200 0 0 200 0 0 cm /J Do Q q 2 0 0 1 0 0 cm /M Do Q";
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+          /Resources << /ExtGState << /Inv << /TR 5 0 R >> >> /XObject << /J 6 0 R /M 7 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", format!("{draws} q /Inv gs {draws} Q {draws}").as_bytes()),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>".to_vec(),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /Filter /JPXDecode",
+            include_bytes!("../../zpdf-image/tests/fixtures/large_rgb.jp2"),
+        ),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB \
+             /BitsPerComponent 8 /Mask 8 0 R",
+            &[255, 0, 0, 0, 0, 255],
+        ),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1",
+            &[0xCF],
+        ),
+    ]);
+    let doc = PdfDocument::open(pdf).unwrap();
+    let mut options = PageInterpretOptions::default();
+    options.image_downscale = Some(1.0);
+    options.mask_upsample_scale = Some(1.0);
+    let page = zpdf::interpret_page(&doc, 0, options).unwrap();
+    page.ensure_complete().unwrap();
+    let images: Vec<_> = page
+        .display_list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            RenderCommand::DrawImage(draw) => page.images.get(draw.image_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 6);
+    assert!(std::ptr::eq(images[0], images[4]));
+    assert!(std::ptr::eq(images[1], images[5]));
+    assert_eq!((images[0].width, images[2].width), (256, 256));
+    for channel in 0..3 {
+        assert_eq!(images[2].data[channel], 255 - images[0].data[channel]);
+    }
+    assert_eq!((images[1].width, images[3].width), (2, 2));
+    assert_eq!(&images[1].data[..4], &[128, 0, 0, 128]);
+    assert_eq!(&images[3].data[..4], &[0, 128, 128, 128]);
+}
+
+#[test]
 fn tr2_precedence_default_reset_and_four_channel_array() {
     // 1. /GSInv sets inverting /TR; /GSTr2Default has BOTH /TR (invert) and /TR2 /Default:
     //    /TR2 must win and reset to identity (black stays black).

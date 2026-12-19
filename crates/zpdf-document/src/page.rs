@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use tracing::warn;
@@ -80,7 +79,7 @@ pub struct ResourceDict {
 
 impl PdfPage {
     pub fn from_object(file: &PdfFile, page_id: ObjectId) -> Result<Self> {
-        let obj = file.resolve(page_id)?;
+        let obj = file.resolve_shared(page_id)?;
         let dict = obj.as_dict()?;
 
         // MediaBox, CropBox, Rotate and Resources are all inheritable page
@@ -101,36 +100,18 @@ impl PdfPage {
             .filter(is_usable_box)
             .unwrap_or(media_box);
         let rotate = inherited.rotate.unwrap_or(0);
-        let unit_object = dict.get("UserUnit").and_then(|obj| match obj {
-            PdfObject::Ref(id) => file.resolve(*id).ok(),
-            other => Some(other.clone()),
+        let unit_val = dict.get("UserUnit").and_then(|obj| match obj {
+            PdfObject::Ref(id) => file.resolve_shared(*id).ok()?.as_f64().ok(),
+            other => other.as_f64().ok(),
         });
         // ISO 32000-1 Table 30 and Annex C: positive, at most 75,000.
-        let user_unit = unit_object
-            .and_then(|obj| obj.as_f64().ok())
+        let user_unit = unit_val
             .filter(|u| u.is_finite() && *u > 0.0 && *u <= 75_000.0)
             .unwrap_or(1.0);
         let resources = inherited.resources.unwrap_or_default();
 
-        let contents = Self::collect_content_refs(file, dict.get("Contents"));
-        let mut content_diagnostics = zpdf_core::ProcessingDiagnostics::default();
-        let raw_contents = dict.get("Contents").map(|obj| match obj {
-            PdfObject::Ref(id) => file.resolve(*id).unwrap_or_else(|_| obj.clone()),
-            other => other.clone(),
-        });
-        if let Some(PdfObject::Array(a)) = &raw_contents {
-            content_diagnostics.resource_limit_reached = a.len() > MAX_PAGE_CONTENT_STREAMS;
-            if a.iter().any(|o| !matches!(o, PdfObject::Ref(_))) {
-                content_diagnostics.malformed_content = 1;
-            }
-        } else if raw_contents.as_ref().is_some_and(|o| {
-            !matches!(
-                o,
-                PdfObject::Stream(_) | PdfObject::Ref(_) | PdfObject::Null
-            )
-        }) {
-            content_diagnostics.malformed_content = 1;
-        }
+        let (contents, content_diagnostics) =
+            Self::collect_content_refs_and_diagnostics(file, dict.get("Contents"));
         let annots = Self::collect_annot_refs(file, dict.get("Annots"));
         // PDF 2.0 page-level output intents (off the leaf dict, not inherited).
         let output_intents = crate::output_intents::parse_page_output_intents(file, dict);
@@ -152,31 +133,59 @@ impl PdfPage {
     /// Collect the page's content-stream object ids from `/Contents`, which may
     /// be: a single stream ref; a direct array of stream refs; or — as some
     /// scanners emit — an indirect ref *to* an array of stream refs (double
-    /// indirection). The latter is resolved one level so the array is flattened
-    /// rather than mistaken for a single (non-stream) object.
-    fn collect_content_refs(file: &PdfFile, contents: Option<&PdfObject>) -> Vec<ObjectId> {
-        fn refs_from_array(arr: &[PdfObject]) -> Vec<ObjectId> {
-            arr.iter()
+    /// indirection). Uses `resolve_shared` once so cached content streams are
+    /// never deep-cloned during page open.
+    fn collect_content_refs_and_diagnostics(
+        file: &PdfFile,
+        contents: Option<&PdfObject>,
+    ) -> (Vec<ObjectId>, zpdf_core::ProcessingDiagnostics) {
+        fn refs_from_array(arr: &[PdfObject]) -> (Vec<ObjectId>, zpdf_core::ProcessingDiagnostics) {
+            let mut diag = zpdf_core::ProcessingDiagnostics::default();
+            diag.resource_limit_reached = arr.len() > MAX_PAGE_CONTENT_STREAMS;
+            if arr.iter().any(|o| !matches!(o, PdfObject::Ref(_))) {
+                diag.malformed_content = 1;
+            }
+            let refs = arr
+                .iter()
                 .take(MAX_PAGE_CONTENT_STREAMS)
                 .filter_map(|o| match o {
                     PdfObject::Ref(r) => Some(*r),
                     _ => None,
                 })
-                .collect()
+                .collect();
+            (refs, diag)
+        }
+        fn malformed_diag() -> zpdf_core::ProcessingDiagnostics {
+            let mut diag = zpdf_core::ProcessingDiagnostics::default();
+            diag.malformed_content = 1;
+            diag
         }
         match contents {
             Some(PdfObject::Array(arr)) => refs_from_array(arr),
-            Some(PdfObject::Ref(r)) => match file.resolve(*r) {
-                // Ref → array of stream refs: flatten it.
-                Ok(PdfObject::Array(arr)) => refs_from_array(&arr),
-                // Ref → a single content stream: keep the ref itself.
-                Ok(PdfObject::Stream(_)) => vec![*r],
-                // Anything else (incl. resolve failure): treat as the lone ref so
-                // a later resolve attempt surfaces the real error.
-                _ => vec![*r],
+            Some(PdfObject::Ref(r)) => match file.resolve_shared(*r) {
+                Ok(obj) => match &*obj {
+                    // Ref → array of stream refs: flatten it.
+                    PdfObject::Array(arr) => refs_from_array(arr),
+                    // Ref → a single content stream, nested ref, or null: keep the ref.
+                    PdfObject::Stream(_) | PdfObject::Ref(_) | PdfObject::Null => {
+                        (vec![*r], zpdf_core::ProcessingDiagnostics::default())
+                    }
+                    _ => (vec![*r], malformed_diag()),
+                },
+                // Resolve failure: keep the ref so a later resolve attempt
+                // surfaces the real error.
+                Err(_) => (vec![*r], zpdf_core::ProcessingDiagnostics::default()),
             },
-            _ => vec![],
+            Some(PdfObject::Stream(_) | PdfObject::Null) | None => {
+                (Vec::new(), zpdf_core::ProcessingDiagnostics::default())
+            }
+            Some(_) => (Vec::new(), malformed_diag()),
         }
+    }
+
+    #[cfg(test)]
+    fn collect_content_refs(file: &PdfFile, contents: Option<&PdfObject>) -> Vec<ObjectId> {
+        Self::collect_content_refs_and_diagnostics(file, contents).0
     }
 
     /// Collect annotation object ids from `/Annots` (a direct array or a ref
@@ -193,8 +202,11 @@ impl PdfPage {
         }
         match annots {
             Some(PdfObject::Array(arr)) => refs_from_array(arr),
-            Some(PdfObject::Ref(r)) => match file.resolve(*r) {
-                Ok(PdfObject::Array(arr)) => refs_from_array(&arr),
+            Some(PdfObject::Ref(r)) => match file.resolve_shared(*r) {
+                Ok(obj) => match &*obj {
+                    PdfObject::Array(arr) => refs_from_array(arr),
+                    _ => Vec::new(),
+                },
                 _ => Vec::new(),
             },
             _ => Vec::new(),
@@ -342,16 +354,22 @@ impl InheritedAttrs {
 /// Read a rectangle value that may be a direct array, an indirect ref to an
 /// array, or an array whose elements are themselves indirect number refs.
 pub(crate) fn resolve_rect(file: &PdfFile, dict: &PdfDict, key: &str) -> Option<Rect> {
-    let arr: Cow<'_, [PdfObject]> = match dict.get(key)? {
-        PdfObject::Array(a) => Cow::Borrowed(a.as_slice()),
-        PdfObject::Ref(r) => match file.resolve(*r) {
-            Ok(PdfObject::Array(a)) => Cow::Owned(a),
-            Ok(other) => {
-                warn!(
-                    "/{key} ref {r} resolved to {}, expected Array",
-                    other.type_name()
-                );
-                return None;
+    let shared: std::sync::Arc<PdfObject>;
+    let arr: &[PdfObject] = match dict.get(key)? {
+        PdfObject::Array(a) => a.as_slice(),
+        PdfObject::Ref(r) => match file.resolve_shared(*r) {
+            Ok(obj) => {
+                shared = obj;
+                match &*shared {
+                    PdfObject::Array(a) => a.as_slice(),
+                    other => {
+                        warn!(
+                            "/{key} ref {r} resolved to {}, expected Array",
+                            other.type_name()
+                        );
+                        return None;
+                    }
+                }
             }
             Err(e) => {
                 warn!("failed to resolve /{key} ref {r}: {e}");
@@ -367,7 +385,7 @@ pub(crate) fn resolve_rect(file: &PdfFile, dict: &PdfDict, key: &str) -> Option<
     let mut v = [0f64; 4];
     for (slot, obj) in v.iter_mut().zip(arr.iter()) {
         *slot = match obj {
-            PdfObject::Ref(r) => file.resolve(*r).ok()?.as_f64().ok()?,
+            PdfObject::Ref(r) => file.resolve_shared(*r).ok()?.as_f64().ok()?,
             other => other.as_f64().ok()?,
         };
     }
@@ -392,24 +410,45 @@ fn resolve_i64(file: &PdfFile, value: Option<&PdfObject>) -> Option<i64> {
     match value? {
         PdfObject::Integer(n) => Some(*n),
         PdfObject::Real(r) => Some(*r as i64),
-        PdfObject::Ref(r) => match file.resolve(*r).ok()? {
-            PdfObject::Integer(n) => Some(n),
-            PdfObject::Real(r) => Some(r as i64),
+        PdfObject::Ref(r) => match &*file.resolve_shared(*r).ok()? {
+            PdfObject::Integer(n) => Some(*n),
+            PdfObject::Real(r) => Some(*r as i64),
             _ => None,
         },
         _ => None,
     }
 }
 
+/// Borrowed or cache-shared view of a dictionary resolved from a direct entry
+/// or an indirect reference, avoiding deep clones on cache hits.
+enum ResolvedDict<'a> {
+    Borrowed(&'a zpdf_core::PdfDict),
+    Shared(std::sync::Arc<PdfObject>),
+}
+
+impl std::ops::Deref for ResolvedDict<'_> {
+    type Target = zpdf_core::PdfDict;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(d) => d,
+            Self::Shared(obj) => match &**obj {
+                PdfObject::Dict(d) => d,
+                _ => unreachable!("ResolvedDict::Shared only wraps PdfObject::Dict"),
+            },
+        }
+    }
+}
+
 fn resolve_sub_dict<'a>(
     dict: &'a zpdf_core::PdfDict,
     key: &str,
-    file: &'a PdfFile,
-) -> Option<std::borrow::Cow<'a, zpdf_core::PdfDict>> {
+    file: &PdfFile,
+) -> Option<ResolvedDict<'a>> {
     match dict.get(key) {
-        Some(PdfObject::Dict(d)) => Some(std::borrow::Cow::Borrowed(d)),
-        Some(PdfObject::Ref(r)) => file.resolve(*r).ok().and_then(|o| match o {
-            PdfObject::Dict(d) => Some(std::borrow::Cow::Owned(d)),
+        Some(PdfObject::Dict(d)) => Some(ResolvedDict::Borrowed(d)),
+        Some(PdfObject::Ref(r)) => file.resolve_shared(*r).ok().and_then(|o| match &*o {
+            PdfObject::Dict(_) => Some(ResolvedDict::Shared(o)),
             _ => None,
         }),
         _ => None,

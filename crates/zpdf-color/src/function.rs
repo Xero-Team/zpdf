@@ -28,7 +28,7 @@ const MAX_FUNCTION_NODES: u32 = 4096;
 const MAX_SAMPLED_INPUTS: usize = 16;
 const MAX_SAMPLED_INTERPOLATIONS: u64 = 65_536;
 /// Bound arrays copied out of a PDF object and per-evaluation output buffers.
-const MAX_FUNCTION_COMPONENTS: usize = 256;
+pub const MAX_FUNCTION_COMPONENTS: usize = 256;
 /// Execution-step budget for the Type 4 calculator (guards runaway loops —
 /// the language has no loops, but nested procedures can blow up).
 const MAX_PS_STEPS: u32 = 10_000;
@@ -40,6 +40,16 @@ pub struct PdfFunction {
     /// Output clamp ranges; required for types 0 and 4, optional otherwise.
     range: Option<Vec<[f64; 2]>>,
     kind: FunctionKind,
+}
+
+/// Resource estimates for callers that cache a function or evaluate it in a loop.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FunctionCost {
+    /// Function struct and owned buffers, counting shared children once.
+    pub retained_bytes: usize,
+    /// Work per call in component operations, interpolation steps and
+    /// calculator instructions, taking the most expensive branch.
+    pub eval_work: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -104,8 +114,8 @@ impl PdfFunction {
         Self::parse_depth(dict, stream_data, resolve, &mut ParseState::new(), 0)
     }
 
-    /// Convenience: parse from any object shape — dict, stream-backed ref, or
-    /// direct dict-with-data pair already produced by the caller's resolver.
+    /// Parse a dictionary, a stream-backed reference, or an already decoded
+    /// inline stream retained by a detached Type 3 resource.
     pub fn parse_object(obj: &PdfObject, resolve: &mut Resolver<'_>) -> Option<PdfFunction> {
         Self::parse_object_depth(obj, resolve, &mut ParseState::new(), 0)
     }
@@ -123,6 +133,11 @@ impl PdfFunction {
                 Self::parse_depth(dict, data.as_deref(), resolve, state, depth)
             }
             PdfObject::Dict(d) => Self::parse_depth(d, None, resolve, state, depth),
+            // A detached stitching function can contain decoded stream
+            // children. Keep them in the parent's node and depth budget.
+            PdfObject::Stream(s) if s.dict.get("Filter").is_none() => {
+                Self::parse_depth(&s.dict, Some(s.data.as_ref()), resolve, state, depth)
+            }
             _ => None,
         }
     }
@@ -348,6 +363,86 @@ impl PdfFunction {
         }
     }
 
+    /// Estimate storage and evaluation work without expanding a shared
+    /// stitching graph. Calculator procedures own both branches but run one.
+    pub fn estimated_cost(&self) -> FunctionCost {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
+        }
+
+        fn calculator(ops: &Vec<PsOp>, retained: &mut usize) -> u64 {
+            *retained += bytes(ops);
+            let mut work = ops.len() as u64;
+            for op in ops {
+                work += match op {
+                    PsOp::If(body) => calculator(body, retained),
+                    PsOp::IfElse(a, b) => calculator(a, retained).max(calculator(b, retained)),
+                    _ => 0,
+                };
+            }
+            work
+        }
+
+        fn visit(
+            f: &PdfFunction,
+            retained: &mut usize,
+            seen: &mut HashMap<*const PdfFunction, u64>,
+        ) -> u64 {
+            *retained += std::mem::size_of::<PdfFunction>()
+                + bytes(&f.domain)
+                + f.range.as_ref().map_or(0, bytes);
+            let inputs = f.n_inputs() as u64;
+            let outputs = f.n_outputs().unwrap_or(0) as u64;
+            let work = match &f.kind {
+                FunctionKind::Sampled {
+                    size,
+                    encode,
+                    decode,
+                    samples,
+                    ..
+                } => {
+                    *retained += bytes(size) + bytes(encode) + bytes(decode) + bytes(samples);
+                    // Each corner computes its grid index and reads each output.
+                    (1 << inputs) * (inputs + outputs)
+                }
+                FunctionKind::Exponential { c0, c1, .. } => {
+                    *retained += bytes(c0) + bytes(c1);
+                    outputs
+                }
+                FunctionKind::Stitching {
+                    functions,
+                    bounds,
+                    encode,
+                } => {
+                    *retained += bytes(functions) + bytes(bounds) + bytes(encode);
+                    let mut max_child = 0;
+                    for child in functions {
+                        let key = Arc::as_ptr(child);
+                        let child_work = if let Some(&work) = seen.get(&key) {
+                            work
+                        } else {
+                            *retained += 2 * std::mem::size_of::<usize>(); // Arc counters
+                            let work = visit(child, retained, seen);
+                            seen.insert(key, work);
+                            work
+                        };
+                        max_child = max_child.max(child_work);
+                    }
+                    bounds.len() as u64 + max_child
+                }
+                FunctionKind::PostScript { program } => calculator(program, retained),
+            };
+            1 + inputs + outputs + work
+        }
+
+        let mut retained_bytes = 0;
+        let eval_work = visit(self, &mut retained_bytes, &mut HashMap::new());
+        FunctionCost {
+            retained_bytes,
+            eval_work,
+        }
+    }
+
     /// Evaluate the function. Inputs are clamped to the domain; outputs are
     /// clamped to the range when one is present. Returns `None` on arity
     /// mismatch or calculator error.
@@ -391,14 +486,14 @@ impl PdfFunction {
             } => {
                 let x = clamped[0];
                 let [d0, d1] = self.domain[0];
-                // Select sub-function k: x in [bounds[k-1], bounds[k]).
-                let mut k = bounds.partition_point(|&b| b <= x);
-                k = k.min(functions.len() - 1);
-                // Domain end: intervals starting at Domain1 (bounds clamped
-                // onto it) are empty, so x ends the last non-empty one.
-                while k > 0 && x >= d1 && bounds[k - 1] >= d1 {
-                    k -= 1;
-                }
+                // Interior stops belong to the next interval. Domain1 ends
+                // the last non-empty interval, even if many bounds coincide
+                // there. Both lookups are logarithmic.
+                let k = if x >= d1 {
+                    bounds.partition_point(|&b| b < d1)
+                } else {
+                    bounds.partition_point(|&b| b <= x)
+                };
                 let lo = if k == 0 { d0 } else { bounds[k - 1] };
                 let hi = if k == functions.len() - 1 {
                     d1
@@ -443,6 +538,141 @@ impl PdfFunction {
         }
         Some(out)
     }
+
+    /// Approximate heap bytes owned by this function (including sampled lookup
+    /// buffers, PostScript opcodes, and deduplicated shared stitching
+    /// sub-functions). Used by content caches to enforce memory budgets.
+    pub fn heap_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        self.heap_bytes_inner(&mut seen)
+    }
+
+    fn heap_bytes_inner(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        let mut bytes = self
+            .domain
+            .len()
+            .saturating_mul(std::mem::size_of::<[f64; 2]>())
+            .saturating_add(self.range.as_ref().map_or(0, |r| {
+                r.len().saturating_mul(std::mem::size_of::<[f64; 2]>())
+            }));
+        match &self.kind {
+            FunctionKind::Sampled {
+                size,
+                encode,
+                decode,
+                samples,
+                ..
+            } => {
+                bytes = bytes
+                    .saturating_add(size.len().saturating_mul(std::mem::size_of::<u32>()))
+                    .saturating_add(encode.len().saturating_mul(std::mem::size_of::<[f64; 2]>()))
+                    .saturating_add(decode.len().saturating_mul(std::mem::size_of::<[f64; 2]>()))
+                    .saturating_add(samples.len());
+            }
+            FunctionKind::Exponential { c0, c1, .. } => {
+                bytes = bytes.saturating_add(
+                    c0.len()
+                        .saturating_add(c1.len())
+                        .saturating_mul(std::mem::size_of::<f64>()),
+                );
+            }
+            FunctionKind::Stitching {
+                functions,
+                bounds,
+                encode,
+            } => {
+                bytes = bytes
+                    .saturating_add(bounds.len().saturating_mul(std::mem::size_of::<f64>()))
+                    .saturating_add(encode.len().saturating_mul(std::mem::size_of::<[f64; 2]>()))
+                    .saturating_add(
+                        functions
+                            .len()
+                            .saturating_mul(std::mem::size_of::<Arc<PdfFunction>>()),
+                    );
+                for sub in functions {
+                    let ptr = Arc::as_ptr(sub) as usize;
+                    if seen.insert(ptr) {
+                        bytes = bytes
+                            .saturating_add(std::mem::size_of::<PdfFunction>())
+                            .saturating_add(sub.heap_bytes_inner(seen));
+                    }
+                }
+            }
+            FunctionKind::PostScript { program } => {
+                bytes = bytes.saturating_add(ps_ops_heap_bytes(program));
+            }
+        }
+        bytes
+    }
+
+    /// Rough upper-bound work units for one [`Self::eval`] call, used by
+    /// per-pixel shading rasterizers to enforce an aggregate CPU budget.
+    pub fn eval_work_estimate(&self) -> u64 {
+        let mut memo = HashMap::new();
+        self.eval_work_inner(&mut memo)
+    }
+
+    fn eval_work_inner(&self, memo: &mut HashMap<usize, u64>) -> u64 {
+        match &self.kind {
+            FunctionKind::Exponential { c0, .. } => (c0.len().max(1)) as u64,
+            FunctionKind::Sampled { n_outputs, .. } => {
+                let corners = 1u64 << self.domain.len().min(MAX_SAMPLED_INPUTS);
+                corners.saturating_mul((*n_outputs).max(1) as u64).max(1)
+            }
+            FunctionKind::Stitching {
+                functions, bounds, ..
+            } => {
+                let mut worst = 1u64;
+                for sub in functions {
+                    let ptr = Arc::as_ptr(sub) as usize;
+                    let sub_cost = if let Some(&c) = memo.get(&ptr) {
+                        c
+                    } else {
+                        let c = sub.eval_work_inner(memo);
+                        memo.insert(ptr, c);
+                        c
+                    };
+                    worst = worst.max(sub_cost);
+                }
+                let comparisons = bounds.len().checked_ilog2().map_or(0, |n| u64::from(n) + 1);
+                worst.saturating_add(1 + comparisons)
+            }
+            FunctionKind::PostScript { program } => {
+                ps_ops_work(program).clamp(1, MAX_PS_STEPS as u64)
+            }
+        }
+    }
+}
+
+fn ps_ops_heap_bytes(ops: &[PsOp]) -> usize {
+    let mut total = ops.len().saturating_mul(std::mem::size_of::<PsOp>());
+    for op in ops {
+        match op {
+            PsOp::If(body) => total = total.saturating_add(ps_ops_heap_bytes(body)),
+            PsOp::IfElse(then_b, else_b) => {
+                total = total
+                    .saturating_add(ps_ops_heap_bytes(then_b))
+                    .saturating_add(ps_ops_heap_bytes(else_b));
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn ps_ops_work(ops: &[PsOp]) -> u64 {
+    let mut total = 0u64;
+    for op in ops {
+        total = total.saturating_add(1);
+        match op {
+            PsOp::If(body) => total = total.saturating_add(ps_ops_work(body)),
+            PsOp::IfElse(then_b, else_b) => {
+                total = total.saturating_add(ps_ops_work(then_b).max(ps_ops_work(else_b)));
+            }
+            _ => {}
+        }
+    }
+    total
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,6 +1246,37 @@ mod tests {
     }
 
     #[test]
+    fn stitching_accepts_decoded_inline_streams_only() {
+        let mut child = dict(vec![
+            ("FunctionType", PdfObject::Integer(4)),
+            ("Domain", arr(&[0.0, 1.0])),
+            ("Range", arr(&[0.0, 1.0])),
+        ]);
+        let parse = |child| {
+            let stream = zpdf_core::PdfStream::new(child, b"{ 1 exch sub }".to_vec());
+            let parent = dict(vec![
+                ("FunctionType", PdfObject::Integer(3)),
+                ("Domain", arr(&[0.0, 1.0])),
+                (
+                    "Functions",
+                    PdfObject::Array(vec![PdfObject::Stream(stream)]),
+                ),
+                ("Encode", arr(&[0.0, 1.0])),
+            ]);
+            PdfFunction::parse(&parent, None, &mut no_resolve())
+        };
+        assert_eq!(
+            parse(child.clone()).unwrap().eval(&[0.25]).unwrap(),
+            vec![0.75]
+        );
+        child.insert(
+            zpdf_core::PdfName::new("Filter"),
+            PdfObject::Name(zpdf_core::PdfName::new("FlateDecode")),
+        );
+        assert!(parse(child).is_none());
+    }
+
+    #[test]
     fn exponential_linear() {
         let d = dict(vec![
             ("FunctionType", PdfObject::Integer(2)),
@@ -1159,6 +1420,15 @@ mod tests {
         let top = PdfObject::Ref(ObjectId(levels + 1, 0));
         let f = PdfFunction::parse_object(&top, &mut resolve).expect("shared tree parses");
         assert_eq!(calls, levels + 1, "every object resolved exactly once");
+        let cost = f.estimated_cost();
+        assert!(
+            cost.retained_bytes < 64 * 1024,
+            "shared children counted repeatedly: {cost:?}"
+        );
+        assert!(
+            cost.eval_work < 1024,
+            "only one child is evaluated per level"
+        );
         // Each level maps its interval back onto [0, 1].
         let expected = (0..levels).fold(0.3f64, |x, _| (x * width as f64).fract());
         assert!((f.eval(&[0.3]).unwrap()[0] - expected).abs() < 1e-6);
@@ -1208,6 +1478,24 @@ mod tests {
         bad.0
             .insert(zpdf_core::PdfName("Bounds".into()), arr(&[0.6, 0.4]));
         assert!(PdfFunction::parse(&bad, None, &mut r).is_none());
+    }
+
+    #[test]
+    fn stitching_charges_binary_lookup_and_skips_all_empty_trailing_intervals() {
+        let width = MAX_FUNCTION_COMPONENTS;
+        let PdfObject::Dict(mut d) = stitch(width, ramp()) else {
+            unreachable!()
+        };
+        let mut bounds = vec![1.0; width - 1];
+        bounds[0] = 0.5;
+        d.0.insert(zpdf_core::PdfName("Bounds".into()), arr(&bounds));
+        let f = PdfFunction::parse(&d, None, &mut no_resolve()).unwrap();
+        assert_eq!(f.eval(&[0.5]).unwrap(), vec![0.0]);
+        assert_eq!(f.eval(&[0.75]).unwrap(), vec![0.5]);
+        assert_eq!(f.eval(&[1.0]).unwrap(), vec![1.0]);
+        assert_eq!(f.eval(&[2.0]).unwrap(), vec![1.0]);
+        // One ramp, one stitch and log2(width) bound comparisons.
+        assert_eq!(f.eval_work_estimate(), 2 + u64::from(width.ilog2()));
     }
 
     #[test]
@@ -1365,6 +1653,41 @@ mod tests {
             ("BitsPerSample", PdfObject::Integer(8)),
         ]);
         assert!(PdfFunction::parse(&too_many_dims, Some(&[0]), &mut r).is_none());
+    }
+
+    #[test]
+    fn function_cost_includes_nested_calculator_blocks_and_sample_data() {
+        let mut d = dict(vec![
+            ("FunctionType", PdfObject::Integer(4)),
+            ("Domain", arr(&[0.0, 1.0, 0.0, 1.0])),
+            ("Range", arr(&[0.0, 1.0])),
+        ]);
+        let mut r = no_resolve();
+        let program = format!(
+            "{{ true {{ {} }} {{ {} }} ifelse }}",
+            "dup pop ".repeat(100),
+            "dup pop ".repeat(200)
+        );
+        let ps = PdfFunction::parse(&d, Some(program.as_bytes()), &mut r)
+            .unwrap()
+            .estimated_cost();
+        assert!(ps.retained_bytes >= 600 * std::mem::size_of::<PsOp>());
+        assert!((400..500).contains(&ps.eval_work), "longest branch: {ps:?}");
+
+        d.insert(
+            zpdf_core::PdfName::new("FunctionType"),
+            PdfObject::Integer(0),
+        );
+        d.insert(zpdf_core::PdfName::new("Size"), arr(&[64.0, 64.0]));
+        d.insert(
+            zpdf_core::PdfName::new("BitsPerSample"),
+            PdfObject::Integer(8),
+        );
+        let sampled = PdfFunction::parse(&d, Some(&[0; 4096]), &mut r)
+            .unwrap()
+            .estimated_cost();
+        assert!(sampled.retained_bytes >= 4096 + std::mem::size_of::<PdfFunction>());
+        assert!(sampled.eval_work >= 4);
     }
 
     #[test]

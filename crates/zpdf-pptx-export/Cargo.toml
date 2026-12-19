@@ -22,6 +22,7 @@ zpdf-image.workspace = true
 zpdf-color.workspace = true
 zpdf-render.workspace = true
 zpdf-render-cpu.workspace = true
+tiny-skia-path.workspace = true
 
 thiserror.workspace = true
 tracing.workspace = true

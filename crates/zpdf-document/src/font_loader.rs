@@ -176,7 +176,7 @@ pub fn load_single_font_with_fallback(
     font_ref: ObjectId,
     provider: Option<&FontProvider>,
 ) -> Result<LoadedFontFallback> {
-    let obj = file.resolve(font_ref)?;
+    let obj = file.resolve_shared(font_ref)?;
     let dict = obj.as_dict()?;
     let (font, mut diagnostics, companion, embedded_file_id) =
         load_single_font_dict_with_fallback(file, dict, provider)?;
@@ -275,6 +275,24 @@ pub fn load_single_font_dict_with_fallback(
             apply_descriptor_variations(file, dict, comp);
         }
     }
+    // Wait for both /Differences and any inherited Type 1 encoding. Explicit
+    // PDF widths (including /MissingWidth) are always keyed by source code.
+    if matches!(subtype, "Type1" | "MMType1" | "TrueType")
+        && (font.is_substitute || !font.has_font_data())
+        && dict.get("Widths").is_none()
+    {
+        let descriptor = (font.base_font == "Unknown")
+            .then(|| resolve_dict(file, dict, "FontDescriptor"))
+            .flatten();
+        let name = substitute_font_name(&font.base_font, descriptor.as_ref());
+        if let Some(widths) = zpdf_font::standard_fonts::encoded_widths(
+            name,
+            font.encoding.as_ref(),
+            font.cid_widths.default_width(),
+        ) {
+            font.cid_widths = widths;
+        }
+    }
     Ok((font, diagnostics, companion, embedded_file_id))
 }
 
@@ -289,7 +307,7 @@ pub fn load_embedded_companion_ref(
     if max_bytes == 0 {
         return None;
     }
-    let obj = file.resolve(font_ref).ok()?;
+    let obj = file.resolve_shared(font_ref).ok()?;
     let dict = obj.as_dict().ok()?;
     load_embedded_companion_dict(file, dict, max_bytes)
 }
@@ -306,8 +324,8 @@ pub fn load_embedded_companion_form_inline(
     if max_bytes == 0 {
         return None;
     }
-    let form_obj = file.resolve(form_id).ok()?;
-    let form_dict = match &form_obj {
+    let form_obj = file.resolve_shared(form_id).ok()?;
+    let form_dict = match &*form_obj {
         PdfObject::Stream(stream) => &stream.dict,
         PdfObject::Dict(dict) => dict,
         _ => return None,
@@ -334,7 +352,7 @@ pub fn load_embedded_companion_resources_inline(
     if max_bytes == 0 {
         return None;
     }
-    let res_obj = file.resolve(resources_id).ok()?;
+    let res_obj = file.resolve_shared(resources_id).ok()?;
     let res_dict = res_obj.as_dict().ok()?;
     let fonts = resolve_dict(file, res_dict, "Font")?;
     let PdfObject::Dict(font_dict) = fonts.get(font_name)? else {
@@ -445,7 +463,7 @@ fn descriptor_hints(
 
 fn resolve_f64(file: &PdfFile, dict: &zpdf_core::PdfDict, key: &str) -> Option<f64> {
     match dict.get(key) {
-        Some(PdfObject::Ref(id)) => file.resolve(*id).ok().and_then(|o| o.as_f64().ok()),
+        Some(PdfObject::Ref(id)) => file.resolve_shared(*id).ok().and_then(|o| o.as_f64().ok()),
         Some(other) => other.as_f64().ok(),
         None => None,
     }
@@ -467,15 +485,13 @@ fn substitute_font_name<'a>(
 }
 
 /// Try to substitute an installed system font for a simple font whose embedded
-/// program is absent or unusable. The PDF /Widths stay authoritative for
-/// advances when present; otherwise the standard-14 metrics (if the name
-/// matches one) seed the widths.
+/// program is absent or unusable. Standard 14 metrics are attached after encoding.
 fn try_system_substitute_simple(
     file: &PdfFile,
     descriptor: Option<&zpdf_core::PdfDict>,
     base_font: &str,
     font_type: PdfFontType,
-    mut cid_widths: CidWidths,
+    cid_widths: CidWidths,
     provider: Option<&FontProvider>,
 ) -> Option<LoadedFont> {
     let hints = descriptor_hints(file, descriptor);
@@ -484,15 +500,6 @@ fn try_system_substitute_simple(
         Some(provider) => provider.find_font(lookup_name, hints, None),
         None => zpdf_font::system::find_system_font(lookup_name, hints, None),
     }?;
-    if cid_widths.is_empty() && !cid_widths.has_authoritative_default() {
-        if let Some(metrics) = zpdf_font::standard_fonts::lookup(lookup_name) {
-            for (code, &w) in metrics.widths.iter().enumerate() {
-                if w > 0 {
-                    cid_widths.set(code as u16, w as f64);
-                }
-            }
-        }
-    }
     LoadedFont::new_substitute(
         font_type,
         base_font.to_string(),
@@ -710,25 +717,42 @@ fn parse_encoding(
 ) -> Option<zpdf_font::encoding::Encoding> {
     use zpdf_font::encoding::{base_encoding_by_name, Encoding};
 
-    let enc_obj = match dict.get("Encoding").cloned() {
-        Some(PdfObject::Ref(r)) => file.resolve(r).ok(),
+    let shared_enc: Option<std::sync::Arc<PdfObject>>;
+    let enc_obj = match dict.get("Encoding") {
+        Some(PdfObject::Ref(r)) => {
+            shared_enc = file.resolve_shared(*r).ok();
+            shared_enc.as_deref()
+        }
         other => other,
     };
 
     match enc_obj {
         Some(PdfObject::Name(n)) => base_encoding_by_name(n.as_str()).map(Encoding::from_base),
         Some(PdfObject::Dict(enc_dict)) => {
+            let shared_base: Option<std::sync::Arc<PdfObject>>;
             let base_obj = match enc_dict.get("BaseEncoding") {
-                Some(PdfObject::Ref(r)) => file.resolve(*r).ok(),
-                other => other.cloned(),
+                Some(PdfObject::Ref(r)) => {
+                    shared_base = file.resolve_shared(*r).ok();
+                    shared_base.as_deref()
+                }
+                other => other,
             };
             let base = match base_obj {
                 Some(PdfObject::Name(n)) => base_encoding_by_name(n.as_str()),
+                // ISO 32000-1 §9.6.6: /Differences modifies the built-in
+                // encoding when /BaseEncoding is absent. Only use the two
+                // standard names here, never a substring such as "Symbols".
+                None => dict
+                    .get_name("BaseFont")
+                    .ok()
+                    .and_then(|font| font.rsplit('+').next())
+                    .filter(|&name| matches!(name, "Symbol" | "ZapfDingbats"))
+                    .and_then(base_encoding_by_name),
                 _ => None,
             }
             .unwrap_or_else(|| default_simple_base(subtype));
             let mut encoding = Encoding::from_base(base);
-            apply_differences(Some(file), &enc_dict, &mut encoding);
+            apply_differences(Some(file), enc_dict, &mut encoding);
             Some(encoding)
         }
         // No /Encoding: symbolic fonts use their built-in cmap; others get a default.
@@ -749,13 +773,17 @@ fn apply_differences(
     enc_dict: &zpdf_core::PdfDict,
     encoding: &mut zpdf_font::encoding::Encoding,
 ) {
+    let shared_diffs: Option<std::sync::Arc<PdfObject>>;
     let diffs_obj = match enc_dict.get("Differences") {
-        Some(PdfObject::Ref(r)) => file.and_then(|f| f.resolve(*r).ok()),
-        other => other.cloned(),
+        Some(PdfObject::Ref(r)) => {
+            shared_diffs = file.and_then(|f| f.resolve_shared(*r).ok());
+            shared_diffs.as_deref()
+        }
+        other => other,
     };
     if let Some(PdfObject::Array(diffs)) = diffs_obj {
         let mut code = Some(0u16);
-        for obj in &diffs {
+        for obj in diffs {
             match obj {
                 PdfObject::Integer(n) => code = u8::try_from(*n).ok().map(u16::from),
                 PdfObject::Name(name) => {
@@ -789,28 +817,35 @@ fn parse_type0_encoding(file: &PdfFile, dict: &zpdf_core::PdfDict) -> zpdf_font:
         Some(PdfObject::Name(n)) => {
             CidCMap::predefined(n.as_str()).unwrap_or_else(|| identity_fallback(n.as_str()))
         }
-        Some(PdfObject::Ref(r)) => match file.resolve(*r) {
-            Ok(PdfObject::Name(n)) => {
-                CidCMap::predefined(n.as_str()).unwrap_or_else(|| identity_fallback(n.as_str()))
-            }
-            Ok(PdfObject::Stream(s)) => {
-                let data = file.resolve_stream_data(*r).or_else(|_| {
-                    zpdf_parser::filters::decode_stream_with_limits(&s.data, &s.dict, file.limits())
-                });
-                let mut cmap = match data {
-                    Ok(d) => CidCMap::parse(&d),
-                    Err(e) => {
-                        tracing::warn!("undecodable embedded CMap: {e}; using Identity-H");
-                        CidCMap::identity(0)
-                    }
-                };
-                // /WMode may also live on the stream dict.
-                if let Ok(wmode) = s.dict.get_i64("WMode") {
-                    cmap.apply_stream_wmode(wmode);
+        Some(PdfObject::Ref(r)) => match file.resolve_shared(*r) {
+            Ok(obj) => match &*obj {
+                PdfObject::Name(n) => {
+                    CidCMap::predefined(n.as_str()).unwrap_or_else(|| identity_fallback(n.as_str()))
                 }
-                cmap
-            }
-            _ => CidCMap::identity(0),
+                PdfObject::Stream(s) => {
+                    let data = file.resolve_stream_data(*r).or_else(|_| {
+                        zpdf_parser::filters::decode_stream_with_limits(
+                            &s.data,
+                            &s.dict,
+                            file.limits(),
+                        )
+                    });
+                    let mut cmap = match data {
+                        Ok(d) => CidCMap::parse(&d),
+                        Err(e) => {
+                            tracing::warn!("undecodable embedded CMap: {e}; using Identity-H");
+                            CidCMap::identity(0)
+                        }
+                    };
+                    // /WMode may also live on the stream dict.
+                    if let Ok(wmode) = s.dict.get_i64("WMode") {
+                        cmap.apply_stream_wmode(wmode);
+                    }
+                    cmap
+                }
+                _ => CidCMap::identity(0),
+            },
+            Err(_) => CidCMap::identity(0),
         },
         _ => CidCMap::identity(0),
     }
@@ -1484,6 +1519,95 @@ fn resolve_pdf_obj_shallow(file: &PdfFile, obj: &PdfObject, depth: u8) -> PdfObj
     }
 }
 
+/// Keep stream-backed tint transforms usable after detaching the font from
+/// its file. Decode while the reference is available. The enclosing shading
+/// or named colour space charges the resulting stream and dictionary once.
+fn resolve_type3_color_space(
+    file: &PdfFile,
+    obj: &PdfObject,
+    remaining: u64,
+    depth: u8,
+) -> Option<PdfObject> {
+    if depth >= 4 {
+        return Some(obj.clone());
+    }
+    let shared;
+    let space = match obj {
+        PdfObject::Ref(id) => {
+            shared = file.resolve_shared(*id).ok()?;
+            shared.as_ref()
+        }
+        other => other,
+    };
+    let PdfObject::Array(items) = space else {
+        return Some(resolve_pdf_obj_shallow(file, space, depth));
+    };
+    let kind = items.first().and_then(|o| o.as_name().ok());
+    let mut resolved = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        resolved.push(match (kind, i) {
+            (Some("Indexed" | "I"), 1) => {
+                resolve_type3_color_space(file, item, remaining, depth + 1)?
+            }
+            (Some("Separation" | "DeviceN"), 3) => {
+                // Use the same stream decoding, sharing and depth limits as
+                // the shading's /Function. Keep this cache local until the
+                // enclosing resource is accepted and charged.
+                let mut decode_room = remaining;
+                let (tint, _) = resolve_type3_function_inner(
+                    file,
+                    item,
+                    &mut decode_room,
+                    &mut Type3FormCache::default(),
+                    &mut Vec::new(),
+                    0,
+                )?;
+                let mut inline_room = remaining;
+                inline_type3_tint(&tint, &mut inline_room)?
+            }
+            _ => resolve_pdf_obj_shallow(file, item, depth + 1),
+        });
+    }
+    Some(PdfObject::Array(resolved))
+}
+
+/// Rebuild the decoded tint as an inline object for detached colour-space
+/// resolution. Bound expansion separately because repeated references in the
+/// function graph become separate dictionary entries in the inline tree.
+fn inline_type3_tint(tint: &zpdf_font::Type3Function, room: &mut u64) -> Option<PdfObject> {
+    use zpdf_font::Type3Function;
+    let dict = match tint {
+        Type3Function::Dict { dict, .. } | Type3Function::Stream { dict, .. } => dict,
+    };
+    *room -= zpdf_font::estimated_pdf_dict_bytes_within(dict, *room)?;
+    let mut dict = dict.clone();
+    match tint {
+        Type3Function::Stream { data, .. } => {
+            *room = room.checked_sub(data.len() as u64)?;
+            for key in ["Filter", "DecodeParms", "DP", "Length"] {
+                dict.0.remove(key);
+            }
+            Some(PdfObject::Stream(zpdf_core::PdfStream {
+                dict,
+                data: data.clone().into(),
+            }))
+        }
+        Type3Function::Dict { children, .. } => {
+            if !children.is_empty() {
+                let mut items = Vec::new();
+                for child in children {
+                    items.push(inline_type3_tint(child, room)?);
+                }
+                dict.insert(
+                    zpdf_core::PdfName::new("Functions"),
+                    PdfObject::Array(items),
+                );
+            }
+            Some(PdfObject::Dict(dict))
+        }
+    }
+}
+
 fn resolve_type3_image_metadata(file: &PdfFile, dict: &zpdf_core::PdfDict) -> zpdf_core::PdfDict {
     let mut out = dict.clone();
     for key in [
@@ -1804,13 +1928,20 @@ fn resolve_type3_shading(
     };
 
     let mut clean_dict = zpdf_core::PdfDict::new();
+    if let Some(cs) = raw_dict.get("ColorSpace") {
+        let Some(space) = resolve_type3_color_space(file, cs, *remaining, 0) else {
+            rollback(remaining, form_cache, newly_cached_funcs);
+            return None;
+        };
+        clean_dict.insert(zpdf_core::PdfName::new("ColorSpace"), space);
+    }
     for key in [
         "ShadingType",
-        "ColorSpace",
         "Background",
         "BBox",
         "Coords",
         "Domain",
+        "Matrix",
         "Extend",
         "BitsPerCoordinate",
         "BitsPerComponent",
@@ -1825,6 +1956,27 @@ fn resolve_type3_shading(
             );
         }
     }
+    // Resolve an indirect array, but keep stream references for the function
+    // loader. For Type 1, [/F] must have one scalar output even when a bare
+    // /F could provide all the components. Preserve this otherwise ambiguous
+    // case in the budgeted dictionary before flattening the function list.
+    let function = raw_dict.get("Function").map(|obj| match obj {
+        PdfObject::Ref(id) => match file.resolve(*id) {
+            Ok(array @ PdfObject::Array(_)) => array,
+            _ => obj.clone(),
+        },
+        _ => obj.clone(),
+    });
+    if clean_dict.get_i64("ShadingType").ok() == Some(1) {
+        if let Some(PdfObject::Array(items)) = &function {
+            if items.len() == 1 {
+                clean_dict.insert(
+                    zpdf_core::PdfName::new("Function"),
+                    PdfObject::Array(items.clone()),
+                );
+            }
+        }
+    }
     let Some(dict_cost) = zpdf_font::estimated_pdf_dict_bytes_within(&clean_dict, *remaining)
     else {
         rollback(remaining, form_cache, newly_cached_funcs);
@@ -1833,33 +1985,12 @@ fn resolve_type3_shading(
     *remaining -= dict_cost;
 
     let mut functions = Vec::new();
-    if let Some(func_obj) = raw_dict.get("Function") {
-        let resolved_func_obj = match func_obj {
-            PdfObject::Ref(id) => match file.resolve(*id).ok() {
-                Some(PdfObject::Array(arr)) => Some(PdfObject::Array(arr)),
-                _ => Some(func_obj.clone()),
-            },
-            other => Some(other.clone()),
-        };
-        if let Some(PdfObject::Array(arr)) = resolved_func_obj {
-            for item in &arr {
-                let Some((f, _)) = resolve_type3_function_inner(
-                    file,
-                    item,
-                    remaining,
-                    form_cache,
-                    &mut newly_cached_funcs,
-                    0,
-                ) else {
-                    rollback(remaining, form_cache, newly_cached_funcs);
-                    return None;
-                };
-                functions.push(f);
-            }
-        } else if let Some(item) = resolved_func_obj {
+    if let Some(obj) = &function {
+        let items = obj.as_array().unwrap_or_else(|_| std::slice::from_ref(obj));
+        for item in items {
             let Some((f, _)) = resolve_type3_function_inner(
                 file,
-                &item,
+                item,
                 remaining,
                 form_cache,
                 &mut newly_cached_funcs,
@@ -2100,7 +2231,9 @@ fn resolve_type3_resources(
             let Some(after_entry) = remaining.checked_sub(entry_cost) else {
                 continue;
             };
-            let resolved = resolve_pdf_obj_shallow(file, obj, 0);
+            let Some(resolved) = resolve_type3_color_space(file, obj, after_entry, 0) else {
+                continue;
+            };
             let Some(val_cost) =
                 zpdf_font::estimated_pdf_object_bytes_within(&resolved, after_entry)
             else {
@@ -2411,11 +2544,11 @@ fn parse_cid_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
         // in the range silently defaulted to /DW — breaking advances (and thus
         // inter-glyph spacing), so the text drifts.
         let resolved = if let PdfObject::Ref(id) = &w_array[i] {
-            file.resolve(*id).ok()
+            file.resolve_shared(*id).ok()
         } else {
             None
         };
-        let entry = resolved.as_ref().unwrap_or(&w_array[i]);
+        let entry = resolved.as_deref().unwrap_or(&w_array[i]);
 
         match entry {
             PdfObject::Array(arr) => {
@@ -2584,7 +2717,7 @@ fn parse_simple_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
 /// not cover, 0 when absent (Table 122).
 fn missing_width(file: &PdfFile, descriptor: &zpdf_core::PdfDict) -> f64 {
     match descriptor.get("MissingWidth") {
-        Some(PdfObject::Ref(id)) => file.resolve(*id).ok().and_then(|o| o.as_f64().ok()),
+        Some(PdfObject::Ref(id)) => file.resolve_shared(*id).ok().and_then(|o| o.as_f64().ok()),
         Some(other) => other.as_f64().ok(),
         None => None,
     }
@@ -2732,6 +2865,78 @@ mod tests {
         let mut encoding =
             zpdf_font::encoding::Encoding::from_base(&zpdf_font::encoding::STANDARD_ENCODING);
         apply_differences(None, &dict, &mut encoding);
+    }
+
+    #[test]
+    fn standard_metrics_without_a_face_follow_the_effective_encoding() {
+        let file = PdfFile::parse(crate::test_util::build_pdf(&[
+            "<< /Type /Catalog >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+                /Encoding << /BaseEncoding /StandardEncoding /Differences [105 /W /unknown] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol \
+                /Encoding << /BaseEncoding /Symbol /Differences [65 /Beta] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /StandardEncoding >>",
+        ]))
+        .unwrap();
+        let provider = FontProvider::memory_only();
+        let load =
+            |id| load_single_font_with_provider(&file, ObjectId(id, 0), Some(&provider)).unwrap();
+        let helvetica = load(2);
+        assert!(!helvetica.has_font_data());
+        assert_eq!(helvetica.cid_widths.get_opt(105), Some(944.0));
+        assert_eq!(helvetica.cid_widths.get_opt(106), None);
+        // StandardEncoding 39 is quoteright, not WinAnsi quotesingle.
+        assert_eq!(helvetica.cid_widths.get_opt(39), Some(222.0));
+        assert_eq!(load(3).cid_widths.get_opt(65), Some(667.0));
+        assert_eq!(load(4).cid_widths.get_opt(33), Some(974.0));
+        assert_eq!(load(5).simple_glyph_advance(174, 0), 600.0); // fi
+        assert_eq!(helvetica.cid_widths.get_opt(164), Some(167.0)); // fraction
+        assert_eq!(helvetica.cid_widths.get_opt(174), Some(500.0)); // fi
+        assert_eq!(helvetica.cid_widths.get_opt(175), Some(500.0)); // fl
+    }
+
+    #[test]
+    fn symbolic_differences_preserve_unmodified_builtin_codes() {
+        let file = PdfFile::parse(crate::test_util::build_pdf(&[
+            "<< /Type /Catalog >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol \
+                /Encoding << /Differences [65 /Beta] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Encoding 4 0 R >>",
+            "<< /Type /Encoding /Differences [33 /a2] >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol \
+                /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /Beta] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol \
+                /Encoding << /Differences [65 /Beta] >> /FirstChar 65 /LastChar 66 /Widths [350 475] >>",
+            "<< /Type /Font /Subtype /TrueType /BaseFont /NotoSansSymbols \
+                /Encoding << /Differences [65 /Beta] >> >>",
+        ]))
+        .unwrap();
+        let provider = FontProvider::memory_only();
+        let load =
+            |id| load_single_font_with_provider(&file, ObjectId(id, 0), Some(&provider)).unwrap();
+        // Each override intentionally selects the glyph of the next, untouched code.
+        for (id, first, glyph, advance) in [(2, 65, "Beta", 667.0), (3, 33, "a2", 961.0)] {
+            let font = load(id);
+            assert!(!font.has_font_data());
+            for code in [first, first + 1] {
+                assert_eq!(font.simple_glyph_advance(u16::from(code), 0), advance);
+                assert_eq!(
+                    font.encoding.as_ref().unwrap().glyph_name(code),
+                    Some(glyph)
+                );
+            }
+        }
+        let explicit_base = load(5);
+        assert_eq!(
+            explicit_base.encoding.as_ref().unwrap().glyph_name(66),
+            Some("B")
+        );
+        assert_eq!(explicit_base.cid_widths.get_opt(66), None);
+        let explicit_widths = load(6);
+        assert_eq!(explicit_widths.simple_glyph_advance(65, 0), 350.0);
+        assert_eq!(explicit_widths.simple_glyph_advance(66, 0), 475.0);
+        assert_eq!(load(7).encoding.unwrap().glyph_name(66), Some("B"));
     }
 
     #[test]
@@ -3144,6 +3349,36 @@ mod tests {
             !tiny_has_fade,
             "oversized shading resource must be omitted under tight font budget"
         );
+    }
+
+    #[test]
+    fn type3_shading_charges_decoded_tint_stream_and_rolls_back_on_rejection() {
+        // Each run expands to 128 identical samples. The encoded stream fits
+        // the small budget, but the 4096-byte table cannot be retained.
+        let encoded = format!("{}80>", "8141".repeat(32));
+        let pdf = crate::test_util::build_pdf(&[
+            "<< /ShadingType 1 /ColorSpace [/Separation /Spot /DeviceGray 2 0 R] \
+             /Function 3 0 R >>",
+            &format!("<< /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [4096] \
+                      /BitsPerSample 8 /Filter [/ASCIIHexDecode /RunLengthDecode] \
+                      /Length {} >>\nstream\n{encoded}\nendstream", encoded.len()),
+            "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1] /Length 7 >>\nstream\n{ pop }\nendstream",
+        ]);
+        let file = PdfFile::parse(pdf).unwrap();
+        let mut cache = Type3FormCache::default();
+        let obj = PdfObject::Ref(ObjectId(1, 0));
+        let mut small = 3072;
+        assert!(resolve_type3_shading(&file, &obj, &mut small, &mut cache).is_none());
+        assert_eq!(small, 3072);
+        assert!(cache.shadings.is_empty() && cache.functions.is_empty());
+
+        let mut remaining = 16_384;
+        let shading = resolve_type3_shading(&file, &obj, &mut remaining, &mut cache).unwrap();
+        let cs = shading.dict.get_array("ColorSpace").unwrap();
+        let tint = cs[3].as_stream().unwrap();
+        assert_eq!(tint.data.as_ref(), &[0x41; 4096]);
+        assert!(tint.dict.get("Filter").is_none());
+        assert!(16_384 - remaining >= 4096);
     }
 
     #[test]

@@ -11,13 +11,67 @@ fn mixed_faces_preserve_original_widths_text_and_visible_glyphs() {
         &setup.image_cache,
         &Default::default(),
     );
-    let contours: usize = svg
-        .split("<path d=\"")
-        .skip(1)
-        .map(|path| path.split('"').next().unwrap().matches('M').count())
-        .sum();
-    // Five geometric outlines plus four contours in the real Noto glyph 文.
-    assert_eq!(contours, 9 * 16);
+    // Count each painted instance, including repeats of the same definition.
+    let (defs, body) = svg.split_once("</defs>").expect("SVG glyph definitions");
+    let mut outlines = std::collections::HashMap::new();
+    for path in defs
+        .split(['<', '>'])
+        .filter(|tag| tag.starts_with("path "))
+    {
+        let attr = |key: &str| path.split_once(key).unwrap().1.split_once('"').unwrap().0;
+        let id = attr(" id=\"");
+        let d = attr(" d=\"");
+        let count = d.matches('M').count();
+        assert_eq!(d.matches('Z').count(), count, "open contour in {id}");
+        assert!(outlines.insert(id, count).is_none(), "duplicate {id}");
+    }
+    let contours: Vec<_> = body
+        .split(['<', '>'])
+        .filter(|tag| tag.starts_with("use "))
+        .map(|tag| {
+            let id = tag
+                .split_once(" href=\"#")
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0;
+            *outlines.get(id).expect("glyph use must resolve to a path")
+        })
+        .collect();
+    // Five geometric outlines and the four contours of 文 on each of 16 rows.
+    assert_eq!(outlines.len(), 6);
+    assert_eq!(contours, [1, 1, 1, 1, 1, 4].repeat(16));
+}
+
+#[test]
+fn one_show_alternating_provider_faces_preserves_positions_and_widths() {
+    let doc = fixtures::document(false, 0, false, 1);
+    let page = doc.page(0).unwrap();
+    let mut fonts = doc.load_page_fonts(&page);
+    let content = format!("BT /F1 10 Tf <{}> Tj ET", "00020007".repeat(64));
+    let dl = ContentInterpreter::new(page.effective_box())
+        .with_fonts(&mut fonts)
+        .interpret(content.as_bytes());
+    assert_eq!(dl.commands.len(), 128);
+    for (i, cmd) in dl.commands.iter().enumerate() {
+        let zpdf::display_list::RenderCommand::DrawGlyphRun(run) = cmd else {
+            panic!("expected a drawing run")
+        };
+        let font = fonts.get(run.font_id).unwrap();
+        let (bytes, advance) = if i % 2 == 0 {
+            (font_workloads::FALLBACK, 8.0)
+        } else {
+            (zpdf_benches::font_pack_workloads::CJK, 10.0)
+        };
+        assert_eq!(font.font_data.as_deref(), Some(bytes));
+        let [glyph] = run.glyphs.as_slice() else {
+            panic!("expected one glyph per run")
+        };
+        assert_eq!(glyph.x, (i / 2 * 18 + i % 2 * 8) as f32);
+        assert_eq!(glyph.advance, advance);
+        assert!((glyph.x_scale - advance / 10.0).abs() < 1e-5);
+    }
 }
 
 #[test]
