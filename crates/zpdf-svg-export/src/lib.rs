@@ -4343,18 +4343,20 @@ impl<'a> SvgWriter<'a> {
                     self.defs,
                     "<radialGradient id=\"gr{id}\" gradientUnits=\"userSpaceOnUse\" cx=\""
                 );
-                push_num(&mut self.defs, x1);
+                // These are local coordinates. A large gradientTransform can
+                // magnify rounding in the centers or radii into visible pixels.
+                push_matrix_num(&mut self.defs, x1);
                 self.defs.push_str("\" cy=\"");
-                push_num(&mut self.defs, y1);
+                push_matrix_num(&mut self.defs, y1);
                 self.defs.push_str("\" r=\"");
-                push_num(&mut self.defs, r1);
+                push_matrix_num(&mut self.defs, r1);
                 self.defs.push_str("\" fx=\"");
-                push_num(&mut self.defs, x0);
+                push_matrix_num(&mut self.defs, x0);
                 self.defs.push_str("\" fy=\"");
-                push_num(&mut self.defs, y0);
+                push_matrix_num(&mut self.defs, y0);
                 if r0 > 0.0 {
                     self.defs.push_str("\" fr=\"");
-                    push_num(&mut self.defs, r0);
+                    push_matrix_num(&mut self.defs, r0);
                 }
                 self.defs.push_str("\" gradientTransform=\"matrix(");
                 for (i, &v) in svg_m[..4].iter().enumerate() {
@@ -16012,6 +16014,46 @@ mod tests {
             right_clipped, 0,
             "page-space clip at x=0..250 must clip right pole cleanly"
         );
+    }
+
+    #[test]
+    fn svg_radial_gradient_keeps_tiny_local_geometry_under_magnification() {
+        use zpdf_display_list::{GradientKind, GradientPaint, GradientStop};
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        dl.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 100.0, 100.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Gradient(std::sync::Arc::new(GradientPaint {
+                kind: GradientKind::Radial {
+                    x0: 0.0,
+                    y0: 0.0,
+                    r0: 0.0,
+                    x1: 0.0,
+                    y1: 0.0,
+                    r1: 0.0004,
+                },
+                transform: Matrix::new(250_000.0, 0.0, 0.0, 250_000.0, 0.0, 0.0),
+                stops: vec![
+                    GradientStop {
+                        offset: 0.0,
+                        color: Color::black(),
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: Color::white(),
+                    },
+                ],
+            })),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let options = SvgOptions::default();
+        let pix = render_svg_resvg(&dl, &options, 100, 100);
+        for x in [5, 50, 95] {
+            let c = pix.pixel(x, 99).unwrap();
+            assert_eq!(c.alpha(), 255);
+            assert!(c.red().abs_diff((x as f32 * 2.55) as u8) <= 3, "{x}: {c:?}");
+        }
     }
 
     #[test]

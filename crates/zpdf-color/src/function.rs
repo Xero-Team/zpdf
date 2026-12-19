@@ -22,6 +22,8 @@ const MAX_FUNCTION_DEPTH: u32 = 8;
 /// object. Depth and width limits alone still allow `256^8` nodes when wide
 /// stitching levels all point at the next level, so the whole tree is bounded.
 const MAX_FUNCTION_NODES: u32 = 4096;
+/// Maximum local breakpoints retained for one gradient function.
+const MAX_STITCHING_BREAKPOINTS: usize = 256;
 /// Sampled functions require `2^n` interpolation corners. Above this limit
 /// evaluation would be prohibitively expensive; older code also silently
 /// ignored dimensions above 16.
@@ -544,18 +546,21 @@ impl PdfFunction {
     /// discontinuities (including nested Type 3 stitching functions, capped at
     /// 256 breakpoints).
     pub fn stitching_bounds(&self) -> Vec<f64> {
-        const MAX_BREAKPOINTS: usize = 256;
         let mut out = Vec::new();
-        self.collect_stitching_bounds(&mut out, MAX_BREAKPOINTS, 0);
+        self.collect_stitching_bounds(&mut out, &mut HashMap::new(), 0);
         out.retain(|v| v.is_finite());
         out.sort_by(f64::total_cmp);
         out.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
-        out.truncate(MAX_BREAKPOINTS);
         out
     }
 
-    fn collect_stitching_bounds(&self, out: &mut Vec<f64>, limit: usize, depth: u32) {
-        if depth >= MAX_FUNCTION_DEPTH || out.len() >= limit {
+    fn collect_stitching_bounds(
+        &self,
+        out: &mut Vec<f64>,
+        memo: &mut HashMap<(*const Self, u32), Vec<f64>>,
+        depth: u32,
+    ) {
+        if depth >= MAX_FUNCTION_DEPTH {
             return;
         }
         let FunctionKind::Stitching {
@@ -570,7 +575,7 @@ impl PdfFunction {
             return;
         };
         for &b in bounds {
-            if out.len() >= limit {
+            if out.len() >= MAX_STITCHING_BREAKPOINTS {
                 return;
             }
             if b.is_finite() && b > d0 && b < d1 {
@@ -578,8 +583,11 @@ impl PdfFunction {
             }
         }
         for (k, sub) in functions.iter().enumerate() {
-            if out.len() >= limit {
+            if out.len() >= MAX_STITCHING_BREAKPOINTS {
                 return;
+            }
+            if !matches!(sub.kind, FunctionKind::Stitching { .. }) {
+                continue;
             }
             let lo = if k == 0 { d0 } else { bounds[k - 1] };
             let hi = if k == functions.len() - 1 {
@@ -592,10 +600,20 @@ impl PdfFunction {
             if !lo.is_finite() || !hi.is_finite() || !de.is_finite() || de.abs() < f64::EPSILON {
                 continue;
             }
-            let mut sub_bounds = Vec::new();
-            sub.collect_stitching_bounds(&mut sub_bounds, limit - out.len(), depth + 1);
-            for sb in sub_bounds {
-                if out.len() >= limit {
+            // A shared child can be referenced by every interval, even when
+            // no child bound maps into any of them. Cache its local bounds
+            // independently of the parent's remaining capacity and /Encode.
+            // Include depth because the same child can occur at different levels.
+            let key = (Arc::as_ptr(sub), depth + 1);
+            let sub_bounds = if let Some(cached) = memo.get(&key) {
+                cached
+            } else {
+                let mut local = Vec::new();
+                sub.collect_stitching_bounds(&mut local, memo, depth + 1);
+                memo.entry(key).or_insert(local)
+            };
+            for &sb in sub_bounds {
+                if out.len() >= MAX_STITCHING_BREAKPOINTS {
                     return;
                 }
                 let u = (sb - e0) / de;
@@ -1502,6 +1520,55 @@ mod tests {
         // Each level maps its interval back onto [0, 1].
         let expected = (0..levels).fold(0.3f64, |x, _| (x * width as f64).fract());
         assert!((f.eval(&[0.3]).unwrap()[0] - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stitching_bounds_share_unmapped_subtrees() {
+        // Each /Encode lies wholly inside the first child interval. Only
+        // the top-level bounds survive, regardless of the depth of the DAG.
+        let width = 16;
+        let mut objects = vec![PdfObject::Null, ramp()];
+        for k in 1..=MAX_FUNCTION_DEPTH {
+            let PdfObject::Dict(mut d) = stitch(width, PdfObject::Ref(ObjectId(k, 0))) else {
+                unreachable!()
+            };
+            d.0.insert(
+                zpdf_core::PdfName("Encode".into()),
+                arr(&[0.0, 1.0 / 32.0].repeat(width)),
+            );
+            objects.push(PdfObject::Dict(d));
+        }
+        let f = PdfFunction::parse_object(objects.last().unwrap(), &mut |id| {
+            Some((objects[id.0 as usize].clone(), None))
+        })
+        .unwrap();
+        let mut memo = HashMap::new();
+        let mut bounds = Vec::new();
+        f.collect_stitching_bounds(&mut bounds, &mut memo, 0);
+        assert_eq!(memo.len(), MAX_FUNCTION_DEPTH as usize - 1);
+        assert_eq!(
+            bounds,
+            (1..width)
+                .map(|i| i as f64 / width as f64)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stitching_bounds_remap_a_shared_child_per_interval() {
+        let child = stitch(4, ramp());
+        let parent = dict(vec![
+            ("FunctionType", PdfObject::Integer(3)),
+            ("Domain", arr(&[0.0, 1.0])),
+            (
+                "Functions",
+                PdfObject::Array(vec![PdfObject::Ref(ObjectId(1, 0)); 2]),
+            ),
+            ("Bounds", arr(&[0.5])),
+            ("Encode", arr(&[0.0, 0.5, 1.0, 0.0])),
+        ]);
+        let f = PdfFunction::parse(&parent, None, &mut |_| Some((child.clone(), None))).unwrap();
+        assert_eq!(f.stitching_bounds(), vec![0.25, 0.5, 0.625, 0.75, 0.875]);
     }
 
     #[test]

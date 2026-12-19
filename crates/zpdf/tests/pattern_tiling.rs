@@ -1092,6 +1092,33 @@ fn magnified_tiling_cell_preserves_axial_gradient_resolution() {
     );
 }
 
+#[test]
+fn overlapping_multiply_cell_restarts_its_native_gradient_in_each_column() {
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+          /Resources << /Pattern << /P 5 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", b"/Pattern cs /P scn 0 0 200 200 re f"),
+        stream_obj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [0 0 100 100] /XStep 100 /YStep 90 \
+             /Resources << /ExtGState << /GM << /BM /Multiply >> >> /Shading << /Sh 6 0 R >> >>",
+            b"/GM gs /Sh sh",
+        ),
+        b"<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Extend [true true] \
+          /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>"
+            .to_vec(),
+    ]);
+    let page = render(pdf);
+    for x in [25.0, 75.0] {
+        let first = px(&page, x, 50.0);
+        assert!(first[0].abs_diff((x * 2.55) as u8) <= 2);
+        assert_eq!(px(&page, x + 100.0, 50.0), first);
+    }
+}
+
 /// Regression (ISO 32000-1 §11.6.7): blend modes inside a tiling pattern cell
 /// (such as `/BM /Multiply`) must composite against the live destination page
 /// backdrop rather than a transparent cached tile. Paints the exact same cell

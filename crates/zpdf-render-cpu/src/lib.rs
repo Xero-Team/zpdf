@@ -9091,6 +9091,22 @@ fn transform_display_list_for_cpu(
     let ref_sq = col_x_sq.max(col_y_sq).max(1.0);
     let anisotropic = (col_x_sq - col_y_sq).abs() > 1e-4 * ref_sq || dot.abs() > 1e-4 * ref_sq;
 
+    // Both the geometry and any paint defined in cell coordinates move
+    // with each placement, including strokes expanded into filled outlines.
+    let map_paint = |paint: &Paint| match paint {
+        Paint::Tiling(inner) => {
+            let mut nested = (**inner).clone();
+            nested.matrix = ctm.concat(&nested.matrix);
+            Paint::Tiling(Arc::new(nested))
+        }
+        Paint::Gradient(gradient) => {
+            let mut mapped = (**gradient).clone();
+            mapped.transform = ctm.concat(&mapped.transform);
+            Paint::Gradient(Arc::new(mapped))
+        }
+        other => other.clone(),
+    };
+
     let mut out = DisplayList::new(dl.page_rect);
     out.commands.reserve(dl.commands.len());
     for cmd in &dl.commands {
@@ -9104,14 +9120,7 @@ fn transform_display_list_for_cpu(
             } => RenderCommand::FillPath {
                 path: path.map_points(|p| p.transform(ctm)),
                 rule: *rule,
-                paint: match paint {
-                    Paint::Tiling(inner) => {
-                        let mut nested = (**inner).clone();
-                        nested.matrix = ctm.concat(&nested.matrix);
-                        Paint::Tiling(Arc::new(nested))
-                    }
-                    other => other.clone(),
-                },
+                paint: map_paint(paint),
                 alpha: *alpha,
                 overprint: *overprint,
             },
@@ -9122,14 +9131,7 @@ fn transform_display_list_for_cpu(
                 alpha,
                 overprint,
             } => {
-                let mapped_paint = match paint {
-                    Paint::Tiling(inner) => {
-                        let mut nested = (**inner).clone();
-                        nested.matrix = ctm.concat(&nested.matrix);
-                        Paint::Tiling(Arc::new(nested))
-                    }
-                    other => other.clone(),
-                };
+                let mapped_paint = map_paint(paint);
                 if anisotropic && style.width.is_finite() && style.width > 0.0 {
                     if let Some(expanded) =
                         expand_anisotropic_stroke_to_page_path(path, style, ctm, device_scale)
@@ -9157,11 +9159,7 @@ fn transform_display_list_for_cpu(
             RenderCommand::DrawGlyphRun(run) => {
                 let mut cloned = run.clone();
                 cloned.transform = ctm.concat(&cloned.transform);
-                if let Paint::Tiling(inner) = &cloned.paint {
-                    let mut nested = (**inner).clone();
-                    nested.matrix = ctm.concat(&nested.matrix);
-                    cloned.paint = Paint::Tiling(Arc::new(nested));
-                }
+                cloned.paint = map_paint(&run.paint);
                 RenderCommand::DrawGlyphRun(cloned)
             }
             RenderCommand::DrawImage(draw) => {
@@ -11328,6 +11326,56 @@ mod tests {
             transform: Matrix::new(1.0, 0.0, 0.0, 1.0, 2.0, 2.0),
             h_scale: 1.0,
         })
+    }
+
+    #[test]
+    fn direct_tile_replay_transforms_gradient_fills_strokes_and_glyphs() {
+        let mut cell = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let local = Matrix::new(80.0, 0.0, 0.0, 1.0, 10.0, 0.0);
+        let gradient = Paint::Gradient(Arc::new(GradientPaint {
+            kind: GradientKind::Linear {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 0.0,
+            },
+            transform: local,
+            stops: vec![],
+        }));
+        for mut cmd in [
+            fill_cmd(0.0, 0.0, 100.0, 100.0),
+            stroke_cmd(line_path(0.0, 0.0, 100.0, 100.0), StrokeStyle::default()),
+            glyph_run_cmd(0),
+        ] {
+            let paint = match &mut cmd {
+                RenderCommand::FillPath { paint, .. } | RenderCommand::StrokePath { paint, .. } => {
+                    paint
+                }
+                RenderCommand::DrawGlyphRun(run) => &mut run.paint,
+                _ => unreachable!(),
+            };
+            *paint = gradient.clone();
+            cell.push(cmd);
+        }
+        for tile in [
+            Matrix::translate(100.0, 90.0),
+            Matrix::new(2.0, 0.0, 0.5, 1.0, 10.0, 20.0),
+        ] {
+            let mapped = transform_display_list_for_cpu(&cell, &tile, 1.0, &mut HashMap::new());
+            assert_eq!(mapped.commands.len(), 3);
+            for cmd in &mapped.commands {
+                let paint = match cmd {
+                    RenderCommand::FillPath { paint, .. }
+                    | RenderCommand::StrokePath { paint, .. } => paint,
+                    RenderCommand::DrawGlyphRun(run) => &run.paint,
+                    _ => panic!("unexpected tile command"),
+                };
+                let Paint::Gradient(g) = paint else {
+                    panic!("lost gradient")
+                };
+                assert_eq!(g.transform, tile.concat(&local));
+            }
+        }
     }
 
     #[test]

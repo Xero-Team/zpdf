@@ -7382,7 +7382,12 @@ fn linear_gradient_fill_for_path(
     let zpdf_display_list::GradientKind::Linear { x0, y0, x1, y1 } = grad.kind else {
         return None;
     };
-    if grad.stops.len() < 2 {
+    // DrawingML has no path fill rule. Preserve winding and holes in
+    // ambiguous shapes by replaying the original command on the CPU.
+    if grad.stops.len() < 2
+        || path_has_multiple_subpaths(path)
+        || path_single_subpath_may_self_intersect(path)
+    {
         return None;
     }
     let inv = grad.transform.inverse()?;
@@ -24250,6 +24255,50 @@ mod export_tests {
             assert_eq!(fill.stops.len(), 2);
             assert!(fill.stops.iter().all(|stop| stop.rgb == expected));
         }
+    }
+
+    #[test]
+    fn pptx_gradient_preserves_compound_fill_rules_and_crossing_edges() {
+        use zpdf_core::Point;
+        use zpdf_display_list::{FillRule, Path};
+        let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut compound = Path::new();
+        compound.rect(bounds);
+        compound.rect(Rect::new(25.0, 25.0, 75.0, 75.0));
+        for (rule, expected_alpha) in [(FillRule::NonZero, 255), (FillRule::EvenOdd, 0)] {
+            let mut dl = DisplayList::new(bounds);
+            dl.push(RenderCommand::FillPath {
+                path: compound.clone(),
+                rule,
+                paint: Paint::Gradient(std::sync::Arc::new(hard_step_gradient())),
+                alpha: 1.0,
+                overprint: None,
+            });
+            let slide = display_list_to_slide(
+                &dl,
+                0,
+                &FontCache::new(),
+                &ImageCache::new(),
+                &ConversionOptions::default(),
+            )
+            .unwrap();
+            let [SlideElement::Image { image_data, .. }] = slide.elements.as_slice() else {
+                panic!("compound gradient needs a fill-rule-aware image");
+            };
+            let img = image::load_from_memory(image_data).unwrap().to_rgba8();
+            assert_eq!(
+                img.get_pixel(img.width() / 2, img.height() / 2)[3],
+                expected_alpha
+            );
+            assert_eq!(img.get_pixel(img.width() / 8, img.height() / 2)[3], 255);
+        }
+        let mut crossing = Path::new();
+        crossing.move_to(Point::new(0.0, 0.0));
+        crossing.line_to(Point::new(100.0, 100.0));
+        crossing.line_to(Point::new(0.0, 100.0));
+        crossing.line_to(Point::new(100.0, 0.0));
+        crossing.close();
+        assert!(linear_gradient_fill_for_path(&hard_step_gradient(), &crossing).is_none());
     }
 
     #[test]
