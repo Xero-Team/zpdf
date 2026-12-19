@@ -8,6 +8,7 @@ use zpdf_font::FontCache;
 use zpdf_image::ImageCache;
 use zpdf_parser::PdfFile;
 
+use crate::shading::ShadingKind;
 use crate::stats::InterpretStats;
 use crate::tables::RuleLine;
 use crate::text::{TextGlyph, TextSpan};
@@ -1045,6 +1046,12 @@ enum PatternPaint {
     },
 }
 
+impl PatternPaint {
+    fn produces_no_marks(&self) -> bool {
+        matches!(self, Self::Shading(def) if def.produces_no_marks())
+    }
+}
+
 /// A tiling pattern (PatternType 1), resolved at `scn` time and replicated
 /// cell-by-cell at fill time.
 #[derive(Debug)]
@@ -1423,6 +1430,34 @@ struct GraphicsState {
     /// True once a non-suppressed stroking color operator ran in the active
     /// graphics state (saved/restored by `q`/`Q`).
     stroke_color_explicit: bool,
+}
+
+impl GraphicsState {
+    // Check the selected pattern too, including when no image store is
+    // available and the backend would otherwise use the solid approximation.
+    fn fill_produces_no_marks(&self) -> bool {
+        cs_produces_no_marks(&self.fill_cs)
+            || self
+                .fill_pattern
+                .as_ref()
+                .is_some_and(PatternPaint::produces_no_marks)
+    }
+
+    fn stroke_produces_no_marks(&self) -> bool {
+        cs_produces_no_marks(&self.stroke_cs)
+            || self
+                .stroke_pattern
+                .as_ref()
+                .is_some_and(PatternPaint::produces_no_marks)
+    }
+
+    fn text_produces_no_marks(&self) -> bool {
+        match self.render_mode {
+            1 | 5 => self.stroke_produces_no_marks(),
+            2 | 6 => self.fill_produces_no_marks() && self.stroke_produces_no_marks(),
+            _ => self.fill_produces_no_marks(),
+        }
+    }
 }
 
 impl Default for GraphicsState {
@@ -3504,8 +3539,9 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Parse a PDF function object (with stream data when applicable).
     fn parse_function(&self, obj: &PdfObject) -> Option<zpdf_color::PdfFunction> {
-        let file = self.file?;
         let mut resolve = |id: zpdf_core::ObjectId| {
+            // Detached Type 3 glyphs retain inline tint transforms.
+            let file = self.file?;
             let o = file.resolve(id).ok()?;
             let data = if o.as_stream().is_ok() {
                 file.resolve_stream_data(id).ok()
@@ -3986,7 +4022,9 @@ impl<'a> ContentInterpreter<'a> {
             // transform is scope_base_ctm · matrix.
             let built = dict
                 .get("Shading")
-                .and_then(|sh_obj| self.build_shading(sh_obj, scope_base_ctm.concat(&matrix)))
+                .and_then(|sh_obj| {
+                    self.build_shading(sh_obj, scope_base_ctm.concat(&matrix), ShadingUse::Pattern)
+                })
                 .map(|def| {
                     let avg = def.average_rgb();
                     (std::sync::Arc::new(def), Color::rgb(avg[0], avg[1], avg[2]))
@@ -4052,7 +4090,7 @@ impl<'a> ContentInterpreter<'a> {
         let Some((def, average)) = built else {
             return (None, Color::gray(0.5));
         };
-        if matches!(def.kind, crate::shading::ShadingKind::Function { .. }) {
+        if matches!(def.kind, ShadingKind::Function { .. }) && !def.produces_no_marks() {
             let bytes = def.heap_bytes() as u64;
             let mut total = bytes;
             self.live_function_patterns.retain(|_, live| {
@@ -4082,12 +4120,17 @@ impl<'a> ContentInterpreter<'a> {
     /// Positional shading arrays cannot skip malformed elements or silently
     /// substitute defaults. Both the array and its numbers may be indirect.
     fn shading_numbers<const N: usize>(&self, obj: &PdfObject) -> Option<[f64; N]> {
+        let mut values = [0.0; N];
+        self.read_shading_numbers(obj, &mut values)?;
+        Some(values)
+    }
+
+    fn read_shading_numbers(&self, obj: &PdfObject, values: &mut [f64]) -> Option<()> {
         let resolved = self.resolve_plain(obj);
         let items = resolved.as_array().ok()?;
-        if items.len() != N {
+        if items.len() != values.len() {
             return None;
         }
-        let mut values = [0.0; N];
         for (value, item) in values.iter_mut().zip(items) {
             *value = self
                 .resolve_plain(item)
@@ -4095,7 +4138,7 @@ impl<'a> ContentInterpreter<'a> {
                 .ok()
                 .filter(|v| v.is_finite())?;
         }
-        Some(values)
+        Some(())
     }
 
     /// Type 1 (ISO 32000-1 §8.7.4.5.2). Check the array shape before
@@ -4104,11 +4147,12 @@ impl<'a> ContentInterpreter<'a> {
         &mut self,
         dict: &PdfDict,
         to_page: Matrix,
+        usage: ShadingUse,
         items: &[T],
         is_array: bool,
         parse: impl Fn(&Self, &T) -> Option<zpdf_color::PdfFunction>,
     ) -> Option<crate::shading::ShadingDef> {
-        use crate::shading::{FunctionShadingSampler, ShadingDef, ShadingKind};
+        use crate::shading::{FunctionShadingSampler, ShadingDef};
         let domain = match dict.get("Domain") {
             Some(obj) => self.shading_numbers(obj)?,
             None => [0.0, 1.0, 0.0, 1.0],
@@ -4131,12 +4175,39 @@ impl<'a> ContentInterpreter<'a> {
             None => None,
         };
         let mut cs = self.resolve_color_space_obj(dict.get("ColorSpace")?, 0);
+        // Check before prepare_for_shading discards the colorant names.
+        // No sampler, background or fallback may mark the page in this case.
+        if cs_produces_no_marks(&cs) {
+            return Some(ShadingDef {
+                kind: ShadingKind::Function {
+                    domain,
+                    matrix,
+                    sampler: FunctionShadingSampler::no_marks(),
+                    heap_bytes: 0,
+                },
+                lut: Vec::new(),
+                extend_start: false,
+                extend_end: false,
+                to_page,
+                bbox,
+            });
+        }
         let n = cs.components();
         if !(1..=zpdf_color::function::MAX_FUNCTION_COMPONENTS).contains(&n)
             || items.len() != if is_array { n } else { 1 }
         {
             return None;
         }
+        // Table 78 applies /Background only when the shading is a pattern.
+        let background = match usage {
+            ShadingUse::Direct => None,
+            ShadingUse::Pattern => dict.get("Background").and_then(|obj| {
+                let mut components = vec![0.0; n];
+                self.read_shading_numbers(obj, &mut components)?;
+                let c = self.components_to_rgb(&cs, &components);
+                Some([c.r, c.g, c.b])
+            }),
+        };
         let outputs = if is_array { 1 } else { n };
         let mut funcs = Vec::with_capacity(items.len());
         let mut cost = cs.prepare_for_shading();
@@ -4163,7 +4234,7 @@ impl<'a> ContentInterpreter<'a> {
             + std::mem::size_of_val(&output_intent_cmyk)
             + 2 * std::mem::size_of::<usize>(); // sampler Arc counters
 
-        let sampler = FunctionShadingSampler::new(move |x, y| {
+        let mut sampler = FunctionShadingSampler::new(move |x, y| {
             let comps: Vec<f64> = if funcs.len() == 1 {
                 funcs[0].eval(&[x, y])?
             } else {
@@ -4177,6 +4248,7 @@ impl<'a> ContentInterpreter<'a> {
             Some([c.r, c.g, c.b])
         })
         .with_eval_work(cost.eval_work)?;
+        sampler.background = background;
 
         // Pre-sample a coarse 4×4 grid over /Domain into `lut` for `average_rgb()`.
         let mut lut = Vec::with_capacity(16);
@@ -4216,8 +4288,9 @@ impl<'a> ContentInterpreter<'a> {
         &mut self,
         obj: &PdfObject,
         to_page: Matrix,
+        usage: ShadingUse,
     ) -> Option<crate::shading::ShadingDef> {
-        use crate::shading::{ShadingDef, ShadingKind};
+        use crate::shading::ShadingDef;
         let dict = self.resolve_dict_of(obj)?;
         let shading_type = dict.get_i64("ShadingType").ok()?;
         // Function-based shadings (type 1) have /Domain [xmin xmax ymin ymax],
@@ -4232,6 +4305,7 @@ impl<'a> ContentInterpreter<'a> {
             return self.build_function_shading_from_parts(
                 &dict,
                 to_page,
+                usage,
                 items,
                 is_array,
                 Self::parse_function,
@@ -4353,7 +4427,7 @@ impl<'a> ContentInterpreter<'a> {
         shading: &zpdf_font::Type3Shading,
         to_page: Matrix,
     ) -> Option<crate::shading::ShadingDef> {
-        use crate::shading::{ShadingDef, ShadingKind};
+        use crate::shading::ShadingDef;
         let dict = &shading.dict;
         let shading_type = dict.get_i64("ShadingType").ok()?;
         if shading_type == 1 {
@@ -4362,6 +4436,7 @@ impl<'a> ContentInterpreter<'a> {
             return self.build_function_shading_from_parts(
                 dict,
                 to_page,
+                ShadingUse::Direct,
                 &shading.functions,
                 is_array,
                 |_, f| Self::parse_type3_function(f),
@@ -4500,7 +4575,7 @@ impl<'a> ContentInterpreter<'a> {
         shading_type: i64,
         to_page: Matrix,
     ) -> Option<crate::shading::ShadingDef> {
-        use crate::shading::{MeshTriangle, MeshVertex, ShadingDef, ShadingKind};
+        use crate::shading::{MeshTriangle, MeshVertex, ShadingDef};
 
         let bits_coord = dict.get_i64("BitsPerCoordinate").ok()? as u32;
         let bits_comp = dict.get_i64("BitsPerComponent").ok()? as u32;
@@ -5023,7 +5098,8 @@ impl<'a> ContentInterpreter<'a> {
                 d
             }
             None => {
-                let Some(d) = self.build_shading(&sh_obj, self.current.ctm) else {
+                let Some(d) = self.build_shading(&sh_obj, self.current.ctm, ShadingUse::Direct)
+                else {
                     self.stats.diagnostics.unsupported_features = self
                         .stats
                         .diagnostics
@@ -5037,7 +5113,7 @@ impl<'a> ContentInterpreter<'a> {
                     let bytes = std::mem::size_of::<ShadingCacheKey>()
                         + std::mem::size_of_val(self.form_resource_scopes.as_slice())
                         + d.heap_bytes();
-                    if !matches!(d.kind, crate::shading::ShadingKind::Mesh { .. })
+                    if !matches!(d.kind, ShadingKind::Mesh { .. })
                         && self.reserve_content_cache(bytes)
                     {
                         self.shading_cache.insert(key, d.clone());
@@ -5052,8 +5128,8 @@ impl<'a> ContentInterpreter<'a> {
     /// Rasterize `def` over `region` (in the current display list's coordinate
     /// space) and emit it as an image, sizing the raster from the transformed
     /// page-space footprint so magnified tiling-pattern cells keep full gradient
-    /// detail while placing the image in cell coordinates. Returns `true` when
-    /// an image command was emitted.
+    /// detail while placing the image in cell coordinates. A successful empty
+    /// paint also returns `true` to prevent a solid pattern fallback.
     fn emit_shading_image(&mut self, def: &crate::shading::ShadingDef, region: Rect) -> bool {
         self.emit_shading_image_with_placement(def, region, false)
     }
@@ -5064,12 +5140,22 @@ impl<'a> ContentInterpreter<'a> {
         region: Rect,
         placement_dependent: bool,
     ) -> bool {
+        if def.produces_no_marks() {
+            return true;
+        }
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
         }
+        let mut region = region;
+        let intersect = |r: Rect, bounds: Rect| {
+            let x0 = r.x0.max(bounds.x0);
+            let y0 = r.y0.max(bounds.y0);
+            let x1 = r.x1.min(bounds.x1);
+            let y1 = r.y1.min(bounds.y1);
+            (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1, y1))
+        };
         // Honor optional shading dictionary `/BBox` (ISO 32000-1 Table 78) as
         // a temporary clip in the shading's target coordinate system.
-        let mut region = region;
         let mut bbox_clip_path: Option<Path> = None;
         if let Some(sb) = def.bbox {
             if sb.width() <= 0.0 || sb.height() <= 0.0 {
@@ -5081,15 +5167,23 @@ impl<'a> ContentInterpreter<'a> {
             let Some(bb) = Self::path_bounds(&mapped) else {
                 return true;
             };
-            let x0 = region.x0.max(bb.x0);
-            let y0 = region.y0.max(bb.y0);
-            let x1 = region.x1.min(bb.x1);
-            let y1 = region.y1.min(bb.y1);
-            if x1 <= x0 || y1 <= y0 {
+            let Some(clipped) = intersect(region, bb) else {
                 return true;
-            }
-            region = Rect::new(x0, y0, x1, y1);
+            };
+            region = clipped;
             bbox_clip_path = Some(mapped);
+        }
+        // Spend the work budget on the visible domain. A pattern background
+        // can paint throughout the requested region outside that domain.
+        if matches!(&def.kind, ShadingKind::Function { sampler, .. } if sampler.background.is_none())
+        {
+            let Some(clipped) = def
+                .coords_bounds()
+                .and_then(|bounds| intersect(region, bounds))
+            else {
+                return true;
+            };
+            region = clipped;
         }
         let embed_inline = self.image_cache.is_none() && !self.active_type3_glyphs.is_empty();
         let m = self.shading_space_to_page;
@@ -6136,7 +6230,7 @@ impl<'a> ContentInterpreter<'a> {
 
         if embed_type3_inline {
             if let Some(&(width, height)) = self.image_mask_sizes.get(&obj_id) {
-                if cs_produces_no_marks(&self.current.fill_cs) {
+                if self.current.fill_produces_no_marks() {
                     return;
                 }
                 let footprint = self.image_footprint(&transform, width, height);
@@ -6180,7 +6274,7 @@ impl<'a> ContentInterpreter<'a> {
                 return;
             }
             if let Some(&(width, height)) = self.image_mask_sizes.get(&obj_id) {
-                if cs_produces_no_marks(&self.current.fill_cs) {
+                if self.current.fill_produces_no_marks() {
                     return;
                 }
                 let (width, height) = self.image_footprint(&transform, width, height);
@@ -6226,7 +6320,7 @@ impl<'a> ContentInterpreter<'a> {
         let image_dict = resolve_image_metadata(file, &stream.dict);
         // An /ImageMask stencil paints in the current fill colour, so a `/None`
         // (no-marks) fill colour space suppresses it like any other fill paint.
-        if cs_produces_no_marks(&self.current.fill_cs)
+        if self.current.fill_produces_no_marks()
             && matches!(image_dict.get("ImageMask"), Some(PdfObject::Bool(true)))
         {
             return;
@@ -6837,7 +6931,7 @@ impl<'a> ContentInterpreter<'a> {
         let is_mask = matches!(norm.get("ImageMask"), Some(PdfObject::Bool(true)));
         // An inline /ImageMask stencil paints in the current fill colour, so a
         // `/None` (no-marks) fill colour space suppresses it.
-        if cs_produces_no_marks(&self.current.fill_cs) && is_mask {
+        if self.current.fill_produces_no_marks() && is_mask {
             return;
         }
         if self.skip_images {
@@ -6991,7 +7085,7 @@ impl<'a> ContentInterpreter<'a> {
         if self.image_cache.is_none() || self.oc_suppressed() {
             return;
         }
-        if cs_produces_no_marks(&self.current.fill_cs)
+        if self.current.fill_produces_no_marks()
             && matches!(img.dict.get("ImageMask"), Some(PdfObject::Bool(true)))
         {
             return;
@@ -9343,7 +9437,7 @@ impl<'a> ContentInterpreter<'a> {
     /// Emit a pre-expanded anisotropic stroke outline using the active stroke
     /// paint, opacity, overprint, and colour space.
     fn emit_stroke_as_filled_outline(&mut self, outline: Path) {
-        if cs_produces_no_marks(&self.current.stroke_cs) {
+        if self.current.stroke_produces_no_marks() {
             return;
         }
         if let Some(pat) = self.current.stroke_pattern.clone() {
@@ -9423,7 +9517,7 @@ impl<'a> ContentInterpreter<'a> {
     /// Paint without treating glyph contours as table-rule candidates.
     fn stroke_page_path(&mut self, page_path: Path) {
         // A `/None` (or all-`None` DeviceN) stroke colour space produces no marks.
-        if cs_produces_no_marks(&self.current.stroke_cs) {
+        if self.current.stroke_produces_no_marks() {
             return;
         }
         let style = self.stroke_style();
@@ -9534,7 +9628,7 @@ impl<'a> ContentInterpreter<'a> {
     fn fill_page_path(&mut self, page_path: Path, rule: FillRule) {
         self.capture_fill_rules(&page_path);
         // A `/None` (or all-`None` DeviceN) fill colour space produces no marks.
-        if cs_produces_no_marks(&self.current.fill_cs) {
+        if self.current.fill_produces_no_marks() {
             return;
         }
         if let Some(pat) = self.current.fill_pattern.clone() {
@@ -10459,7 +10553,7 @@ impl<'a> ContentInterpreter<'a> {
 
         let record_semantic =
             self.active_type3_glyphs.is_empty() && self.active_tiling_patterns.is_empty();
-        let caller_no_marks = cs_produces_no_marks(&self.current.fill_cs);
+        let caller_no_marks = self.current.fill_produces_no_marks();
         let font_meta = self.cached_type3_font_resources(font_id);
         let mut pushed_font_res = false;
         let mut font_res_idx = None;
@@ -11227,14 +11321,7 @@ impl<'a> ContentInterpreter<'a> {
                 cache.has_embedded_companion_for_budget(fid, self.max_font_cache_bytes)
             })
         });
-        let no_marks = match self.current.render_mode {
-            1 | 5 => cs_produces_no_marks(&self.current.stroke_cs),
-            2 | 6 => {
-                cs_produces_no_marks(&self.current.fill_cs)
-                    && cs_produces_no_marks(&self.current.stroke_cs)
-            }
-            _ => cs_produces_no_marks(&self.current.fill_cs),
-        };
+        let no_marks = self.current.text_produces_no_marks();
         let wants_clip = matches!(self.current.render_mode, 4..=7);
         let paints_or_clips = wants_clip
             || (!matches!(self.current.render_mode, 3 | 7) && !no_marks && !self.oc_suppressed());
@@ -11651,14 +11738,7 @@ impl<'a> ContentInterpreter<'a> {
         // A `/None` colorant space on the active paint (fill for modes 0/2/4/6,
         // stroke for 1/5) likewise produces no marks — suppress the visual run,
         // while the text-extraction sink below still records the glyphs.
-        let no_marks = match self.current.render_mode {
-            1 | 5 => cs_produces_no_marks(&self.current.stroke_cs),
-            2 | 6 => {
-                cs_produces_no_marks(&self.current.fill_cs)
-                    && cs_produces_no_marks(&self.current.stroke_cs)
-            }
-            _ => cs_produces_no_marks(&self.current.fill_cs),
-        };
+        let no_marks = self.current.text_produces_no_marks();
         let is_type3 = self
             .current_font_id
             .and_then(|fid| self.font_cache.as_ref().and_then(|fc| fc.get(fid)))
@@ -12563,6 +12643,11 @@ fn decode_stream_for_file(
         Some(file) => zpdf_parser::filters::decode_stream_with_limits(data, dict, file.limits()),
         None => zpdf_parser::filters::decode_stream(data, dict),
     }
+}
+
+enum ShadingUse {
+    Direct,
+    Pattern,
 }
 
 /// A direct shading can be reused at another CTM in the same colour context.
@@ -14529,7 +14614,11 @@ mod tests {
         let region = Rect::new(0.0, 0.0, 1.0, 1.0);
         let mut interp = ContentInterpreter::new(region).with_document(&file, &resources);
         let def = interp
-            .build_shading(&PdfObject::Ref(ObjectId(1, 0)), Matrix::identity())
+            .build_shading(
+                &PdfObject::Ref(ObjectId(1, 0)),
+                Matrix::identity(),
+                ShadingUse::Direct,
+            )
             .unwrap();
         // One calculator would fit at 64², but all three together do not.
         assert!(crate::shading::rasterize(&def, region, 64, 64).is_none());

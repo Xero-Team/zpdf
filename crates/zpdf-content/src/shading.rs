@@ -12,19 +12,34 @@ use std::sync::Arc;
 
 use zpdf_core::{Matrix, Rect};
 
+type SampleFn = dyn Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync;
+
 /// Evaluates a Type 1 (function-based) shading at domain coordinates `(x, y)`
 /// into display RGB `[r, g, b]` in `0.0..=1.0`, or `None` if evaluation fails.
 #[derive(Clone)]
 pub struct FunctionShadingSampler {
-    sample: Arc<dyn Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync>,
+    // No callback for an all-/None space. A missing shading, in contrast,
+    // may trigger a solid fallback.
+    sample: Option<Arc<SampleFn>>,
     max_pixels: u64,
+    /// Pattern-only `/Background` converted to display RGB.
+    pub(crate) background: Option<[f32; 3]>,
 }
 
 impl FunctionShadingSampler {
     pub fn new(f: impl Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync + 'static) -> Self {
         Self {
-            sample: Arc::new(f),
+            sample: Some(Arc::new(f)),
             max_pixels: MAX_RASTER_PIXELS,
+            background: None,
+        }
+    }
+
+    pub(crate) fn no_marks() -> Self {
+        Self {
+            sample: None,
+            max_pixels: MAX_RASTER_PIXELS,
+            background: None,
         }
     }
 
@@ -36,7 +51,7 @@ impl FunctionShadingSampler {
     }
 
     pub fn eval(&self, x: f64, y: f64) -> Option<[f32; 3]> {
-        (self.sample)(x, y)
+        self.sample.as_ref()?(x, y)
     }
 }
 
@@ -77,8 +92,8 @@ pub struct ShadingDef {
 pub enum ShadingKind {
     /// Type 1 (function-based) shading (ISO 32000-1 §8.7.4.5.2): maps a 2D
     /// domain `[xmin, xmax, ymin, ymax]` through `matrix` into shading target
-    /// space, then `to_page` into page space. Points outside `/Domain` are
-    /// unpainted (transparent).
+    /// space, then `to_page` into page space. Only shading patterns with a
+    /// `/Background` paint outside this domain.
     Function {
         domain: [f64; 4],
         matrix: Matrix,
@@ -124,6 +139,10 @@ pub struct MeshTriangle {
 }
 
 impl ShadingDef {
+    pub(crate) fn produces_no_marks(&self) -> bool {
+        matches!(&self.kind, ShadingKind::Function { sampler, .. } if sampler.sample.is_none())
+    }
+
     /// Approximate heap bytes held: the colour LUT plus any mesh triangles or
     /// Type 1 function data.
     pub fn heap_bytes(&self) -> usize {
@@ -173,22 +192,12 @@ impl ShadingDef {
         (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1, y1))
     }
 
-    /// Finite page/glyph-space bounding box of this shading when its geometry
-    /// alone is strictly bounded (non-extended radial shading or mesh), padded
-    /// slightly so texture edge clamping keeps a transparent outer border.
-    /// Returns `None` for unbounded shadings (axial or extended radial).
+    /// Finite page/glyph-space bounding box when the geometry alone bounds
+    /// the paint, padded slightly to keep a transparent outer border.
     pub fn finite_geometry_bounds(&self) -> Option<Rect> {
         let raw = match &self.kind {
-            ShadingKind::Function { domain, matrix, .. } => {
-                if !domain.iter().all(|v| v.is_finite())
-                    || domain[1] <= domain[0]
-                    || domain[3] <= domain[2]
-                {
-                    return None;
-                }
-                let local = Rect::new(domain[0], domain[2], domain[1], domain[3]);
-                let domain_to_page = self.to_page.concat(matrix);
-                Self::transform_rect_bounds(local, &domain_to_page)?
+            ShadingKind::Function { sampler, .. } if sampler.background.is_none() => {
+                self.coords_bounds()?
             }
             ShadingKind::Radial {
                 x0,
@@ -443,7 +452,7 @@ pub fn rasterize(def: &ShadingDef, region: Rect, w: u32, h: u32) -> Option<Vec<u
 
 /// Rasterize a Type 1 (function-based) shading into a `w`×`h` premultiplied-RGBA
 /// buffer covering page-space `region` (row 0 = top). Points whose mapped domain
-/// coordinates fall outside `[xmin, xmax] × [ymin, ymax]` remain transparent.
+/// coordinates fall outside the domain use the pattern background, if any.
 fn rasterize_function(
     domain: [f64; 4],
     domain_to_page: &Matrix,
@@ -472,10 +481,12 @@ fn rasterize_function(
             let px = region.x0 + (i as f64 + 0.5) / w as f64 * rw;
             let dx = inv.a * px + inv.c * py + inv.e;
             let dy = inv.b * px + inv.d * py + inv.f;
-            if !(xmin..=xmax).contains(&dx) || !(ymin..=ymax).contains(&dy) {
-                continue;
-            }
-            if let Some(rgb) = sampler.eval(dx, dy) {
+            let rgb = if (xmin..=xmax).contains(&dx) && (ymin..=ymax).contains(&dy) {
+                sampler.eval(dx, dy)
+            } else {
+                sampler.background
+            };
+            if let Some(rgb) = rgb {
                 let o = ((j as usize) * (w as usize) + i as usize) * 4;
                 buf[o] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
                 buf[o + 1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
