@@ -21,7 +21,7 @@ pub struct FunctionShadingSampler {
     // No callback for an all-/None space. A missing shading, in contrast,
     // may trigger a solid fallback.
     sample: Option<Arc<SampleFn>>,
-    max_pixels: u64,
+    max_samples: u64,
     /// Pattern-only `/Background` converted to display RGB.
     pub(crate) background: Option<[f32; 3]>,
 }
@@ -30,7 +30,7 @@ impl FunctionShadingSampler {
     pub fn new(f: impl Fn(f64, f64) -> Option<[f32; 3]> + Send + Sync + 'static) -> Self {
         Self {
             sample: Some(Arc::new(f)),
-            max_pixels: MAX_RASTER_PIXELS,
+            max_samples: MAX_RASTER_PIXELS,
             background: None,
         }
     }
@@ -38,16 +38,56 @@ impl FunctionShadingSampler {
     pub(crate) fn no_marks() -> Self {
         Self {
             sample: None,
-            max_pixels: MAX_RASTER_PIXELS,
+            max_samples: MAX_RASTER_PIXELS,
             background: None,
         }
     }
 
     /// Charge the full function array and any tint transforms on every
-    /// pixel. Allow for the 4×4 preview even on the first raster.
+    /// in-domain sample. Allow for the 4×4 preview even on the first raster.
     pub(crate) fn with_eval_work(mut self, work: u64) -> Option<Self> {
-        self.max_pixels = (MAX_FUNCTION_WORK / work.max(1)).checked_sub(16)?;
-        (self.max_pixels > 0).then_some(self)
+        self.max_samples = (MAX_FUNCTION_WORK / work.max(1)).checked_sub(16)?;
+        (self.max_samples > 0).then_some(self)
+    }
+
+    /// Use the same pixel centres for the work check and the actual calls,
+    /// including under rotation or shear. Background pixels need no function
+    /// evaluation. Reject oversized buffers before scanning any coordinates.
+    fn checked_inputs(
+        &self,
+        domain: [f64; 4],
+        inv: Matrix,
+        region: Rect,
+        w: u32,
+        h: u32,
+    ) -> Option<impl Iterator<Item = Option<(f64, f64)>>> {
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels > MAX_RASTER_PIXELS {
+            return None;
+        }
+        let [xmin, xmax, ymin, ymax] = domain;
+        let (rw, rh) = (region.width(), region.height());
+        let inputs = (0..h).flat_map(move |j| {
+            let py = region.y1 - (j as f64 + 0.5) / h as f64 * rh;
+            (0..w).map(move |i| {
+                let px = region.x0 + (i as f64 + 0.5) / w as f64 * rw;
+                let dx = inv.a * px + inv.c * py + inv.e;
+                let dy = inv.b * px + inv.d * py + inv.f;
+                ((xmin..=xmax).contains(&dx) && (ymin..=ymax).contains(&dy)).then_some((dx, dy))
+            })
+        });
+        // Skip the count when the entire image fits. Otherwise stop at the
+        // first excess sample, without evaluating any PDF functions.
+        if pixels > self.max_samples
+            && inputs
+                .clone()
+                .flatten()
+                .nth(self.max_samples as usize)
+                .is_some()
+        {
+            return None;
+        }
+        Some(inputs)
     }
 
     pub fn eval(&self, x: f64, y: f64) -> Option<[f32; 3]> {
@@ -160,9 +200,18 @@ impl ShadingDef {
 
     /// Reduce both axes together so an expensive shading still paints the
     /// full region. Fixed-size rasterize callers are checked independently.
-    pub(crate) fn limit_raster_size(&self, mut w: u32, mut h: u32) -> (u32, u32) {
-        if let ShadingKind::Function { sampler, .. } = &self.kind {
-            while u64::from(w) * u64::from(h) > sampler.max_pixels {
+    pub(crate) fn limit_raster_size(&self, region: Rect, mut w: u32, mut h: u32) -> (u32, u32) {
+        if let ShadingKind::Function {
+            sampler,
+            domain,
+            matrix,
+            ..
+        } = &self.kind
+        {
+            let Some(inv) = self.to_page.concat(matrix).inverse() else {
+                return (w, h);
+            };
+            while sampler.checked_inputs(*domain, inv, region, w, h).is_none() {
                 w = w.div_ceil(2);
                 h = h.div_ceil(2);
             }
@@ -461,38 +510,27 @@ fn rasterize_function(
     w: u32,
     h: u32,
 ) -> Option<Vec<u8>> {
-    if u64::from(w) * u64::from(h) > sampler.max_pixels
-        || !domain.iter().all(|v| v.is_finite())
-        || domain[1] <= domain[0]
-        || domain[3] <= domain[2]
-    {
+    if !domain.iter().all(|v| v.is_finite()) || domain[1] <= domain[0] || domain[3] <= domain[2] {
         return None;
     }
     let inv = domain_to_page.inverse()?;
+    let inputs = sampler.checked_inputs(domain, inv, region, w, h)?;
     let mut buf = vec![0u8; rgba_len(w, h)?];
     let (rw, rh) = (region.width(), region.height());
     if rw <= 0.0 || rh <= 0.0 || w == 0 || h == 0 {
         return Some(buf);
     }
-    let [xmin, xmax, ymin, ymax] = domain;
-    for j in 0..h {
-        let py = region.y1 - (j as f64 + 0.5) / h as f64 * rh;
-        for i in 0..w {
-            let px = region.x0 + (i as f64 + 0.5) / w as f64 * rw;
-            let dx = inv.a * px + inv.c * py + inv.e;
-            let dy = inv.b * px + inv.d * py + inv.f;
-            let rgb = if (xmin..=xmax).contains(&dx) && (ymin..=ymax).contains(&dy) {
-                sampler.eval(dx, dy)
-            } else {
-                sampler.background
-            };
-            if let Some(rgb) = rgb {
-                let o = ((j as usize) * (w as usize) + i as usize) * 4;
-                buf[o] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                buf[o + 1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                buf[o + 2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                buf[o + 3] = 255;
-            }
+    let (pixels, _) = buf.as_chunks_mut::<4>();
+    for (pixel, input) in pixels.iter_mut().zip(inputs) {
+        let rgb = match input {
+            Some((x, y)) => sampler.eval(x, y),
+            None => sampler.background,
+        };
+        if let Some(rgb) = rgb {
+            pixel[0] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixel[1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixel[2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixel[3] = 255;
         }
     }
     Some(buf)
@@ -847,6 +885,46 @@ mod tests {
         d.lut.clear();
         let buf = rasterize(&d, Rect::new(0.0, 0.0, 1.0, 1.0), 1, 1).unwrap();
         assert_eq!(buf, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn type1_work_budget_counts_only_transformed_domain_samples() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let mut sampler = FunctionShadingSampler::new(move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some([0.0, 0.0, 1.0])
+        });
+        sampler.max_samples = 8;
+        sampler.background = Some([1.0, 0.0, 0.0]);
+        // A diagonal strip covers eight pixel centres in the 8×8 grid,
+        // even though its axis-aligned bounds cover the entire region.
+        let mut def = ramp_def(
+            ShadingKind::Function {
+                domain: [0.0, 1.0, 0.0, 1.0],
+                matrix: Matrix::new(8.0, 8.0, 0.0, 1.0, 0.0, -0.5),
+                sampler,
+                heap_bytes: 0,
+            },
+            (false, false),
+        );
+        def.to_page = Matrix::translate(2.0, 3.0);
+        let region = Rect::new(2.0, 3.0, 10.0, 11.0);
+        assert_eq!(def.limit_raster_size(region, 16, 16), (8, 8));
+        assert!(rasterize(&def, region, 16, 16).is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let buf = rasterize(&def, region, 8, 8).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 8);
+        let (pixels, _) = buf.as_chunks::<4>();
+        assert_eq!(pixels.iter().filter(|p| p[2] == 255).count(), 8);
+        assert_eq!(pixels.iter().filter(|p| p[0] == 255).count(), 56);
+
+        let outside = Rect::new(20.0, 20.0, 28.0, 28.0);
+        assert_eq!(def.limit_raster_size(outside, 16, 16), (16, 16));
+        assert!(rasterize(&def, outside, u32::MAX, u32::MAX).is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 8);
     }
 
     #[test]

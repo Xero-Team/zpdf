@@ -78,22 +78,34 @@ fn calculator(range: &str, program: &str) -> String {
 #[test]
 fn type1_small_domain_survives_expensive_raster_budget() {
     let program = format!("{{ true {{ {} }} if pop }}", "dup pop ".repeat(4800));
-    let pdf = build_pdf(&[
+    let mut objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 768 768] /Contents 4 0 R \
-         /Resources << /Shading << /S 5 0 R >> >> >>"
+         /Resources << /Shading << /S 5 0 R >> /Pattern << /P 7 0 R >> >> >>"
             .into(),
-        stream("", "/S sh"),
+        String::new(),
         "<< /ShadingType 1 /ColorSpace /DeviceRGB /Matrix [8 0 0 8 0 0] \
-         /Function [6 0 R 6 0 R 6 0 R] >>"
+         /Background [1 0 0] /Function [6 0 R 6 0 R 6 0 R] >>"
             .into(),
         calculator("0 1", &program),
-    ]);
-    let img = render_pdf(&pdf);
-    assert!(pixel(&img, 1, 764)[0] < 80);
-    assert!(pixel(&img, 6, 764)[0] > 175);
-    assert_eq!(pixel(&img, 10, 764), [255; 4]);
+        "<< /PatternType 2 /Shading 5 0 R >>".into(),
+    ];
+    for (content, outside) in [
+        ("/S sh", [255; 4]),
+        ("/Pattern cs /P scn 0 0 768 768 re f", [255, 0, 0, 255]),
+    ] {
+        objects[3] = stream("", content);
+        let img = render_pdf(&build_pdf(&objects));
+        let left = pixel(&img, 1, 764);
+        let right = pixel(&img, 6, 764);
+        assert!(
+            left[0] < 80 && right[1] > 175,
+            "{content}: {left:?} {right:?}"
+        );
+        assert_eq!(pixel(&img, 10, 764), outside);
+        assert_eq!(pixel(&img, 760, 10), outside);
+    }
 }
 
 #[test]
@@ -152,6 +164,39 @@ fn type1_pattern_background_uses_the_shading_tint_transform() {
     assert_eq!(pixel(&img, 75, 10), [255; 4]);
     for x in [25, 75] {
         assert_eq!(pixel(&img, x, 50), [0, 0, 255, 255]);
+    }
+}
+
+#[test]
+fn type1_pattern_strokes_use_stroking_alpha() {
+    for (alpha, stroke, fill) in [
+        ("/CA 0 /ca 1", [255; 4], [0, 0, 255, 255]),
+        ("/CA 1 /ca 0", [0, 0, 255, 255], [255; 4]),
+    ] {
+        let img = render_pdf(&build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+                     /Resources << /ExtGState << /GS << {alpha} >> >> \
+                     /Shading << /S 5 0 R >> /Pattern << /P 6 0 R >> >> >>"
+            ),
+            stream(
+                "",
+                "/GS gs /Pattern CS /P SCN 10 w 10 15 m 90 15 l S \
+                        q 2 0 0 1 0 0 cm 5 40 m 45 40 l S Q \
+                        /Pattern cs /P scn 10 55 80 15 re f 10 80 80 15 re W n /S sh",
+            ),
+            "<< /ShadingType 1 /ColorSpace /DeviceRGB /Matrix [100 0 0 100 0 0] \
+             /Function 7 0 R >>"
+                .into(),
+            "<< /PatternType 2 /Shading 5 0 R >>".into(),
+            calculator("0 1 0 1 0 1", "{ pop pop 0 0 1 }"),
+        ]));
+        assert_eq!(pixel(&img, 50, 85), stroke, "{alpha}, ordinary stroke");
+        assert_eq!(pixel(&img, 50, 60), stroke, "{alpha}, expanded outline");
+        assert_eq!(pixel(&img, 50, 38), fill, "{alpha}, pattern fill");
+        assert_eq!(pixel(&img, 50, 12), fill, "{alpha}, direct sh");
     }
 }
 
@@ -331,6 +376,44 @@ fn type1_standalone_type3_replay_preserves_matrix_and_function_array() {
     assert_eq!(pixel(&img, 20, 50), [255; 4]);
     assert_eq!(pixel(&img, 5, 95), [255, 0, 0, 255]);
     assert_eq!(stats.shading_rasters, 2);
+}
+
+#[test]
+fn type1_standalone_type3_replay_retains_stream_tint_transforms() {
+    let pdf = build_pdf(&[
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [1 0 0 1 0 0] \
+         /CharProcs << /A 2 0 R >> /Encoding << /Differences [65 /A] >> \
+         /FirstChar 65 /LastChar 65 /Widths [100] /Resources << \
+         /Shading << /Tint 3 0 R /Named 4 0 R >> /ColorSpace << /Local 7 0 R >> >> >>"
+            .into(),
+        stream("", "100 0 d0 /Tint sh /Named sh"),
+        "<< /ShadingType 1 /ColorSpace [/Separation /Spot /DeviceRGB 6 0 R] \
+         /Matrix [50 0 0 100 0 0] /Function 5 0 R >>"
+            .into(),
+        "<< /ShadingType 1 /ColorSpace /Local /Matrix [50 0 0 100 50 0] /Function 5 0 R >>".into(),
+        calculator("0 1", "{ pop pop 1 }"),
+        // ASCIIHex-encoded "{ pop 1 0 0 }" maps tint 1 to red.
+        stream(
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1] /Filter /ASCIIHexDecode",
+            "7b20706f70203120302030207d>",
+        ),
+        "[/DeviceN [/Spot] /DeviceRGB 6 0 R]".into(),
+    ]);
+    let file = zpdf::PdfFile::parse(pdf).unwrap();
+    let font = zpdf_document::font_loader::load_single_font(&file, zpdf::ObjectId(1, 0)).unwrap();
+    drop(file);
+    let mut images = ImageCache::new();
+    let dl = ContentInterpreter::new(zpdf::Rect::new(0.0, 0.0, 100.0, 100.0))
+        .for_type3_glyph()
+        .with_type3_resources(font.type3_resources())
+        .with_images(&mut images)
+        .interpret(b"/Tint sh /Named sh");
+    let img = CpuRenderer::new()
+        .with_images(&images)
+        .render_display_list(&dl, 1.0)
+        .unwrap();
+    assert_eq!(pixel(&img, 25, 50), [255, 0, 0, 255]);
+    assert_eq!(pixel(&img, 75, 50), [255, 0, 0, 255]);
 }
 
 #[test]

@@ -3555,7 +3555,20 @@ impl<'a> ContentInterpreter<'a> {
             };
             Some((obj, data))
         };
-        zpdf_color::PdfFunction::parse_object(obj, &mut resolve)
+        match obj {
+            // The Type 3 loader has already decoded and budgeted the tint
+            // stream. No indirect reference remains for parse_object to use.
+            PdfObject::Stream(stream)
+                if self.file.is_none() && stream.dict.get("Filter").is_none() =>
+            {
+                zpdf_color::PdfFunction::parse(
+                    &stream.dict,
+                    Some(stream.data.as_ref()),
+                    &mut resolve,
+                )
+            }
+            _ => zpdf_color::PdfFunction::parse_object(obj, &mut resolve),
+        }
     }
 
     /// Initial color for a freshly-selected colorspace (per PDF 8.6.8: all
@@ -5057,7 +5070,12 @@ impl<'a> ContentInterpreter<'a> {
             if region.width() <= 0.0 || region.height() <= 0.0 {
                 return;
             }
-            self.emit_shading_image_with_placement(&def, region, used_dest_bounds);
+            self.emit_shading_image_with_placement(
+                &def,
+                region,
+                used_dest_bounds,
+                self.current.fill_alpha,
+            );
             return;
         }
         let (sh_obj, cache_id) = match self.lookup_res(|r| {
@@ -5131,7 +5149,7 @@ impl<'a> ContentInterpreter<'a> {
     /// detail while placing the image in cell coordinates. A successful empty
     /// paint also returns `true` to prevent a solid pattern fallback.
     fn emit_shading_image(&mut self, def: &crate::shading::ShadingDef, region: Rect) -> bool {
-        self.emit_shading_image_with_placement(def, region, false)
+        self.emit_shading_image_with_placement(def, region, false, self.current.fill_alpha)
     }
 
     fn emit_shading_image_with_placement(
@@ -5139,6 +5157,7 @@ impl<'a> ContentInterpreter<'a> {
         def: &crate::shading::ShadingDef,
         region: Rect,
         placement_dependent: bool,
+        alpha: f32,
     ) -> bool {
         if def.produces_no_marks() {
             return true;
@@ -5208,7 +5227,7 @@ impl<'a> ContentInterpreter<'a> {
         };
         let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
         let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
-        let (w, h) = def.limit_raster_size(w, h);
+        let (w, h) = def.limit_raster_size(region, w, h);
         // Gradient/mesh evaluation is CPU work here, and the result reaches a
         // render backend as an ordinary image — so this is the only place a
         // shading's cost can be attributed. (Both backends paint only
@@ -5244,14 +5263,19 @@ impl<'a> ContentInterpreter<'a> {
                     path: clip_path,
                     rule: FillRule::NonZero,
                 });
-                if self.emit_draw_inline_image_at(image, transform).is_some() {
+                if self
+                    .emit_draw_inline_image_at(image, transform, alpha)
+                    .is_some()
+                {
                     self.display_list.push(RenderCommand::PopClip);
                     return true;
                 }
                 self.display_list.truncate_commands(mark);
                 return false;
             }
-            return self.emit_draw_inline_image_at(image, transform).is_some();
+            return self
+                .emit_draw_inline_image_at(image, transform, alpha)
+                .is_some();
         }
         let image = self.fit_image_to_footprint(image, &transform);
         let Some(image_id) = self.admit_image(image) else {
@@ -5267,10 +5291,10 @@ impl<'a> ContentInterpreter<'a> {
                 path: clip_path,
                 rule: FillRule::NonZero,
             });
-            self.emit_image_draw(image_id, transform, false);
+            self.emit_image_draw_with_alpha(image_id, transform, false, alpha);
             self.display_list.push(RenderCommand::PopClip);
         } else {
-            self.emit_image_draw(image_id, transform, false);
+            self.emit_image_draw_with_alpha(image_id, transform, false, alpha);
         }
         true
     }
@@ -6841,6 +6865,23 @@ impl<'a> ContentInterpreter<'a> {
         transform: Matrix,
         is_image_mask: bool,
     ) {
+        self.emit_image_draw_with_alpha(
+            image_id,
+            transform,
+            is_image_mask,
+            self.current.fill_alpha,
+        );
+    }
+
+    // A rasterized shading can be a stroke paint. Its image must use the
+    // original operation's alpha even when clipped to a filled outline.
+    fn emit_image_draw_with_alpha(
+        &mut self,
+        image_id: zpdf_image::ImageId,
+        transform: Matrix,
+        is_image_mask: bool,
+        alpha: f32,
+    ) {
         if !self.active_type3_glyphs.is_empty()
             && (!is_image_mask
                 || self.current.fill_pattern.is_some()
@@ -6866,7 +6907,7 @@ impl<'a> ContentInterpreter<'a> {
         self.emit_painted(RenderCommand::DrawImage(ImageDraw {
             image_id,
             transform,
-            alpha: self.current.fill_alpha,
+            alpha,
             is_image_mask,
         }));
     }
@@ -6875,6 +6916,15 @@ impl<'a> ContentInterpreter<'a> {
         &mut self,
         image: std::sync::Arc<zpdf_display_list::InlineImage>,
         transform: Matrix,
+    ) {
+        self.emit_inline_image_draw_with_alpha(image, transform, self.current.fill_alpha);
+    }
+
+    fn emit_inline_image_draw_with_alpha(
+        &mut self,
+        image: std::sync::Arc<zpdf_display_list::InlineImage>,
+        transform: Matrix,
+        alpha: f32,
     ) {
         if !self.active_type3_glyphs.is_empty()
             && (!image.is_image_mask
@@ -6901,7 +6951,7 @@ impl<'a> ContentInterpreter<'a> {
             zpdf_display_list::InlineImageDraw {
                 image,
                 transform,
-                alpha: self.current.fill_alpha,
+                alpha,
             },
         ));
     }
@@ -7311,13 +7361,14 @@ impl<'a> ContentInterpreter<'a> {
         &mut self,
         image: zpdf_image::DecodedImage,
     ) -> Option<std::sync::Arc<zpdf_display_list::InlineImage>> {
-        self.emit_draw_inline_image_at(image, self.current.ctm)
+        self.emit_draw_inline_image_at(image, self.current.ctm, self.current.fill_alpha)
     }
 
     fn emit_draw_inline_image_at(
         &mut self,
         image: zpdf_image::DecodedImage,
         transform: Matrix,
+        alpha: f32,
     ) -> Option<std::sync::Arc<zpdf_display_list::InlineImage>> {
         let image = self.fit_image_to_footprint(image, &transform);
         let bytes = u64::try_from(image.data.capacity()).unwrap_or(u64::MAX);
@@ -7334,7 +7385,7 @@ impl<'a> ContentInterpreter<'a> {
             is_image_mask: image.is_image_mask,
             premultiplied: image.premultiplied,
         });
-        self.emit_inline_image_draw(std::sync::Arc::clone(&inline), transform);
+        self.emit_inline_image_draw_with_alpha(std::sync::Arc::clone(&inline), transform, alpha);
         Some(inline)
     }
 
@@ -9475,7 +9526,12 @@ impl<'a> ContentInterpreter<'a> {
                                 path: outline.clone(),
                                 rule: FillRule::NonZero,
                             });
-                            if self.emit_shading_image(&def, bounds) {
+                            if self.emit_shading_image_with_placement(
+                                &def,
+                                bounds,
+                                false,
+                                self.current.stroke_alpha,
+                            ) {
                                 self.display_list.push(RenderCommand::PopClip);
                                 return;
                             }
@@ -9559,7 +9615,12 @@ impl<'a> ContentInterpreter<'a> {
                                 path: page_path.clone(),
                                 style: style.clone(),
                             });
-                            if self.emit_shading_image(&def, bounds) {
+                            if self.emit_shading_image_with_placement(
+                                &def,
+                                bounds,
+                                false,
+                                self.current.stroke_alpha,
+                            ) {
                                 self.display_list.push(RenderCommand::PopClip);
                                 return;
                             }
@@ -14604,6 +14665,36 @@ mod tests {
     }
 
     #[test]
+    fn type1_inline_shading_preserves_stroke_and_fill_opacity() {
+        let file = object_file(&[
+            "<< /PatternType 2 /Shading << /ShadingType 1 /ColorSpace /DeviceGray \
+             /Matrix [20 0 0 20 0 0] /Function 2 0 R >> >>",
+            "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1] /Length 7 >>\nstream\n{ pop }\nendstream",
+        ]);
+        let mut resources = ResourceDict::default();
+        resources.patterns.insert("P".into(), ObjectId(1, 0));
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 20.0, 20.0))
+            .with_document(&file, &resources);
+        // Inside a Type 3 glyph without an ImageCache, both paints are inline.
+        interp.active_type3_glyphs.push((1, 65));
+        interp.current.stroke_alpha = 0.25;
+        interp.current.fill_alpha = 0.75;
+        let dl = interp.interpret(
+            b"/Pattern CS /P SCN 2 w 2 5 m 18 5 l S \
+                                    /Pattern cs /P scn 2 10 16 8 re f",
+        );
+        let alphas: Vec<_> = dl
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::DrawInlineImage(draw) => Some(draw.alpha),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(alphas, [0.25, 0.75]);
+    }
+
+    #[test]
     fn type1_raster_budgets_all_calculators_and_nested_instructions() {
         let ps = format!("{{ true {{ {} }} if pop }}", "dup pop ".repeat(4800));
         let file = object_file(&[
@@ -14622,9 +14713,9 @@ mod tests {
             .unwrap();
         // One calculator would fit at 64², but all three together do not.
         assert!(crate::shading::rasterize(&def, region, 64, 64).is_none());
-        let (w, h) = def.limit_raster_size(64, 64);
+        let (w, h) = def.limit_raster_size(region, 64, 64);
         assert!(w > 0 && w < 64 && h == w);
-        assert_eq!(def.limit_raster_size(2, 2), (2, 2));
+        assert_eq!(def.limit_raster_size(region, 2, 2), (2, 2));
         let pixels = crate::shading::rasterize(&def, region, 2, 2).unwrap();
         assert_eq!(&pixels[..4], &[64, 64, 64, 255]);
     }
