@@ -328,8 +328,7 @@ impl Bitmap {
     }
 
     /// Keep the one-byte-per-pixel budget floor, but cover the full padded
-    /// word when a row is narrower than eight pixels. Dimensions can come
-    /// from an unvalidated region header, before allocation.
+    /// word when a row is narrower than eight pixels.
     fn retention_bytes(width: usize, height: usize) -> u64 {
         let row_bytes = Self::words_per_row(width) as u64 * std::mem::size_of::<u64>() as u64;
         row_bytes
@@ -2371,14 +2370,6 @@ fn parse_region_info(r: &mut Reader, limits: &PixelLimits) -> Result<RegionInfo>
     })
 }
 
-/// Retention charge from a region segment's information field, read without
-/// validating the rest of the segment.
-fn declared_region_bytes(data: &[u8]) -> Option<u64> {
-    let width = u32::from_be_bytes(data.get(0..4)?.try_into().ok()?);
-    let height = u32::from_be_bytes(data.get(4..8)?.try_into().ok()?);
-    Some(Bitmap::retention_bytes(width as usize, height as usize))
-}
-
 // ---------------------------------------------------------------------------
 // Segment processing and page assembly.
 // ---------------------------------------------------------------------------
@@ -2468,11 +2459,14 @@ impl<'a> Decoder<'a> {
     }
 
     fn process_segment(&mut self, h: &SegmentHeader, data: &[u8]) -> Result<()> {
-        // An intermediate region is kept for later segments: refuse it before
-        // decoding (and allocating) when it cannot fit the retention budget.
+        // Only valid intermediate regions can exhaust the retention budget.
+        // Leave malformed headers to the segment-local error handlers below.
         if matches!(h.seg_type, 4 | 20 | 36 | 40) {
-            if let Some(bytes) = declared_region_bytes(data) {
-                self.pixels.reserve(bytes, "intermediate region")?;
+            if let Ok(info) = parse_region_info(&mut Reader::new(data), &self.pixels) {
+                self.pixels.reserve(
+                    Bitmap::retention_bytes(info.width, info.height),
+                    "intermediate region",
+                )?;
             }
         }
         match h.seg_type {
@@ -6938,18 +6932,44 @@ mod tests {
         assert!(e.to_string().contains("budget"), "{e}");
     }
 
+    #[test]
+    fn malformed_intermediate_geometry_preserves_later_regions() {
+        let art = ["#...##.."];
+        let valid = generic_region_payload(&bitmap_from(&art), 0, false);
+        for kind in [4, 20, 36, 40] {
+            let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 1, 0));
+            // The padded height would cost 800 MB, but the geometry is invalid.
+            let invalid = region_info(1, 100_000_000, 0, 0, 0);
+            stream.extend(segment(1, kind, &[], 1, &invalid));
+            stream.extend(segment(2, 38, &[], 1, &valid));
+
+            let mut budget = DecodeBudget::new(u64::MAX);
+            let mut dec = Decoder::new(&mut budget, 100_000_000);
+            dec.process_segments(&stream).unwrap();
+            assert_eq!(dec.pixels.retained, 0);
+            assert_eq!(
+                dec.into_packed_output().unwrap(),
+                packed_from(&art),
+                "type {kind}"
+            );
+        }
+    }
+
     /// The budget is checked before a stored region is decoded: a segment
     /// that cannot fit is refused even if its body would not decode at all.
     #[test]
     fn intermediate_region_is_refused_before_allocation() {
         let mut payload = region_info(64, 64, 0, 0, 0);
         payload.push(0); // flags; the rest of the body is missing
-        let stream = segment(1, 36, &[], 1, &payload);
-        let mut budget = crate::filters::DecodeBudget::new(u64::MAX);
-        let mut dec = Decoder::new(&mut budget, 1 << 20);
-        dec.pixels.retained_limit = 1024;
-        let e = dec.process_segments(&stream).unwrap_err();
-        assert!(e.to_string().contains("would exceed"), "{e}");
+        for kind in [4, 20, 36, 40] {
+            let stream = segment(1, kind, &[], 1, &payload);
+            let mut budget = DecodeBudget::new(u64::MAX);
+            let mut dec = Decoder::new(&mut budget, 1 << 20);
+            dec.pixels.retained_limit = 1024;
+            let e = dec.process_segments(&stream).unwrap_err();
+            assert!(e.to_string().contains("would exceed"), "type {kind}: {e}");
+            assert_eq!(dec.pixels.region_work, 0);
+        }
     }
 
     #[test]
