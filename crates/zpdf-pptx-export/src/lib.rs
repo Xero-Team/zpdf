@@ -252,6 +252,7 @@ fn display_list_to_slide_internal<'a>(
         tiling_backdrop_cache: TilingBackdropCache::default(),
         image_counter: 0,
         clip_stack: Vec::new(),
+        clip_prefixes: Vec::new(),
         shared_clip_stack: None,
         backdrop_mgr: BackdropManager::new(render_budget),
         render_budget,
@@ -970,6 +971,9 @@ struct SlideConverter<'a> {
     tiling_backdrop_cache: TilingBackdropCache,
     image_counter: usize,
     clip_stack: Vec<&'a RenderCommand>,
+    /// Cumulative clip at each depth. Keep the original commands for raster
+    /// replay, but classify each rectangular clip only when pushing it.
+    clip_prefixes: Vec<ActiveClip>,
     shared_clip_stack: Option<std::rc::Rc<[&'a RenderCommand]>>,
     backdrop_mgr: BackdropManager<'a>,
     render_budget: Option<std::time::Duration>,
@@ -1227,18 +1231,16 @@ impl<'a> SlideConverter<'a> {
                                     } else {
                                         group_clip_len
                                     };
-                                    self.clip_stack.truncate(restored_clip_len);
-                                    self.shared_clip_stack = None;
+                                    self.truncate_clips(restored_clip_len);
                                 }
                                 let mut active_extra_len =
                                     self.clip_stack.len().saturating_sub(group_clip_len);
                                 for scope in &planned.scope_chain[common..] {
                                     let start_clip = active_extra_len.min(scope.extra_clips.len());
                                     for &clip_abs in &scope.extra_clips[start_clip..] {
-                                        self.clip_stack.push(&commands[clip_abs]);
+                                        self.track_clip(&commands[clip_abs]);
                                     }
                                     active_extra_len = scope.extra_clips.len();
-                                    self.shared_clip_stack = None;
                                     let clip_len_before = self.clip_stack.len();
                                     self.isolated_scope_stack.push(IsolatedScope {
                                         body_start_idx: scope.body_start,
@@ -1263,8 +1265,7 @@ impl<'a> SlideConverter<'a> {
                                 }
                             }
                             self.isolated_scope_stack.truncate(base_scope_depth);
-                            self.clip_stack.truncate(group_clip_len);
-                            self.shared_clip_stack = None;
+                            self.truncate_clips(group_clip_len);
                             if let Some(err) = emit_err {
                                 return Err(err);
                             }
@@ -1376,22 +1377,43 @@ impl<'a> SlideConverter<'a> {
         Ok(())
     }
 
+    fn active_clip(&self) -> ActiveClip {
+        debug_assert_eq!(self.clip_stack.len(), self.clip_prefixes.len());
+        self.clip_prefixes
+            .last()
+            .copied()
+            .unwrap_or(ActiveClip::None)
+    }
+
     fn clip_stack_constrains_rect(&self, bounds: Option<Rect>) -> bool {
-        clip_stack_constrains_rect_for(&self.clip_stack, bounds)
+        self.active_clip().constrains(bounds)
+    }
+
+    fn tighten_to_current_clips(&self, rect: Rect) -> Option<Rect> {
+        match self.active_clip() {
+            ActiveClip::None => Some(rect),
+            ActiveClip::Rect(None) => None,
+            ActiveClip::Rect(Some(clip)) => tighten_to_fill_clip(rect, clip),
+            ActiveClip::Complex => tighten_rect_to_clips(rect, &self.clip_stack),
+        }
+    }
+
+    fn visible_under_current_clips(&self, bounds: Option<Rect>) -> bool {
+        let Some(rect) = bounds else {
+            return !matches!(self.active_clip(), ActiveClip::Rect(None));
+        };
+        self.tighten_to_current_clips(rect)
+            .and_then(|r| intersect_rect(r, self.page_rect))
+            .is_some()
     }
 
     fn clipped_command_bounds(&self, cmd: &RenderCommand) -> CommandBounds {
         let raw = compute_commands_bounds(std::slice::from_ref(cmd), (0.0, 0.0), self.font_cache);
-        let CommandBounds::Known(mut r) = raw else {
+        let CommandBounds::Known(r) = raw else {
             return raw;
         };
-        for &clip in &self.clip_stack {
-            let Some(t) = tighten_rect_to_clip(r, clip) else {
-                return CommandBounds::Empty;
-            };
-            r = t;
-        }
-        CommandBounds::Known(r)
+        self.tighten_to_current_clips(r)
+            .map_or(CommandBounds::Empty, CommandBounds::Known)
     }
 
     fn type3_glyph_local_bounds(
@@ -1794,8 +1816,8 @@ impl<'a> SlideConverter<'a> {
                 "PPTX overprinting native-only text has non-finite bounds and cannot resolve backdrop color".into(),
             ));
         };
-        let Some(target_rect) = intersect_rect(bounds, self.page_rect)
-            .and_then(|r| tighten_rect_to_clips(r, &self.clip_stack))
+        let Some(target_rect) =
+            intersect_rect(bounds, self.page_rect).and_then(|r| self.tighten_to_current_clips(r))
         else {
             // Fully clipped or off-page (caller skips emitting invisible runs).
             return Ok(((0, 0, 0), 0.0));
@@ -2228,7 +2250,7 @@ impl<'a> SlideConverter<'a> {
             return Ok(());
         }
         let bounds = native_text_ink_bounds(glyph_run, self.font_cache);
-        if !is_rect_visible_under_clips(bounds, &self.clip_stack, self.page_rect) {
+        if !self.visible_under_current_clips(bounds) {
             return Ok(());
         }
         if self.clip_stack_constrains_rect(bounds) {
@@ -2715,7 +2737,7 @@ impl<'a> SlideConverter<'a> {
                             "PPTX glyph artwork contains nested text without font outlines and cannot be rasterized".into(),
                         ));
                     }
-                    if clip_stack_constrains_rect_for(&clips, bounds) {
+                    if active_clip_rect_for(&clips).constrains(bounds) {
                         return Err(zpdf_core::Error::StreamDecode(
                             "PPTX isolated group clips native-only text without font outlines and cannot be rendered faithfully".into(),
                         ));
@@ -2755,7 +2777,8 @@ impl<'a> SlideConverter<'a> {
                             },
                             CommandBounds::Unknown => None,
                         };
-                        let cover = opaque_normal_fill_cover_rect(other, &clips);
+                        let cover =
+                            opaque_normal_fill_cover_rect(other, || active_clip_rect_for(&clips));
                         let slice = std::slice::from_ref(other);
                         let preserves_black = group_preserves_opaque_black(slice, self.font_cache);
                         let preserves_white = group_preserves_opaque_white(slice, self.font_cache);
@@ -2803,15 +2826,22 @@ impl<'a> SlideConverter<'a> {
         }
     }
 
+    fn truncate_clips(&mut self, len: usize) {
+        self.clip_stack.truncate(len);
+        self.clip_prefixes.truncate(len);
+        self.shared_clip_stack = None;
+    }
+
     fn track_clip(&mut self, cmd: &'a RenderCommand) {
         match cmd {
             RenderCommand::PushClip { .. } | RenderCommand::PushClipStroke { .. } => {
+                let active = self.active_clip().with_clip(cmd);
                 self.clip_stack.push(cmd);
+                self.clip_prefixes.push(active);
                 self.shared_clip_stack = None;
             }
             RenderCommand::PopClip => {
-                self.clip_stack.pop();
-                self.shared_clip_stack = None;
+                self.truncate_clips(self.clip_stack.len().saturating_sub(1));
             }
             _ => {}
         }
@@ -3742,11 +3772,10 @@ impl<'a> SlideConverter<'a> {
                         // Nested outline-less text inside unmapped Type 3 or pattern
                         // artwork must never leak into editable slide text: skip if
                         // clipped/off-page, otherwise report the missing outlines.
-                        if !is_rect_visible_under_clips(
-                            native_text_ink_bounds(glyph_run, self.font_cache),
-                            &self.clip_stack,
-                            self.page_rect,
-                        ) {
+                        if !self.visible_under_current_clips(native_text_ink_bounds(
+                            glyph_run,
+                            self.font_cache,
+                        )) {
                             return Ok(());
                         }
                         return Err(zpdf_core::Error::StreamDecode(
@@ -3816,7 +3845,8 @@ impl<'a> SlideConverter<'a> {
                         match self.clipped_command_bounds(cmd) {
                             CommandBounds::Empty => {}
                             CommandBounds::Known(r) => {
-                                let cover = opaque_normal_fill_cover_rect(cmd, &self.clip_stack);
+                                let cover =
+                                    opaque_normal_fill_cover_rect(cmd, || self.active_clip());
                                 let is_black = effective_alpha >= 1.0 - 1e-3
                                     && matches!(
                                         paint,
@@ -4677,6 +4707,11 @@ fn stroke_style_grow(style: &zpdf_display_list::StrokeStyle) -> Option<f64> {
     grow.is_finite().then_some(grow)
 }
 
+fn tighten_to_fill_clip(raw_bounds: Rect, clip: Rect) -> Option<Rect> {
+    let padded = Rect::new(clip.x0 - 1.0, clip.y0 - 1.0, clip.x1 + 1.0, clip.y1 + 1.0);
+    intersect_rect(raw_bounds, padded)
+}
+
 fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Rect> {
     match clip_cmd {
         RenderCommand::PushClip { path, .. } => {
@@ -4684,13 +4719,7 @@ fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Re
                 return None;
             }
             if let Some(clip_rect) = path_control_bounds(path) {
-                let padded = Rect::new(
-                    clip_rect.x0 - 1.0,
-                    clip_rect.y0 - 1.0,
-                    clip_rect.x1 + 1.0,
-                    clip_rect.y1 + 1.0,
-                );
-                intersect_rect(raw_bounds, padded)
+                tighten_to_fill_clip(raw_bounds, clip_rect)
             } else {
                 Some(raw_bounds)
             }
@@ -4718,6 +4747,11 @@ fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Re
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Returns `Some(rect)` iff `path` is a single simple non-degenerate
 /// axis-aligned rectangle (alternating horizontal and vertical edges across 4
 /// corners, no curves or multiple subpaths). Because such a polygon has no
@@ -4725,7 +4759,11 @@ fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Re
 fn exact_axis_aligned_rect(path: &zpdf_display_list::Path) -> Option<Rect> {
     use zpdf_display_list::PathElement;
 
-    let mut pts: Vec<zpdf_core::Point> = Vec::with_capacity(5);
+    #[cfg(test)]
+    RECT_CHECKS.set(RECT_CHECKS.get() + 1);
+    // Four corners plus an optional explicit line back to the first corner.
+    let mut pts = [zpdf_core::Point::zero(); 5];
+    let mut len = 0;
     let mut saw_move = false;
     let mut saw_close = false;
     for elem in path.iter() {
@@ -4735,13 +4773,19 @@ fn exact_axis_aligned_rect(path: &zpdf_display_list::Path) -> Option<Rect> {
                     return None;
                 }
                 saw_move = true;
-                pts.push(p);
+                pts[0] = p;
+                len = 1;
             }
             PathElement::LineTo(p) => {
-                if !saw_move || saw_close || !(p.x.is_finite() && p.y.is_finite()) {
+                if !saw_move
+                    || saw_close
+                    || len == pts.len()
+                    || !(p.x.is_finite() && p.y.is_finite())
+                {
                     return None;
                 }
-                pts.push(p);
+                pts[len] = p;
+                len += 1;
             }
             PathElement::Close => {
                 if !saw_move || saw_close {
@@ -4752,11 +4796,10 @@ fn exact_axis_aligned_rect(path: &zpdf_display_list::Path) -> Option<Rect> {
             PathElement::CurveTo(..) => return None,
         }
     }
-    if pts.len() == 5 && (pts[4].x - pts[0].x).abs() <= 1e-6 && (pts[4].y - pts[0].y).abs() <= 1e-6
-    {
-        pts.pop();
+    if len == 5 && (pts[4].x - pts[0].x).abs() <= 1e-6 && (pts[4].y - pts[0].y).abs() <= 1e-6 {
+        len -= 1;
     }
-    if pts.len() != 4 {
+    if len != 4 {
         return None;
     }
     let mut prev_horiz: Option<bool> = None;
@@ -6464,44 +6507,43 @@ fn dummy_slide_element() -> SlideElement {
     }
 }
 
-fn active_clip_rect_for(clip_stack: &[&RenderCommand]) -> ActiveClip {
-    if clip_stack.is_empty() {
-        return ActiveClip::None;
-    }
-    let mut combined: Option<Rect> = None;
-    for &clip in clip_stack {
+impl ActiveClip {
+    fn with_clip(self, clip: &RenderCommand) -> Self {
+        let previous = match self {
+            Self::None => None,
+            Self::Rect(Some(rect)) => Some(rect),
+            Self::Rect(None) | Self::Complex => return self,
+        };
         let RenderCommand::PushClip { path, .. } = clip else {
-            return ActiveClip::Complex;
+            return Self::Complex;
         };
         let Some(rect) = exact_axis_aligned_rect(path) else {
-            return ActiveClip::Complex;
+            return Self::Complex;
         };
-        combined = match combined {
+        Self::Rect(match previous {
             None => Some(rect),
-            Some(prev) => match intersect_rect(prev, rect) {
-                Some(inter) => Some(inter),
-                None => return ActiveClip::Rect(None),
-            },
-        };
+            Some(prev) => intersect_rect(prev, rect),
+        })
     }
-    ActiveClip::Rect(combined)
+
+    fn constrains(self, bounds: Option<Rect>) -> bool {
+        match self {
+            Self::None => false,
+            Self::Rect(Some(clip)) => bounds.is_none_or(|r| !rect_contains_with_eps(clip, r, 1e-3)),
+            Self::Rect(None) | Self::Complex => true,
+        }
+    }
 }
 
-fn clip_stack_constrains_rect_for(clip_stack: &[&RenderCommand], bounds: Option<Rect>) -> bool {
-    match active_clip_rect_for(clip_stack) {
-        ActiveClip::None => false,
-        ActiveClip::Rect(None) => true,
-        ActiveClip::Rect(Some(clip)) => match bounds {
-            Some(b) => {
-                !(b.x0 >= clip.x0 - 1e-3
-                    && b.y0 >= clip.y0 - 1e-3
-                    && b.x1 <= clip.x1 + 1e-3
-                    && b.y1 <= clip.y1 + 1e-3)
-            }
-            None => true,
-        },
-        ActiveClip::Complex => true,
+fn active_clip_rect_for(clip_stack: &[&RenderCommand]) -> ActiveClip {
+    let mut active = ActiveClip::None;
+    for &clip in clip_stack {
+        active = active.with_clip(clip);
+        if matches!(active, ActiveClip::Rect(None) | ActiveClip::Complex) {
+            break;
+        }
     }
+    active
 }
 
 fn tighten_rect_to_clips(mut rect: Rect, clips: &[&RenderCommand]) -> Option<Rect> {
@@ -6914,7 +6956,7 @@ fn is_visible_paint_command(cmd: &RenderCommand, font_cache: &FontCache) -> bool
 
 fn opaque_normal_fill_cover_rect(
     cmd: &RenderCommand,
-    clip_stack: &[&RenderCommand],
+    active_clip: impl FnOnce() -> ActiveClip,
 ) -> Option<Rect> {
     let RenderCommand::FillPath {
         path,
@@ -6933,7 +6975,7 @@ fn opaque_normal_fill_cover_rect(
         return None;
     }
     let rect = exact_axis_aligned_rect(path)?;
-    match active_clip_rect_for(clip_stack) {
+    match active_clip() {
         ActiveClip::None => Some(rect),
         ActiveClip::Rect(Some(clip)) => intersect_rect(rect, clip),
         ActiveClip::Rect(None) | ActiveClip::Complex => None,
@@ -23187,6 +23229,64 @@ mod export_tests {
         assert_eq!((ink.left(), ink.right()), (-1000.0, 750.0));
         assert_eq!((ink.top(), ink.bottom()), (-500.0, 1000.0));
         assert!(tight_outline_bounds(&[MoveTo(0.0, 0.0), LineTo(f64::NAN, 1.0)]).is_none());
+    }
+
+    #[test]
+    fn covering_clips_are_classified_once_per_push() {
+        const COUNT: usize = 10_000;
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut dl = DisplayList::new(page);
+        let rect = |bounds| {
+            let mut path = zpdf_display_list::Path::new();
+            path.rect(bounds);
+            path
+        };
+        let rule = zpdf_display_list::FillRule::NonZero;
+        let fill = || RenderCommand::FillPath {
+            path: rect(Rect::new(20.0, 20.0, 40.0, 40.0)),
+            rule,
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        };
+        for _ in 0..COUNT {
+            dl.push(RenderCommand::PushClip {
+                path: rect(page),
+                rule,
+            });
+        }
+        for _ in 0..COUNT {
+            dl.push(fill());
+        }
+        // Leave one covering clip, then temporarily restrict it. This also
+        // checks restoration without rasterizing 10,000 layers of masks.
+        for _ in 1..COUNT {
+            dl.push(RenderCommand::PopClip);
+        }
+        dl.push(RenderCommand::PushClip {
+            path: rect(Rect::new(30.0, 0.0, 100.0, 100.0)),
+            rule,
+        });
+        dl.push(fill());
+        dl.push(RenderCommand::PopClip);
+        dl.push(fill());
+        dl.push(RenderCommand::PopClip);
+        RECT_CHECKS.set(0);
+        let slide = display_list_to_slide(
+            &dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(slide.elements.len(), COUNT + 2);
+        assert!(matches!(slide.elements[COUNT], SlideElement::Image { .. }));
+        assert!(matches!(
+            slide.elements[COUNT + 1],
+            SlideElement::Rectangle { .. }
+        ));
+        assert_eq!(RECT_CHECKS.get(), COUNT + 1);
     }
 
     #[test]
