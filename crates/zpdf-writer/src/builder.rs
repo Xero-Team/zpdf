@@ -433,6 +433,281 @@ struct EmbeddedFont {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EmbeddedFontHandle(u32);
 
+/// Document information (`/Info`) metadata written when building a PDF with
+/// [`DocumentBuilder`] (ISO 32000-1 §14.3.3).
+///
+/// All fields are optional. When every field is `None`, [`DocumentBuilder::build`]
+/// omits the `/Info` object and trailer entry entirely so default output stays
+/// byte-for-byte deterministic. Dates (`/CreationDate`, `/ModDate`) are never
+/// synthesized from wall-clock time automatically; supply explicit ISO 32000-1
+/// §7.9.4 PDF date strings (`D:YYYY[MM[DD[HH[mm[SS[OHH'mm']]]]]]`) when needed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DocumentMetadata {
+    /// `/Title` — the document's title.
+    pub title: Option<String>,
+    /// `/Author` — the name of the person who created the document.
+    pub author: Option<String>,
+    /// `/Subject` — the subject of the document.
+    pub subject: Option<String>,
+    /// `/Keywords` — keywords associated with the document.
+    pub keywords: Option<String>,
+    /// `/Creator` — the application that created the original document.
+    pub creator: Option<String>,
+    /// `/Producer` — the application that produced the PDF.
+    pub producer: Option<String>,
+    /// `/CreationDate` — PDF date string (`D:YYYY...`, ISO 32000-1 §7.9.4).
+    pub creation_date: Option<String>,
+    /// `/ModDate` — PDF date string (`D:YYYY...`, ISO 32000-1 §7.9.4).
+    pub mod_date: Option<String>,
+}
+
+impl DocumentMetadata {
+    /// Create an empty metadata record (all fields `None`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True when no metadata fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.author.is_none()
+            && self.subject.is_none()
+            && self.keywords.is_none()
+            && self.creator.is_none()
+            && self.producer.is_none()
+            && self.creation_date.is_none()
+            && self.mod_date.is_none()
+    }
+
+    /// Set `/Title`.
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Set `/Author`.
+    pub fn with_author(mut self, author: impl Into<String>) -> Self {
+        self.author = Some(author.into());
+        self
+    }
+
+    /// Set `/Subject`.
+    pub fn with_subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = Some(subject.into());
+        self
+    }
+
+    /// Set `/Keywords`.
+    pub fn with_keywords(mut self, keywords: impl Into<String>) -> Self {
+        self.keywords = Some(keywords.into());
+        self
+    }
+
+    /// Set `/Creator`.
+    pub fn with_creator(mut self, creator: impl Into<String>) -> Self {
+        self.creator = Some(creator.into());
+        self
+    }
+
+    /// Set `/Producer`.
+    pub fn with_producer(mut self, producer: impl Into<String>) -> Self {
+        self.producer = Some(producer.into());
+        self
+    }
+
+    /// Set `/CreationDate` (ISO 32000-1 §7.9.4 PDF date string, e.g. `"D:20261219120000Z"`).
+    pub fn with_creation_date(mut self, date: impl Into<String>) -> Self {
+        self.creation_date = Some(date.into());
+        self
+    }
+
+    /// Set `/ModDate` (ISO 32000-1 §7.9.4 PDF date string, e.g. `"D:20261219120000Z"`).
+    pub fn with_mod_date(mut self, date: impl Into<String>) -> Self {
+        self.mod_date = Some(date.into());
+        self
+    }
+
+    /// Build the PDF `/Info` dictionary, validating any date fields per
+    /// ISO 32000-1 §7.9.4 and encoding text strings per §7.9.2.2.
+    fn to_pdf_dict(&self) -> Result<PdfDict> {
+        let mut dict = PdfDict::new();
+        for (key, value) in [
+            ("Title", &self.title),
+            ("Author", &self.author),
+            ("Subject", &self.subject),
+            ("Keywords", &self.keywords),
+            ("Creator", &self.creator),
+            ("Producer", &self.producer),
+        ] {
+            if let Some(v) = value {
+                dict.insert(
+                    PdfName::new(key),
+                    PdfObject::String(crate::metadata::encode_text_string(v)),
+                );
+            }
+        }
+        for (key, date) in [
+            ("CreationDate", &self.creation_date),
+            ("ModDate", &self.mod_date),
+        ] {
+            if let Some(d) = date {
+                validate_pdf_date(d, key)?;
+                dict.insert(
+                    PdfName::new(key),
+                    PdfObject::String(zpdf_core::PdfString::new(d.as_bytes().to_vec())),
+                );
+            }
+        }
+        Ok(dict)
+    }
+}
+
+/// Validate an ISO 32000-1 §7.9.4 PDF date string:
+/// `D:YYYY[MM[DD[HH[mm[SS[Z[00['[00[']]]|(+|-)HH'[mm[']]]]]]]]`.
+fn validate_pdf_date(date: &str, field: &str) -> Result<()> {
+    let invalid = |reason: &str| {
+        zpdf_core::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid PDF date for /{field}: {reason}"),
+        ))
+    };
+    let bytes = date.as_bytes();
+    if bytes.len() < 6 || &bytes[..2] != b"D:" {
+        return Err(invalid("must start with \"D:YYYY\""));
+    }
+    let parse_digits = |slice: &[u8]| -> Option<u32> {
+        let mut val = 0u32;
+        for &b in slice {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            val = val * 10 + (b - b'0') as u32;
+        }
+        Some(val)
+    };
+
+    let year = parse_digits(&bytes[2..6]).ok_or_else(|| invalid("year must be 4 ASCII digits"))?;
+    let mut pos = 6usize;
+    if pos == bytes.len() {
+        return Ok(());
+    }
+
+    // Optional MM (01..=12)
+    if bytes.len() < pos + 2 {
+        return Err(invalid("incomplete month"));
+    }
+    let month = parse_digits(&bytes[pos..pos + 2]).ok_or_else(|| invalid("invalid month"))?;
+    if !(1..=12).contains(&month) {
+        return Err(invalid("month out of range 01..=12"));
+    }
+    pos += 2;
+    if pos == bytes.len() {
+        return Ok(());
+    }
+
+    // Optional DD (01..=days_in_month)
+    if bytes.len() < pos + 2 {
+        return Err(invalid("incomplete day"));
+    }
+    let day = parse_digits(&bytes[pos..pos + 2]).ok_or_else(|| invalid("invalid day"))?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => unreachable!(),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err(invalid("day out of range for month"));
+    }
+    pos += 2;
+    if pos == bytes.len() {
+        return Ok(());
+    }
+
+    // Optional HH (00..=23)
+    if bytes.len() < pos + 2 {
+        return Err(invalid("incomplete hour"));
+    }
+    let hour = parse_digits(&bytes[pos..pos + 2]).ok_or_else(|| invalid("invalid hour"))?;
+    if hour > 23 {
+        return Err(invalid("hour out of range 00..=23"));
+    }
+    pos += 2;
+    if pos == bytes.len() {
+        return Ok(());
+    }
+
+    // Optional mm (00..=59)
+    if bytes.len() < pos + 2 {
+        return Err(invalid("incomplete minute"));
+    }
+    let minute = parse_digits(&bytes[pos..pos + 2]).ok_or_else(|| invalid("invalid minute"))?;
+    if minute > 59 {
+        return Err(invalid("minute out of range 00..=59"));
+    }
+    pos += 2;
+    if pos == bytes.len() {
+        return Ok(());
+    }
+
+    // Optional SS (00..=59)
+    if bytes.len() < pos + 2 {
+        return Err(invalid("incomplete second"));
+    }
+    let second = parse_digits(&bytes[pos..pos + 2]).ok_or_else(|| invalid("invalid second"))?;
+    if second > 59 {
+        return Err(invalid("second out of range 00..=59"));
+    }
+    pos += 2;
+    if pos == bytes.len() {
+        return Ok(());
+    }
+
+    // Optional timezone: `Z` (optionally `Z00'` / `Z00'00` / `Z00'00'`) or
+    // `(+|-)HH'` / `(+|-)HH'mm` / `(+|-)HH'mm'`.
+    let tz = &bytes[pos..];
+    match tz[0] {
+        b'Z' => {
+            if tz == b"Z" || tz == b"Z00'" || tz == b"Z00'00" || tz == b"Z00'00'" {
+                Ok(())
+            } else {
+                Err(invalid("invalid UTC timezone suffix"))
+            }
+        }
+        b'+' | b'-' => {
+            if tz.len() < 4 || tz[3] != b'\'' {
+                return Err(invalid("timezone offset must follow (+|-)HH'[mm[']]"));
+            }
+            let tz_h = parse_digits(&tz[1..3]).ok_or_else(|| invalid("invalid timezone hour"))?;
+            if tz_h > 23 {
+                return Err(invalid("timezone hour out of range 00..=23"));
+            }
+            let rest = &tz[4..];
+            if rest.is_empty() {
+                return Ok(());
+            }
+            if rest.len() == 2 || (rest.len() == 3 && rest[2] == b'\'') {
+                let tz_m =
+                    parse_digits(&rest[..2]).ok_or_else(|| invalid("invalid timezone minute"))?;
+                if tz_m > 59 {
+                    return Err(invalid("timezone minute out of range 00..=59"));
+                }
+                Ok(())
+            } else {
+                Err(invalid("invalid timezone minute suffix"))
+            }
+        }
+        _ => Err(invalid("unexpected trailing characters")),
+    }
+}
+
 /// Build new PDFs from scratch.
 pub struct DocumentBuilder {
     pages: Vec<PageState>,
@@ -440,6 +715,8 @@ pub struct DocumentBuilder {
     provider_faces: Vec<(std::sync::Arc<[u8]>, u32, EmbeddedFontHandle)>,
     /// Catalog `/Lang` (BCP 47), written when the document is tagged.
     lang: Option<String>,
+    /// Document information dictionary (`/Info`) metadata.
+    metadata: DocumentMetadata,
 }
 
 impl DocumentBuilder {
@@ -450,7 +727,65 @@ impl DocumentBuilder {
             embedded_fonts: Vec::new(),
             provider_faces: Vec::new(),
             lang: None,
+            metadata: DocumentMetadata::default(),
         }
+    }
+
+    /// Set the document metadata written to the PDF `/Info` dictionary
+    /// (ISO 32000-1 §14.3.3). Replacing with an empty [`DocumentMetadata`]
+    /// omits `/Info` from the trailer.
+    pub fn set_metadata(&mut self, metadata: DocumentMetadata) {
+        self.metadata = metadata;
+    }
+
+    /// Borrow the configured [`DocumentMetadata`].
+    pub fn metadata(&self) -> &DocumentMetadata {
+        &self.metadata
+    }
+
+    /// Mutably borrow the configured [`DocumentMetadata`].
+    pub fn metadata_mut(&mut self) -> &mut DocumentMetadata {
+        &mut self.metadata
+    }
+
+    /// Set the `/Title` entry of the `/Info` dictionary.
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.metadata.title = Some(title.into());
+    }
+
+    /// Set the `/Author` entry of the `/Info` dictionary.
+    pub fn set_author(&mut self, author: impl Into<String>) {
+        self.metadata.author = Some(author.into());
+    }
+
+    /// Set the `/Subject` entry of the `/Info` dictionary.
+    pub fn set_subject(&mut self, subject: impl Into<String>) {
+        self.metadata.subject = Some(subject.into());
+    }
+
+    /// Set the `/Keywords` entry of the `/Info` dictionary.
+    pub fn set_keywords(&mut self, keywords: impl Into<String>) {
+        self.metadata.keywords = Some(keywords.into());
+    }
+
+    /// Set the `/Creator` entry of the `/Info` dictionary.
+    pub fn set_creator(&mut self, creator: impl Into<String>) {
+        self.metadata.creator = Some(creator.into());
+    }
+
+    /// Set the `/Producer` entry of the `/Info` dictionary.
+    pub fn set_producer(&mut self, producer: impl Into<String>) {
+        self.metadata.producer = Some(producer.into());
+    }
+
+    /// Set the `/CreationDate` entry of the `/Info` dictionary (ISO 32000-1 §7.9.4).
+    pub fn set_creation_date(&mut self, date: impl Into<String>) {
+        self.metadata.creation_date = Some(date.into());
+    }
+
+    /// Set the `/ModDate` entry of the `/Info` dictionary (ISO 32000-1 §7.9.4).
+    pub fn set_mod_date(&mut self, date: impl Into<String>) {
+        self.metadata.mod_date = Some(date.into());
     }
 
     /// Set the catalog `/Lang` (a BCP 47 language tag), emitted when the
@@ -1893,6 +2228,16 @@ impl DocumentBuilder {
             }
         }
 
+        let info_obj_num = if !self.metadata.is_empty() {
+            let info_dict = self.metadata.to_pdf_dict()?;
+            let n = obj_num;
+            obj_num += 1;
+            objects.push((n, PdfObject::Dict(info_dict)));
+            Some(n)
+        } else {
+            None
+        };
+
         // Serialize to PDF
         let mut out = Vec::new();
         out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
@@ -1931,6 +2276,9 @@ impl DocumentBuilder {
         let mut trailer = PdfDict::new();
         trailer.insert(PdfName::new("Size"), PdfObject::Integer(obj_num as i64));
         trailer.insert(PdfName::new("Root"), PdfObject::Ref(ObjectId(1, 0)));
+        if let Some(info_num) = info_obj_num {
+            trailer.insert(PdfName::new("Info"), PdfObject::Ref(ObjectId(info_num, 0)));
+        }
         out.extend_from_slice(b"trailer\n");
         crate::serialize::serialize_dict(&mut out, &trailer).map_err(zpdf_core::Error::Io)?;
         out.extend_from_slice(format!("\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes());
