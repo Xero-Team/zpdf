@@ -27,6 +27,32 @@
   `StrokeStyle::transformed`). Exhaustive struct literals must add
   `transform: None` or `..Default::default()`. (#165)
 
+### Content & Shading (`zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
+
+- Size shading rasters (`sh` and `PatternType 2` shading patterns, ISO 32000-1
+  §8.7.4) from the target render scale via `ContentInterpreter::with_shading_scale`
+  and `PageInterpretOptions::shading_scale`, wired through `zpdf-cli`, `zpdf-wasm`,
+  and `zpdf-benches`. (#163)
+  - Replaces the hardcoded 768 px long-side cap with device-pixel resolution
+    capped by the configured raster pixel budget (`max_page_pixels`,
+    `max_image_pixels`, and `MAX_RASTER_PIXELS`), the remaining image cache
+    capacity, and an 8192 px per-side ceiling. With enough capacity, hard
+    colour stops at 300 DPI span at most 1 device pixel and thumbnail shadings
+    shrink to their device footprint.
+  - Intersects shading raster regions with the visible clip/page box and
+    `ShadingDef::finite_geometry_bounds()` (meshes and non-extended radial
+    shadings) so small meshes no longer rasterize across the full clip or page.
+  - Aligns page shadings to the output pixel grid even under fractional
+    clips. Tiling patterns sample in cell coordinates, so translating the
+    pattern preserves its detail. Without a target scale, finite crops
+    retain the original sampling grid.
+  - Handles triangle fans in tiny thumbnails and fills shared edges
+    without gaps even when adjacent triangles have different winding.
+  - Narrows scanlines for thin diagonal triangles, checks the page deadline
+    during rasterization and reduces mesh resolution when needed to fit
+    the fixed scan budget. The separate overlap limit still applies on all
+    targets including WebAssembly.
+
 ### Content and rendering (`zpdf-content`)
 
 - Support function-based (Type 1) shadings per ISO 32000-1 §8.7.4.5.2 (both
