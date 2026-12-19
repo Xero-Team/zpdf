@@ -1611,8 +1611,9 @@ fn transformed_stroke_bounds(
     } else {
         path::max_linear_scale(ctm, 1.0)
     };
-    let scaled_width = if style.width.is_finite() && style.width > 0.0 && ctm_scale.is_finite() {
-        (style.width * ctm_scale).max(1.0)
+    let bound_width = style.page_space_width_bound();
+    let scaled_width = if bound_width > 0.0 && ctm_scale.is_finite() {
+        (bound_width * ctm_scale).max(1.0)
     } else {
         1.0
     };
@@ -4783,6 +4784,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 12.0,
+                x_scale: 1.0,
             };
             50_000
         ];
@@ -4877,6 +4879,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 12.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(std::sync::Arc::clone(&tiling)),
             alpha: 1.0,
@@ -4952,6 +4955,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 10.0,
+                x_scale: 1.0,
             })
             .collect();
         let run = zpdf_display_list::GlyphRun {
@@ -5151,6 +5155,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 30.0,
+                x_scale: 1.0,
             })
             .collect();
         let run = zpdf_display_list::GlyphRun {
@@ -5283,6 +5288,7 @@ mod resource_tests {
                 code: b'A' as u32,
                 code_len: 1,
                 advance: 12.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Tiling(std::sync::Arc::clone(&tiling)),
             alpha: 1.0,

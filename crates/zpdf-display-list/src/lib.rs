@@ -7,18 +7,18 @@ pub struct DisplayList {
     pub page_rect: Rect,
     /// Visual commands executed in order by render backends.
     ///
-    /// Callers that retain [`Self::expanded_glyph_runs`],
-    /// [`Self::pattern_ranges`], or [`Self::type3_glyph_ranges`] must treat
-    /// `commands` as append-only while those ranges are live (do not insert,
-    /// remove, or reorder entries before a recorded range). Call
-    /// [`Self::clear_command_ranges`] (or all three of
-    /// [`Self::clear_expanded_glyph_runs`], [`Self::clear_pattern_ranges`],
-    /// and [`Self::clear_type3_glyph_ranges`]) before mutating `commands`
-    /// in-place so recorded ranges cannot silently refer to different commands.
+    /// Treat `commands` as append-only while command ranges or text clip
+    /// indices are live. Call [`Self::clear_command_ranges`] before removing,
+    /// inserting, or reordering entries in-place so recorded indices cannot
+    /// silently refer to different commands.
     pub commands: Vec<RenderCommand>,
     expanded_glyph_runs: Vec<ExpandedGlyphRun>,
     pattern_ranges: Vec<(usize, usize)>,
     type3_glyph_ranges: Vec<(usize, usize)>,
+    text_clip_glyph_runs: Vec<usize>,
+    // Only the dedicated mask list created by SoftMask::from_stencil carries
+    // shape. A PDF /SMask may itself draw an image mask as ordinary content.
+    stencil_coverage: bool,
 }
 
 impl DisplayList {
@@ -29,6 +29,8 @@ impl DisplayList {
             expanded_glyph_runs: Vec::new(),
             pattern_ranges: Vec::new(),
             type3_glyph_ranges: Vec::new(),
+            text_clip_glyph_runs: Vec::new(),
+            stencil_coverage: false,
         }
     }
 
@@ -36,11 +38,24 @@ impl DisplayList {
         self.commands.push(cmd);
     }
 
+    /// Record a visible glyph run whose outlines also form part of the
+    /// clipping path accumulated until the end of the text object (`ET`).
+    pub fn push_text_clip_glyph_run(&mut self, run: GlyphRun) {
+        self.text_clip_glyph_runs.push(self.commands.len());
+        self.push(RenderCommand::DrawGlyphRun(run));
+    }
+
+    /// Whether the painted run at `index` also contributes to a text clip.
+    pub fn glyph_run_contributes_to_clip(&self, index: usize) -> bool {
+        self.text_clip_glyph_runs.binary_search(&index).is_ok()
+    }
+
     /// Truncate `self.commands` to `len`, dropping incomplete expanded glyph
     /// runs and clipping pattern and Type 3 glyph ranges to the surviving
     /// command prefix.
     pub fn truncate_commands(&mut self, len: usize) {
         self.commands.truncate(len);
+        self.text_clip_glyph_runs.retain(|&i| i < len);
         self.expanded_glyph_runs.retain(|e| e.cmd_end <= len);
         for ranges in [&mut self.pattern_ranges, &mut self.type3_glyph_ranges] {
             ranges.retain_mut(|(start, end)| {
@@ -87,14 +102,14 @@ impl DisplayList {
         });
     }
 
-    /// Discard all command-index-keyed ranges (`expanded_glyph_runs`,
-    /// `pattern_ranges`, and `type3_glyph_ranges`). Call before removing,
+    /// Discard all command ranges and text clip indices. Call before removing,
     /// inserting, or reordering entries in `self.commands` in-place so
     /// recorded ranges cannot silently refer to different commands.
     pub fn clear_command_ranges(&mut self) {
         self.expanded_glyph_runs.clear();
         self.pattern_ranges.clear();
         self.type3_glyph_ranges.clear();
+        self.text_clip_glyph_runs.clear();
     }
 
     /// Discard all recorded expanded glyph runs. When mutating `self.commands`
@@ -212,6 +227,10 @@ impl DisplayList {
             .saturating_add(
                 (self.expanded_glyph_runs.capacity() as u64)
                     .saturating_mul(std::mem::size_of::<ExpandedGlyphRun>() as u64),
+            )
+            .saturating_add(
+                (self.text_clip_glyph_runs.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<usize>() as u64),
             )
             .saturating_add(
                 ((self.pattern_ranges.capacity() + self.type3_glyph_ranges.capacity()) as u64)
@@ -504,6 +523,26 @@ pub enum TransformedStroke {
 }
 
 impl SoftMask {
+    /// Use a patterned image stencil's coverage as the shape of a group.
+    /// It rasterizes as alpha, but holes leave earlier knockout marks intact.
+    pub fn from_stencil(page_rect: Rect, draw: RenderCommand) -> Self {
+        let mut commands = DisplayList::new(page_rect);
+        commands.stencil_coverage = true;
+        commands.push(draw);
+        Self {
+            kind: SoftMaskKind::Alpha,
+            commands: std::sync::Arc::new(commands),
+            offset: (0.0, 0.0),
+            backdrop_luma: 0.0,
+            transfer: None,
+        }
+    }
+
+    /// Whether the mask supplies geometric coverage for a patterned stencil.
+    pub fn is_stencil(&self) -> bool {
+        self.commands.stencil_coverage
+    }
+
     /// Map a soft mask's commands, bounds, and offset by `matrix` (e.g. from
     /// Type 3 glyph coordinates into page space), embedding any referenced
     /// `ImageId` via `resolve_image` and mapping stroked paths / stroke clips
@@ -615,6 +654,7 @@ impl SoftMask {
         }
 
         let mut dl = DisplayList::new(transform_rect(self.commands.page_rect, matrix));
+        dl.stencil_coverage = self.commands.stencil_coverage;
         if depth < 8 {
             let mut clip_stack: Vec<Option<Rect>> = Vec::new();
             let mut cur_clip: Option<Rect> = None;
@@ -676,11 +716,7 @@ impl SoftMask {
                                 LineJoin::Miter => style.miter_limit.clamp(1.0, 100.0) as f64,
                                 _ => std::f64::consts::SQRT_2,
                             };
-                            let w = if style.width.is_finite() && style.width > 0.0 {
-                                style.width as f64
-                            } else {
-                                1.0
-                            };
+                            let w = style.page_space_width_bound().max(1.0) as f64;
                             let pad = w * 0.5 * reach.max(std::f64::consts::SQRT_2) + 1.0;
                             let padded = Rect::new(b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad);
                             cur_clip = Some(intersect_clip(cur_clip, padded));
@@ -803,6 +839,162 @@ pub struct StrokeStyle {
     pub join: LineJoin,
     pub miter_limit: f32,
     pub dash: Option<DashPattern>,
+    /// Optional 2×2 linear part `[a, b, c, d]` (`x' = a*x + c*y`, `y' = b*x + d*y`)
+    /// of a non-uniform stroking CTM (anisotropic scale or shear, per ISO 32000-1
+    /// §8.4.3.2 / §8.4.3.6 / §8.5.3.2).
+    ///
+    /// When `None`, the CTM is a uniform similarity transform and `width`/`dash`
+    /// are directly in page-space units. When `Some(L)`, backends map the
+    /// page-space centerline by `L⁻¹`, expand the stroke/dashes with `width` and
+    /// `dash` in that pre-transform space, and map the stroked outline back by `L`.
+    /// [`StrokeStyle::from_ctm_linear`] normalizes `L` by its largest singular
+    /// value so `width` remains the exact maximum page-space stroke width.
+    pub transform: Option<[f32; 4]>,
+}
+
+impl StrokeStyle {
+    /// Exact largest singular value of the 2×2 linear matrix `[a, b, c, d]`
+    /// (`x' = a*x + c*y`, `y' = b*x + d*y`), i.e. the maximum directional stretch.
+    pub fn max_linear_scale(a: f64, b: f64, c: f64, d: f64) -> f64 {
+        let sum_sq = a * a + b * b + c * c + d * d;
+        let det = a * d - b * c;
+        let disc = (sum_sq * sum_sq - 4.0 * det * det).max(0.0).sqrt();
+        (0.5 * (sum_sq + disc)).sqrt()
+    }
+
+    /// Factor the 2×2 linear part of a PDF CTM into `(scale, transform)` for
+    /// [`StrokeStyle`]:
+    /// - Uniform similarity transforms (uniform scale, rotation, reflection)
+    ///   yield `(scale, None)`.
+    /// - Invertible non-uniform transforms (anisotropic scale or shear) yield
+    ///   `(max_sv, Some([a/max_sv, b/max_sv, c/max_sv, d/max_sv]))` so `width`
+    ///   and `dash` scaled by `max_sv` remain exact page-space upper bounds.
+    /// - Degenerate/singular matrices fall back to `(avg_scale, None)`.
+    pub fn from_ctm_linear(a: f64, b: f64, c: f64, d: f64) -> (f32, Option<[f32; 4]>) {
+        if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
+            return (1.0, None);
+        }
+        let s1 = a.hypot(b);
+        let s2 = c.hypot(d);
+        let max_axis = s1.max(s2);
+        if !max_axis.is_finite() || max_axis == 0.0 {
+            return (0.0, None);
+        }
+        let dot = a * c + b * d;
+        let is_uniform = (s1 - s2).abs() <= 1e-4 * max_axis && dot.abs() <= 1e-4 * s1 * s2;
+        if is_uniform {
+            return (((s1 + s2) * 0.5) as f32, None);
+        }
+        let max_sv = Self::max_linear_scale(a, b, c, d);
+        let det = a * d - b * c;
+        if max_sv.is_finite() && max_sv > 0.0 && det.abs() > 1e-6 * max_sv * max_sv {
+            let norm = [
+                (a / max_sv) as f32,
+                (b / max_sv) as f32,
+                (c / max_sv) as f32,
+                (d / max_sv) as f32,
+            ];
+            // Narrowing to f32 can move a near-singular matrix across the
+            // cutoff. Only use max_sv when the stored transform survives.
+            if Self::validated_linear(norm).is_some() {
+                return (max_sv as f32, Some(norm));
+            }
+        }
+        (((s1 + s2) * 0.5) as f32, None)
+    }
+
+    /// Validated invertible 2×2 linear transform `[a, b, c, d]` in `f64`, or
+    /// `None` when the stroke is uniform or the transform is degenerate.
+    pub fn linear_transform(&self) -> Option<[f64; 4]> {
+        Self::validated_linear(self.transform?)
+    }
+
+    fn validated_linear([a, b, c, d]: [f32; 4]) -> Option<[f64; 4]> {
+        let (a, b, c, d) = (a as f64, b as f64, c as f64, d as f64);
+        if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
+            return None;
+        }
+        let max_sv = Self::max_linear_scale(a, b, c, d);
+        let det = a * d - b * c;
+        if !max_sv.is_finite() || max_sv <= 1e-12 || det.abs() <= 1e-6 * max_sv * max_sv {
+            return None;
+        }
+        let s1 = a.hypot(b);
+        let s2 = c.hypot(d);
+        let dot = a * c + b * d;
+        if (s1 - s2).abs() <= 1e-4 * s1.max(s2)
+            && dot.abs() <= 1e-4 * s1 * s2
+            && (s1 - 1.0).abs() <= 1e-4
+        {
+            return None;
+        }
+        Some([a, b, c, d])
+    }
+
+    /// Factor a validated pen into a unit-scale matrix and its local stroke
+    /// lengths. Invert the matrix only after moving its absolute scale into
+    /// the width, dash array and phase. The returned style has no transform.
+    #[doc(hidden)]
+    pub fn normalized_pen(&self) -> Option<([f64; 4], Self)> {
+        let linear @ [a, b, c, d] = self.linear_transform()?;
+        let scale = Self::max_linear_scale(a, b, c, d);
+        let length = |v: f32| (f64::from(v) * scale) as f32;
+        let style = Self {
+            width: length(self.width),
+            dash: self.dash.as_ref().map(|dash| DashPattern {
+                array: dash.array.iter().copied().map(length).collect(),
+                phase: length(dash.phase),
+            }),
+            transform: None,
+            ..*self
+        };
+        Some((linear.map(|v| v / scale), style))
+    }
+
+    /// Conservative maximum page-space stroke width (equals `self.width` for
+    /// uniform styles and normalized CTM transforms, or `self.width * max_sv`
+    /// when a caller supplies an unnormalized `transform`).
+    pub fn page_space_width_bound(&self) -> f32 {
+        if !self.width.is_finite() || self.width <= 0.0 {
+            return 0.0;
+        }
+        match self.linear_transform() {
+            Some([a, b, c, d]) => {
+                let s = Self::max_linear_scale(a, b, c, d) as f32;
+                if s.is_finite() && s > 0.0 {
+                    self.width * s
+                } else {
+                    self.width
+                }
+            }
+            None => self.width,
+        }
+    }
+
+    /// Return a copy of this stroke style transformed by the linear part of `matrix`.
+    pub fn transformed(&self, matrix: &Matrix) -> Self {
+        let [a1, b1, c1, d1] = self.linear_transform().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+        let a = matrix.a * a1 + matrix.c * b1;
+        let b = matrix.b * a1 + matrix.d * b1;
+        let c = matrix.a * c1 + matrix.c * d1;
+        let d = matrix.b * c1 + matrix.d * d1;
+        let (scale, transform) = Self::from_ctm_linear(a, b, c, d);
+        Self {
+            width: if self.width.is_finite() && self.width > 0.0 {
+                self.width * scale
+            } else {
+                0.0
+            },
+            cap: self.cap,
+            join: self.join,
+            miter_limit: self.miter_limit,
+            dash: self.dash.as_ref().map(|dp| DashPattern {
+                array: dp.array.iter().map(|v| v * scale).collect(),
+                phase: dp.phase * scale,
+            }),
+            transform,
+        }
+    }
 }
 
 impl Default for StrokeStyle {
@@ -813,6 +1005,7 @@ impl Default for StrokeStyle {
             join: LineJoin::Miter,
             miter_limit: 10.0,
             dash: None,
+            transform: None,
         }
     }
 }
@@ -2079,8 +2272,8 @@ fn commands_ink_bounds(cmds: &[RenderCommand], bbox: Rect) -> Option<Rect> {
             }
             RenderCommand::StrokePath { path, style, .. } => {
                 if let Some((px0, py0, px1, py1)) = path_rect(path) {
-                    let pad = if style.width.is_finite() && style.width > 0.0 {
-                        let w = style.width as f64;
+                    let w = style.page_space_width_bound() as f64;
+                    let pad = if w > 0.0 {
                         let factor = match style.join {
                             LineJoin::Miter => {
                                 if style.miter_limit.is_finite() {
@@ -2342,7 +2535,9 @@ mod tests {
             ..PositionedGlyph::default()
         };
         assert_eq!(glyph.code_len, 0);
-        assert_eq!(std::mem::size_of::<PositionedGlyph>(), 20);
+        assert_eq!(glyph.x_scale, 1.0);
+        assert_eq!(glyph.effective_x_scale(), 1.0);
+        assert_eq!(std::mem::size_of::<PositionedGlyph>(), 24);
     }
 
     #[test]
@@ -2428,6 +2623,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 advance: 6.0,
+                x_scale: 1.0,
             }],
             paint: Paint::Solid(Color::black()),
             alpha: 1.0,
@@ -2452,6 +2648,20 @@ mod tests {
 
         dl.clear_expanded_glyph_runs();
         assert!(dl.expanded_glyph_runs().is_empty());
+    }
+
+    #[test]
+    fn text_clip_indices_only_track_surviving_glyph_runs() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        dl.push_text_clip_glyph_run(sample_glyph_run(1));
+        dl.push_text_clip_glyph_run(sample_glyph_run(2));
+        assert!(dl.glyph_run_contributes_to_clip(1));
+        dl.truncate_commands(1);
+        dl.push(RenderCommand::DrawGlyphRun(sample_glyph_run(3)));
+        assert!(dl.glyph_run_contributes_to_clip(0));
+        assert!(!dl.glyph_run_contributes_to_clip(1));
+        dl.clear_command_ranges();
+        assert!(!dl.glyph_run_contributes_to_clip(0));
     }
 
     #[test]
@@ -2580,14 +2790,14 @@ pub struct GlyphRun {
     pub h_scale: f32,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct PositionedGlyph {
     pub glyph_id: u16,
     /// Source byte length of `code` in the PDF text string (`1..=4`), or `0`
     /// when unspecified by a synthetic caller (or via `..PositionedGlyph::default()`),
     /// in which case exporters infer the byte width from the logical font's
     /// CMap or `/ToUnicode` table. Fits in the alignment padding after
-    /// `glyph_id` without increasing struct size (20 bytes).
+    /// `glyph_id`.
     pub code_len: u8,
     /// Raw big-endian source character code bytes from the PDF string (before
     /// CID/CMap mapping). `/ToUnicode` CMaps are keyed by these packed source
@@ -2597,6 +2807,40 @@ pub struct PositionedGlyph {
     pub x: f32,
     pub y: f32,
     pub advance: f32,
+    /// Per-glyph horizontal stretch factor applied to the glyph outline shape
+    /// on top of [`GlyphRun::h_scale`] (`1.0` for embedded fonts; `pdf_width /
+    /// substitute_advance` when a non-embedded font is rendered with a
+    /// substituted face whose metrics differ from the PDF `/Widths`).
+    /// Non-positive or non-finite values normalize to `1.0` via
+    /// [`Self::effective_x_scale`].
+    pub x_scale: f32,
+}
+
+impl Default for PositionedGlyph {
+    fn default() -> Self {
+        Self {
+            glyph_id: 0,
+            code_len: 0,
+            code: 0,
+            x: 0.0,
+            y: 0.0,
+            advance: 0.0,
+            x_scale: 1.0,
+        }
+    }
+}
+
+impl PositionedGlyph {
+    /// Sanitized per-glyph horizontal stretch factor: returns `self.x_scale`
+    /// when finite and strictly positive, otherwise `1.0`.
+    #[inline]
+    pub fn effective_x_scale(&self) -> f32 {
+        if self.x_scale.is_finite() && self.x_scale > 0.0 {
+            self.x_scale
+        } else {
+            1.0
+        }
+    }
 }
 
 // -- Image --
@@ -3237,6 +3481,40 @@ mod tiling_backdrop_tests {
     }
 
     #[test]
+    fn tiling_ink_and_blend_bounds_include_unnormalized_stroke() {
+        let mut path = Path::new();
+        path.move_to(zpdf_core::Point::new(5.0, 2.0));
+        path.line_to(zpdf_core::Point::new(5.0, 8.0));
+        let tile = tiling_with(vec![
+            RenderCommand::PushBlendGroup {
+                blend_mode: BlendMode::Multiply,
+                isolated: true,
+                knockout: false,
+                bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+                alpha: 1.0,
+                mask: None,
+            },
+            RenderCommand::StrokePath {
+                path,
+                style: StrokeStyle {
+                    width: 1.0,
+                    transform: Some([8.0, 0.0, 0.0, 1.0]),
+                    join: LineJoin::Round,
+                    ..Default::default()
+                },
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+            },
+            RenderCommand::PopBlendGroup,
+        ]);
+        let segments = tile.blend_segments().expect("blend segments");
+        for bounds in [tile.ink_bounds().unwrap(), segments[0].bounds.unwrap()] {
+            assert!(bounds.x0 <= 1.0 && bounds.x1 >= 9.0, "{bounds:?}");
+        }
+    }
+
+    #[test]
     fn stroke_ink_bounds_honor_large_finite_miter_limit() {
         // A width-2 stroke with miter_limit 200 can project a miter tip ~150
         // units beyond its vertex; clamping at 100 would drop neighboring copies
@@ -3290,6 +3568,34 @@ mod tiling_backdrop_tests {
             segs[0].intersects_period(&pat, -1, 0),
             "copy reaching miter tip must intersect period"
         );
+    }
+
+    #[test]
+    fn stencil_shape_survives_mask_transform() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let stencil = SoftMask::from_stencil(
+            rect,
+            RenderCommand::FillPath {
+                path: rect_path(0.0, 0.0, 10.0, 10.0),
+                rule: FillRule::NonZero,
+                paint: Paint::Solid(Color::white()),
+                alpha: 1.0,
+                overprint: None,
+            },
+        );
+        let mapped = stencil.transform_with_images(
+            &Matrix::translate(10.0, 10.0),
+            &|_| None,
+            &|_, _, _, _| unreachable!(),
+        );
+        assert!(mapped.is_stencil());
+        let mut ordinary = DisplayList::new(rect);
+        ordinary.commands.clone_from(&mapped.commands.commands);
+        let opacity = SoftMask {
+            commands: Arc::new(ordinary),
+            ..mapped
+        };
+        assert!(!opacity.is_stencil());
     }
 
     #[test]
@@ -3573,5 +3879,75 @@ mod tiling_backdrop_tests {
         );
         acct.commit(d_mask2);
         assert_eq!(acct.delta_for_soft_mask(&mask2).added_bytes, 0);
+    }
+
+    #[test]
+    fn normalized_pen_preserves_relative_width_intervals_and_phase() {
+        let style = StrokeStyle {
+            width: 2e10,
+            transform: Some([5e-10, 0.0, 0.0, 2.5e-10]),
+            dash: Some(DashPattern {
+                array: vec![2e10, 1e10],
+                phase: -5e9,
+            }),
+            ..Default::default()
+        };
+        let (linear, local) = style.normalized_pen().unwrap();
+        assert_eq!(linear, [1.0, 0.0, 0.0, 0.5]);
+        assert!(local.transform.is_none());
+        assert_eq!(local.width, 10.0);
+        let dash = local.dash.unwrap();
+        assert_eq!(dash.array, [10.0, 5.0]);
+        assert_eq!(dash.phase, -2.5);
+    }
+
+    #[test]
+    fn stroke_scale_preserves_tiny_ctms_and_validates_stored_precision() {
+        let (scale, transform) = StrokeStyle::from_ctm_linear(1e-13, 0.0, 0.0, 1e-13);
+        assert!(transform.is_none());
+        assert!((scale * 1e14 - 10.0).abs() < 1e-5);
+        let d = 1.000000001e-6;
+        let (scale, transform) = StrokeStyle::from_ctm_linear(1.0, 0.0, 0.0, d);
+        assert!(transform.is_none());
+        assert_eq!(scale, ((1.0 + d) * 0.5) as f32);
+        let (_, transform) = StrokeStyle::from_ctm_linear(1.0, 0.0, 0.0, 1.01e-6);
+        assert!(transform.is_some());
+    }
+
+    #[test]
+    fn stroke_style_from_ctm_linear_classifies_uniform_and_nonuniform() {
+        // Uniform scale, rotation, and reflection produce transform=None.
+        let (s, t) = StrokeStyle::from_ctm_linear(2.0, 0.0, 0.0, 2.0);
+        assert!((s - 2.0).abs() < 1e-5 && t.is_none());
+
+        let (s, t) = StrokeStyle::from_ctm_linear(0.0, 3.0, -3.0, 0.0);
+        assert!((s - 3.0).abs() < 1e-5 && t.is_none());
+
+        let (s, t) = StrokeStyle::from_ctm_linear(-2.0, 0.0, 0.0, 2.0);
+        assert!((s - 2.0).abs() < 1e-5 && t.is_none());
+
+        // Anisotropic scale [2, 0, 0, 0.5] normalizes by max singular value 2.0.
+        let (s, t) = StrokeStyle::from_ctm_linear(2.0, 0.0, 0.0, 0.5);
+        assert!((s - 2.0).abs() < 1e-5);
+        let m = t.expect("anisotropic scale keeps linear transform");
+        assert!((m[0] - 1.0).abs() < 1e-5 && (m[3] - 0.25).abs() < 1e-5);
+
+        // Shear [1, 0.5, 0, 1] keeps linear transform.
+        let (s, t) = StrokeStyle::from_ctm_linear(1.0, 0.5, 0.0, 1.0);
+        assert!(s > 1.2 && t.is_some());
+
+        // Singular matrix falls back safely without transform.
+        let (_, t) = StrokeStyle::from_ctm_linear(2.0, 0.0, 0.0, 0.0);
+        assert!(t.is_none());
+
+        // Composing inverse anisotropy cancels back to uniform.
+        let st = StrokeStyle {
+            width: 20.0,
+            transform: Some([1.0, 0.0, 0.0, 0.25]),
+            ..Default::default()
+        };
+        let undone = st.transformed(&Matrix::new(1.0, 0.0, 0.0, 4.0, 0.0, 0.0));
+        assert!(undone.transform.is_none());
+        assert!((undone.width - 20.0).abs() < 1e-4);
     }
 }
