@@ -15,6 +15,8 @@
     overprint colorants and output intents unchanged, and reuses image sources
     and Type 3 bitmaps only with matching transfers. Type 3 text replacement
     checks the final painted color.
+  - Changing the page transfer reuses the same soft mask while colored tiling
+    patterns keep separate cells for different transfers.
 
 ### Writer (`zpdf-writer`)
 

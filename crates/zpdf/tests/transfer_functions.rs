@@ -182,6 +182,67 @@ fn tr2_precedence_default_reset_and_four_channel_array() {
     );
 }
 
+#[test]
+fn soft_mask_ignores_page_transfer_but_colored_tiles_inherit_it() {
+    // The first two panels share one alpha mask. The last two share a
+    // colored pattern. Only the page transfer changes within each pair.
+    let content = b"q 1 0 0 rg /M gs 0 0 20 20 re f /Inv gs /M gs 20 0 20 20 re f Q \
+                    q /Pattern cs /P scn 40 0 20 20 re f /Inv gs 60 0 20 20 re f Q";
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 20] /Contents 4 0 R \
+          /Resources << /ExtGState << /M 5 0 R /Inv 6 0 R >> /Pattern << /P 8 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", content),
+        b"<< /SMask << /S /Alpha /G 7 0 R >> >>".to_vec(),
+        b"<< /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >>".to_vec(),
+        stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 40 20] \
+             /Group << /S /Transparency /CS /DeviceGray >>",
+            b"40 0 0 20 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \xff EI",
+        ),
+        stream_obj(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << >>",
+            b"1 0 0 rg 0 0 20 20 re f",
+        ),
+    ]);
+    let doc = PdfDocument::open(pdf).unwrap();
+    let page = doc.page(0).unwrap();
+    let mut images = ImageCache::new();
+    let (dl, stats) = ContentInterpreter::new(page.media_box)
+        .with_document(doc.file(), &page.resources)
+        .with_images(&mut images)
+        .with_image_cache_limit(4)
+        .interpret_with_stats(&doc.page_content_bytes(&page).unwrap());
+    let rendered = CpuRenderer::new()
+        .with_images(&images)
+        .render_display_list(&dl, 1.0)
+        .unwrap();
+    for (x, rgb) in [
+        (10, [255, 0, 0]),
+        (30, [0, 255, 255]),
+        (50, [255, 0, 0]),
+        (70, [0, 255, 255]),
+    ] {
+        let offset = ((10 * rendered.width + x) * 4) as usize;
+        assert_eq!(&rendered.data[offset..offset + 3], &rgb, "x={x}");
+    }
+    assert!(!stats.diagnostics.resource_limit_reached);
+    assert_eq!(images.bytes_used(), 4);
+    let masks: Vec<_> = dl
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            RenderCommand::PushBlendGroup { mask: Some(m), .. } => Some(&m.commands),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(masks.len(), 2);
+    assert!(std::sync::Arc::ptr_eq(masks[0], masks[1]));
+}
+
 fn type3_transfer(
     glyph: &[u8],
     content: &[u8],

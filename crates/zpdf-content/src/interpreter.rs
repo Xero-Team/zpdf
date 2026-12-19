@@ -667,7 +667,6 @@ struct InheritedGraphicsStateKey {
     fill_cs: u8,
     stroke_cs: u8,
     rendering_intent: u8,
-    transfer_fn: Option<TransferFunctions>,
     fill_overprint: bool,
     stroke_overprint: bool,
     overprint_mode: u8,
@@ -746,7 +745,6 @@ impl InheritedGraphicsStateKey {
             fill_cs,
             stroke_cs,
             rendering_intent: Self::intent_tag(state.rendering_intent),
-            transfer_fn: state.transfer_fn.clone(),
             fill_overprint: state.fill_overprint,
             stroke_overprint: state.stroke_overprint,
             overprint_mode: state.overprint_mode,
@@ -802,6 +800,9 @@ struct TilingCellKey {
     /// instances of the same pattern never alias each other's shading rasters.
     shading_scale: [u32; 2],
     inherited: InheritedGraphicsStateKey,
+    /// Coloured tiles inherit the page transfer. Soft-mask groups clear it,
+    /// so it does not belong in the shared inherited state key.
+    transfer_fn: Option<TransferFunctions>,
     resource_scopes: Vec<ResourceScopeId>,
     /// True when `image_cache` is absent and we are inside an active Type 3
     /// glyph, where inline/XObject/shading images inside the cell embed as
@@ -9705,6 +9706,7 @@ impl<'a> ContentInterpreter<'a> {
                     image_downscale: cell_downscale_scale.to_bits(),
                     shading_scale,
                     inherited,
+                    transfer_fn: cell_state.transfer_fn.clone(),
                     resource_scopes: self.form_resource_scopes.clone(),
                     embed_type3_inline_images: self.image_cache.is_none()
                         && !self.active_type3_glyphs.is_empty(),
