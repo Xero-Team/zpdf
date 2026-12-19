@@ -62,7 +62,7 @@ pub struct CpuRenderer<'a> {
     /// Bytes retained by clip masks: the active one, those saved on the clip
     /// stack and the zeroed ones in `mask_pool`.
     clip_mask_bytes: u64,
-    /// Zeroed page-sized clip masks left by popped clips. A popped mask is
+    /// Zeroed clip masks of each target size left by popped clips. A popped mask is
     /// cleared over its own `clip_bounds` — the only pixels it can be non-zero
     /// in — so the next clip reuses it instead of allocating and zeroing a full
     /// raster.
@@ -205,10 +205,13 @@ struct SoftMaskPlaneKey {
     kind: SoftMaskKind,
     backdrop_luma_bits: u32,
     transfer: usize,
+    origin: (u32, u32),
+    size: (u32, u32),
+    blend_depth: usize,
 }
 
 impl SoftMaskPlaneKey {
-    fn new(mask: &SoftMask) -> Self {
+    fn new(mask: &SoftMask, renderer: &CpuRenderer<'_>, size: (u32, u32)) -> Self {
         Self {
             commands: std::sync::Arc::as_ptr(&mask.commands) as *const () as usize,
             kind: mask.kind,
@@ -218,6 +221,11 @@ impl SoftMaskPlaneKey {
                 .as_ref()
                 .map(|lut| std::sync::Arc::as_ptr(lut) as *const () as usize)
                 .unwrap_or(0),
+            // Sibling crops can share a plane only in the same device window
+            // and with the same remaining depth for groups inside the mask.
+            origin: (renderer.dev_origin_x, renderer.dev_origin_y),
+            size,
+            blend_depth: renderer.logical_blend_depth(),
         }
     }
 }
@@ -641,12 +649,6 @@ struct SubrectBlendState {
     saved_clip: Option<tiny_skia::Mask>,
     saved_clip_bounds: Option<PaintedBounds>,
     saved_clip_stack: Vec<ClipFrame>,
-    saved_mask_pool: Vec<tiny_skia::Mask>,
-    saved_clip_mask_bytes: u64,
-    saved_soft_mask_planes: HashMap<SoftMaskPlaneKey, SoftMaskPlaneEntry>,
-    saved_soft_mask_accounting: RetainedMaskAccounting,
-    saved_soft_mask_cache_bytes: u64,
-    saved_max_soft_mask_cache_bytes: u64,
 }
 
 /// Command-level plan for a single display-list pass: associative `Normal`
@@ -1236,16 +1238,21 @@ impl<'a> CpuRenderer<'a> {
         self.finish_within_limits(pb)
     }
 
-    fn color_to_paint(color: &Color, alpha: f32) -> tiny_skia::Paint<'static> {
-        let mut paint = tiny_skia::Paint::default();
-        paint.set_color_rgba8(
+    fn skia_color(color: &Color, alpha: f32) -> tiny_skia::Color {
+        tiny_skia::Color::from_rgba8(
             (color.r * 255.0).round() as u8,
             (color.g * 255.0).round() as u8,
             (color.b * 255.0).round() as u8,
             (color.a * alpha * 255.0).round() as u8,
-        );
-        paint.anti_alias = true;
-        paint
+        )
+    }
+
+    fn color_to_paint(color: &Color, alpha: f32) -> tiny_skia::Paint<'static> {
+        tiny_skia::Paint {
+            shader: tiny_skia::Shader::SolidColor(Self::skia_color(color, alpha)),
+            anti_alias: true,
+            ..Default::default()
+        }
     }
 
     fn fill_rule_to_skia(rule: &FillRule) -> tiny_skia::FillRule {
@@ -3998,8 +4005,11 @@ impl<'a> CpuRenderer<'a> {
             return Some(self.mask_pool.swap_remove(at));
         }
         let bytes = width as u64 * height as u64;
-        if self.clip_mask_bytes.saturating_add(bytes) > MAX_CLIP_MASK_BYTES {
-            return None;
+        // A differently sized idle crop mask must never displace a clip
+        // that fits alongside the live masks.
+        while self.clip_mask_bytes.saturating_add(bytes) > MAX_CLIP_MASK_BYTES {
+            let idle = self.mask_pool.pop()?;
+            self.clip_mask_bytes -= u64::from(idle.width()) * u64::from(idle.height());
         }
         let mask = tiny_skia::Mask::new(width, height)?;
         self.clip_mask_bytes += bytes;
@@ -4486,16 +4496,9 @@ impl<'a> CpuRenderer<'a> {
                 let saved_clip = self.current_clip.take();
                 let saved_clip_bounds = self.clip_bounds.take();
                 let saved_clip_stack = std::mem::take(&mut self.clip_stack);
-                let saved_mask_pool = std::mem::take(&mut self.mask_pool);
-                let saved_clip_mask_bytes = self.clip_mask_bytes;
-                let saved_soft_mask_planes = std::mem::take(&mut self.soft_mask_planes);
-                let saved_soft_mask_accounting = std::mem::take(&mut self.soft_mask_accounting);
-                let saved_soft_mask_cache_bytes =
-                    std::mem::replace(&mut self.soft_mask_cache_bytes, 0);
-                let saved_max_soft_mask_cache_bytes = self.max_soft_mask_cache_bytes;
-                self.max_soft_mask_cache_bytes =
-                    saved_max_soft_mask_cache_bytes.saturating_sub(saved_soft_mask_cache_bytes);
 
+                // Keep both budgeted caches across sibling crops. Cleared clip
+                // masks match by size and coverage planes by full device window.
                 self.dev_origin_x = saved_dev_origin_x.saturating_add(ox);
                 self.dev_origin_y = saved_dev_origin_y.saturating_add(oy);
                 if let Some(m) = sliced_clip {
@@ -4513,12 +4516,6 @@ impl<'a> CpuRenderer<'a> {
                     saved_clip,
                     saved_clip_bounds,
                     saved_clip_stack,
-                    saved_mask_pool,
-                    saved_clip_mask_bytes,
-                    saved_soft_mask_planes,
-                    saved_soft_mask_accounting,
-                    saved_soft_mask_cache_bytes,
-                    saved_max_soft_mask_cache_bytes,
                 })
             })
         } else {
@@ -4564,13 +4561,64 @@ impl<'a> CpuRenderer<'a> {
         false
     }
 
+    /// At an integer translation tiny-skia samples existing bytes directly.
+    fn image_is_pixel_copy(&self, cmd: &RenderCommand) -> bool {
+        let (tm, width, height) = match cmd {
+            RenderCommand::DrawImage(draw) => {
+                let Some(img) = self.image_cache.and_then(|c| c.get(draw.image_id)) else {
+                    return false;
+                };
+                (&draw.transform, img.width, img.height)
+            }
+            RenderCommand::DrawInlineImage(draw) => {
+                (&draw.transform, draw.image.width, draw.image.height)
+            }
+            _ => return false,
+        };
+        let ts = self.image_device_transform(tm, width as f32, height as f32);
+        ts.is_identity() || (ts.is_translate() && ts.tx.fract() == 0.0 && ts.ty.fract() == 0.0)
+    }
+
+    /// Only bypass the surface when we can supply its exact premultiplied
+    /// bytes to the group compositor, with no fractional edge coverage.
+    fn alpha_fold_preserves_bytes(&self, cmd: &RenderCommand) -> bool {
+        match cmd {
+            RenderCommand::FillPath {
+                path,
+                paint: Paint::Solid(_),
+                ..
+            } => {
+                use PathElement::{Close, LineTo, MoveTo};
+                let [a, b, c, d] = path.points() else {
+                    return false;
+                };
+                path.iter()
+                    .eq([MoveTo(*a), LineTo(*b), LineTo(*c), LineTo(*d), Close])
+                    && a.y == b.y
+                    && b.x == c.x
+                    && c.y == d.y
+                    && d.x == a.x
+                    && [a, c].iter().all(|p| {
+                        self.to_pixel_x(p.x as f32).fract() == 0.0
+                            && self.flip_y(p.y as f32).fract() == 0.0
+                    })
+            }
+            RenderCommand::DrawImage(draw) => {
+                unit(draw.alpha) == 1.0 && self.image_is_pixel_copy(cmd)
+            }
+            RenderCommand::DrawInlineImage(draw) => {
+                unit(draw.alpha) == 1.0 && self.image_is_pixel_copy(cmd)
+            }
+            _ => false,
+        }
+    }
+
     /// Analyze a command slice in one pass to identify:
     /// 1. Full-opacity isolated/non-isolated `Normal` groups that are strictly
     ///    associative with the backdrop (ISO 32000-1 §11.4.3 / §11.4.6) and can
     ///    be elided without allocating an offscreen surface.
-    /// 2. Zero-draw or single non-overlapping solid/image/single-glyph `Normal`
-    ///    semi-transparent groups whose group alpha can be folded directly into
-    ///    the single element's alpha.
+    /// 2. Empty or single-paint isolated `Normal` groups whose opacity can be
+    ///    folded without losing intermediate byte rounding.
     /// 3. Matched `(push_idx, pop_idx)` spans and clip-balance flags for
     ///    retained groups so they can allocate region-bounded offscreen
     ///    surfaces instead of full-page rasters.
@@ -4615,6 +4663,12 @@ impl<'a> CpuRenderer<'a> {
         let base_recording_non_isolated = self.recording_non_isolated.is_some();
         let base_shape_only = self.shape_only_pass;
         let base_depth = self.logical_blend_depth();
+        // A clip multiplies coverage by another byte before group opacity.
+        // Include clips from outside the group as well as local ones.
+        let mut active_clips = self
+            .clip_stack
+            .len()
+            .max(usize::from(self.current_clip.is_some()));
 
         for (idx, cmd) in cmds.iter().enumerate() {
             if idx & 63 == 0 && self.check_deadline() {
@@ -4707,36 +4761,31 @@ impl<'a> CpuRenderer<'a> {
                     // Source-over is associative in real arithmetic. With an
                     // 8-bit target, rounding against the backdrop after every
                     // draw can accumulate large errors. Even opaque paints
-                    // can overlap at antialiased edges. Keep a bounded surface
-                    // for multiple draws unless the group was passthrough.
-                    let elide_full_opaque = can_consider_elide
-                        && full_opaque
-                        && (!frame.isolated
-                            || (!frame.needs_isolated_boundary && frame.paint_count <= 1));
-
-                    let elide_semi_transparent_empty = can_consider_elide
-                        && !full_opaque
+                    // can overlap at antialiased edges. A retained child
+                    // already provides its own premultiplied surface.
+                    let passthrough = full_opaque && !frame.isolated;
+                    let empty = frame.paint_count == 0 && !frame.has_retained_child_group;
+                    let single_composite =
+                        full_opaque && frame.has_retained_child_group && frame.paint_count == 1;
+                    // Non-isolated groups round the draw against the
+                    // backdrop before interpolating with it at pop.
+                    let single_paint = frame.isolated
                         && !frame.has_retained_child_group
-                        && !frame.needs_isolated_boundary
-                        && frame.paint_count == 0;
-
-                    let elide_semi_transparent_single = can_consider_elide
-                        && !full_opaque
-                        && !frame.has_retained_child_group
-                        && !frame.needs_isolated_boundary
                         && frame.paint_count == 1
-                        && frame.single_foldable_paint.is_some();
+                        && frame
+                            .single_foldable_paint
+                            .is_some_and(|i| self.alpha_fold_preserves_bytes(&cmds[i]));
 
-                    if elide_full_opaque
-                        || elide_semi_transparent_empty
-                        || elide_semi_transparent_single
+                    if can_consider_elide
+                        && (passthrough
+                            || (!frame.needs_isolated_boundary
+                                && (empty || single_composite || single_paint)))
                     {
                         skip[frame.push_idx] = true;
                         skip[idx] = true;
-                        if elide_semi_transparent_single {
+                        if single_paint {
                             if let Some(paint_idx) = frame.single_foldable_paint {
-                                let eff = unit(frame.alpha);
-                                *alpha_scale.entry(paint_idx).or_insert(1.0) *= eff;
+                                alpha_scale.insert(paint_idx, unit(frame.alpha));
                             }
                         }
                         if let Some(parent) = stack.last_mut() {
@@ -4755,6 +4804,9 @@ impl<'a> CpuRenderer<'a> {
                                 if prev == 0
                                     && frame.paint_count == 1
                                     && !parent.has_retained_child_group
+                                    // Preserve a separate rounding step for
+                                    // every additional group opacity.
+                                    && full_opaque
                                 {
                                     parent.single_foldable_paint = frame.single_foldable_paint;
                                 } else {
@@ -4782,16 +4834,13 @@ impl<'a> CpuRenderer<'a> {
                             // composite, even if it contains many paints.
                             parent.paint_count = parent.paint_count.saturating_add(1).min(2);
                             parent.single_foldable_paint = None;
-                            // A retained isolated non-knockout Normal child
-                            // renders on its own transparent surface and
-                            // composites onto the parent with SourceOver — it
-                            // never reads the parent's backdrop, so it does not
-                            // force the parent to keep an isolated boundary.
-                            // Any non-isolated, non-Normal, or knockout child
-                            // does depend on (or alter) the parent's backdrop.
+                            // Keep the parent if the child depends on its
+                            // backdrop or its opacity must round against
+                            // transparent pixels before the next composite.
                             if !frame.isolated
                                 || frame.blend_mode != BlendMode::Normal
                                 || frame.knockout
+                                || !full_opaque
                             {
                                 parent.needs_isolated_boundary = true;
                             }
@@ -4799,11 +4848,13 @@ impl<'a> CpuRenderer<'a> {
                     }
                 }
                 RenderCommand::PushClip { .. } | RenderCommand::PushClipStroke { .. } => {
+                    active_clips += 1;
                     if let Some(frame) = stack.last_mut() {
                         frame.clip_depth += 1;
                     }
                 }
                 RenderCommand::PopClip => {
+                    active_clips = active_clips.saturating_sub(1);
                     if let Some(frame) = stack.last_mut() {
                         frame.clip_depth -= 1;
                         if frame.clip_depth < 0 {
@@ -4828,15 +4879,18 @@ impl<'a> CpuRenderer<'a> {
                     let hairline = matches!(cmd, RenderCommand::StrokePath { style, .. }
                         if !style.width.is_finite() || style.width <= 0.0
                             || (self.scale == self.scale_y && style.width * self.scale <= 1.0));
-                    let foldable =
-                        overprint.is_none() && matches!(paint, Paint::Solid(_)) && !hairline;
+                    let foldable = matches!(cmd, RenderCommand::FillPath { .. });
                     if let Some(frame) = stack.last_mut() {
                         if backdrop_dep || hairline {
                             frame.needs_isolated_boundary = true;
                         }
                         let prev = frame.paint_count;
                         frame.paint_count = frame.paint_count.saturating_add(1).min(2);
-                        if prev == 0 && foldable && !frame.has_retained_child_group {
+                        if prev == 0
+                            && active_clips == 0
+                            && foldable
+                            && !frame.has_retained_child_group
+                        {
                             frame.single_foldable_paint = Some(idx);
                         } else {
                             frame.single_foldable_paint = None;
@@ -4852,32 +4906,20 @@ impl<'a> CpuRenderer<'a> {
                     let backdrop_dep = run.overprint.is_some()
                         || is_type3
                         || matches!(&run.paint, Paint::Tiling(t) if self.tiling_is_backdrop_dependent(t));
-                    // Multi-glyph runs draw glyphs sequentially; overlapping
-                    // glyphs (kerning, combining marks, italics) would double-
-                    // blend if group alpha were pushed into each glyph. Fold
-                    // only single-glyph solid outline runs.
-                    let foldable = run.overprint.is_none()
-                        && matches!(&run.paint, Paint::Solid(_))
-                        && run.glyphs.len() <= 1
-                        && font.is_some_and(|f| !f.is_type3());
                     if let Some(frame) = stack.last_mut() {
                         if backdrop_dep || run.glyphs.len() > 1 {
                             frame.needs_isolated_boundary = true;
                         }
-                        let prev = frame.paint_count;
+                        // Even a single outline may have fractional coverage.
                         frame.paint_count = frame.paint_count.saturating_add(1).min(2);
-                        if prev == 0 && foldable && !frame.has_retained_child_group {
-                            frame.single_foldable_paint = Some(idx);
-                        } else {
-                            frame.single_foldable_paint = None;
-                        }
+                        frame.single_foldable_paint = None;
                     }
                 }
                 RenderCommand::DrawImage(_) | RenderCommand::DrawInlineImage(_) => {
                     if let Some(frame) = stack.last_mut() {
                         let prev = frame.paint_count;
                         frame.paint_count = frame.paint_count.saturating_add(1).min(2);
-                        if prev == 0 && !frame.has_retained_child_group {
+                        if prev == 0 && active_clips == 0 && !frame.has_retained_child_group {
                             frame.single_foldable_paint = Some(idx);
                         } else {
                             frame.single_foldable_paint = None;
@@ -4981,6 +5023,7 @@ impl<'a> CpuRenderer<'a> {
     ) -> Option<PaintedBounds> {
         let mut scope: Option<PaintedBounds> = None;
         let mask_bytes = w as u64 * h as u64;
+        let mut preserve_image_origin = false;
         let stroke_scratch_bytes = mask_bytes.saturating_mul(4);
         // Simulate clip-mask budget conservatively at full parent dimensions so
         // we only narrow `active_clip` for inner clips guaranteed not to be
@@ -5125,9 +5168,11 @@ impl<'a> CpuRenderer<'a> {
                     }
                 }
                 RenderCommand::DrawImage(draw) => {
+                    preserve_image_origin |= !self.image_is_pixel_copy(cmd);
                     extend(self.image_device_bounds(&draw.transform, w, h), active_clip);
                 }
                 RenderCommand::DrawInlineImage(draw) => {
+                    preserve_image_origin |= !self.image_is_pixel_copy(cmd);
                     extend(self.image_device_bounds(&draw.transform, w, h), active_clip);
                 }
                 RenderCommand::DrawGlyphRun(run) => {
@@ -5135,8 +5180,9 @@ impl<'a> CpuRenderer<'a> {
                         continue;
                     };
                     if font.is_type3() {
-                        extend(PaintedBounds::whole(w, h), active_clip);
-                        continue;
+                        // CharProcs can push clips that are invisible to this
+                        // scan. A slice could consume their mask budget.
+                        return None;
                     }
                     if !font.has_font_data() {
                         continue;
@@ -5160,7 +5206,7 @@ impl<'a> CpuRenderer<'a> {
                     } else {
                         1
                     };
-                    // A nested crop parks the enclosing mask pool.
+                    // A nested crop may need a different mask size.
                     sim_pooled_masks = 0;
                     if active_clip.is_some() {
                         sim_mask_bytes = sim_mask_bytes.saturating_add(mask_bytes);
@@ -5181,8 +5227,14 @@ impl<'a> CpuRenderer<'a> {
         if !clip_stack.is_empty() || !enclosing_surfaces.is_empty() {
             return None;
         }
-        let bounds = scope.unwrap_or(PaintedBounds::whole(0, 0));
-        // A crop parks the parent's masks and pool. Count even clips ignored
+        let mut bounds = scope.unwrap_or(PaintedBounds::whole(0, 0));
+        if preserve_image_origin && !bounds.is_empty() {
+            // Changing the translation before tiny-skia inverts the image
+            // transform can round a bilinear sample to a different byte.
+            bounds.x0 = 0;
+            bounds.y0 = 0;
+        }
+        // A crop parks the parent's active masks. Count even clips ignored
         // by the conservative scan: they may still fit at parent dimensions.
         // Keep those dimensions if a slice would displace an inner clip.
         let masks = max_inner_clips as u64 + u64::from(self.current_clip.is_some());
@@ -5196,64 +5248,42 @@ impl<'a> CpuRenderer<'a> {
         Some(bounds)
     }
 
-    /// Execute a single paint command whose alpha has been scaled by a folded
-    /// enclosing `Normal` transparency group.
+    /// Composite the bytes of a single paint with the enclosing group's opacity.
     fn execute_scaled_paint_cmd(&mut self, cmd: &RenderCommand, alpha_scale: f32) {
-        if self.shape_only_pass {
-            self.render_shape_cmd(cmd);
-            return;
-        }
         match cmd {
             RenderCommand::FillPath {
                 path,
-                rule,
-                paint,
+                paint: Paint::Solid(c),
                 alpha,
                 ..
-            } => match paint {
-                Paint::Solid(c) => {
-                    let scaled = Paint::Solid(Color {
-                        a: unit(c.a * *alpha) * alpha_scale,
-                        ..*c
-                    });
-                    self.render_fill(path, rule, &scaled, 1.0);
+            } => {
+                let t = self.tick();
+                let Some(rect) = self.build_skia_path(path).map(|p| p.bounds()) else {
+                    return self.tock(t, |s| &mut s.fill_ns);
+                };
+                // Every covered pixel in an aligned solid rectangle is the
+                // same. Extend one premultiplied pixel with SpreadMode::Pad.
+                // A solid shader with scaled alpha rounds differently from
+                // the pattern shader used when the group is popped.
+                let pixel = Self::skia_color(c, *alpha).premultiply().to_color_u8();
+                let rgba = [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()];
+                let src = tiny_skia::PixmapRef::from_bytes(&rgba, 1, 1).expect("one RGBA pixel");
+                let paint = tiny_skia::PixmapPaint {
+                    opacity: alpha_scale,
+                    ..Default::default()
+                };
+                if let Some(dst) = &mut self.pixmap {
+                    composite_group_region(dst, src, &paint, rect);
+                    self.mark_painted(rect, 1.0);
+                    self.count(1, |s| &mut s.fills);
                 }
-                _ => self.render_fill(path, rule, paint, unit(*alpha) * alpha_scale),
-            },
-            RenderCommand::StrokePath {
-                path,
-                style,
-                paint,
-                alpha,
-                ..
-            } => match paint {
-                Paint::Solid(c) => {
-                    let scaled = Paint::Solid(Color {
-                        a: unit(c.a * *alpha) * alpha_scale,
-                        ..*c
-                    });
-                    self.render_stroke(path, style, &scaled, 1.0);
-                }
-                _ => self.render_stroke(path, style, paint, unit(*alpha) * alpha_scale),
-            },
-            RenderCommand::DrawGlyphRun(run) => match &run.paint {
-                Paint::Solid(c) => {
-                    let mut scaled_run = run.clone();
-                    scaled_run.paint = Paint::Solid(Color {
-                        a: unit(c.a * run.alpha) * alpha_scale,
-                        ..*c
-                    });
-                    self.render_glyph_run_with_alpha(&scaled_run, 1.0);
-                }
-                _ => self.render_glyph_run_with_alpha(run, unit(run.alpha) * alpha_scale),
-            },
-            RenderCommand::DrawImage(draw) => {
-                self.render_image_with_alpha(draw, unit(draw.alpha) * alpha_scale)
+                self.tock(t, |s| &mut s.fill_ns);
             }
+            RenderCommand::DrawImage(draw) => self.render_image_with_alpha(draw, alpha_scale),
             RenderCommand::DrawInlineImage(draw) => {
-                self.render_inline_image_with_alpha(draw, unit(draw.alpha) * alpha_scale)
+                self.render_inline_image_with_alpha(draw, alpha_scale)
             }
-            _ => {}
+            _ => unreachable!("only byte-exact fills and image copies fold group opacity"),
         }
     }
 
@@ -5683,7 +5713,7 @@ impl<'a> CpuRenderer<'a> {
                                                 if let Some(rect) = region.to_rect() {
                                                     composite_group_region(
                                                         &mut x_pix,
-                                                        &group_color,
+                                                        group_color.as_ref(),
                                                         &paint,
                                                         rect,
                                                     );
@@ -5717,7 +5747,7 @@ impl<'a> CpuRenderer<'a> {
                                     if let Some(rect) = region.to_rect() {
                                         composite_group_region(
                                             &mut backdrop,
-                                            &group_color,
+                                            group_color.as_ref(),
                                             &paint,
                                             rect,
                                         );
@@ -6177,15 +6207,14 @@ impl<'a> CpuRenderer<'a> {
         // Restore any parked sub-rect clip/mask/origin state unconditionally
         // (even if the group surface allocation had failed).
         let (origin_x, origin_y) = if let Some(sub) = entry.subrect {
+            // Balanced inner clips have returned their masks to the shared
+            // pool. Only the temporary slice of the outer clip goes away.
+            if let Some(slice) = self.current_clip.take() {
+                self.clip_mask_bytes -= u64::from(slice.width()) * u64::from(slice.height());
+            }
             self.current_clip = sub.saved_clip;
             self.clip_bounds = sub.saved_clip_bounds;
             self.clip_stack = sub.saved_clip_stack;
-            self.mask_pool = sub.saved_mask_pool;
-            self.clip_mask_bytes = sub.saved_clip_mask_bytes;
-            self.soft_mask_planes = sub.saved_soft_mask_planes;
-            self.soft_mask_accounting = sub.saved_soft_mask_accounting;
-            self.soft_mask_cache_bytes = sub.saved_soft_mask_cache_bytes;
-            self.max_soft_mask_cache_bytes = sub.saved_max_soft_mask_cache_bytes;
             self.dev_origin_x = sub.saved_dev_origin_x;
             self.dev_origin_y = sub.saved_dev_origin_y;
             (sub.origin_x, sub.origin_y)
@@ -6614,7 +6643,7 @@ impl<'a> CpuRenderer<'a> {
         let dx = (mask.offset.0 * self.scale).round() as i64;
         let dy = (-mask.offset.1 * self.scale_y).round() as i64;
 
-        let key = SoftMaskPlaneKey::new(mask);
+        let key = SoftMaskPlaneKey::new(mask, self, (w, h));
         if let Some((_, _, base)) = self.soft_mask_planes.get(&key) {
             // Clone out of the map before any `&mut self` accounting call.
             let base = Arc::clone(base);
@@ -9915,7 +9944,9 @@ fn composite_group_region_at(
     base.fill_rect(dst_rect, &scoped, tiny_skia::Transform::identity(), None);
 }
 
-/// Equivalent to `base.draw_pixmap(0, 0, group, paint, identity, None)` and
+/// A single solid pixel extends over the region via `SpreadMode::Pad`.
+/// For a full-sized group this is equivalent to
+/// `base.draw_pixmap(0, 0, group, paint, identity, None)` and
 /// pixel-identical to it inside the region: same pattern shader, same filter
 /// quality, same blend pipeline, same integer alignment. The only difference is
 /// that the blit stops at the region, which is exact wherever the group is
@@ -9925,13 +9956,13 @@ fn composite_group_region_at(
 /// every pixel the group painted (see [`PaintedBounds`]).
 fn composite_group_region(
     base: &mut tiny_skia::Pixmap,
-    group: &tiny_skia::Pixmap,
+    group: tiny_skia::PixmapRef<'_>,
     paint: &tiny_skia::PixmapPaint,
     region: tiny_skia::Rect,
 ) {
     let scoped = tiny_skia::Paint {
         shader: tiny_skia::Pattern::new(
-            group.as_ref(),
+            group,
             tiny_skia::SpreadMode::Pad,
             paint.quality,
             paint.opacity,
@@ -15267,10 +15298,10 @@ mod tests {
     }
 
     #[test]
-    fn single_glyph_run_folds_alpha_while_overlapping_multi_glyph_run_stays_grouped() {
+    fn single_and_overlapping_glyph_runs_keep_group_opacity() {
         let (fonts, font_id) = var_fonts();
 
-        // Single glyph inside semi-transparent Normal group -> folds alpha, zero offscreen surface.
+        // Even a single glyph may have antialiased edges.
         let mut single_dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
         single_dl.push(solid_rect(
             Color::rgb(0.9, 0.9, 1.0),
@@ -15302,9 +15333,9 @@ mod tests {
             render_optimized_with_metrics(&single_dl, 1.0, Some(&fonts), None);
         let (ref_page, _) = render_unoptimized_reference(&single_dl, 1.0, Some(&fonts), None);
         let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
-        assert!(max_channel_diff(&opt, &ref_page) <= 1);
-        assert_eq!(stats.mask_composite_region_px, 0);
-        assert_eq!(opt_peak, page_bytes);
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert!(stats.mask_composite_region_px > 0);
+        assert!(page_bytes < opt_peak && opt_peak < 2 * page_bytes);
 
         // Two overlapping glyphs in one DrawGlyphRun inside semi-transparent Normal
         // group -> MUST NOT fold alpha (would double-blend the overlap), stays retained
@@ -15357,7 +15388,7 @@ mod tests {
     }
 
     #[test]
-    fn folds_single_element_semitransparent_normal_groups() {
+    fn single_paints_with_intermediate_quantization_keep_bounded_groups() {
         let mut images = ImageCache::new();
         let img_id = images.insert(DecodedImage {
             width: 2,
@@ -15449,16 +15480,90 @@ mod tests {
         dl.push(RenderCommand::PopBlendGroup);
 
         let (opt, stats, opt_peak) = render_optimized_with_metrics(&dl, 1.0, None, Some(&images));
-        let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, Some(&images));
+        let (ref_page, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, Some(&images));
         let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
 
-        assert!(
-            max_channel_diff(&opt, &ref_page) <= 1,
-            "single-element folded semi-transparent groups must match reference within 1/255, got {}",
-            max_channel_diff(&opt, &ref_page)
-        );
-        assert_eq!(stats.mask_composite_region_px, 0);
-        assert_eq!(opt_peak, page_bytes);
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert!(stats.mask_composite_region_px > 0);
+        assert!(page_bytes < opt_peak && opt_peak < ref_peak);
+    }
+
+    #[test]
+    fn solid_rect_opacity_uses_the_group_compositor_rounding() {
+        // A solid-color shader rounds 0.3 * 255 to 77. Applying the same
+        // opacity to the group's pixel through a pattern can give 76.
+        for (background, opacity) in [(0.0, 0.3), (0.2, 1.0)] {
+            let mut list = DisplayList::new(Rect::new(0.0, 0.0, 32.0, 32.0));
+            list.push(solid_rect(Color::gray(background), 0.0, 0.0, 32.0, 32.0));
+            for (x, color) in [
+                (0.0, Color::rgb(1.0, 0.0, 1.0)),
+                (16.0, Color::rgba(0.2, 0.5, 0.8, 0.7)),
+            ] {
+                list.push(group_cmd(BlendMode::Normal, true, opacity, None));
+                list.push(solid_rect(color, x, 4.0, x + 16.0, 28.0));
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            let (opt, _, peak) = render_optimized_with_metrics(&list, 1.0, None, None);
+            let (reference, _) = render_unoptimized_reference(&list, 1.0, None, None);
+            assert_eq!(max_channel_diff(&opt, &reference), 0);
+            assert_eq!(peak, opt.data.len() as u64);
+        }
+    }
+
+    #[test]
+    fn byte_exact_single_paints_still_fold_without_surfaces() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 48.0, 48.0));
+        dl.push(solid_rect(Color::gray(0.42), 0.0, 0.0, 48.0, 48.0));
+        let image = Arc::new(InlineImage {
+            width: 1,
+            height: 1,
+            data: vec![120, 32, 9, 160],
+            has_alpha: true,
+            is_image_mask: false,
+            premultiplied: true,
+        });
+        for alpha in [0.25, 0.5, 0.7] {
+            for draw in [
+                solid_rect(Color::rgb(1.0, 0.0, 1.0), 4.0, 4.0, 20.0, 20.0),
+                RenderCommand::DrawInlineImage(InlineImageDraw {
+                    image: image.clone(),
+                    transform: Matrix::translate(30.0, 15.0),
+                    alpha: 1.0,
+                }),
+            ] {
+                dl.push(group_cmd(BlendMode::Normal, true, alpha, None));
+                dl.push(draw);
+                dl.push(RenderCommand::PopBlendGroup);
+            }
+        }
+        let (opt, _, peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (reference, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert_eq!(max_channel_diff(&opt, &reference), 0);
+        assert_eq!(peak, opt.data.len() as u64);
+    }
+
+    #[test]
+    fn fractional_edge_coverage_rounds_before_group_opacity() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 48.0, 48.0));
+        dl.push(solid_rect(Color::gray(0.42), 0.0, 0.0, 48.0, 48.0));
+        for alpha in [0.25, 0.5, 0.7] {
+            for draw in [
+                solid_rect(Color::rgb(1.0, 0.0, 1.0), 4.75, 4.25, 20.0, 20.5),
+                stroke_cmd(
+                    line_path(3.0, 5.0, 40.0, 38.0),
+                    StrokeStyle {
+                        width: 3.0,
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                dl.push(group_cmd(BlendMode::Normal, true, alpha, None));
+                dl.push(draw);
+                dl.push(RenderCommand::PopBlendGroup);
+            }
+        }
+        let (reference, _) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert_eq!(max_channel_diff(&render(&dl, 1.0), &reference), 0);
     }
 
     #[test]
@@ -15937,10 +16042,7 @@ mod tests {
         let (ref_page, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, None);
         let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
 
-        assert!(
-            max_channel_diff(&opt, &ref_page) <= 1,
-            "2,561 elided isolated groups must match reference within 1/255"
-        );
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
         assert_eq!(stats.mask_composite_region_px, 0);
         assert_eq!(opt_peak, page_bytes);
         assert!(ref_peak >= page_bytes * 2);
@@ -16224,6 +16326,224 @@ mod tests {
         let (ref_page, _) = render_unoptimized_reference(&dl, 1.0, None, Some(&images));
         assert_eq!(max_channel_diff(&opt, &ref_page), 0);
         assert_eq!(px(&opt, 140, 52), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn identical_sibling_crops_reuse_soft_mask_planes_at_every_level() {
+        let rect = Rect::new(0.0, 0.0, 32.0, 32.0);
+        let mut list = DisplayList::new(rect);
+        list.push(solid_rect(Color::white(), 14.0, 14.0, 18.0, 18.0));
+        // Check the one-level case first so a cache regression fails before
+        // expanding a five-level graph with 50^5 paths to the leaf.
+        for level in 1..=5 {
+            let mask = SoftMask {
+                kind: SoftMaskKind::Alpha,
+                commands: Arc::new(list),
+                offset: (0.0, 0.0),
+                backdrop_luma: 0.0,
+                transfer: None,
+            };
+            list = DisplayList::new(rect);
+            let edge = 14.0 - 2.0 * f64::from(level);
+            for _ in 0..50 {
+                list.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+                list.push(group_cmd(BlendMode::Normal, true, 1.0, Some(mask.clone())));
+                list.push(solid_rect(
+                    Color::rgb(1.0, 0.0, 0.0),
+                    edge,
+                    edge,
+                    32.0 - edge,
+                    32.0 - edge,
+                ));
+                list.push(RenderCommand::PopBlendGroup);
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            let mut r = CpuRenderer::new()
+                .with_stage_timing(true)
+                .with_render_budget(None);
+            let page = r.render_display_list(&list, 1.0).unwrap();
+            assert_eq!(
+                r.stage_stats().unwrap().soft_mask_planes,
+                1,
+                "level {level}"
+            );
+            assert_eq!(px(&page, 16, 16), [255, 0, 0, 255]);
+            assert_eq!(px(&page, 13, 16), [255; 4]);
+            assert!(r.peak_blend_surface_bytes < page.data.len() as u64 * 3);
+        }
+    }
+
+    #[test]
+    fn cropped_mask_planes_match_origin_size_and_logical_depth() {
+        let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+        let mut commands = DisplayList::new(rect);
+        commands.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+        commands.push(solid_rect(Color::white(), 0.0, 0.0, 8.0, 16.0));
+        commands.push(RenderCommand::PopBlendGroup);
+        let mask = SoftMask {
+            kind: SoftMaskKind::Alpha,
+            commands: Arc::new(commands),
+            offset: (0.0, 0.0),
+            backdrop_luma: 0.0,
+            transfer: None,
+        };
+        let mut r = CpuRenderer::new();
+        r.max_blend_group_depth = 3;
+        r.begin_page(&PageRenderInfo {
+            page_rect: rect,
+            scale: 1.0,
+            background: Color::white(),
+        })
+        .unwrap();
+        let sample = |r: &mut CpuRenderer<'_>, x0, w, h| {
+            let region = PaintedBounds {
+                x0,
+                x1: x0 + w,
+                y0: 0,
+                y1: h,
+            };
+            r.push_blend_group_scoped(BlendMode::Multiply, true, false, 1.0, None, Some(region));
+            let plane = r.soft_mask_plane(&mask).unwrap();
+            r.pop_blend_group();
+            plane
+        };
+        let left = sample(&mut r, 0, 4, 4);
+        assert_eq!(left[0], 128);
+        let first_bytes = r.soft_mask_cache_bytes;
+        assert!(Arc::ptr_eq(&left, &sample(&mut r, 0, 4, 4)));
+        assert_eq!(r.soft_mask_cache_bytes, first_bytes);
+        assert_eq!(sample(&mut r, 8, 4, 4)[0], 0);
+        assert_eq!(sample(&mut r, 0, 4, 5).len(), 20);
+        // A passthrough wrapper changes the depth limit in the mask without
+        // changing the device window. The inner 0.5 group now passes through.
+        r.push_blend_group(BlendMode::Normal, false, false, 1.0, None);
+        assert_eq!(sample(&mut r, 0, 4, 4)[0], 255);
+        r.pop_blend_group();
+        assert_eq!(r.soft_mask_cache_bytes, first_bytes + 16 + 20 + 16);
+        r.max_soft_mask_cache_bytes = first_bytes;
+        assert_eq!(sample(&mut r, 4, 4, 4)[0], 128);
+        assert_eq!(r.soft_mask_cache_bytes, first_bytes);
+        assert_eq!(r.soft_mask_planes.len(), 1);
+    }
+
+    #[test]
+    fn idle_crop_masks_yield_to_a_larger_parent_clip() {
+        let mut r = CpuRenderer::new();
+        r.clip_mask_bytes = MAX_CLIP_MASK_BYTES - 100;
+        let small = r.take_mask(8, 8).unwrap();
+        r.recycle_mask(small, None);
+        let parent = r.take_mask(10, 10).unwrap();
+        assert_eq!(parent.data().len(), 100);
+        assert_eq!(r.clip_mask_bytes, MAX_CLIP_MASK_BYTES);
+        assert!(r.mask_pool.is_empty());
+        assert!(r.take_mask(1, 1).is_none());
+    }
+
+    #[test]
+    fn group_opacity_keeps_each_intermediate_byte() {
+        for isolated in [false, true] {
+            let mut list = DisplayList::new(Rect::new(0.0, 0.0, 24.0, 24.0));
+            list.push(group_cmd(BlendMode::Normal, true, 1.0, None));
+            for _ in 0..100 {
+                list.push(group_cmd(BlendMode::Normal, isolated, 0.75, None));
+                list.push(solid_rect(
+                    Color::rgba(0.0, 0.0, 0.0, 0.002),
+                    4.0,
+                    4.0,
+                    20.0,
+                    20.0,
+                ));
+                list.push(RenderCommand::PopBlendGroup);
+            }
+            list.push(RenderCommand::PopBlendGroup);
+            let (reference, _) = render_unoptimized_reference(&list, 1.0, None, None);
+            let opt = render(&list, 1.0);
+            if !isolated {
+                assert_eq!(px(&reference, 12, 12), [155, 155, 155, 255]);
+            }
+            assert_eq!(max_channel_diff(&opt, &reference), 0, "isolated={isolated}");
+        }
+
+        // Applying 0.5 at every pop retains a nonzero byte even when the
+        // floating-point product of the enclosing opacities rounds to zero.
+        let mut nested = DisplayList::new(Rect::new(0.0, 0.0, 24.0, 24.0));
+        for _ in 0..10 {
+            nested.push(group_cmd(BlendMode::Normal, true, 0.5, None));
+        }
+        nested.push(solid_rect(Color::rgb(0.0, 0.0, 0.0), 4.0, 4.0, 20.0, 20.0));
+        for _ in 0..10 {
+            nested.push(RenderCommand::PopBlendGroup);
+        }
+        let (reference, _) = render_unoptimized_reference(&nested, 1.0, None, None);
+        assert_eq!(max_channel_diff(&render(&nested, 1.0), &reference), 0);
+    }
+
+    #[test]
+    fn type3_glyph_clips_keep_the_parent_mask_budget() {
+        let (fonts, id) = type3_image_fonts(b"0 0 500 1000 re W n 0 0 1000 1000 re f");
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 75.0, 100.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+        dl.push(type3_run(id, 1, Matrix::new(5.0, 0.0, 0.0, 5.0, 5.0, 20.0)));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+        let run = |direct| {
+            let mut r = CpuRenderer::new().with_fonts(&fonts);
+            r.direct_blend_replay = direct;
+            r.begin_page(&PageRenderInfo {
+                page_rect: dl.page_rect,
+                scale: 1.0,
+                background: Color::white(),
+            })
+            .unwrap();
+            r.clip_mask_bytes = MAX_CLIP_MASK_BYTES - 2 * 100 * 100;
+            r.execute_commands(&dl.commands).unwrap();
+            r.end_page().unwrap()
+        };
+        let reference = run(true);
+        assert_eq!(px(&reference, 15, 50), [0, 0, 0, 255]);
+        assert_eq!(px(&reference, 50, 50), [255; 4]);
+        assert_eq!(max_channel_diff(&run(false), &reference), 0);
+    }
+
+    #[test]
+    fn sibling_crops_reuse_cleared_masks_without_exhausting_clip_work() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 32.0, 32.0));
+        for _ in 0..10 {
+            dl.push(group_cmd(BlendMode::Multiply, true, 1.0, None));
+            dl.push(RenderCommand::PushClip {
+                path: rect_path(2.0, 2.0, 4.0, 4.0),
+                rule: FillRule::NonZero,
+            });
+            dl.push(RenderCommand::PopClip);
+            dl.push(solid_rect(Color::white(), 2.0, 2.0, 30.0, 30.0));
+            dl.push(RenderCommand::PopBlendGroup);
+        }
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 8.0, 32.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(solid_rect(Color::rgb(1.0, 0.0, 0.0), 0.0, 0.0, 32.0, 32.0));
+        dl.push(RenderCommand::PopClip);
+
+        let mut r = CpuRenderer::new().with_render_budget(None);
+        r.begin_page(&PageRenderInfo {
+            page_rect: dl.page_rect,
+            scale: 1.0,
+            background: Color::white(),
+        })
+        .unwrap();
+        let initial = MAX_CLIP_PIXEL_WORK - 10 * 30 * 30;
+        r.clip_pixel_spent = initial;
+        r.execute_commands(&dl.commands).unwrap();
+        assert!(r.clip_pixel_spent - initial < 3 * 32 * 32);
+        assert_eq!(r.clip_mask_bytes, 30 * 30 + 32 * 32);
+        let page = r.end_page().unwrap();
+        assert_eq!(px(&page, 4, 16), [255, 0, 0, 255]);
+        assert_eq!(px(&page, 16, 16), [255; 4]);
     }
 
     #[test]

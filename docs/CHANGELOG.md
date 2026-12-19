@@ -11,13 +11,15 @@
   - Draw eligible full-opacity isolated `Normal` groups directly on the
     target when they contribute at most one paint or composite. Retain
     intermediate surfaces for repeated paints to preserve 8-bit rounding.
-  - Fold group opacity into a single eligible solid fill, outline stroke,
-    image or glyph. Keep hairlines, overlapping glyphs, knockout, overprint,
-    masks and backdrop-dependent blending separate. Soft masks with a transfer
-    function preserve intermediate rounding throughout their contents.
+  - Composite pixel-aligned solid rectangles from one premultiplied pixel
+    and reuse the source bytes of unfiltered image copies. Keep rounding for
+    fractional coverage, nested opacity and backdrop interpolation. Soft masks
+    with a transfer function preserve rounding throughout their contents.
   - Skip fully clipped groups and crop retained surfaces when the clip and
-    scratch budgets allow. Reuse scans of shared soft-mask command lists
-    while checking each placement's offset.
+    scratch budgets allow. Keep parent dimensions for Type 3 glyph programs
+    with unknown clip requirements. Reuse shared soft-mask scans, coverage
+    planes for matching device windows and depths, and cleared clip masks
+    for matching surface sizes within the page budgets.
   - Evict incompatible idle surfaces in FIFO order before a new blend-group
     allocation so slightly different near-page-sized crops cannot accumulate.
 
