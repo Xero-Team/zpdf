@@ -546,17 +546,26 @@ impl CoverageSource<'_> {
         match *self {
             Self::Fill(path, rule) => surface.fill_path(path, &white, rule, shift, None),
             Self::Stroke(path, stroke) => surface.stroke_path(path, &white, stroke, shift, None),
-            Self::Stencil(src, transform) => surface.draw_pixmap(
-                0,
-                0,
-                src,
-                &tiny_skia::PixmapPaint {
-                    quality: tiny_skia::FilterQuality::Bilinear,
+            Self::Stencil(src, transform) => {
+                // draw_pixmap disables antialiasing on the image rectangle.
+                // Sample its edge coverage as well as the stencil's alpha.
+                let paint = tiny_skia::Paint {
+                    shader: tiny_skia::Pattern::new(
+                        src,
+                        tiny_skia::SpreadMode::Pad,
+                        tiny_skia::FilterQuality::Bilinear,
+                        1.0,
+                        tiny_skia::Transform::identity(),
+                    ),
+                    anti_alias: true,
                     ..Default::default()
-                },
-                transform.post_concat(shift),
-                None,
-            ),
+                };
+                if let Some(bounds) =
+                    tiny_skia::Rect::from_xywh(0.0, 0.0, src.width() as f32, src.height() as f32)
+                {
+                    surface.fill_rect(bounds, &paint, transform.post_concat(shift), None);
+                }
+            }
         }
     }
 }
@@ -569,8 +578,8 @@ enum CoverageBand<'a> {
 
 impl CoverageBand<'_> {
     /// Return the raster bytes and byte stride, with alpha last in each pixel.
-    fn samples(&mut self, x: u32, y: u32) -> (&[u8], usize) {
-        let shift = tiny_skia::Transform::from_translate(-(x as f32), -(y as f32));
+    fn samples(&mut self, x: f32, y: f32) -> (&[u8], usize) {
+        let shift = tiny_skia::Transform::from_translate(-x, -y);
         match self {
             Self::Alpha(mask, path, rule) => {
                 mask.clear();
@@ -1437,13 +1446,25 @@ impl<'a> CpuRenderer<'a> {
         } else {
             MAX_BLEND_SURFACE_BYTES.saturating_sub(self.blend_surface_bytes) / 4
         };
-        let capacity = room.min(MAX_COVERAGE_BAND_BYTES / 4);
-        if capacity == 0 {
+        let capacity = room.min(MAX_COVERAGE_BAND_BYTES / 4) as u32;
+        // tiny-skia insets the clip by one pixel on every side when
+        // rasterizing a clipped hairline. An empty inset drops the stroke.
+        let hairline = matches!(&source, CoverageSource::Stroke(_, stroke) if stroke.width <= 1.0);
+        let min_side = if hairline { 3 } else { 1 };
+        if capacity < min_side * min_side {
             self.aliasing_limit_hit = true;
             return false;
         }
-        let bw = (region.x1 - region.x0).min(capacity as u32);
-        let bh = (region.y1 - region.y0).min((capacity / bw as u64) as u32);
+        let width = region.x1 - region.x0;
+        let height = region.y1 - region.y0;
+        let bw = width.max(min_side).min(capacity / min_side);
+        let bh = height.max(min_side).min(capacity / bw);
+        // Keep the hairline filter's neighbours at internal band boundaries.
+        // Only the inner pixels are emitted, so no coverage is painted twice.
+        let pad_x = u32::from(hairline && bw < width);
+        let pad_y = u32::from(hairline && bh < height);
+        let step_x = bw - 2 * pad_x;
+        let step_y = bh - 2 * pad_y;
         let pixels = u64::from(bw) * u64::from(bh);
         if !use_mask && !self.surface_room(pixels * 4) {
             self.aliasing_limit_hit = true;
@@ -1472,8 +1493,8 @@ impl<'a> CpuRenderer<'a> {
         };
 
         let mut painted = false;
-        'bands: for y in (region.y0..region.y1).step_by(bh as usize) {
-            for x in (region.x0..region.x1).step_by(bw as usize) {
+        'bands: for y in (region.y0..region.y1).step_by(step_y as usize) {
+            for x in (region.x0..region.x1).step_by(step_x as usize) {
                 if self
                     .deadline
                     .is_some_and(|end| zpdf_core::time::Instant::now() >= end)
@@ -1481,15 +1502,17 @@ impl<'a> CpuRenderer<'a> {
                     self.over_budget = true;
                     break 'bands;
                 }
-                let (samples, stride) = band.samples(x, y);
-                let w = bw.min(region.x1 - x) as usize;
-                let h = bh.min(region.y1 - y) as usize;
+                let (samples, stride) =
+                    band.samples(x as f32 - pad_x as f32, y as f32 - pad_y as f32);
+                let w = step_x.min(region.x1 - x) as usize;
+                let h = step_y.min(region.y1 - y) as usize;
                 for (dy, row) in samples
                     .chunks_exact(bw as usize * stride)
+                    .skip(pad_y as usize)
                     .take(h)
                     .enumerate()
                 {
-                    let alpha = &row[stride - 1..];
+                    let alpha = &row[(pad_x as usize + 1) * stride - 1..];
                     let mut i = 0;
                     while i < w {
                         while i < w && alpha[i * stride] <= threshold {
@@ -6074,6 +6097,9 @@ impl<'a> CpuRenderer<'a> {
             self.render_paint_cmd(cmd); // OOM: fall back to accumulation
             return;
         }
+        // Reserve both passes together. Nested paints (including coverage
+        // bands) must leave room for the shape while the element is live.
+        self.blend_surface_bytes += scratch_bytes;
         self.render_paint_cmd(cmd);
         let elem = self.pixmap.take();
         let elem_dirty = self.dirty.take();
@@ -6081,6 +6107,7 @@ impl<'a> CpuRenderer<'a> {
         // Pass 2: the element at full opacity → its shape (alpha = coverage).
         self.pixmap = self.take_surface(w, h);
         if self.pixmap.is_none() {
+            self.blend_surface_bytes -= scratch_bytes;
             self.pixmap = group;
             self.dirty = canvas_dirty;
             if let Some(elem) = elem {
@@ -6089,6 +6116,7 @@ impl<'a> CpuRenderer<'a> {
             return;
         }
         self.render_shape_cmd(cmd);
+        self.blend_surface_bytes -= scratch_bytes;
         let shape = self.pixmap.take();
         let shape_dirty = self.dirty.take();
 
@@ -6160,7 +6188,9 @@ impl<'a> CpuRenderer<'a> {
             self.render_paint_cmd(cmd);
             return;
         }
+        self.blend_surface_bytes += scratch_bytes;
         self.render_paint_cmd(cmd);
+        self.blend_surface_bytes -= scratch_bytes;
         let elem = self.pixmap.take();
         let elem_dirty = self.dirty.take();
         self.pixmap = canvas;
@@ -6523,6 +6553,7 @@ impl<'a> CpuRenderer<'a> {
                 alpha_override,
                 draw.image.is_image_mask,
                 None,
+                None,
             );
             return;
         }
@@ -6533,6 +6564,7 @@ impl<'a> CpuRenderer<'a> {
             &draw.transform,
             alpha_override,
             draw.image.is_image_mask,
+            None,
             None,
         );
     }
@@ -6559,7 +6591,7 @@ impl<'a> CpuRenderer<'a> {
         alpha_override: f32,
         cache_downscaled: bool,
     ) {
-        let image = match image_cache.get(draw.image_id) {
+        let (image, stencil_ink) = match image_cache.get_with_stencil_ink(draw.image_id) {
             Some(img) => img,
             None => return,
         };
@@ -6569,7 +6601,10 @@ impl<'a> CpuRenderer<'a> {
             &image.data,
             &draw.transform,
             alpha_override,
-            draw.is_image_mask,
+            // A Type 3 d0 glyph can disable retinting on the draw while
+            // retaining the stencil's explicit ink and coverage in the cache.
+            draw.is_image_mask || image.is_image_mask,
+            stencil_ink,
             cache_downscaled.then_some(draw.image_id),
         );
     }
@@ -6583,6 +6618,7 @@ impl<'a> CpuRenderer<'a> {
         draw_transform: &zpdf_core::Matrix,
         alpha_override: f32,
         is_image_mask: bool,
+        stencil_ink: Option<[u8; 3]>,
         downscale_cache_id: Option<ImageId>,
     ) {
         let Some(expected_len) = (width as usize)
@@ -6615,19 +6651,20 @@ impl<'a> CpuRenderer<'a> {
             if threshold == 255 {
                 return;
             }
-            let Some(first) = tiny_skia::PixmapRef::from_bytes(data, width, height)
-                .and_then(|p| p.pixels().iter().copied().find(|px| px.alpha() != 0))
-            else {
-                return;
+            let [r, g, b] = if let Some(rgb) = stencil_ink {
+                rgb
+            } else {
+                // A standalone stencil still has its original painted samples.
+                let Some(first) = tiny_skia::PixmapRef::from_bytes(data, width, height)
+                    .and_then(|p| p.pixels().iter().copied().find(|px| px.alpha() != 0))
+                else {
+                    return;
+                };
+                let c = first.demultiply();
+                [c.red(), c.green(), c.blue()]
             };
-            let c = first.demultiply();
             let mut ink = tiny_skia::Paint::default();
-            ink.set_color_rgba8(
-                c.red(),
-                c.green(),
-                c.blue(),
-                (unit(alpha_override) * 255.0).round() as u8,
-            );
+            ink.set_color_rgba8(r, g, b, (unit(alpha_override) * 255.0).round() as u8);
             Some((threshold, ink))
         } else {
             None
@@ -15200,6 +15237,46 @@ mod tests {
     }
 
     #[test]
+    fn aliasing_threshold_counts_live_overprint_and_knockout_surfaces() {
+        let mut cmd = stroke_cmd(line_path(0.0, 0.0, 16.0, 16.0), StrokeStyle::default());
+        let RenderCommand::StrokePath { overprint, .. } = &mut cmd else {
+            unreachable!()
+        };
+        *overprint = Some(Overprint {
+            cmyk: [1.0, 0.0, 0.0, 0.0],
+            active: Overprint::C,
+        });
+        for knockout in [false, true] {
+            let scratch = 16 * 16 * 4 * if knockout { 2 } else { 1 };
+            let draw = |room: u64| {
+                let mut r = CpuRenderer::new().with_aliasing_threshold(Some(127));
+                r.begin_page(&threshold_page(16.0, 16.0)).unwrap();
+                if knockout {
+                    r.push_blend_group(BlendMode::Normal, true, true, 1.0, None);
+                }
+                // Simulate a large live page, leaving room for the scratch
+                // surfaces and only the specified number of band pixels.
+                let live = MAX_BLEND_SURFACE_BYTES - scratch - room * 4;
+                r.blend_surface_bytes = live;
+                let result = r.execute(&cmd);
+                assert_eq!(r.blend_surface_bytes, live);
+                assert_eq!(r.pooled_surface_bytes, scratch);
+                if room < 9 {
+                    assert!(matches!(result, Err(CpuRenderError::LimitExceeded(_))));
+                    return Vec::new();
+                }
+                result.unwrap();
+                r.end_page().unwrap().data
+            };
+            draw(0);
+            draw(8);
+            let full = draw(16 * 16);
+            assert!(full.contains(&0));
+            assert_eq!(draw(9), full);
+        }
+    }
+
+    #[test]
     fn aliasing_threshold_reports_no_surface_room_instead_of_ignoring_threshold() {
         let mut r = CpuRenderer::new().with_aliasing_threshold(Some(127));
         r.begin_page(&threshold_page(16.0, 16.0)).unwrap();
@@ -15264,6 +15341,86 @@ mod tests {
                     px(&page, 9, 6)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn aliasing_threshold_keeps_stencil_ink_after_interpreter_downscaling() {
+        let mut content =
+            b"0.6 0.6 0.6 rg 2 0 0 1 0 0 cm BI /W 32 /H 16 /IM true /BPC 1 ID ".to_vec();
+        // One painted sample on the left, all painted on the right. The
+        // filtered left pixel is [1, 1, 1, 1] and cannot identify the ink.
+        let mut mask = [0xff, 0xff, 0, 0].repeat(16);
+        mask[0] = 0x7f;
+        content.extend_from_slice(&mask);
+        content.extend_from_slice(b" EI");
+        for scale in [0.0, 1.0] {
+            let mut images = ImageCache::new();
+            let list =
+                zpdf_content::interpreter::ContentInterpreter::new(Rect::new(0.0, 0.0, 2.0, 1.0))
+                    .with_images(&mut images)
+                    .with_image_downscale(scale)
+                    .interpret(&content);
+            assert_eq!(
+                images.bytes_used(),
+                if scale == 0.0 { 32 * 16 * 4 } else { 8 }
+            );
+            let page = CpuRenderer::new()
+                .with_images(&images)
+                .with_aliasing_threshold(Some(127))
+                .render_display_list(&list, 1.0)
+                .unwrap();
+            assert_eq!(px(&page, 0, 0), [255; 4]);
+            assert_eq!(px(&page, 1, 0), [153, 153, 153, 255]);
+        }
+    }
+
+    #[test]
+    fn aliasing_threshold_preserves_explicit_type3_stencil_ink() {
+        let (fonts, font_id) = type3_image_fonts(
+            b"1000 0 d0 1 0 0 rg 1000 0 0 1000 0 0 cm BI /W 2 /H 1 /IM true /BPC 1 ID \x40 EI",
+        );
+        let mut list = DisplayList::new(Rect::new(0.0, 0.0, 12.0, 12.0));
+        list.push(type3_run(font_id, 1, Matrix::identity()));
+        for t in [127, 255] {
+            let page = CpuRenderer::new()
+                .with_fonts(&fonts)
+                .with_aliasing_threshold(Some(t))
+                .render_display_list(&list, 1.0)
+                .unwrap();
+            for x in 0..12 {
+                let expected = if t == 127 && x < 6 {
+                    [255, 0, 0, 255]
+                } else {
+                    [255; 4]
+                };
+                assert_eq!(px(&page, x, 6), expected, "x={x}, threshold={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn aliasing_threshold_samples_the_outer_stencil_edges() {
+        let mut list = DisplayList::new(Rect::new(0.0, 0.0, 2.0, 1.0));
+        list.push(RenderCommand::DrawInlineImage(InlineImageDraw {
+            image: Arc::new(InlineImage {
+                width: 1,
+                height: 1,
+                data: vec![0, 0, 0, 255],
+                has_alpha: true,
+                is_image_mask: true,
+                premultiplied: true,
+            }),
+            transform: Matrix::new(1.0, 0.0, 0.0, 1.0, 0.25, 0.0),
+            alpha: 1.0,
+        }));
+        // The translated texel covers 75% of the first pixel and 25% of the next.
+        for (t, expected) in [(0, [0, 0]), (127, [0, 255]), (254, [255, 255])] {
+            let page = CpuRenderer::new()
+                .with_aliasing_threshold(Some(t))
+                .render_display_list(&list, 1.0)
+                .unwrap();
+            assert_eq!([px(&page, 0, 0)[0], px(&page, 1, 0)[0]], expected, "t={t}");
         }
     }
 

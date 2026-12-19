@@ -13,7 +13,7 @@ pub type ImageId = u32;
 /// only an [`ImageId`]; callers bound memory by the store/document lifetime.
 #[derive(Debug)]
 pub struct ImageCache {
-    images: HashMap<ImageId, DecodedImage>,
+    images: HashMap<ImageId, CachedImage>,
     next_id: ImageId,
     bytes_used: u64,
     /// Image IDs whose pixel contents depended on placement bounds (e.g.
@@ -23,6 +23,14 @@ pub struct ImageCache {
     /// cross-placement Type 3 caches never alias surviving images into an
     /// earlier dropped bitmap's slot.
     partial: bool,
+}
+
+#[derive(Debug)]
+struct CachedImage {
+    image: DecodedImage,
+    /// A box-filtered stencil can have only low-alpha pixels, whose rounded
+    /// premultiplied components no longer identify the original fill colour.
+    stencil_ink: Option<[u8; 3]>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +58,14 @@ impl ImageCache {
     }
 
     pub fn get(&self, id: ImageId) -> Option<&DecodedImage> {
-        self.images.get(&id)
+        self.images.get(&id).map(|entry| &entry.image)
+    }
+
+    /// Look up the pixels and the original, unassociated RGB fill, if supplied
+    /// when the interpreter cached a stencil.
+    pub fn get_with_stencil_ink(&self, id: ImageId) -> Option<(&DecodedImage, Option<[u8; 3]>)> {
+        let entry = self.images.get(&id)?;
+        Some((&entry.image, entry.stencil_ink))
     }
 
     /// Mark `id` as placement-dependent (e.g. a standalone Type 3 shading
@@ -104,7 +119,7 @@ impl ImageCache {
     /// display list. Any display-list command that still refers to `id` becomes
     /// unusable after this call.
     pub fn remove(&mut self, id: ImageId) -> Option<DecodedImage> {
-        let image = self.images.remove(&id)?;
+        let image = self.images.remove(&id)?.image;
         self.placement_dependent.retain(|&p| p != id);
         self.bytes_used = self
             .bytes_used
@@ -124,6 +139,17 @@ impl ImageCache {
         image: DecodedImage,
         max_bytes: u64,
     ) -> Option<ImageId> {
+        self.try_insert_with_stencil_ink(image, max_bytes, None)
+    }
+
+    /// Like [`Self::try_insert_with_limit`], retaining the stencil's ink
+    /// separately from the filtered coverage. Ordinary images ignore the ink.
+    pub fn try_insert_with_stencil_ink(
+        &mut self,
+        image: DecodedImage,
+        max_bytes: u64,
+        stencil_ink: Option<[u8; 3]>,
+    ) -> Option<ImageId> {
         // Charge the retained allocation, not merely its initialized length:
         // decoded buffers commonly reserve their final RGBA size up front.
         let Some(image_bytes) = u64::try_from(image.data.capacity()).ok() else {
@@ -142,7 +168,8 @@ impl ImageCache {
             self.partial = true;
             return None;
         };
-        self.images.insert(id, image);
+        let stencil_ink = stencil_ink.filter(|_| image.is_image_mask);
+        self.images.insert(id, CachedImage { image, stencil_ink });
         self.bytes_used = new_total;
         Some(id)
     }
@@ -2550,6 +2577,29 @@ mod tests {
         assert_eq!(cache.bytes_used(), 4);
         assert!(cache.get(0).is_some());
         assert_eq!(cache.try_insert_with_limit(image, 8), Some(1));
+    }
+
+    #[test]
+    fn cached_stencil_ink_follows_the_image_lifetime() {
+        let mut cache = ImageCache::new();
+        let ink = [153; 3];
+        let mask = decode_image_mask(&[0], 1, 1, ink, false).unwrap();
+        let id = cache
+            .try_insert_with_stencil_ink(mask, 4, Some(ink))
+            .unwrap();
+        assert_eq!(cache.get_with_stencil_ink(id).unwrap().1, Some(ink));
+        assert_eq!(cache.bytes_used(), 4);
+
+        let mut image = cache.remove(id).unwrap();
+        assert!(cache.get_with_stencil_ink(id).is_none());
+        assert_eq!(cache.bytes_used(), 0);
+        cache.next_id = id;
+        image.is_image_mask = false;
+        assert_eq!(
+            cache.try_insert_with_stencil_ink(image, 4, Some(ink)),
+            Some(id)
+        );
+        assert_eq!(cache.get_with_stencil_ink(id).unwrap().1, None);
     }
 
     #[test]

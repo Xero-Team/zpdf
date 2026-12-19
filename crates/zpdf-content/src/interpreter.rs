@@ -7706,9 +7706,10 @@ impl<'a> ContentInterpreter<'a> {
             .max_image_cache_bytes
             .saturating_sub(self.retained_image_bytes)
             .saturating_sub(self.type3_inline_fallback_bytes);
+        let stencil_ink = image.is_image_mask.then(|| self.fill_rgb_u8());
         self.image_cache
             .as_mut()?
-            .try_insert_with_limit(image, limit)
+            .try_insert_with_stencil_ink(image, limit, stencil_ink)
     }
 
     fn warn_image_dropped(&mut self, bytes: u64) {
