@@ -23,17 +23,36 @@ fn lazy_real_cjk_font_renders_headlessly_with_original_pdf_metrics() {
         &setup.image_cache,
         &zpdf_svg_export::SvgOptions::default(),
     );
-    // SVG batches the run into one path. The independently inspected fixture
-    // has 3, 4, 6 and 7 contours respectively; all twenty must survive export.
-    let path = svg
-        .split_once("<path d=\"")
-        .unwrap()
-        .1
-        .split('"')
-        .next()
-        .unwrap();
-    assert_eq!(path.matches('M').count(), 20);
-    assert_eq!(path.matches('Z').count(), 20);
+    // Resolve the four uses in paint order and check all twenty closed contours.
+    let (defs, body) = svg.split_once("</defs>").expect("SVG glyph definitions");
+    let mut outlines = std::collections::HashMap::new();
+    for path in defs
+        .split(['<', '>'])
+        .filter(|tag| tag.starts_with("path "))
+    {
+        let attr = |key: &str| path.split_once(key).unwrap().1.split_once('"').unwrap().0;
+        let id = attr(" id=\"");
+        let d = attr(" d=\"");
+        let count = d.matches('M').count();
+        assert_eq!(d.matches('Z').count(), count, "open contour in {id}");
+        assert!(outlines.insert(id, count).is_none(), "duplicate {id}");
+    }
+    let contours: Vec<_> = body
+        .split(['<', '>'])
+        .filter(|tag| tag.starts_with("use "))
+        .map(|tag| {
+            let id = tag
+                .split_once(" href=\"#")
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0;
+            *outlines.get(id).expect("glyph use must resolve to a path")
+        })
+        .collect();
+    assert_eq!(outlines.len(), 4);
+    assert_eq!(contours, [3, 4, 6, 7]);
 }
 
 #[test]
