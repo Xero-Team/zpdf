@@ -7594,7 +7594,8 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     fn stroke_style(&self) -> StrokeStyle {
-        let scale = self.ctm_scale_factor();
+        let ctm = &self.current.ctm;
+        let (scale, transform) = StrokeStyle::from_ctm_linear(ctm.a, ctm.b, ctm.c, ctm.d);
         StrokeStyle {
             width: self.current.line_width * scale,
             cap: self.current.line_cap,
@@ -7604,6 +7605,7 @@ impl<'a> ContentInterpreter<'a> {
                 array: d.array.iter().map(|v| v * scale).collect(),
                 phase: d.phase * scale,
             }),
+            transform,
         }
     }
 
@@ -9214,7 +9216,9 @@ impl<'a> ContentInterpreter<'a> {
             LineJoin::Miter => style.miter_limit.clamp(1.0, 100.0),
             _ => std::f32::consts::SQRT_2,
         };
-        let grow = (style.width.max(1.0) as f64 * 0.5 * reach.max(std::f32::consts::SQRT_2) as f64)
+        let grow = (style.page_space_width_bound().max(1.0) as f64
+            * 0.5
+            * reach.max(std::f32::consts::SQRT_2) as f64)
             .max(0.5);
         Some(Rect::new(x0 - grow, y0 - grow, x1 + grow, y1 + grow))
     }
