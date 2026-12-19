@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 
-use zpdf::cpu::CpuRenderer;
 use zpdf::display_list::RenderCommand;
-use zpdf::{FontProvider, PageInterpretOptions, PdfDocument, RenderBackend};
+#[cfg(feature = "cpu-render")]
+use zpdf::{cpu::CpuRenderer, RenderBackend};
+use zpdf::{FontProvider, PageInterpretOptions, PdfDocument};
 
 const COVERAGE_PRIMARY_TTF: &[u8] =
     include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
@@ -44,6 +45,7 @@ fn stream_obj(dict: &str, content: &[u8]) -> Vec<u8> {
 /// spans can be measured cleanly. When `embed` is true, `COVERAGE_PRIMARY_TTF`
 /// is embedded as `/FontFile2`; otherwise the font is non-embedded and resolved
 /// via a memory-only `FontProvider` substitute.
+#[cfg(feature = "cpu-render")]
 fn build_widths_pdf(embed: bool, content: &[u8]) -> Vec<u8> {
     let mut objs: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -89,6 +91,7 @@ fn build_widths_pdf(embed: bool, content: &[u8]) -> Vec<u8> {
 
 /// Measure horizontal dark-pixel span `(min_x, max_x)` inside vertical device
 /// row band `y0..y1` of an RGBA8 raster.
+#[cfg(feature = "cpu-render")]
 fn ink_x_span(data: &[u8], width: u32, y0: u32, y1: u32) -> Option<(u32, u32)> {
     let mut min_x = u32::MAX;
     let mut max_x = 0u32;
@@ -105,6 +108,7 @@ fn ink_x_span(data: &[u8], width: u32, y0: u32, y1: u32) -> Option<(u32, u32)> {
     (min_x <= max_x).then_some((min_x, max_x))
 }
 
+#[cfg(feature = "cpu-render")]
 fn memory_provider_with_fixture() -> Arc<FontProvider> {
     let provider = FontProvider::memory_only();
     provider
@@ -159,6 +163,7 @@ fn reencoded_standard_widths_follow_names_but_pdf_widths_follow_codes() {
     }
 }
 
+#[cfg(feature = "cpu-render")]
 #[test]
 fn substituted_glyphs_stretch_to_pdf_widths_while_embedded_stay_native() {
     // Draw 'A' at y=100 (device y in 20..65) and 'B' at y=30 (device y in 95..140).
