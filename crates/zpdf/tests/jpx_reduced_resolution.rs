@@ -146,6 +146,23 @@ fn jpx_promotion_reuses_the_first_footprint_under_the_byte_limit() {
 }
 
 #[test]
+fn jpx_promotion_keeps_covered_draws_when_the_source_does_not_fit() {
+    let pdf = jpx_page_pdf(
+        "0 0 300 300",
+        b"q 200 0 0 200 0 0 cm /Im0 Do Q q 256 0 0 256 0 0 cm /Im0 Do Q \
+          q 300 0 0 300 0 0 cm /Im0 Do Q q 256 0 0 256 0 0 cm /Im0 Do Q",
+    );
+    let limits = ParseLimits {
+        max_image_cache_bytes: 4_400_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        draw_sizes(pdf, limits),
+        [(256, 256), (256, 256), (300, 300), (256, 256)]
+    );
+}
+
+#[test]
 fn half_scale_jpx_copy_survives_promotion_without_becoming_the_full_source() {
     // At half scale the box filter would use the full source. A JPX wavelet
     // level can still serve this request, including after the full draw.

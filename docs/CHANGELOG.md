@@ -27,10 +27,13 @@
   - Checks the native codestream against `max_image_pixels` before choosing
     a wavelet level. Strict decoding continues to reject truncated streams.
   - Keeps full resolution for JP2 `pclr` palettes, PDF `/Indexed` images,
-    external masks and unassociated alpha (`/SMaskInData 1`).
+    Separation and DeviceN tints, external masks and embedded alpha
+    (`/SMaskInData 1` or `2`). Retries strict native decoding if a tile
+    offers fewer wavelet levels than the main header specifies.
   - Caches a reduced image by its requested footprint, charges the actual
     buffer size and preserves the first copy when a larger draw requires
-    a second, full-resolution decode.
+    a second, full-resolution decode. The copy can still serve nearby
+    sizes if the full source does not fit in the cache.
 
 ### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
 

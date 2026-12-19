@@ -2140,9 +2140,9 @@ impl<'a> ContentInterpreter<'a> {
     /// Box filtering produces the same CPU pixels at `render_scale` as
     /// filtering on draw, provided the image byte limit admits all images.
     /// JPEG 2000 can instead decode a coarser wavelet level that covers the
-    /// requested footprint. This can differ from box filtering. Palette
-    /// images, external masks and unassociated alpha keep native samples
-    /// through colour conversion and premultiplication before filtering.
+    /// requested footprint. This can differ from box filtering. Palettes,
+    /// tints, external masks and embedded alpha keep native samples through
+    /// colour conversion and premultiplication before filtering.
     ///
     /// Memory: an image's filtered copies never exceed its source size; once
     /// they would, or a draw is not minified, its source is cached and serves
@@ -6182,10 +6182,12 @@ impl<'a> ContentInterpreter<'a> {
         if let Some((w, h)) = source.reduced_footprint {
             if let Some(needed) = self.jpx_target_resolution(transform) {
                 let &id = self.image_obj_cache.get(&(obj_id, w, h))?;
-                // Before promotion the wavelet level can also serve nearby
-                // sizes. Save the second decode for a draw needing more detail.
+                // The wavelet level covers nearby sizes until the full source
+                // is available. If the source didn't fit after promotion, this
+                // copy can still serve those draws without a third decode.
                 if needed == (w, h)
-                    || (source.decodes == 1
+                    || (!source.unfiltered
+                        && source.retained.is_none()
                         && self.image_cache.as_deref()?.get(id).is_some_and(|image| {
                             needed.0 <= image.width && needed.1 <= image.height
                         }))
@@ -13397,6 +13399,11 @@ mod tests {
             interp.image_cache.as_deref().unwrap().bytes_used()
         );
         assert_eq!(interp.stored_image(id, &first), Some(initial));
+        assert_eq!(
+            interp.stored_image(id, &Matrix::scale(25.0, 25.0)),
+            Some(initial)
+        );
+        assert_eq!(interp.stored_image(id, &Matrix::scale(33.0, 33.0)), None);
     }
 
     #[test]

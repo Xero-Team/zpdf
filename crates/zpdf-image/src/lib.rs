@@ -460,9 +460,9 @@ pub fn decode_image_xobject_resolved_with_limits(
 /// (`JPXDecode`) streams so wavelet decomposition levels above the draw
 /// footprint can be skipped (ISO 32000-1 §7.4.9).
 ///
-/// Palette / PDF `/Indexed` JPX images always decode at full resolution so
-/// palette indices are never corrupted. Images with external masks or
-/// unassociated alpha also keep native samples until premultiplication.
+/// Palettes, PDF `/Indexed` images and tint transforms need native samples
+/// for colour conversion. Images with external masks or embedded alpha
+/// also keep native samples through premultiplication.
 /// Strict mode rejects truncated codestreams. Non-JPX streams ignore
 /// `target_resolution`.
 pub fn decode_image_xobject_resolved_with_limits_and_target_resolution(
@@ -1080,7 +1080,10 @@ fn decode_jpx_image(
     limits: &ParseLimits,
     target_resolution: Option<(u32, u32)>,
 ) -> Result<FootprintScan> {
-    use hayro_jpeg2000::{ColorSpace as JpxColorSpace, DecodeSettings, DecoderContext, Image};
+    use hayro_jpeg2000::{
+        ColorSpace as JpxColorSpace, DecodeError, DecodeSettings, DecoderContext, Image,
+        ValidationError,
+    };
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     let is_pdf_indexed = matches!(colorspace, Some(ResolvedColorSpace::Indexed { .. }));
@@ -1125,12 +1128,14 @@ fn decode_jpx_image(
             0
         }
     };
-    // Wavelet filtering would mix unassociated colours before alpha is
-    // applied. An external mask can also enlarge a reduced buffer without
-    // restoring the source detail. Fold these masks at native resolution.
+    // Tint conversion and premultiplication must precede filtering. Even
+    // associated alpha needs native samples because negative wavelet weights
+    // can produce RGB > alpha. External masks can enlarge a reduced buffer
+    // without restoring its colour detail.
     if let Some(target) = target_resolution.filter(|&(w, h)| {
         !is_pdf_indexed
-            && smask_in_data != 1
+            && !matches!(colorspace, Some(ResolvedColorSpace::Tint { .. }))
+            && smask_in_data == 0
             && dict.get("SMask").is_none()
             && dict.get("Mask").is_none()
             && w > 0
@@ -1220,8 +1225,20 @@ fn decode_jpx_image(
             samples
         })
     }))
-    .map_err(|_| Error::StreamDecode("JPXDecode: decoder panicked decoding codestream".into()))?
-    .map_err(|e| Error::StreamDecode(format!("JPXDecode: {e}")))?;
+    .map_err(|_| Error::StreamDecode("JPXDecode: decoder panicked decoding codestream".into()))?;
+    let samples = match samples {
+        Ok(samples) => samples,
+        // A tile COD can specify fewer decompositions than the main header
+        // used to select the level. Retry once with no target so strict
+        // decoding and the sample-byte check both run at native dimensions.
+        Err(DecodeError::Validation(ValidationError::InvalidComponentMetadata))
+            if (width, height) != (source_width, source_height) =>
+        {
+            drop(image);
+            return decode_jpx_image(data, dict, colorspace, limits, None);
+        }
+        Err(e) => return Err(Error::StreamDecode(format!("JPXDecode: {e}"))),
+    };
     if samples.len() < expected_samples {
         return Err(Error::StreamDecode(format!(
             "JPX decoded data too short: {} bytes for {width}x{height}x{channels}",
