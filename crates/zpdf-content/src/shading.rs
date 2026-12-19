@@ -192,9 +192,8 @@ pub struct ShadingDef {
     /// shadings have 256 samples. Type 1 keeps up to 16 successful samples
     /// from a 4×4 grid (black if none succeed). Meshes store one mean colour.
     pub lut: Vec<[f32; 3]>,
-    /// Adaptive sRGB colour stops for native axial/radial gradient paints
-    /// (empty for Type 1 / mesh shadings or functions that exceed the stop cap).
-    pub stops: Vec<GradientStop>,
+    /// Prepared once per shading placement, shared by all eligible marks.
+    pub gradient: Option<Arc<GradientPaint>>,
     pub extend_start: bool,
     pub extend_end: bool,
     /// Maps shading space to page space (CTM for `sh`, pattern /Matrix for
@@ -322,26 +321,117 @@ impl ShadingDef {
                     .saturating_mul(std::mem::size_of::<[f32; 3]>()),
             )
             .saturating_add(
-                self.stops
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<GradientStop>()),
+                self.gradient
+                    .as_ref()
+                    .map_or(0, |paint| paint.heap_bytes() as usize),
             )
             .saturating_add(extra)
     }
 
-    /// Convert an axial (Type 2) or radial (Type 3) shading into a native
-    /// [`GradientPaint`] when `self.stops` is available and `/Extend` covers
-    /// the entire painted `region` (so pad spread is exact per ISO 32000-1
-    /// §8.7.4.5.3–§8.7.4.5.4). Returns `None` when the exact raster path is
-    /// required (unextended regions, non-nested radial cones, Type 1, meshes).
-    ///
-    /// Extend-coverage and concentric/nested radial rules follow
-    /// `hayro-interpret`'s `gradient.rs`.
-    pub fn as_gradient_paint(&self, region: Rect) -> Option<Arc<GradientPaint>> {
-        if self.stops.len() < 2 {
+    /// Normalize the geometry once. Reversed concentric ramps also reverse
+    /// their stops here, before the paint is shared by display-list commands.
+    pub(crate) fn prepare_gradient(&mut self, mut stops: Vec<GradientStop>) {
+        if stops.len() < 2 {
+            return;
+        }
+        let kind = match self.kind {
+            ShadingKind::Axial { .. } => GradientKind::Linear {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 0.0,
+            },
+            ShadingKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            } => {
+                if ![x0, y0, r0, x1, y1, r1].iter().all(|v| v.is_finite()) || r0 < 0.0 || r1 < 0.0 {
+                    return;
+                }
+                let dist = (x1 - x0).hypot(y1 - y0);
+                if !dist.is_finite()
+                    || (dist <= RADIAL_EPSILON && (r1 - r0).abs() <= RADIAL_EPSILON)
+                {
+                    return;
+                }
+                if dist == 0.0 && r0 > r1 + RADIAL_EPSILON {
+                    stops.reverse();
+                    for stop in &mut stops {
+                        stop.offset = (1.0 - stop.offset).clamp(0.0, 1.0);
+                    }
+                    GradientKind::Radial {
+                        x0,
+                        y0,
+                        r0: r1,
+                        x1,
+                        y1,
+                        r1: r0,
+                    }
+                } else if dist + r0 <= r1 - RADIAL_EPSILON && r1 > RADIAL_EPSILON {
+                    GradientKind::Radial {
+                        x0,
+                        y0,
+                        r0,
+                        x1,
+                        y1,
+                        r1,
+                    }
+                } else {
+                    return;
+                }
+            }
+            ShadingKind::Function { .. } | ShadingKind::Mesh { .. } => return,
+        };
+        self.gradient = Some(Arc::new(GradientPaint {
+            kind,
+            transform: self.gradient_transform(self.to_page),
+            stops,
+        }));
+    }
+
+    fn gradient_transform(&self, to_page: Matrix) -> Matrix {
+        let ShadingKind::Axial { x0, y0, x1, y1 } = self.kind else {
+            return to_page;
+        };
+        // Compose in f64 before SVG formatting or f32 conversion can
+        // collapse the endpoints. The second column follows a line of
+        // constant colour, so its scale is arbitrary even under shear.
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let mut transform = to_page.concat(&Matrix::new(dx, dy, -dy, dx, x0, y0));
+        let cross = transform.c.hypot(transform.d);
+        if cross > 0.0 {
+            transform.c /= cross;
+            transform.d /= cross;
+        }
+        transform
+    }
+
+    /// Reposition a cached direct shading without reparsing its function.
+    pub(crate) fn gradient_at(&self, to_page: Matrix) -> Option<Arc<GradientPaint>> {
+        let paint = self.gradient.as_ref()?;
+        let transform = self.gradient_transform(to_page);
+        if !transform.is_finite() {
             return None;
         }
-        let inv = self.to_page.inverse()?;
+        if paint.transform == transform {
+            return Some(Arc::clone(paint));
+        }
+        Some(Arc::new(GradientPaint {
+            transform,
+            ..(**paint).clone()
+        }))
+    }
+
+    /// Only use native pad spread when /Extend covers this particular
+    /// region (ISO 32000-1 §8.7.4.5.3–§8.7.4.5.4). The same paint may be
+    /// eligible for one path while another needs the raster fallback.
+    pub fn as_gradient_paint(&self, region: Rect) -> Option<Arc<GradientPaint>> {
+        let paint = self.gradient_at(self.to_page)?;
+        let inv = paint.transform.inverse()?;
         let r = region.normalize();
         if !r.x0.is_finite()
             || !r.y0.is_finite()
@@ -361,48 +451,12 @@ impl ShadingDef {
         if quad.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
             return None;
         }
-
-        match self.kind {
-            ShadingKind::Axial { x0, y0, x1, y1 } => {
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let length = dx.hypot(dy);
-                if !length.is_finite() || length == 0.0 {
-                    return None;
-                }
-                let mut min_t = f64::INFINITY;
-                let mut max_t = f64::NEG_INFINITY;
-                for p in &quad {
-                    let t = ((p.x - x0) * (dx / length) + (p.y - y0) * (dy / length)) / length;
-                    if !t.is_finite() {
-                        return None;
-                    }
-                    min_t = min_t.min(t);
-                    max_t = max_t.max(t);
-                }
-                if (!self.extend_start && min_t < 0.0) || (!self.extend_end && max_t > 1.0) {
-                    return None;
-                }
-                // Compose in f64 before SVG formatting or f32 conversion can
-                // collapse the endpoints. The second column follows a line of
-                // constant colour, so its scale is arbitrary even under shear.
-                let mut transform = self.to_page.concat(&Matrix::new(dx, dy, -dy, dx, x0, y0));
-                let cross = transform.c.hypot(transform.d);
-                transform.c /= cross;
-                transform.d /= cross;
-                transform.inverse()?;
-                Some(Arc::new(GradientPaint {
-                    kind: GradientKind::Linear {
-                        x0: 0.0,
-                        y0: 0.0,
-                        x1: 1.0,
-                        y1: 0.0,
-                    },
-                    transform,
-                    stops: self.stops.clone(),
-                }))
-            }
-            ShadingKind::Radial {
+        let covered = match paint.kind {
+            // The normalized linear axis runs from (0,0) to (1,0).
+            GradientKind::Linear { .. } => quad
+                .iter()
+                .all(|p| (self.extend_start || p.x >= 0.0) && (self.extend_end || p.x <= 1.0)),
+            GradientKind::Radial {
                 x0,
                 y0,
                 r0,
@@ -410,77 +464,17 @@ impl ShadingDef {
                 y1,
                 r1,
             } => {
-                if ![x0, y0, r0, x1, y1, r1].iter().all(|v| v.is_finite())
-                    || r0 < 0.0
-                    || r1 < 0.0
-                    || (r0 <= RADIAL_EPSILON && r1 <= RADIAL_EPSILON)
-                {
-                    return None;
-                }
-                let dist = (x1 - x0).hypot(y1 - y0);
-                if !dist.is_finite()
-                    || (dist <= RADIAL_EPSILON && (r1 - r0).abs() <= RADIAL_EPSILON)
-                {
-                    return None;
-                }
-                let quad_aabb = quad_bounds(&quad);
-                if dist == 0.0 && r0 > r1 + RADIAL_EPSILON {
-                    // Concentric reversed (outer -> inner): swapping radii and
-                    // reversing stops is an exact identity and ensures r1' > 0
-                    // for SVG `<radialGradient>` and `tiny-skia`.
-                    let inner_ok = self.extend_end || circle_outside_aabb(x0, y0, r1, quad_aabb);
-                    let outer_ok = self.extend_start || circle_covers_quad(x0, y0, r0, &quad);
-                    if !inner_ok || !outer_ok {
-                        return None;
-                    }
-                    let stops = self
-                        .stops
-                        .iter()
-                        .rev()
-                        .map(|s| GradientStop {
-                            offset: (1.0 - s.offset).clamp(0.0, 1.0),
-                            color: s.color,
-                        })
-                        .collect();
-                    Some(Arc::new(GradientPaint {
-                        kind: GradientKind::Radial {
-                            x0,
-                            y0,
-                            r0: r1,
-                            x1: x0,
-                            y1: y0,
-                            r1: r0,
-                        },
-                        transform: self.to_page,
-                        stops,
-                    }))
-                } else if dist + r0 <= r1 - RADIAL_EPSILON && r1 > RADIAL_EPSILON {
-                    // Start circle strictly inside end circle: PDF, tiny-skia,
-                    // and SVG `<radialGradient>` agree identically everywhere
-                    // when extends cover the painted region.
-                    let start_ok = self.extend_start || circle_outside_aabb(x0, y0, r0, quad_aabb);
-                    let end_ok = self.extend_end || circle_covers_quad(x1, y1, r1, &quad);
-                    if !start_ok || !end_ok {
-                        return None;
-                    }
-                    Some(Arc::new(GradientPaint {
-                        kind: GradientKind::Radial {
-                            x0,
-                            y0,
-                            r0,
-                            x1,
-                            y1,
-                            r1,
-                        },
-                        transform: self.to_page,
-                        stops: self.stops.clone(),
-                    }))
+                let reversed = matches!(self.kind, ShadingKind::Radial { r0, r1, .. } if r0 > r1);
+                let (inner, outer) = if reversed {
+                    (self.extend_end, self.extend_start)
                 } else {
-                    None
-                }
+                    (self.extend_start, self.extend_end)
+                };
+                (inner || circle_outside_aabb(x0, y0, r0, quad_bounds(&quad)))
+                    && (outer || circle_covers_quad(x1, y1, r1, &quad))
             }
-            ShadingKind::Function { .. } | ShadingKind::Mesh { .. } => None,
-        }
+        };
+        covered.then_some(paint)
     }
 
     /// Reduce both axes together so an expensive shading still paints the
@@ -1255,25 +1249,27 @@ mod tests {
                 [v, v, v]
             })
             .collect();
-        ShadingDef {
+        let mut def = ShadingDef {
             kind,
             lut,
-            stops: vec![
-                GradientStop {
-                    offset: 0.0,
-                    color: Color::black(),
-                },
-                GradientStop {
-                    offset: 1.0,
-                    color: Color::white(),
-                },
-            ],
+            gradient: None,
             extend_start: extend.0,
             extend_end: extend.1,
             to_page: Matrix::identity(),
             bbox: None,
             background: None,
-        }
+        };
+        def.prepare_gradient(vec![
+            GradientStop {
+                offset: 0.0,
+                color: Color::black(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: Color::white(),
+            },
+        ]);
+        def
     }
 
     #[test]
@@ -1393,7 +1389,7 @@ mod tests {
                 parametric: None,
             },
             lut: vec![[0.33, 0.33, 0.33]],
-            stops: Vec::new(),
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
@@ -1506,7 +1502,7 @@ mod tests {
                 parametric: None,
             },
             lut: vec![[0.0, 0.0, 0.0]],
-            stops: Vec::new(),
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
@@ -1620,7 +1616,7 @@ mod tests {
                 heap_bytes: 64,
             },
             lut: vec![[0.5, 0.5, 0.5]],
-            stops: Vec::new(),
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
@@ -1790,9 +1786,14 @@ mod tests {
         );
         assert!(unextended.as_gradient_paint(region).is_none());
         // Inside [20, 80], the same unextended shading is covered and accepted.
-        assert!(unextended
+        let first = unextended
             .as_gradient_paint(Rect::new(25.0, 0.0, 75.0, 100.0))
-            .is_some());
+            .unwrap();
+        let second = unextended
+            .as_gradient_paint(Rect::new(30.0, 0.0, 70.0, 100.0))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(unextended.as_gradient_paint(region).is_none());
 
         // Concentric reversed radial (r0 = 60 -> r1 = 0) swaps radii and reverses stops.
         let rev_radial = ramp_def(
@@ -1809,6 +1810,10 @@ mod tests {
         let grad = rev_radial
             .as_gradient_paint(region)
             .expect("concentric reversed");
+        assert!(Arc::ptr_eq(
+            &grad,
+            &rev_radial.as_gradient_paint(region).unwrap()
+        ));
         match grad.kind {
             GradientKind::Radial { r0, r1, .. } => {
                 assert_eq!(r0, 0.0);

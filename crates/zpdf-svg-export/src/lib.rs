@@ -4314,7 +4314,7 @@ impl<'a> SvgWriter<'a> {
                         continue;
                     };
                     self.defs.push_str("<stop offset=\"");
-                    push_matrix_num(&mut self.defs, (off * 10_000.0).round() / 10_000.0);
+                    push_matrix_num(&mut self.defs, off);
                     self.defs.push_str("\" stop-color=\"");
                     self.defs.push_str(&hex_color(&stop.color));
                     self.defs.push('"');
@@ -4377,7 +4377,7 @@ impl<'a> SvgWriter<'a> {
                         continue;
                     };
                     self.defs.push_str("<stop offset=\"");
-                    push_matrix_num(&mut self.defs, (off * 10_000.0).round() / 10_000.0);
+                    push_matrix_num(&mut self.defs, off);
                     self.defs.push_str("\" stop-color=\"");
                     self.defs.push_str(&hex_color(&stop.color));
                     self.defs.push('"');
@@ -16014,6 +16014,63 @@ mod tests {
             right_clipped, 0,
             "page-space clip at x=0..250 must clip right pole cleanly"
         );
+    }
+
+    #[test]
+    fn svg_large_gradients_keep_subpixel_hard_stop_positions() {
+        use zpdf_display_list::{GradientKind, GradientPaint, GradientStop};
+        // In both geometries the hard stop crosses x=50. Rounding 1/6 to
+        // four decimals displaces it by 20 points on this long axis.
+        for kind in [
+            GradientKind::Linear {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 0.0,
+            },
+            GradientKind::Radial {
+                x0: 0.0,
+                y0: 0.0,
+                r0: 0.0,
+                x1: 0.0,
+                y1: 0.0,
+                r1: 1.0,
+            },
+        ] {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let offset = 1.0 / 6.0;
+            dl.push(RenderCommand::FillPath {
+                path: rect_path(0.0, 0.0, 100.0, 100.0),
+                rule: FillRule::NonZero,
+                paint: Paint::Gradient(std::sync::Arc::new(GradientPaint {
+                    kind,
+                    transform: Matrix::new(600_000.0, 0.0, 0.0, 600_000.0, -99_950.0, 50.0),
+                    stops: vec![
+                        GradientStop {
+                            offset: 0.0,
+                            color: Color::black(),
+                        },
+                        GradientStop {
+                            offset,
+                            color: Color::black(),
+                        },
+                        GradientStop {
+                            offset,
+                            color: Color::white(),
+                        },
+                        GradientStop {
+                            offset: 1.0,
+                            color: Color::white(),
+                        },
+                    ],
+                })),
+                alpha: 1.0,
+                overprint: None,
+            });
+            let pix = render_svg_resvg(&dl, &SvgOptions::default(), 100, 100);
+            assert_eq!(pix.pixel(49, 50).unwrap().red(), 0, "{kind:?}");
+            assert_eq!(pix.pixel(50, 50).unwrap().red(), 255, "{kind:?}");
+        }
     }
 
     #[test]

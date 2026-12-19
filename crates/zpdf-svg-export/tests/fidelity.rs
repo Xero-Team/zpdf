@@ -364,6 +364,67 @@ fn export_svg(pdf: Vec<u8>) -> String {
 }
 
 #[test]
+fn repeated_shading_fills_share_one_svg_gradient_definition() {
+    use std::fmt::Write;
+    use zpdf::display_list::{Paint, RenderCommand};
+
+    let mut content = String::from("/Pattern cs /P scn\n");
+    for y in 0..100 {
+        for x in 0..100 {
+            writeln!(content, "{x} {y} 1 1 re f").unwrap();
+        }
+    }
+    let mut bounds = String::new();
+    for i in 1..256 {
+        write!(bounds, "{} ", i as f64 / 256.0).unwrap();
+    }
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+           /Resources << /Pattern << /P 5 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", content.as_bytes()),
+        format!(
+            "<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceGray \
+            /Coords [0 0 100 0] /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] \
+            /Functions [{}] /Bounds [{bounds}] /Encode [{}] >> >> >>",
+            "6 0 R 7 0 R ".repeat(128),
+            "0 1 ".repeat(256)
+        )
+        .into_bytes(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >>".to_vec(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>".to_vec(),
+    ]);
+    let doc = PdfDocument::open(pdf).unwrap();
+    let page = doc.page(0).unwrap();
+    let mut images = ImageCache::new();
+    let dl = ContentInterpreter::new(page.media_box)
+        .with_document(doc.file(), &page.resources)
+        .with_images(&mut images)
+        .interpret(&doc.page_content_bytes(&page).unwrap());
+    let mut paints = dl.commands.iter().filter_map(|cmd| match cmd {
+        RenderCommand::FillPath {
+            paint: Paint::Gradient(gradient),
+            ..
+        } => Some(gradient),
+        _ => None,
+    });
+    let first = paints.next().expect("native shading");
+    assert_eq!(first.stops.len(), 512);
+    assert_eq!(paints.clone().count(), 9_999);
+    assert!(paints.all(|p| std::sync::Arc::ptr_eq(first, p)));
+    let svg = display_list_to_svg(
+        &dl,
+        &zpdf::FontCache::new(),
+        &images,
+        &SvgOptions::default(),
+    );
+    assert_eq!(svg.matches("<linearGradient ").count(), 1);
+    assert_eq!(svg.matches("<stop ").count(), 512);
+}
+
+#[test]
 fn shading_background_and_image_share_one_svg_stroke_mask() {
     for (state, expected, masks) in [("", 0, 1), ("/Half gs", 127, 2)] {
         let content = format!("{state} /Pattern CS /P SCN 8 w 20 20 m 180 180 l S");

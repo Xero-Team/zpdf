@@ -122,6 +122,8 @@ pub struct ContentInterpreter<'a> {
     /// Built shadings by object and colour resource context. Reuse overwrites
     /// `to_page` with the current CTM.
     shading_cache: HashMap<ShadingCacheKey, crate::shading::ShadingDef>,
+    /// Additional CTMs of direct shadings. Patterns already cache by base CTM.
+    placed_gradients: HashMap<ShadingPatternKey, std::sync::Arc<GradientPaint>>,
     /// Decoded form XObject content by object id (see
     /// [`MAX_CONTENT_CACHE_BYTES`]).
     form_content_cache: HashMap<ObjectId, std::sync::Arc<[u8]>>,
@@ -1693,6 +1695,7 @@ impl<'a> ContentInterpreter<'a> {
             clip_elision_scale: 0.0,
             rejected_image_objects: HashSet::new(),
             shading_cache: HashMap::new(),
+            placed_gradients: HashMap::new(),
             form_content_cache: HashMap::new(),
             tiling_pattern_cache: HashMap::new(),
             tiling_cell_cache: HashMap::new(),
@@ -4299,7 +4302,7 @@ impl<'a> ContentInterpreter<'a> {
                     heap_bytes: 0,
                 },
                 lut: Vec::new(),
-                stops: Vec::new(),
+                gradient: None,
                 extend_start: false,
                 extend_end: false,
                 to_page,
@@ -4384,7 +4387,7 @@ impl<'a> ContentInterpreter<'a> {
                 heap_bytes,
             },
             lut,
-            stops: Vec::new(),
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page,
@@ -4527,16 +4530,18 @@ impl<'a> ContentInterpreter<'a> {
             .and_then(|o| o.as_array().ok().and_then(Self::parse_shading_bbox_array));
         let background = self.parse_shading_background(&dict, &cs);
 
-        Some(ShadingDef {
+        let mut def = ShadingDef {
             kind,
             lut,
-            stops,
+            gradient: None,
             extend_start,
             extend_end,
             to_page,
             bbox,
             background,
-        })
+        };
+        def.prepare_gradient(stops);
+        Some(def)
     }
 
     fn parse_shading_background(
@@ -4679,7 +4684,7 @@ impl<'a> ContentInterpreter<'a> {
         Some(ShadingDef {
             kind,
             lut,
-            stops: Vec::new(),
+            gradient: None,
             extend_start,
             extend_end,
             to_page,
@@ -4864,7 +4869,7 @@ impl<'a> ContentInterpreter<'a> {
                 parametric,
             },
             lut: vec![mean],
-            stops: Vec::new(),
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page,
@@ -5285,7 +5290,27 @@ impl<'a> ContentInterpreter<'a> {
             .and_then(|key| self.shading_cache.get(key).cloned())
         {
             Some(mut d) => {
-                d.to_page = self.current.ctm;
+                let ctm = self.current.ctm;
+                if let Some((id, context)) =
+                    cache_key.filter(|_| d.to_page != ctm && d.gradient.is_some())
+                {
+                    let key = (id, matrix_bits(&ctm), context);
+                    d.gradient = if let Some(paint) = self.placed_gradients.get(&key) {
+                        Some(paint.clone())
+                    } else {
+                        let paint = d.gradient_at(ctm);
+                        if let Some(paint) = &paint {
+                            let bytes = std::mem::size_of::<ShadingPatternKey>()
+                                + std::mem::size_of_val(self.form_resource_scopes.as_slice())
+                                + paint.heap_bytes() as usize;
+                            if self.reserve_content_cache(bytes) {
+                                self.placed_gradients.insert(key, paint.clone());
+                            }
+                        }
+                        paint
+                    };
+                }
+                d.to_page = ctm;
                 d
             }
             None => {
@@ -15531,6 +15556,38 @@ mod tests {
     }
 
     #[test]
+    fn direct_shading_reuses_gradients_per_transform() {
+        let file = single_object_file(
+            "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+             /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] \
+             /C0 [0] /C1 [1] /N 1 >> >>",
+        );
+        let mut resources = ResourceDict::default();
+        resources.shadings.insert("Sh".into(), ObjectId(1, 0));
+        let mut images = ImageCache::new();
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_document(&file, &resources)
+            .with_images(&mut images)
+            .interpret(b"/Sh sh q 1 0 0 1 10 0 cm /Sh sh Q /Sh sh q 1 0 0 1 10 0 cm /Sh sh Q");
+        let paints: Vec<_> = dl
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::FillPath {
+                    paint: Paint::Gradient(g),
+                    ..
+                } => Some(g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paints.len(), 4);
+        assert!(std::sync::Arc::ptr_eq(paints[0], paints[2]));
+        assert!(std::sync::Arc::ptr_eq(paints[1], paints[3]));
+        assert_eq!(paints[0].transform.e, 0.0);
+        assert_eq!(paints[1].transform.e, 10.0);
+    }
+
+    #[test]
     fn a_reselected_shading_pattern_is_built_once_per_base_ctm() {
         let file = single_object_file(
             "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB \
@@ -16566,7 +16623,7 @@ mod tests {
                 parametric: None,
             },
             lut: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
-            stops: Vec::new(),
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
