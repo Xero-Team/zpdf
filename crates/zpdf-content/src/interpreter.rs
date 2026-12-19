@@ -117,6 +117,10 @@ pub struct ContentInterpreter<'a> {
     /// Destination raster scale for [`Self::with_clip_elision_scale`]; `0.0`
     /// keeps all clip commands (scale-independent display list).
     clip_elision_scale: f32,
+    /// Destination render scale (device pixels per page-space point) for
+    /// [`Self::with_shading_scale`]; `0.0` keeps the legacy scale-independent
+    /// 768 px cap.
+    shading_render_scale: f32,
     rejected_image_objects: HashSet<ObjectId>,
     /// Built shadings (256-entry LUT + parsed functions) cached by object id, so a
     /// shading painted many times (`sh` markers repeated across a map) rebuilds its
@@ -1507,6 +1511,7 @@ impl<'a> ContentInterpreter<'a> {
             retained_image_bytes: 0,
             image_downscale_scale: 0.0,
             clip_elision_scale: 0.0,
+            shading_render_scale: 0.0,
             rejected_image_objects: HashSet::new(),
             shading_cache: HashMap::new(),
             form_content_cache: HashMap::new(),
@@ -2190,6 +2195,28 @@ impl<'a> ContentInterpreter<'a> {
     /// lists retain every clip.
     pub fn with_clip_elision_scale(mut self, render_scale: f32) -> Self {
         self.clip_elision_scale = if render_scale.is_finite() && render_scale > 0.0 {
+            render_scale
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Size shading rasters (`sh` and `PatternType 2` shading patterns,
+    /// ISO 32000-1 §8.7.4) from the target `render_scale` (device pixels per
+    /// page-space point, e.g. `dpi / 72.0` or `CpuRenderer::raster_scale`).
+    ///
+    /// At high DPI (e.g. 300 DPI), rasterizing shadings at device resolution
+    /// keeps hard colour stops and mesh boundaries crisp (<= 1 device px wide)
+    /// rather than blurring under the legacy 768 px cap. At thumbnail scales,
+    /// shadings rasterize directly at the small device footprint instead of
+    /// allocating a full 768 px buffer. Dimensions remain bounded by the
+    /// configured pixel limits (`ParseLimits::max_page_pixels`,
+    /// `max_image_pixels`, and [`crate::shading::MAX_RASTER_PIXELS`]).
+    ///
+    /// Default `0.0` preserves the legacy scale-independent 768 px cap.
+    pub fn with_shading_scale(mut self, render_scale: f32) -> Self {
+        self.shading_render_scale = if render_scale.is_finite() && render_scale > 0.0 {
             render_scale
         } else {
             0.0
@@ -4750,6 +4777,69 @@ impl<'a> ContentInterpreter<'a> {
         self.emit_shading_image_with_placement(def, region, false)
     }
 
+    /// Compute raster dimensions `(w, h)` for a shading covering `eff_w × eff_h`
+    /// page-space points, honoring [`Self::with_shading_scale`] when set and
+    /// capping by the configured raster pixel budget.
+    fn shading_raster_dimensions(&self, eff_w: f64, eff_h: f64) -> Option<(u32, u32)> {
+        if !(eff_w.is_finite() && eff_h.is_finite() && eff_w > 0.0 && eff_h > 0.0) {
+            return None;
+        }
+        if self.shading_render_scale > 0.0 {
+            /// Per-side cap compatible with both CPU and GPU (8K 2D texture)
+            /// backends while covering A4/Letter at 300–600 DPI 1:1.
+            const MAX_SHADING_RASTER_DIM: u32 = 8192;
+            let render_scale = f64::from(self.shading_render_scale);
+            let mut w_f = (eff_w * render_scale).ceil().max(1.0);
+            let mut h_f = (eff_h * render_scale).ceil().max(1.0);
+            if !w_f.is_finite() || !h_f.is_finite() {
+                return None;
+            }
+            let max_dim = f64::from(MAX_SHADING_RASTER_DIM);
+            if w_f > max_dim || h_f > max_dim {
+                let k = max_dim / w_f.max(h_f);
+                w_f = (w_f * k).floor().max(1.0);
+                h_f = (h_f * k).floor().max(1.0);
+            }
+            let max_pixels_u64 = self
+                .parse_limits
+                .max_page_pixels
+                .min(self.parse_limits.max_image_pixels)
+                .clamp(1, crate::shading::MAX_RASTER_PIXELS);
+            let max_pixels = max_pixels_u64 as f64;
+            if w_f * h_f > max_pixels {
+                let k = (max_pixels / (w_f * h_f)).sqrt();
+                w_f = (w_f * k).floor().max(1.0);
+                h_f = (h_f * k).floor().max(1.0);
+            }
+            let mut w = (w_f as u32).clamp(1, MAX_SHADING_RASTER_DIM);
+            let mut h = (h_f as u32).clamp(1, MAX_SHADING_RASTER_DIM);
+            // Guarantee `w * h <= max_pixels_u64` even for extreme aspect ratios
+            // where the smaller axis clamped to 1.
+            if u64::from(w) * u64::from(h) > max_pixels_u64 {
+                if w >= h {
+                    w = (max_pixels_u64 / u64::from(h)).max(1) as u32;
+                } else {
+                    h = (max_pixels_u64 / u64::from(w)).max(1) as u32;
+                }
+            }
+            return Some((w, h));
+        }
+        // Legacy fallback when no target render scale was supplied.
+        // In standalone Type 3 glyph replay (`self.file.is_none()`), glyph
+        // coordinates can be small (e.g. unit-square `[0..1]`) before `font_size`
+        // scaling, so rasterize at least 256 px along the long edge to preserve
+        // smooth gradients when enlarged on the page.
+        let long = eff_w.max(eff_h);
+        let scale = if self.file.is_none() {
+            (256.0 / long).max(2.0).min(768.0 / long)
+        } else {
+            (768.0 / long).min(2.0)
+        };
+        let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
+        let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
+        Some((w, h))
+    }
+
     fn emit_shading_image_with_placement(
         &mut self,
         def: &crate::shading::ShadingDef,
@@ -4759,9 +4849,23 @@ impl<'a> ContentInterpreter<'a> {
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
         }
+        let mut region = region.normalize();
+        // Clip to the visible page/clip region when interpreting a real page
+        // or tiling cell so oversized off-page paths do not exhaust the shading
+        // raster budget on invisible pixels.
+        if self.file.is_some() {
+            let vis = self.shading_region();
+            let x0 = region.x0.max(vis.x0);
+            let y0 = region.y0.max(vis.y0);
+            let x1 = region.x1.min(vis.x1);
+            let y1 = region.y1.min(vis.y1);
+            if x1 <= x0 || y1 <= y0 {
+                return true;
+            }
+            region = Rect::new(x0, y0, x1, y1);
+        }
         // Honor optional shading dictionary `/BBox` (ISO 32000-1 Table 78) as
         // a temporary clip in the shading's target coordinate system.
-        let mut region = region;
         let mut bbox_clip_path: Option<Path> = None;
         if let Some(sb) = def.bbox {
             if sb.width() <= 0.0 || sb.height() <= 0.0 {
@@ -4783,6 +4887,31 @@ impl<'a> ContentInterpreter<'a> {
             region = Rect::new(x0, y0, x1, y1);
             bbox_clip_path = Some(mapped);
         }
+        // Intersect with finite shading geometry bounds (meshes and non-extended
+        // radial shadings) so small shadings do not rasterize across the entire
+        // clip region or page.
+        if let Some(fb) = def.finite_geometry_bounds() {
+            let x0 = region.x0.max(fb.x0);
+            let y0 = region.y0.max(fb.y0);
+            let x1 = region.x1.min(fb.x1);
+            let y1 = region.y1.min(fb.y1);
+            if x1 <= x0 || y1 <= y0 {
+                return true;
+            }
+            region = Rect::new(x0, y0, x1, y1);
+        }
+        if self.cut_short() {
+            return false;
+        }
+        if let Some(deadline) = self.deadline {
+            if zpdf_core::time::Instant::now() >= deadline {
+                self.timed_out = true;
+                tracing::warn!(
+                    "content interpret exceeded time budget before shading raster; truncating page"
+                );
+                return false;
+            }
+        }
         let embed_inline = self.image_cache.is_none() && !self.active_type3_glyphs.is_empty();
         let m = self.shading_space_to_page;
         let page_w = (m.a * region.width()).hypot(m.b * region.width());
@@ -4793,19 +4922,9 @@ impl<'a> ContentInterpreter<'a> {
             } else {
                 (region.width(), region.height())
             };
-        // Resolution: smooth gradients upscale cleanly; cap the long side.
-        // In standalone Type 3 glyph replay (`self.file.is_none()`), glyph
-        // coordinates can be small (e.g. unit-square `[0..1]`) before `font_size`
-        // scaling, so rasterize at least 256 px along the long edge to preserve
-        // smooth gradients when enlarged on the page.
-        let long = eff_w.max(eff_h);
-        let scale = if self.file.is_none() {
-            (256.0 / long).max(2.0).min(768.0 / long)
-        } else {
-            (768.0 / long).min(2.0)
+        let Some((w, h)) = self.shading_raster_dimensions(eff_w, eff_h) else {
+            return false;
         };
-        let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
-        let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
         // Gradient/mesh evaluation is CPU work here, and the result reaches a
         // render backend as an ordinary image — so this is the only place a
         // shading's cost can be attributed. (Both backends paint only

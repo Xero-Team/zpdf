@@ -1,0 +1,279 @@
+//! Regression tests for Issue #163: DPI-aware shading rasterization and
+//! shading-bounds intersection (ISO 32000-1 §8.7.4).
+
+#![cfg(feature = "cpu-render")]
+
+use zpdf::cpu::CpuRenderer;
+use zpdf::display_list::RenderCommand;
+use zpdf::{
+    ContentInterpreter, ImageCache, PageInterpretOptions, ParseLimits, PdfDocument, RenderBackend,
+};
+
+fn assemble_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let startxref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{startxref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\nendstream");
+    out
+}
+
+/// Page-size (612×792 pt) axial shading with a hard colour stop at `stop` in
+/// `(0, 1)`: pure red for `t < stop`, pure blue for `t >= stop`.
+fn hard_stop_axial_pdf(stop: f64) -> Vec<u8> {
+    let content = b"/Sh1 sh";
+    let shading_dict = format!(
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 612 0] /Extend [true true] \
+         /Function << /FunctionType 3 /Domain [0 1] /Bounds [{stop}] /Encode [0 1 0 1] \
+         /Functions [ \
+           << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> \
+           << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >> \
+         ] >> >>"
+    );
+    assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+          /Resources << /Shading << /Sh1 5 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", content),
+        shading_dict.into_bytes(),
+    ])
+}
+
+/// 612×792 pt page with a small 40×40 pt Type 4 Gouraud mesh drawn via `sh`
+/// with no clip path.
+fn small_mesh_pdf() -> Vec<u8> {
+    // 3 vertices (flag = 0) covering (100, 100), (140, 100), (100, 140) in red.
+    // Decode: x in [0, 612], y in [0, 792], r/g/b in [0, 1], 16-bit coords, 8-bit comps.
+    let enc_x = |x: f64| -> [u8; 2] { ((x / 612.0 * 65535.0).round() as u16).to_be_bytes() };
+    let enc_y = |y: f64| -> [u8; 2] { ((y / 792.0 * 65535.0).round() as u16).to_be_bytes() };
+    let mut mesh = Vec::new();
+    for (x, y) in [(100.0, 100.0), (140.0, 100.0), (100.0, 140.0)] {
+        mesh.push(0u8); // edge flag
+        mesh.extend_from_slice(&enc_x(x));
+        mesh.extend_from_slice(&enc_y(y));
+        mesh.extend_from_slice(&[255, 0, 0]); // solid red
+    }
+    let mesh_dict = "/ShadingType 4 /ColorSpace /DeviceRGB \
+        /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 \
+        /Decode [0 612 0 792 0 1 0 1 0 1]";
+    assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+          /Resources << /Shading << /Sh1 5 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", b"/Sh1 sh"),
+        stream_obj(mesh_dict, &mesh),
+    ])
+}
+
+#[test]
+fn hard_stop_at_300_dpi_is_at_most_one_device_pixel_wide() {
+    let scale = 300.0_f32 / 72.0;
+
+    for stop in [0.5_f64, 0.37_f64] {
+        let doc = PdfDocument::open(hard_stop_axial_pdf(stop)).expect("open pdf");
+        let mut opts = PageInterpretOptions::default();
+        opts.shading_scale = Some(scale);
+        let page = zpdf::interpret_page(&doc, 0, opts).expect("interpret");
+
+        // The admitted shading raster must match the 300 DPI page dimensions
+        // (2550×3300) rather than being capped at 768 px on the long side.
+        let mut image_dims = Vec::new();
+        for cmd in &page.display_list.commands {
+            if let RenderCommand::DrawImage(draw) = cmd {
+                let img = page.images.get(draw.image_id).expect("shading image");
+                image_dims.push((img.width, img.height));
+            }
+        }
+        assert_eq!(
+            image_dims,
+            vec![(2550, 3300)],
+            "300 DPI page-size shading must rasterize at full device resolution"
+        );
+
+        let rendered = CpuRenderer::new()
+            .with_fonts(&page.fonts)
+            .with_images(&page.images)
+            .render_display_list(&page.display_list, scale)
+            .expect("render at 300 dpi");
+        assert_eq!((rendered.width, rendered.height), (2550, 3300));
+
+        // Sample the middle scanline and count pixels that are neither pure red
+        // nor pure blue (the transition band across the hard stop).
+        let row = (rendered.height / 2) as usize;
+        let stride = rendered.width as usize * 4;
+        let mut red_count = 0usize;
+        let mut blue_count = 0usize;
+        let mut transition_pixels = 0usize;
+        for x in 0..rendered.width as usize {
+            let o = row * stride + x * 4;
+            let (r, g, b) = (rendered.data[o], rendered.data[o + 1], rendered.data[o + 2]);
+            if r >= 250 && g <= 5 && b <= 5 {
+                red_count += 1;
+            } else if b >= 250 && g <= 5 && r <= 5 {
+                blue_count += 1;
+            } else {
+                transition_pixels += 1;
+            }
+        }
+        assert!(red_count > 500, "expected red side for stop={stop}");
+        assert!(blue_count > 500, "expected blue side for stop={stop}");
+        assert!(
+            transition_pixels <= 1,
+            "hard stop at 300 DPI (stop={stop}) must be at most 1 device px wide, got {transition_pixels}"
+        );
+    }
+}
+
+#[test]
+fn small_mesh_intersects_with_geometry_bounds_instead_of_full_page() {
+    let doc = PdfDocument::open(small_mesh_pdf()).expect("open mesh pdf");
+    let mut opts = PageInterpretOptions::default();
+    opts.shading_scale = Some(1.0);
+    let page = zpdf::interpret_page(&doc, 0, opts).expect("interpret mesh");
+
+    let mut image_dims = Vec::new();
+    for cmd in &page.display_list.commands {
+        if let RenderCommand::DrawImage(draw) = cmd {
+            let img = page.images.get(draw.image_id).expect("mesh image");
+            image_dims.push((img.width, img.height));
+        }
+    }
+    assert_eq!(image_dims.len(), 1);
+    let (w, h) = image_dims[0];
+    assert!(
+        w <= 64 && h <= 64,
+        "40×40 pt mesh on a 612×792 pt page must intersect with mesh bounds, got {w}×{h}"
+    );
+
+    let rendered = CpuRenderer::new()
+        .with_fonts(&page.fonts)
+        .with_images(&page.images)
+        .render_display_list(&page.display_list, 1.0)
+        .expect("render mesh");
+    let px = |x: u32, y_pdf: u32| -> [u8; 4] {
+        let row = rendered.height - 1 - y_pdf;
+        let o = ((row * rendered.width + x) * 4) as usize;
+        [
+            rendered.data[o],
+            rendered.data[o + 1],
+            rendered.data[o + 2],
+            rendered.data[o + 3],
+        ]
+    };
+    let inside = px(110, 110);
+    assert!(
+        inside[0] > 240 && inside[1] < 15 && inside[2] < 15,
+        "mesh interior should be red, got {inside:?}"
+    );
+    let outside = px(300, 300);
+    assert_eq!(
+        outside,
+        [255, 255, 255, 255],
+        "outside mesh should be white"
+    );
+}
+
+#[test]
+fn thumbnail_scale_shrinks_shading_raster_to_device_footprint() {
+    let doc = PdfDocument::open(hard_stop_axial_pdf(0.5)).expect("open pdf");
+    let mut legacy_opts = PageInterpretOptions::default();
+    legacy_opts.shading_scale = None;
+    let legacy = zpdf::interpret_page(&doc, 0, legacy_opts).expect("legacy interpret");
+
+    let mut thumb_opts = PageInterpretOptions::default();
+    thumb_opts.shading_scale = Some(0.25);
+    let thumb = zpdf::interpret_page(&doc, 0, thumb_opts).expect("thumbnail interpret");
+
+    let pixels_of = |page: &zpdf::InterpretedPage| -> u64 {
+        page.display_list
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::DrawImage(d) => page.images.get(d.image_id),
+                _ => None,
+            })
+            .map(|img| u64::from(img.width) * u64::from(img.height))
+            .sum()
+    };
+
+    let legacy_px = pixels_of(&legacy);
+    let thumb_px = pixels_of(&thumb);
+    assert!(
+        thumb_px * 10 < legacy_px,
+        "thumbnail shading raster ({thumb_px} px) should be >10x smaller than legacy 768 px cap ({legacy_px} px)"
+    );
+}
+
+#[test]
+fn shading_raster_respects_pixel_budget_for_extreme_aspect_ratios() {
+    let pdf = assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 2] /Contents 4 0 R \
+          /Resources << /Shading << /Sh1 5 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", b"/Sh1 sh"),
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 600 0] /Extend [true true] \
+          /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>"
+            .to_vec(),
+    ]);
+    let limits = ParseLimits {
+        max_page_pixels: 512,
+        ..ParseLimits::default()
+    };
+    let doc = PdfDocument::open_with_limits(pdf, limits).expect("open pdf");
+    let page = doc.page(0).expect("page 0");
+    let content = doc.page_content_bytes(&page).expect("content");
+    let mut fonts = doc.load_page_fonts(&page);
+    let mut images = ImageCache::new();
+    let dl = ContentInterpreter::new(page.effective_box())
+        .with_document(doc.file(), &page.resources)
+        .with_fonts(&mut fonts)
+        .with_images(&mut images)
+        .with_shading_scale(300.0 / 72.0)
+        .interpret(&content);
+
+    let mut checked = 0usize;
+    for cmd in &dl.commands {
+        if let RenderCommand::DrawImage(draw) = cmd {
+            let img = images.get(draw.image_id).expect("shading image");
+            let px = u64::from(img.width) * u64::from(img.height);
+            assert!(
+                px <= 512,
+                "shading raster {}×{} ({px} px) exceeded max_page_pixels=512",
+                img.width,
+                img.height
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 1);
+}
