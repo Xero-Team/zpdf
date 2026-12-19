@@ -18,8 +18,8 @@ pub struct PageInterpretOptions {
     pub clip_elision_scale: Option<f32>,
     /// Optional destination render scale (device pixels per page-space point)
     /// for capping finer `/SMask` and `/Mask` colour-layer upsampling at the
-    /// draw's device-pixel size. `None` falls back to `image_downscale` when
-    /// set, or full mask resolution otherwise.
+    /// draw's device-pixel size. This can change pixels near colour edges.
+    /// `None` keeps full mask resolution even when `image_downscale` is set.
     pub mask_upsample_scale: Option<f32>,
 }
 impl Default for PageInterpretOptions {

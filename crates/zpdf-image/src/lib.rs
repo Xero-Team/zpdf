@@ -547,11 +547,12 @@ pub fn apply_smask_image(image: &mut DecodedImage, mask: &DecodedImage) {
 /// on both axes, `image` is upsampled at most to `(aw.min(mw).max(image.width),
 /// ah.min(mh).max(image.height))` and the mask plane is area-averaged (box
 /// downscaled) when reduced by 2× or more on either axis.
+/// Returns the cap only when it reduced the upsampling target.
 pub fn apply_smask_image_with_max_size(
     image: &mut DecodedImage,
     mask: &DecodedImage,
     max_size: Option<(u32, u32)>,
-) {
+) -> Option<MaskUpsampleCap> {
     if (mask.width, mask.height) == (image.width, image.height)
         && image.width != 0
         && image.height != 0
@@ -567,7 +568,7 @@ pub fn apply_smask_image_with_max_size(
         }
         image.has_alpha = true;
         image.premultiplied = true;
-        return;
+        return None;
     }
     // The mask is DeviceGray, so its decoded R channel is the gray level.
     let alpha: Vec<u8> = mask
@@ -577,7 +578,7 @@ pub fn apply_smask_image_with_max_size(
         .iter()
         .map(|px| px[0])
         .collect();
-    fold_alpha_plane_with_max_size(image, &alpha, mask.width, mask.height, max_size);
+    fold_alpha_plane_with_max_size(image, &alpha, mask.width, mask.height, max_size)
 }
 
 /// The `/Matte` array of a soft-mask stream dictionary: the colour (in the
@@ -615,19 +616,20 @@ pub fn apply_smask_image_with_matte(
 
 /// Like [`apply_smask_image_with_matte`], capping finer-mask upsampling at
 /// `max_size` when no `/Matte` applies (see [`apply_smask_image_with_max_size`]).
+/// Returns the applied cap. A usable matte always keeps the native colour
+/// dimensions, independently of the requested size, and returns `None`.
 pub fn apply_smask_image_with_matte_and_max_size(
     image: &mut DecodedImage,
     mask: &DecodedImage,
     matte: Option<&[f64]>,
     colorspace: Option<&ResolvedColorSpace>,
     max_size: Option<(u32, u32)>,
-) {
+) -> Option<MaskUpsampleCap> {
     let Some(matte) = matte.and_then(|matte| matte_to_rgb(matte, colorspace)) else {
-        apply_smask_image_with_max_size(image, mask, max_size);
-        return;
+        return apply_smask_image_with_max_size(image, mask, max_size);
     };
     if image.width == 0 || image.height == 0 || mask.width == 0 || mask.height == 0 {
-        return;
+        return None;
     }
     let alpha: Vec<u8> = mask
         .data
@@ -655,6 +657,7 @@ pub fn apply_smask_image_with_matte_and_max_size(
     }
     image.has_alpha = true;
     image.premultiplied = true;
+    None
 }
 
 /// Convert a `/Matte` colour to 8-bit RGB through the parent colour space.
@@ -738,6 +741,7 @@ pub fn apply_stencil_mask_with_limits(
 
 /// Like [`apply_stencil_mask_with_limits`], capping any finer-mask upsampling
 /// of `image` at `max_size` (typically the draw's device-pixel footprint).
+/// Returns the cap only when it reduced the upsampling target.
 pub fn apply_stencil_mask_with_limits_and_max_size(
     image: &mut DecodedImage,
     mask_data: &[u8],
@@ -746,34 +750,18 @@ pub fn apply_stencil_mask_with_limits_and_max_size(
     invert: bool,
     limits: &ParseLimits,
     max_size: Option<(u32, u32)>,
-) {
+) -> Option<MaskUpsampleCap> {
     if (mask_width as u64).saturating_mul(mask_height as u64) > limits.max_image_pixels {
         tracing::warn!(
             "/Mask stencil {mask_width}x{mask_height} exceeds the {}-pixel limit, ignored",
             limits.max_image_pixels
         );
-        return;
+        return None;
     }
     if image.width == 0 || image.height == 0 || mask_width == 0 || mask_height == 0 {
-        return;
+        return None;
     }
-    // Upsample the colour layer when the stencil mask is finer on both axes,
-    // capped at `max_size` when supplied.
-    if mask_width >= image.width
-        && mask_height >= image.height
-        && (mask_width, mask_height) != (image.width, image.height)
-    {
-        let (tw, th) = capped_mask_upsample_target(
-            image.width,
-            image.height,
-            mask_width,
-            mask_height,
-            max_size,
-        );
-        if (tw, th) != (image.width, image.height) {
-            upsample_rgba(image, tw, th);
-        }
-    }
+    let cap = upsample_for_mask(image, mask_width, mask_height, max_size);
     let row_bytes = (mask_width as usize).div_ceil(8);
     if (mask_width, mask_height) == (image.width, image.height) {
         for (index, px) in image.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -792,7 +780,7 @@ pub fn apply_stencil_mask_with_limits_and_max_size(
         }
         image.has_alpha = true;
         image.premultiplied = true;
-        return;
+        return cap;
     }
     // When downscaling a high-resolution 1-bpc stencil by 2× or more on either
     // axis, box-average packed bits directly without allocating a full-size
@@ -815,11 +803,11 @@ pub fn apply_stencil_mask_with_limits_and_max_size(
         }
         image.has_alpha = true;
         image.premultiplied = true;
-        return;
+        return cap;
     }
     let Some(alpha_len) = (mask_width as usize).checked_mul(mask_height as usize) else {
         tracing::warn!("/Mask stencil dimensions exceed addressable memory, ignored");
-        return;
+        return None;
     };
     let mut alpha = Vec::with_capacity(alpha_len);
     for row in 0..mask_height as usize {
@@ -834,7 +822,8 @@ pub fn apply_stencil_mask_with_limits_and_max_size(
             alpha.push(if masked { 0 } else { 255 });
         }
     }
-    fold_alpha_plane_with_max_size(image, &alpha, mask_width, mask_height, max_size);
+    apply_alpha_plane(image, &alpha, mask_width, mask_height);
+    cap
 }
 
 /// An ImageMask's (or `/Mask` stencil's) `/Decode [1 0]` inverts which sample
@@ -2408,22 +2397,49 @@ fn cmyk_to_rgb(comps: &[u8; 4]) -> [u8; 3] {
     ]
 }
 
-/// Target dimensions when upsampling a colour layer (`iw × ih`) toward a
-/// finer mask (`aw × ah`), capped by an optional device-pixel footprint
-/// `max_size` (`min(mask_size, device_size)` per axis, never below the colour
-/// layer's native size).
-#[inline]
-fn capped_mask_upsample_target(
-    iw: u32,
-    ih: u32,
+/// The original dimensions of a colour layer and finer mask whose upsampling
+/// was limited by the draw's device footprint.
+#[derive(Clone, Copy, Debug)]
+pub struct MaskUpsampleCap {
+    native: (u32, u32),
+    mask: (u32, u32),
+}
+
+impl MaskUpsampleCap {
+    /// Recompute the effective target for another draw of the same image.
+    /// A missing or empty footprint requests full mask resolution.
+    pub fn target_size(self, max_size: Option<(u32, u32)>) -> (u32, u32) {
+        match max_size {
+            Some((w, h)) if w > 0 && h > 0 => (
+                w.clamp(self.native.0, self.mask.0),
+                h.clamp(self.native.1, self.mask.1),
+            ),
+            _ => self.mask,
+        }
+    }
+}
+
+/// Upsample only when the mask is at least as fine on both axes. Return
+/// the original bounds only if this draw actually used a smaller target.
+fn upsample_for_mask(
+    image: &mut DecodedImage,
     aw: u32,
     ah: u32,
     max_size: Option<(u32, u32)>,
-) -> (u32, u32) {
-    match max_size.filter(|&(mw, mh)| mw > 0 && mh > 0) {
-        Some((mw, mh)) => (aw.min(mw).max(iw), ah.min(mh).max(ih)),
-        None => (aw, ah),
+) -> Option<MaskUpsampleCap> {
+    let native = (image.width, image.height);
+    if aw < image.width || ah < image.height || (aw, ah) == native {
+        return None;
     }
+    let cap = MaskUpsampleCap {
+        native,
+        mask: (aw, ah),
+    };
+    let target = cap.target_size(max_size);
+    if target != native {
+        upsample_rgba(image, target.0, target.1);
+    }
+    (target != cap.mask && (image.width, image.height) == target).then_some(cap)
 }
 
 /// Fold an 8-bit alpha plane into `image`, bilinearly resampling when the
@@ -2441,26 +2457,21 @@ fn fold_alpha_plane_with_max_size(
     aw: u32,
     ah: u32,
     max_size: Option<(u32, u32)>,
-) {
+) -> Option<MaskUpsampleCap> {
     if image.width == 0 || image.height == 0 || aw == 0 || ah == 0 {
-        return;
+        return None;
     }
     // Public callers can supply an incomplete mask. Its declared dimensions
     // alone must not authorize allocating a larger colour image.
     if u64::from(aw) * u64::from(ah) > alpha.len() as u64 {
-        return;
+        return None;
     }
-    // A mask finer than its image on both axes (MRC scans: a low-res colour
-    // layer under a high-res text mask) keeps its own resolution up to
-    // `max_size`; shrinking below the colour layer would erase the text shapes.
-    // The upsampled image never exceeds the mask's dimensions, which already
-    // passed the decode pixel limit.
-    if aw >= image.width && ah >= image.height && (aw, ah) != (image.width, image.height) {
-        let (tw, th) = capped_mask_upsample_target(image.width, image.height, aw, ah, max_size);
-        if (tw, th) != (image.width, image.height) {
-            upsample_rgba(image, tw, th);
-        }
-    }
+    let cap = upsample_for_mask(image, aw, ah, max_size);
+    apply_alpha_plane(image, alpha, aw, ah);
+    cap
+}
+
+fn apply_alpha_plane(image: &mut DecodedImage, alpha: &[u8], aw: u32, ah: u32) {
     let resampled;
     let plane: &[u8] = if (aw, ah) == (image.width, image.height) {
         alpha
@@ -3303,7 +3314,9 @@ mod tests {
 
         // Device size 4×4 caps upsampling at 4×4 (between colour 2×2 and mask 16×16).
         let mut capped = decode_image_xobject(&[255, 0, 0].repeat(4), &dict).unwrap();
-        apply_smask_image_with_max_size(&mut capped, &mask, Some((4, 4)));
+        let cap = apply_smask_image_with_max_size(&mut capped, &mask, Some((4, 4))).unwrap();
+        assert_eq!(cap.target_size(Some((1, 32))), (2, 16));
+        assert_eq!(cap.target_size(None), (16, 16));
         assert_eq!((capped.width, capped.height), (4, 4));
         // Top-left cell averages 8 opaque + 8 transparent mask pixels -> ~128 alpha.
         assert!((pixel(&capped, 0)[3] as i32 - 128).abs() <= 1);
@@ -3311,13 +3324,22 @@ mod tests {
 
         // Device size smaller than colour layer never shrinks below colour size (2×2).
         let mut tiny_cap = decode_image_xobject(&[255, 0, 0].repeat(4), &dict).unwrap();
-        apply_smask_image_with_max_size(&mut tiny_cap, &mask, Some((1, 1)));
+        // A one-component matte cannot be used with an RGB parent. The
+        // ordinary mask fold still reports a cap, even at the native size.
+        assert!(apply_smask_image_with_matte_and_max_size(
+            &mut tiny_cap,
+            &mask,
+            Some(&[1.0]),
+            Some(&ResolvedColorSpace::Rgb),
+            Some((1, 1)),
+        )
+        .is_some());
         assert_eq!((tiny_cap.width, tiny_cap.height), (2, 2));
         assert!(pixel(&tiny_cap, 0)[3] > 0);
 
         // Device size >= mask size preserves full 16×16 mask resolution.
         let mut high_dpi = decode_image_xobject(&[255, 0, 0].repeat(4), &dict).unwrap();
-        apply_smask_image_with_max_size(&mut high_dpi, &mask, Some((32, 32)));
+        assert!(apply_smask_image_with_max_size(&mut high_dpi, &mask, Some((32, 32))).is_none());
         assert_eq!((high_dpi.width, high_dpi.height), (16, 16));
     }
 

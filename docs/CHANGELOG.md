@@ -12,6 +12,10 @@
   `ContentInterpreter::with_mask_upsample_scale`, and
   `PageInterpretOptions::mask_upsample_scale` (preserving the existing public
   `apply_smask_image` and `apply_stencil_mask` signatures). (#170)
+  - Mask capping requires an explicit scale. Image downscaling alone still
+    averages premultiplied pixels at full mask resolution. A different mask
+    target uses the original samples and counts the first capped copy against
+    the per-image cache budget.
   - Uses integer area-averaging (`box_downscale_alpha` /
     `box_downscale_stencil_bits`) when reducing high-resolution MRC masks by 2×
     or more on either axis so thin strokes keep their coverage without

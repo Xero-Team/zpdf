@@ -7,7 +7,7 @@ use std::io::Write;
 
 use zpdf::cpu::CpuRenderer;
 use zpdf::display_list::RenderCommand;
-use zpdf::{PageInterpretOptions, PdfDocument, RenderBackend};
+use zpdf::{DecodedImage, InterpretedPage, PageInterpretOptions, PdfDocument, RenderBackend};
 
 fn assemble(objs: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
@@ -78,6 +78,10 @@ fn mrc_stencil_pdf(content: &[u8]) -> Vec<u8> {
          /BitsPerComponent 1 /Filter /FlateDecode",
         &flate(&stencil),
     );
+    masked_pdf(content, color_obj, mask_obj)
+}
+
+fn masked_pdf(content: &[u8], color_obj: Vec<u8>, mask_obj: Vec<u8>) -> Vec<u8> {
     assemble(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -88,6 +92,154 @@ fn mrc_stencil_pdf(content: &[u8]) -> Vec<u8> {
         color_obj,
         mask_obj,
     ])
+}
+
+fn stencil_page(
+    content: &[u8],
+    rgb: &[u8],
+    mask_size: (u32, u32),
+    bits: &[u8],
+    options: PageInterpretOptions,
+) -> InterpretedPage {
+    let color = stream_obj(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height 1 /ColorSpace /DeviceRGB \
+             /BitsPerComponent 8 /Mask 6 0 R",
+            rgb.len() / 3
+        ),
+        rgb,
+    );
+    let mask = stream_obj(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ImageMask true /BitsPerComponent 1",
+            mask_size.0, mask_size.1
+        ),
+        bits,
+    );
+    let doc = PdfDocument::open(masked_pdf(content, color, mask)).unwrap();
+    zpdf::interpret_page(&doc, 0, options).unwrap()
+}
+
+fn drawn_images(page: &InterpretedPage) -> Vec<&DecodedImage> {
+    page.display_list
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            RenderCommand::DrawImage(draw) => Some(page.images.get(draw.image_id).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn finer_soft_mask_with_matte_reuses_the_native_image() {
+    let color = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /SMask 6 0 R",
+        &[200; 12],
+    );
+    let mask = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray \
+         /BitsPerComponent 8 /Matte [1 1 1]",
+        &[128; 16],
+    );
+    let doc = PdfDocument::open(masked_pdf(
+        b"3 0 0 3 0 0 cm /Im1 Do /Im1 Do /Im1 Do /Im1 Do",
+        color,
+        mask,
+    ))
+    .unwrap();
+    for scale in [None, Some(1.0)] {
+        let mut options = PageInterpretOptions::default();
+        options.mask_upsample_scale = scale;
+        let page = zpdf::interpret_page(&doc, 0, options).unwrap();
+        let draws = drawn_images(&page);
+        assert_eq!(draws.len(), 4);
+        assert_eq!((draws[0].width, draws[0].height), (2, 2));
+        assert_eq!(draws[0].data[3], 128);
+        assert_eq!(page.images.len(), 1);
+    }
+}
+
+#[test]
+fn image_downscale_alone_averages_premultiplied_colors() {
+    let mut options = PageInterpretOptions::default();
+    options.image_downscale = Some(1.0);
+    let draw = |options| {
+        stencil_page(
+            b"2 0 0 1 0 0 cm /Im1 Do",
+            &[255, 0, 0, 0, 0, 255],
+            (8, 1),
+            &[0xCF],
+            options,
+        )
+    };
+    let exact = draw(options);
+    assert_eq!(&drawn_images(&exact)[0].data[..4], &[96, 0, 32, 128]);
+    options.mask_upsample_scale = Some(1.0);
+    let capped = draw(options);
+    assert_eq!(&drawn_images(&capped)[0].data[..4], &[128, 0, 0, 128]);
+}
+
+#[test]
+fn smaller_draw_filters_the_original_mask_once() {
+    let mut options = PageInterpretOptions::default();
+    options.mask_upsample_scale = Some(1.0);
+    for downscale in [None, Some(1.0)] {
+        options.image_downscale = downscale;
+        let page = stencil_page(
+            b"q 3 0 0 3 4 4 cm /Im1 Do Q /Im1 Do",
+            &[0; 3],
+            (8, 8),
+            &[0xDB; 8],
+            options,
+        );
+        let draws = drawn_images(&page);
+        assert_eq!(draws.len(), 2);
+        assert_eq!((draws[0].width, draws[0].height), (3, 3));
+        // Two of the eight bits paint. Refiltering the 3x3 copy gives alpha 99
+        // instead of 64, whether the CPU or the interpreter does the filtering.
+        let rendered = CpuRenderer::new()
+            .with_images(&page.images)
+            .render_display_list(&page.display_list, 1.0)
+            .unwrap();
+        let bottom_left = (rendered.height - 1) as usize * rendered.width as usize * 4;
+        assert_eq!(
+            &rendered.data[bottom_left..bottom_left + 4],
+            &[191, 191, 191, 255]
+        );
+    }
+}
+
+#[test]
+fn equivalent_clamped_mask_targets_share_one_copy() {
+    let mut options = PageInterpretOptions::default();
+    options.mask_upsample_scale = Some(1.0);
+    for (width, expected) in [(16, 8), (1, 2)] {
+        let content = format!("{width} 0 0 3 0 0 cm /Im1 Do /Im1 Do");
+        let page = stencil_page(content.as_bytes(), &[0; 6], (8, 8), &[0xDB; 8], options);
+        let draws = drawn_images(&page);
+        assert_eq!(draws.len(), 2);
+        assert_eq!((draws[0].width, draws[0].height), (expected, 3));
+        assert_eq!(page.images.len(), 1);
+    }
+}
+
+#[test]
+fn promoting_a_capped_mask_counts_the_first_copy_against_the_source_budget() {
+    let mut options = PageInterpretOptions::default();
+    options.mask_upsample_scale = Some(1.0);
+    options.image_downscale = Some(1.0);
+    let page = stencil_page(
+        b"q 9 0 0 9 0 0 cm /Im1 Do Q q 10 0 0 4 0 0 cm /Im1 Do Q 10 0 0 10 0 0 cm /Im1 Do",
+        &[0; 3],
+        (10, 10),
+        &[0; 20],
+        options,
+    );
+    assert_eq!(drawn_images(&page).len(), 3);
+    // The initial 9x9 copy leaves no room for a 10x4 copy beside the source.
+    assert_eq!(page.images.bytes_used(), (9 * 9 + 10 * 10) * 4);
 }
 
 #[test]

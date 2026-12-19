@@ -5,7 +5,7 @@ use zpdf_core::{Matrix, ObjectId, ParseLimits, PdfDict, PdfObject, Point, Rect};
 use zpdf_display_list::*;
 use zpdf_document::page::ResourceDict;
 use zpdf_font::FontCache;
-use zpdf_image::ImageCache;
+use zpdf_image::{ImageCache, MaskUpsampleCap};
 use zpdf_parser::PdfFile;
 
 use crate::stats::InterpretStats;
@@ -118,9 +118,7 @@ pub struct ContentInterpreter<'a> {
     /// keeps all clip commands (scale-independent display list).
     clip_elision_scale: f32,
     /// Destination render scale (device pixels per page-space point) for
-    /// [`Self::with_mask_upsample_scale`]; `0.0` falls back to
-    /// `image_downscale_scale` (or uncapped full mask resolution when both are
-    /// `0.0`).
+    /// [`Self::with_mask_upsample_scale`]. Zero disables the cap.
     mask_upsample_scale: f32,
     rejected_image_objects: HashSet<ObjectId>,
     /// Built shadings (256-entry LUT + parsed functions) cached by object id, so a
@@ -434,11 +432,9 @@ struct ImageSource {
     /// The source is in the image cache; draws without a cached footprint
     /// use it, and the CPU backend filters it on draw.
     unfiltered: bool,
-    /// True when the stored image came from a finer `/SMask` or `/Mask` whose
-    /// upsampling was capped to a draw's device footprint below full mask
-    /// resolution. A later draw needing a larger footprint bypasses reuse and
-    /// decodes once more at full mask resolution.
-    mask_capped: bool,
+    /// Original dimensions when a draw limited finer-mask upsampling. Only
+    /// draws with the same effective target can reuse this source.
+    mask_cap: Option<MaskUpsampleCap>,
     /// The decoded pixels, kept from the second decode on so that further
     /// footprints need no decode. Counted against the image byte limit.
     retained: Option<zpdf_image::DecodedImage>,
@@ -2217,9 +2213,9 @@ impl<'a> ContentInterpreter<'a> {
     /// At high DPI (where the device footprint meets or exceeds the mask),
     /// output is unchanged; at low DPI (e.g. 72 dpi MRC scans with 1/4-res
     /// colour under high-res JBIG2 masks), this avoids upsampling millions of
-    /// RGBA pixels only to box-downscale them immediately afterward. Default
-    /// `0.0` falls back to [`Self::with_image_downscale`] when set, or full
-    /// mask resolution otherwise.
+    /// RGBA pixels only to box-downscale them immediately afterward. Averaging
+    /// the mask before premultiplication can change pixels near colour edges.
+    /// The default `0.0` disables the cap even with [`Self::with_image_downscale`].
     pub fn with_mask_upsample_scale(mut self, render_scale: f32) -> Self {
         self.mask_upsample_scale = if render_scale.is_finite() && render_scale > 0.0 {
             render_scale
@@ -6001,7 +5997,7 @@ impl<'a> ContentInterpreter<'a> {
                             decodes: 1,
                             filtered_bytes: 0,
                             unfiltered: false,
-                            mask_capped: false,
+                            mask_cap: None,
                             retained: None,
                         },
                     );
@@ -6047,7 +6043,7 @@ impl<'a> ContentInterpreter<'a> {
         //
         // On the first decode of an XObject, cap finer-mask upsampling at the
         // draw's device-pixel size. If a later draw on the same page needs a
-        // larger footprint (`image_sources` already has an entry), decode at
+        // different mask target (`image_sources` already has an entry), decode at
         // full mask resolution once so the retained source serves all sizes
         // without ever decoding a third time.
         let max_mask_size = if !embed_type3_inline && !self.image_sources.contains_key(&obj_id) {
@@ -6055,7 +6051,7 @@ impl<'a> ContentInterpreter<'a> {
         } else {
             None
         };
-        let mask_capped = if let Some(smask_ref) = smask_ref {
+        let mask_cap = if let Some(smask_ref) = smask_ref {
             fold_soft_mask(
                 &mut image,
                 smask_ref,
@@ -6075,7 +6071,7 @@ impl<'a> ContentInterpreter<'a> {
                 &mut self.stats.diagnostics,
             )
         } else {
-            false
+            None
         };
 
         if embed_type3_inline {
@@ -6115,8 +6111,7 @@ impl<'a> ContentInterpreter<'a> {
             return;
         }
         // Insert once and remember the id so repeat draws skip the decode above.
-        let Some(image_id) =
-            self.store_decoded_image(obj_id, image, &transform, intent, mask_capped)
+        let Some(image_id) = self.store_decoded_image(obj_id, image, &transform, intent, mask_cap)
         else {
             self.rejected_image_objects.insert(obj_id);
             return;
@@ -6165,14 +6160,10 @@ impl<'a> ContentInterpreter<'a> {
     /// Device-pixel extent of a unit-square image draw under `transform` for
     /// capping finer-mask upsampling, or `None` when no target scale is active.
     fn mask_device_size(&self, transform: &Matrix) -> Option<(u32, u32)> {
-        let scale = if self.mask_upsample_scale > 0.0 {
-            self.mask_upsample_scale
-        } else if self.image_downscale_scale > 0.0 {
-            self.image_downscale_scale
-        } else {
+        if self.mask_upsample_scale <= 0.0 {
             return None;
-        };
-        let s = f64::from(scale);
+        }
+        let s = f64::from(self.mask_upsample_scale);
         let dev_w = (transform.a.hypot(transform.b) * s).ceil();
         let dev_h = (transform.c.hypot(transform.d) * s).ceil();
         if !dev_w.is_finite() || !dev_h.is_finite() || dev_w <= 0.0 || dev_h <= 0.0 {
@@ -6184,15 +6175,20 @@ impl<'a> ContentInterpreter<'a> {
         ))
     }
 
+    /// A smaller target would filter an already reduced mask a second time.
+    /// Compare the same clamped dimensions as the original fold on both paths.
+    fn mask_target_matches(&self, source: &ImageSource, transform: &Matrix) -> bool {
+        source.mask_cap.is_none_or(|cap| {
+            cap.target_size(self.mask_device_size(transform)) == (source.width, source.height)
+        })
+    }
+
     /// The cached copy of an image XObject this draw can use: its footprint,
     /// or the source once the source is in the image cache.
     fn stored_image(&self, obj_id: ObjectId, transform: &Matrix) -> Option<zpdf_image::ImageId> {
         let source = self.image_sources.get(&obj_id)?;
-        if source.mask_capped {
-            let needed = self.mask_device_size(transform)?;
-            if needed.0 > source.width || needed.1 > source.height {
-                return None;
-            }
+        if !self.mask_target_matches(source, transform) {
+            return None;
         }
         let (width, height) = self.image_footprint(transform, source.width, source.height);
         if let Some(&image_id) = self.image_obj_cache.get(&(obj_id, width, height)) {
@@ -6217,7 +6213,7 @@ impl<'a> ContentInterpreter<'a> {
         image: zpdf_image::DecodedImage,
         transform: &Matrix,
         intent: zpdf_color::RenderIntent,
-        mask_capped: bool,
+        mask_cap: Option<MaskUpsampleCap>,
     ) -> Option<zpdf_image::ImageId> {
         let (width, height) = (image.width, image.height);
         let bytes = u64::try_from(image.data.capacity()).unwrap_or(u64::MAX);
@@ -6227,10 +6223,14 @@ impl<'a> ContentInterpreter<'a> {
             Some(source) if (source.width, source.height) == (width, height) => {
                 (source.decodes.saturating_add(1), source.filtered_bytes)
             }
-            Some(source) if source.mask_capped && !mask_capped => {
-                // Re-decoded at full mask resolution for a larger draw; count
-                // as the second decode so this full source can be retained.
-                (source.decodes.saturating_add(1), source.filtered_bytes)
+            Some(source) if source.mask_cap.is_some() && mask_cap.is_none() => {
+                // The first draw still references its capped pixels. Once we
+                // promote to full resolution they count as a filtered copy.
+                let mut copies = source.filtered_bytes;
+                if source.unfiltered {
+                    copies = copies.saturating_add(source.bytes);
+                }
+                (source.decodes.saturating_add(1), copies)
             }
             _ => (1, 0),
         };
@@ -6244,7 +6244,7 @@ impl<'a> ContentInterpreter<'a> {
                 decodes,
                 filtered_bytes,
                 unfiltered: false,
-                mask_capped,
+                mask_cap,
                 retained: None,
             },
         );
@@ -6290,14 +6290,8 @@ impl<'a> ContentInterpreter<'a> {
         let Some(source) = self.image_sources.get(&obj_id) else {
             return Stored::NeedsDecode;
         };
-        if source.mask_capped {
-            let needs_larger = match self.mask_device_size(transform) {
-                Some((dw, dh)) => dw > source.width || dh > source.height,
-                None => true,
-            };
-            if needs_larger {
-                return Stored::NeedsDecode;
-            }
+        if !self.mask_target_matches(source, transform) {
+            return Stored::NeedsDecode;
         }
         let Some(pixels) = &source.retained else {
             if source.decodes >= 2 {
@@ -12736,8 +12730,7 @@ fn parse_image_function(
 /// `colorspace` is the image's resolved colour space, which a `/Matte` colour
 /// is given in (`None`: inferred from its component count).
 ///
-/// Returns `true` when `max_size` capped a finer mask below full mask
-/// resolution.
+/// Returns the applied cap for cache reuse across draws.
 fn fold_soft_mask(
     image: &mut zpdf_image::DecodedImage,
     smask_ref: zpdf_core::ObjectId,
@@ -12746,19 +12739,19 @@ fn fold_soft_mask(
     limits: &ParseLimits,
     max_size: Option<(u32, u32)>,
     diagnostics: &mut zpdf_core::ProcessingDiagnostics,
-) -> bool {
+) -> Option<MaskUpsampleCap> {
     let obj = match file.resolve_shared(smask_ref) {
         Ok(o) => o,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return false;
+            return None;
         }
     };
     let stream = match obj.as_stream() {
         Ok(s) => s,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return false;
+            return None;
         }
     };
     let data = match file.resolve_stream_data_shared(smask_ref) {
@@ -12766,7 +12759,7 @@ fn fold_soft_mask(
         Err(e) => {
             diagnostics.record_decode_failure(&e);
             tracing::warn!("failed to decode /SMask stream: {e}");
-            return false;
+            return None;
         }
     };
     let dict = resolve_image_metadata(file, &stream.dict);
@@ -12782,22 +12775,18 @@ fn fold_soft_mask(
         // the matte colour.
         Ok(mask) => {
             let matte = zpdf_image::smask_matte(&dict);
-            let finer_mask = mask.width >= image.width
-                && mask.height >= image.height
-                && (mask.width, mask.height) != (image.width, image.height);
             zpdf_image::apply_smask_image_with_matte_and_max_size(
                 image,
                 &mask,
                 matte.as_deref(),
                 colorspace,
                 max_size,
-            );
-            finer_mask && (image.width < mask.width || image.height < mask.height)
+            )
         }
         Err(e) => {
             diagnostics.record_decode_failure(&e);
             tracing::warn!("failed to decode /SMask image: {e}");
-            false
+            None
         }
     }
 }
@@ -12805,8 +12794,7 @@ fn fold_soft_mask(
 /// Decode a `/Mask` stencil stream (1 bpc; sample 1 = masked out, `/Decode
 /// [1 0]` inverts) and fold it into `image` as premultiplied alpha.
 ///
-/// Returns `true` when `max_size` capped a finer stencil mask below full mask
-/// resolution.
+/// Returns the applied cap for cache reuse across draws.
 fn fold_stencil_mask(
     image: &mut zpdf_image::DecodedImage,
     mask_ref: zpdf_core::ObjectId,
@@ -12814,20 +12802,20 @@ fn fold_stencil_mask(
     limits: &ParseLimits,
     max_size: Option<(u32, u32)>,
     diagnostics: &mut zpdf_core::ProcessingDiagnostics,
-) -> bool {
+) -> Option<MaskUpsampleCap> {
     let obj = match file.resolve_shared(mask_ref) {
         Ok(o) => o,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return false;
+            return None;
         }
     };
     let stream = match obj.as_stream() {
         Ok(s) => s,
-        Err(_) if matches!(*obj, PdfObject::Array(_)) => return false,
+        Err(_) if matches!(*obj, PdfObject::Array(_)) => return None,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return false;
+            return None;
         }
     };
     let data = match file.resolve_stream_data_shared(mask_ref) {
@@ -12835,7 +12823,7 @@ fn fold_stencil_mask(
         Err(e) => {
             diagnostics.record_decode_failure(&e);
             tracing::warn!("failed to decode /Mask stencil stream: {e}");
-            return false;
+            return None;
         }
     };
     let dict = resolve_image_metadata(file, &stream.dict);
@@ -12843,20 +12831,16 @@ fn fold_stencil_mask(
     let height = dict.get_i64("Height").unwrap_or(0) as u32;
     if width == 0 || height == 0 {
         diagnostics.malformed_content = diagnostics.malformed_content.saturating_add(1);
-        return false;
+        return None;
     }
     if u64::from(width) * u64::from(height) > limits.max_image_pixels {
         diagnostics.resource_limit_reached = true;
-        return false;
+        return None;
     }
-    let finer_mask = width >= image.width
-        && height >= image.height
-        && (width, height) != (image.width, image.height);
     let invert = zpdf_image::mask_decode_inverts(&dict);
     zpdf_image::apply_stencil_mask_with_limits_and_max_size(
         image, &data, width, height, invert, limits, max_size,
-    );
-    finer_mask && (image.width < width || image.height < height)
+    )
 }
 
 /// Expand the abbreviated keys/values of an inline-image parameter dict to their
