@@ -260,6 +260,24 @@
   substitute glyphs), while keeping active clips/masks in page space outside
   transformed elements. (#179)
 
+### Content & Graphics State (`zpdf-content`)
+
+- Apply ExtGState `/TR` and `/TR2` transfer functions (ISO 32000-1 §10.5,
+  Table 58) at paint time to solid fills/strokes, text, shadings, tiling
+  patterns, and images. (#167)
+  - Supports `/Identity`, `/Default` (on `/TR2`, which takes precedence over
+    `/TR` when both are present), single 1-in functions, and 4-element
+    per-channel function arrays. Indirect graphics states and inline entries
+    referencing a transfer function reuse 256-entry RGB lookup tables within
+    the page content cache budget. Page diagnostics identify function streams
+    that failed to decode or exceeded the configured limit.
+  - Preserves premultiplied alpha invariants on transparent pixels, keeps
+    overprint colorants and output intents unchanged, and reuses image sources
+    and Type 3 bitmaps only with matching transfers. Type 3 text replacement
+    checks the final painted color.
+  - Changing the page transfer reuses the same soft mask while colored tiling
+    patterns keep separate cells for different transfers.
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new
