@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Content & Shading (`zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
+
+- Size shading rasters (`sh` and `PatternType 2` shading patterns, ISO 32000-1
+  §8.7.4) from the target render scale via `ContentInterpreter::with_shading_scale`
+  and `PageInterpretOptions::shading_scale`, wired through `zpdf-cli`, `zpdf-wasm`,
+  and `zpdf-benches`. (#163)
+  - Replaces the hardcoded 768 px long-side cap with device-pixel resolution
+    capped by the configured raster pixel budget (`max_page_pixels`,
+    `max_image_pixels`, and `MAX_RASTER_PIXELS`) and an 8192 px per-side ceiling,
+    keeping hard colour stops at 300 DPI at most 1 device pixel wide while
+    shrinking thumbnail shading rasters to their device footprint.
+  - Intersects shading raster regions with the visible clip/page box and
+    `ShadingDef::finite_geometry_bounds()` (meshes and non-extended radial
+    shadings) so small meshes no longer rasterize across the full clip or page.
+
 ### Writer (`zpdf-writer`)
 
 - Add `/Info` document metadata support to `DocumentBuilder` via the new

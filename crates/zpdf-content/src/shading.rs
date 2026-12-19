@@ -11,7 +11,7 @@ use zpdf_core::{Matrix, Rect};
 /// Public `rasterize` callers may supply dimensions directly. Keep a single
 /// shading allocation within the core page-pixel budget and reject arithmetic
 /// overflow before constructing the RGBA buffer.
-const MAX_RASTER_PIXELS: u64 = 64_000_000;
+pub(crate) const MAX_RASTER_PIXELS: u64 = 64_000_000;
 
 #[derive(Debug, Clone)]
 pub struct ShadingDef {
