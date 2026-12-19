@@ -1,11 +1,10 @@
 //! Regression tests for Issue #169: reduced-resolution JPEG 2000 decoding for
 //! small draws (`DecodeSettings::target_resolution`).
 
-#![cfg(feature = "cpu-render")]
-
-use zpdf::cpu::CpuRenderer;
 use zpdf::display_list::RenderCommand;
-use zpdf::{PageInterpretOptions, PdfDocument, RenderBackend};
+#[cfg(feature = "cpu-render")]
+use zpdf::{cpu::CpuRenderer, RenderBackend};
+use zpdf::{PageInterpretOptions, ParseLimits, PdfDocument};
 
 const LARGE_RGB_JP2: &[u8] = include_bytes!("../../zpdf-image/tests/fixtures/large_rgb.jp2");
 
@@ -38,11 +37,15 @@ fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
 }
 
 fn jpx_page_pdf(media_box: &str, content: &[u8]) -> Vec<u8> {
+    jpx_pdf(media_box, content, "/Width 1024 /Height 1024", None)
+}
+
+fn jpx_pdf(media_box: &str, content: &[u8], metadata: &str, mask: Option<Vec<u8>>) -> Vec<u8> {
     let img_obj = stream_obj(
-        "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /Filter /JPXDecode",
+        &format!("/Type /XObject /Subtype /Image {metadata} /Filter /JPXDecode"),
         LARGE_RGB_JP2,
     );
-    assemble(&[
+    let mut objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!(
@@ -52,9 +55,111 @@ fn jpx_page_pdf(media_box: &str, content: &[u8]) -> Vec<u8> {
         .into_bytes(),
         stream_obj("", content),
         img_obj,
-    ])
+    ];
+    objects.extend(mask);
+    assemble(&objects)
 }
 
+fn draw_sizes(pdf: Vec<u8>, limits: ParseLimits) -> Vec<(u32, u32)> {
+    let doc = PdfDocument::open_with_limits(pdf, limits).unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.image_downscale = Some(1.0);
+    let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+    page.ensure_complete().unwrap();
+    dimensions(&page)
+}
+
+fn drawn_images(
+    page: &zpdf::InterpretedPage,
+) -> impl DoubleEndedIterator<Item = &zpdf::DecodedImage> {
+    page.display_list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            RenderCommand::DrawImage(d) => page.images.get(d.image_id),
+            _ => None,
+        })
+}
+
+fn dimensions(page: &zpdf::InterpretedPage) -> Vec<(u32, u32)> {
+    drawn_images(page)
+        .map(|image| (image.width, image.height))
+        .collect()
+}
+
+#[test]
+fn stale_jpx_dictionary_does_not_make_the_thumbnail_permanent() {
+    let pdf = jpx_pdf(
+        "0 0 1024 1024",
+        b"q 128 0 0 128 0 0 cm /Im0 Do Q q 1024 0 0 1024 0 0 cm /Im0 Do Q",
+        "/Width 1 /Height 1",
+        None,
+    );
+    assert_eq!(
+        draw_sizes(pdf, ParseLimits::default()),
+        [(128, 128), (1024, 1024)]
+    );
+}
+
+#[test]
+fn jpx_external_smask_preserves_full_size_colour_detail() {
+    let mask = stream_obj(
+        "/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &vec![128; 1024 * 1024],
+    );
+    let pdf = jpx_pdf(
+        "0 0 1024 1024",
+        b"q 512 0 0 512 0 0 cm /Im0 Do Q q 1024 0 0 1024 0 0 cm /Im0 Do Q",
+        "/Width 1024 /Height 1024 /SMask 6 0 R",
+        Some(mask),
+    );
+    let doc = PdfDocument::open(pdf).unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.image_downscale = Some(1.0);
+    let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+    let full = zpdf::interpret_page(&doc, 0, PageInterpretOptions::default()).unwrap();
+    assert_eq!(drawn_images(&page).count(), 2);
+    let got = drawn_images(&page).next_back().unwrap();
+    let reference = drawn_images(&full).next_back().unwrap();
+    assert_eq!((got.width, got.height), (1024, 1024));
+    assert_eq!(got.data[3], 128);
+    assert!(
+        got.data == reference.data,
+        "the mask must not promote blurred colours to a full-resolution source"
+    );
+}
+
+#[test]
+fn jpx_promotion_reuses_the_first_footprint_under_the_byte_limit() {
+    let pdf = jpx_page_pdf(
+        "0 0 300 300",
+        b"q 200 0 0 200 0 0 cm /Im0 Do Q q 300 0 0 300 0 0 cm /Im0 Do Q q 200 0 0 200 0 0 cm /Im0 Do Q",
+    );
+    let limits = ParseLimits {
+        max_image_cache_bytes: 700_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        draw_sizes(pdf, limits),
+        [(256, 256), (300, 300), (256, 256)]
+    );
+}
+
+#[test]
+fn half_scale_jpx_copy_survives_promotion_without_becoming_the_full_source() {
+    // At half scale the box filter would use the full source. A JPX wavelet
+    // level can still serve this request, including after the full draw.
+    let pdf = jpx_page_pdf(
+        "0 0 1024 1024",
+        b"q 512 0 0 512 0 0 cm /Im0 Do Q q 1024 0 0 1024 0 0 cm /Im0 Do Q q 512 0 0 512 0 0 cm /Im0 Do Q",
+    );
+    assert_eq!(
+        draw_sizes(pdf, ParseLimits::default()),
+        [(512, 512), (1024, 1024), (512, 512)]
+    );
+}
+
+#[cfg(feature = "cpu-render")]
 #[test]
 fn small_jpx_render_decodes_reduced_resolution_and_keeps_exact_page_dimensions() {
     let pdf = jpx_page_pdf("0 0 200 200", b"q 200 0 0 200 0 0 cm /Im0 Do Q");
@@ -65,20 +170,8 @@ fn small_jpx_render_decodes_reduced_resolution_and_keeps_exact_page_dimensions()
     reduced_opts.image_downscale = Some(1.0);
     let reduced_page = zpdf::interpret_page(&doc, 0, reduced_opts).expect("reduced");
 
-    let dims_of = |page: &zpdf::InterpretedPage| -> Vec<(u32, u32)> {
-        page.display_list
-            .commands
-            .iter()
-            .filter_map(|cmd| match cmd {
-                RenderCommand::DrawImage(d) => {
-                    page.images.get(d.image_id).map(|i| (i.width, i.height))
-                }
-                _ => None,
-            })
-            .collect()
-    };
-    assert_eq!(dims_of(&full_page), vec![(1024, 1024)]);
-    let reduced_dims = dims_of(&reduced_page);
+    assert_eq!(dimensions(&full_page), vec![(1024, 1024)]);
+    let reduced_dims = dimensions(&reduced_page);
     assert_eq!(reduced_dims.len(), 1);
     assert!(
         reduced_dims[0].0 < 1024 && reduced_dims[0].1 < 1024,
@@ -120,19 +213,7 @@ fn small_then_large_draw_of_same_jpx_redecodes_full_resolution() {
         "0 0 1024 1024",
         b"q 128 0 0 128 0 0 cm /Im0 Do Q\nq 1024 0 0 1024 0 0 cm /Im0 Do Q",
     );
-    let doc = PdfDocument::open(pdf).expect("open pdf");
-    let mut opts = PageInterpretOptions::default();
-    opts.image_downscale = Some(1.0);
-    let page = zpdf::interpret_page(&doc, 0, opts).expect("interpret");
-    let dims: Vec<(u32, u32)> = page
-        .display_list
-        .commands
-        .iter()
-        .filter_map(|cmd| match cmd {
-            RenderCommand::DrawImage(d) => page.images.get(d.image_id).map(|i| (i.width, i.height)),
-            _ => None,
-        })
-        .collect();
+    let dims = draw_sizes(pdf, ParseLimits::default());
     assert_eq!(dims.len(), 2);
     assert!(
         dims[0].0 < 1024 && dims[0].1 < 1024,

@@ -461,8 +461,9 @@ pub fn decode_image_xobject_resolved_with_limits(
 /// footprint can be skipped (ISO 32000-1 §7.4.9).
 ///
 /// Palette / PDF `/Indexed` JPX images always decode at full resolution so
-/// palette indices are never corrupted, and `strict: true` remains enabled so
-/// truncated codestreams still return an error. Non-JPX streams ignore
+/// palette indices are never corrupted. Images with external masks or
+/// unassociated alpha also keep native samples until premultiplication.
+/// Strict mode rejects truncated codestreams. Non-JPX streams ignore
 /// `target_resolution`.
 pub fn decode_image_xobject_resolved_with_limits_and_target_resolution(
     decoded_data: &[u8],
@@ -472,6 +473,28 @@ pub fn decode_image_xobject_resolved_with_limits_and_target_resolution(
     limits: &ParseLimits,
     target_resolution: Option<(u32, u32)>,
 ) -> Result<DecodedImage> {
+    decode_image_xobject_for_draw(
+        decoded_data,
+        dict,
+        fill_rgb,
+        colorspace,
+        limits,
+        target_resolution,
+    )
+    .map(|decoded| decoded.image)
+}
+
+/// Like [`decode_image_xobject_resolved_with_limits_and_target_resolution`],
+/// also returning the native source dimensions so callers can distinguish
+/// an actual wavelet reduction from a full decode with a stale PDF dictionary.
+pub fn decode_image_xobject_for_draw(
+    decoded_data: &[u8],
+    dict: &PdfDict,
+    fill_rgb: [u8; 3],
+    colorspace: Option<ResolvedColorSpace>,
+    limits: &ParseLimits,
+    target_resolution: Option<(u32, u32)>,
+) -> Result<FootprintScan> {
     // JPEG 2000 first: the codestream carries its own dimensions, colour
     // space, bit depth and alpha, and /ColorSpace + /BitsPerComponent may
     // legally be absent from the dict (spec 7.4.9). A present /ColorSpace
@@ -491,6 +514,21 @@ pub fn decode_image_xobject_resolved_with_limits_and_target_resolution(
         return decode_jpx_image(decoded_data, dict, cs.as_ref(), limits, target_resolution);
     }
 
+    let image = decode_non_jpx_image(decoded_data, dict, fill_rgb, colorspace, limits)?;
+    Ok(FootprintScan {
+        source_width: image.width,
+        source_height: image.height,
+        image,
+    })
+}
+
+fn decode_non_jpx_image(
+    decoded_data: &[u8],
+    dict: &PdfDict,
+    fill_rgb: [u8; 3],
+    colorspace: Option<ResolvedColorSpace>,
+    limits: &ParseLimits,
+) -> Result<DecodedImage> {
     let width_value = dict.get_i64("Width")?;
     let height_value = dict.get_i64("Height")?;
     let width = u32::try_from(width_value)
@@ -1041,66 +1079,73 @@ fn decode_jpx_image(
     colorspace: Option<&ResolvedColorSpace>,
     limits: &ParseLimits,
     target_resolution: Option<(u32, u32)>,
-) -> Result<DecodedImage> {
+) -> Result<FootprintScan> {
     use hayro_jpeg2000::{ColorSpace as JpxColorSpace, DecodeSettings, DecoderContext, Image};
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
-    // A PDF `/Indexed` space looks up raw integer indices, and a JP2 `pclr`
-    // palette box is also cleared inside hayro-jpeg2000; skipping wavelet
-    // levels on palette indices would interpolate/corrupt index values.
     let is_pdf_indexed = matches!(colorspace, Some(ResolvedColorSpace::Indexed { .. }));
-    let requested_resolution = if is_pdf_indexed {
-        None
-    } else {
-        target_resolution.filter(|&(w, h)| w > 0 && h > 0)
-    };
-
-    // hayro-jpeg2000 is a third-party decoder that panics (slice-index OOB) on
-    // some malformed/unusual JPX codestreams; input pre-validation cannot cover
-    // all of its internal invariants. Catch the unwind and surface a clean Err
-    // so a single bad image is skipped rather than aborting the whole render.
-    let image = catch_unwind(AssertUnwindSafe(|| {
-        // Recovery can return a full-size buffer for truncated tile data without
-        // exposing a completeness flag. Fail decoding so page diagnostics and
-        // strict export frontends can report the missing image instead.
-        // A PDF /Indexed space looks the raw indices up itself (7.4.9); a
-        // JP2 palette resolved here would be applied twice.
+    // Keep both header reads strict and contain decoder panics on malformed
+    // input. PDF Indexed needs raw indices, without JP2 palette expansion.
+    let read_header = |target_resolution| {
         let settings = DecodeSettings {
             strict: true,
             resolve_palette_indices: !is_pdf_indexed,
-            target_resolution: requested_resolution,
+            target_resolution,
         };
-        Image::new(data, &settings)
-    }))
-    .map_err(|_| {
-        Error::StreamDecode("JPXDecode: decoder panicked parsing codestream header".into())
-    })?
-    .map_err(|e| Error::StreamDecode(format!("JPXDecode: {e}")))?;
+        catch_unwind(AssertUnwindSafe(|| Image::new(data, &settings)))
+            .map_err(|_| {
+                Error::StreamDecode("JPXDecode: decoder panicked parsing codestream header".into())
+            })?
+            .map_err(|e| Error::StreamDecode(format!("JPXDecode: {e}")))
+    };
 
-    // L3 Fix: Validate dimensions immediately after parsing header, before decode.
-    // JPX/JPEG2000 dimensions are embedded in the codestream (not just the dict),
-    // so we must parse the header first. We validate as early as possible: after
-    // Image::new (header parse) but before image.decode() (full decompression).
-    // Re-check the pixel limit against the *codestream* header dims, which
-    // are authoritative and may differ from the dict's /Width × /Height.
-    let (width, height) = (image.width(), image.height());
+    // A target changes hayro's reported dimensions. Check the authoritative
+    // native header before selecting a resolution or allocating any pixels.
+    let mut image = read_header(None)?;
+    let (source_width, source_height) = (image.width(), image.height());
+    let source_pixels = u64::from(source_width) * u64::from(source_height);
     let max_image_pixels = limits.max_image_pixels;
-    let pixel_count = (width as u64).saturating_mul(height as u64);
-    if pixel_count == 0 || pixel_count > max_image_pixels {
+    if source_pixels == 0 || source_pixels > max_image_pixels {
         return Err(Error::StreamDecode(format!(
-            "JPX codestream {width}x{height} exceeds the {max_image_pixels}-pixel limit"
+            "JPX codestream {source_width}x{source_height} exceeds the {max_image_pixels}-pixel limit"
         )));
     }
-    let dict_w = dict.get_i64("Width").unwrap_or(width as i64);
-    let dict_h = dict.get_i64("Height").unwrap_or(height as i64);
-    if (dict_w, dict_h) != (width as i64, height as i64)
-        && (requested_resolution.is_none() || width as i64 > dict_w || height as i64 > dict_h)
-    {
+    let dict_w = dict.get_i64("Width").unwrap_or(i64::from(source_width));
+    let dict_h = dict.get_i64("Height").unwrap_or(i64::from(source_height));
+    if (dict_w, dict_h) != (i64::from(source_width), i64::from(source_height)) {
         tracing::warn!(
-            "JPX codestream is {width}x{height} but the dict says {dict_w}x{dict_h}; \
-             using the codestream dimensions"
+            "JPX codestream is {source_width}x{source_height} but the dict says {dict_w}x{dict_h}; using the codestream dimensions"
         );
     }
+
+    let smask_in_data = match dict.get_i64("SMaskInData").unwrap_or(0) {
+        value @ 0..=2 => value,
+        other => {
+            tracing::warn!("invalid /SMaskInData {other}; ignoring codestream alpha");
+            0
+        }
+    };
+    // Wavelet filtering would mix unassociated colours before alpha is
+    // applied. An external mask can also enlarge a reduced buffer without
+    // restoring the source detail. Fold these masks at native resolution.
+    if let Some(target) = target_resolution.filter(|&(w, h)| {
+        !is_pdf_indexed
+            && smask_in_data != 1
+            && dict.get("SMask").is_none()
+            && dict.get("Mask").is_none()
+            && w > 0
+            && h > 0
+            && w <= source_width / 2
+            && h <= source_height / 2
+    }) {
+        drop(image);
+        image = read_header(Some(target))?;
+    }
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 || width > source_width || height > source_height {
+        return Err(Error::StreamDecode("invalid reduced JPX dimensions".into()));
+    }
+    let pixel_count = u64::from(width) * u64::from(height);
 
     // Colour channels per pixel (alpha excluded). An ICC profile embedded in
     // the JP2 codestream is captured here and compiled below (unless a
@@ -1184,13 +1229,6 @@ fn decode_jpx_image(
         )));
     }
 
-    let smask_in_data = match dict.get_i64("SMaskInData").unwrap_or(0) {
-        value @ 0..=2 => value,
-        other => {
-            tracing::warn!("invalid /SMaskInData {other}; ignoring codestream alpha");
-            0
-        }
-    };
     let use_alpha = has_alpha && smask_in_data != 0;
     if has_alpha && !use_alpha {
         tracing::warn!("JPX codestream has an alpha channel but /SMaskInData is 0/absent; ignoring it per spec");
@@ -1280,13 +1318,17 @@ fn decode_jpx_image(
         rgba.extend_from_slice(&[r, g, b, a]);
     }
 
-    Ok(DecodedImage {
-        width,
-        height,
-        data: rgba,
-        has_alpha: use_alpha,
-        is_image_mask: false,
-        premultiplied: use_alpha,
+    Ok(FootprintScan {
+        source_width,
+        source_height,
+        image: DecodedImage {
+            width,
+            height,
+            data: rgba,
+            has_alpha: use_alpha,
+            is_image_mask: false,
+            premultiplied: use_alpha,
+        },
     })
 }
 

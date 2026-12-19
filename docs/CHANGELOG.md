@@ -6,7 +6,9 @@
 
 - **Additive:** `zpdf_image::decode_image_xobject_resolved_with_limits_and_target_resolution`
   accepts an optional `(u32, u32)` device-pixel target resolution hint for
-  `JPXDecode` wavelet level skipping without changing existing decode signatures. (#169)
+  `JPXDecode` wavelet level skipping without changing existing decode signatures.
+  `decode_image_xobject_for_draw` also reports native dimensions and
+  `FootprintScan::is_reduced()` indicates whether decoding used fewer samples. (#169)
 - **Breaking:** exhaustive `zpdf_display_list::PositionedGlyph` struct literals
   must add `x_scale: 1.0` or use `..PositionedGlyph::default()`. `Default`
   initializes `x_scale` to `1.0`, and `PositionedGlyph::effective_x_scale()`
@@ -22,11 +24,13 @@
   resolution for small draws by passing the draw's device-pixel footprint into
   `hayro-jpeg2000`'s `DecodeSettings::target_resolution` when
   `ContentInterpreter::with_image_downscale` is active. (#169)
-  - Keeps full resolution for JP2 `pclr` palette and PDF `/Indexed` images and
-    preserves `strict: true` so truncated codestreams continue to error.
-  - Tracks `ImageSource::reduced_resolution` so a later larger draw of the same
-    JPX XObject re-decodes once at full resolution without exceeding the
-    two-decode limit.
+  - Checks the native codestream against `max_image_pixels` before choosing
+    a wavelet level. Strict decoding continues to reject truncated streams.
+  - Keeps full resolution for JP2 `pclr` palettes, PDF `/Indexed` images,
+    external masks and unassociated alpha (`/SMaskInData 1`).
+  - Caches a reduced image by its requested footprint, charges the actual
+    buffer size and preserves the first copy when a larger draw requires
+    a second, full-resolution decode.
 
 ### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
 

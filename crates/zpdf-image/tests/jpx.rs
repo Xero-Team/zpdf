@@ -345,6 +345,61 @@ const LARGE_RGB_JP2: &[u8] = include_bytes!("fixtures/large_rgb.jp2");
 const INDEXED_8BIT_JP2: &[u8] = include_bytes!("fixtures/indexed_8bit.jp2");
 
 #[test]
+fn jpx_target_checks_native_pixels_but_allocates_reduced_samples() {
+    let decode = |limits: &ParseLimits| {
+        zpdf_image::decode_image_xobject_for_draw(
+            LARGE_RGB_JP2,
+            &jpx_dict(1, 1),
+            [0; 3],
+            None,
+            limits,
+            Some((128, 128)),
+        )
+    };
+    let mut limits = ParseLimits {
+        max_image_pixels: 100_000,
+        ..Default::default()
+    };
+    let Err(err) = decode(&limits) else {
+        panic!("the target must not bypass the native JPX pixel limit");
+    };
+    assert!(err.to_string().contains("1024x1024"), "{err}");
+    limits.max_image_pixels = 1024 * 1024;
+    limits.max_decoded_stream_bytes = 128 * 128 * 3;
+    let decoded = decode(&limits).expect("only the reduced RGB samples need to fit");
+    assert!(decoded.is_reduced());
+    assert_eq!((decoded.source_width, decoded.source_height), (1024, 1024));
+    let image = decoded.image;
+    assert_eq!(
+        (image.width, image.height, image.data.len()),
+        (128, 128, 128 * 128 * 4)
+    );
+    limits.max_decoded_stream_bytes -= 1;
+    assert!(decode(&limits).is_err());
+}
+
+#[test]
+fn jpx_unassociated_alpha_is_premultiplied_before_downscaling() {
+    let mut dict = jpx_dict(W as i64, H as i64);
+    dict.insert(PdfName::new("SMaskInData"), PdfObject::Integer(1));
+    let full = decode_image_xobject(RGBA_JP2, &dict).unwrap();
+    let decoded = zpdf_image::decode_image_xobject_for_draw(
+        RGBA_JP2,
+        &dict,
+        [0; 3],
+        None,
+        &ParseLimits::default(),
+        Some((4, 3)),
+    )
+    .unwrap();
+    assert!(!decoded.is_reduced());
+    let targeted = decoded.image;
+    assert_eq!((targeted.width, targeted.height), (W, H));
+    assert!(targeted.premultiplied);
+    assert_eq!(targeted.data, full.data);
+}
+
+#[test]
 fn jpx_target_resolution_skips_wavelet_levels_and_keeps_palette_full_res() {
     let full = decode_image_xobject_resolved_with_limits_and_target_resolution(
         LARGE_RGB_JP2,
