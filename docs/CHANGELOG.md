@@ -17,8 +17,10 @@
   - Intersects shading raster regions with the visible clip/page box and
     `ShadingDef::finite_geometry_bounds()` (meshes and non-extended radial
     shadings) so small meshes no longer rasterize across the full clip or page.
-  - Checks the page deadline during rasterization. Meshes count only sample
-    centers in triangle bounds and have a fixed scan limit even on WebAssembly.
+  - Aligns cropped page meshes to the output pixel grid so thin strips stay
+    visible. Checks the page deadline during rasterization and reduces mesh
+    resolution when the triangle boxes would exceed the fixed scan budget.
+    The separate overlap limit still applies on all targets including WebAssembly.
 
 ### Writer (`zpdf-writer`)
 

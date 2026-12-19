@@ -319,9 +319,26 @@ pub(crate) enum RasterError {
     TimedOut,
 }
 
+/// Page interpretation can trade resolution for scan work. The public
+/// `rasterize` API always returns the exact dimensions its caller requested.
+pub(crate) fn rasterize_for_page(
+    def: &ShadingDef,
+    region: Rect,
+    w: u32,
+    h: u32,
+    mut expired: impl FnMut() -> bool,
+) -> Result<(u32, u32, Vec<u8>), RasterError> {
+    let (w, h) = match &def.kind {
+        ShadingKind::Mesh { triangles } => fit_mesh_size(triangles, region, w, h, &mut expired)?,
+        _ => (w, h),
+    };
+    let buf = rasterize_checked(def, region, w, h, expired)?;
+    Ok((w, h, buf))
+}
+
 /// The interpreter supplies its page deadline. Keep the clock injectable so
 /// cancellation within a single large shading can be tested deterministically.
-pub(crate) fn rasterize_checked(
+fn rasterize_checked(
     def: &ShadingDef,
     region: Rect,
     w: u32,
@@ -399,16 +416,9 @@ fn rasterize_mesh(
     h: u32,
     check: &mut impl FnMut() -> Result<(), RasterError>,
 ) -> Result<(), RasterError> {
-    let (rw, rh) = (region.width(), region.height());
-    if rw <= 0.0 || rh <= 0.0 || w == 0 || h == 0 {
+    if region.width() <= 0.0 || region.height() <= 0.0 || w == 0 || h == 0 {
         return Ok(());
     }
-    let to_px = |x: f32, y: f32| -> (f32, f32) {
-        (
-            ((x as f64 - region.x0) / rw * w as f64) as f32,
-            ((region.y1 - y as f64) / rh * h as f64) as f32,
-        )
-    };
     // Each triangle scans its clipped bounding box, so a mesh of large
     // overlapping triangles costs far more than its triangle count suggests.
     // Real meshes cover the raster a few times over; stop past a budget.
@@ -418,7 +428,7 @@ fn rasterize_mesh(
         if index.is_multiple_of(256) {
             check()?;
         }
-        raster_triangle(buf, w, h, tri, &to_px, &mut remaining, check)?;
+        raster_triangle(buf, w, h, tri, region, &mut remaining, check)?;
     }
     Ok(())
 }
@@ -436,6 +446,47 @@ fn mesh_scan_budget(w: u32, h: u32) -> u64 {
         .min(MAX_MESH_SAMPLES)
 }
 
+/// Preflight only when the absolute ceiling can bind before the overlap
+/// limit. Halving both axes preserves the page footprint and bounds the
+/// number of retries even for very thin or densely tessellated meshes.
+fn fit_mesh_size(
+    triangles: &[MeshTriangle],
+    region: Rect,
+    mut w: u32,
+    mut h: u32,
+    expired: &mut impl FnMut() -> bool,
+) -> Result<(u32, u32), RasterError> {
+    let passes = MESH_COVERAGE_BUDGET.min(triangles.len() as u64);
+    loop {
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels > MAX_RASTER_PIXELS {
+            return Err(RasterError::Limit);
+        }
+        if pixels * passes <= MAX_MESH_SAMPLES {
+            break;
+        }
+        let overlap_limit = pixels * MESH_COVERAGE_BUDGET;
+        let mut samples = 0;
+        for (index, tri) in triangles.iter().enumerate() {
+            if index.is_multiple_of(256) && expired() {
+                return Err(RasterError::TimedOut);
+            }
+            if let Some(scan) = triangle_scan(tri, region, w, h) {
+                samples += scan.samples();
+                if samples > overlap_limit {
+                    return Err(RasterError::Limit);
+                }
+            }
+        }
+        if samples <= MAX_MESH_SAMPLES {
+            break;
+        }
+        w = w.div_ceil(2);
+        h = h.div_ceil(2);
+    }
+    Ok((w, h))
+}
+
 fn rgba_len(w: u32, h: u32) -> Option<usize> {
     let pixels = u64::from(w).checked_mul(u64::from(h))?;
     if pixels > MAX_RASTER_PIXELS {
@@ -444,24 +495,28 @@ fn rgba_len(w: u32, h: u32) -> Option<usize> {
     usize::try_from(pixels.checked_mul(4)?).ok()
 }
 
-/// Scanline-fill one triangle with barycentric RGB interpolation. The top-left
-/// fill rule ensures pixels on a shared edge are painted by exactly one of the
-/// two adjacent triangles (no seams, no double blend).
-fn raster_triangle(
-    buf: &mut [u8],
-    w: u32,
-    h: u32,
-    tri: &MeshTriangle,
-    to_px: &impl Fn(f32, f32) -> (f32, f32),
-    remaining: &mut u64,
-    check: &mut impl FnMut() -> Result<(), RasterError>,
-) -> Result<(), RasterError> {
-    let p = [
-        to_px(tri.v[0].x, tri.v[0].y),
-        to_px(tri.v[1].x, tri.v[1].y),
-        to_px(tri.v[2].x, tri.v[2].y),
-    ];
-    let c = [tri.v[0].rgb, tri.v[1].rgb, tri.v[2].rgb];
+struct TriangleScan {
+    p: [(f32, f32); 3],
+    area: f32,
+    xs: std::ops::Range<u32>,
+    ys: std::ops::Range<u32>,
+}
+
+impl TriangleScan {
+    fn samples(&self) -> u64 {
+        u64::from(self.xs.end - self.xs.start) * u64::from(self.ys.end - self.ys.start)
+    }
+}
+
+/// Share projection, clipping and pixel-center rounding between sizing and
+/// drawing so the preflight charges exactly what the scanlines will visit.
+fn triangle_scan(tri: &MeshTriangle, region: Rect, w: u32, h: u32) -> Option<TriangleScan> {
+    let p = tri.v.map(|v| {
+        (
+            ((v.x as f64 - region.x0) / region.width() * w as f64) as f32,
+            ((region.y1 - v.y as f64) / region.height() * h as f64) as f32,
+        )
+    });
     // Only centers satisfying lo <= i + 0.5 <= hi can pass the edge tests.
     // Keep both endpoints inclusive for the top-left rule on shared edges.
     let centers = |a: f32, b: f32, c: f32, limit: u32| {
@@ -475,11 +530,32 @@ fn raster_triangle(
     let ys = centers(p[0].1, p[1].1, p[2].1, h);
     let area = edge(p[0], p[1], p[2]);
     if xs.is_empty() || ys.is_empty() || !area.is_finite() || area.abs() < 1e-7 {
-        return Ok(());
+        return None;
     }
+    Some(TriangleScan { p, area, xs, ys })
+}
+
+/// Scanline-fill one triangle with barycentric RGB interpolation. The top-left
+/// fill rule ensures pixels on a shared edge are painted by exactly one of the
+/// two adjacent triangles (no seams, no double blend).
+fn raster_triangle(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    tri: &MeshTriangle,
+    region: Rect,
+    remaining: &mut u64,
+    check: &mut impl FnMut() -> Result<(), RasterError>,
+) -> Result<(), RasterError> {
+    let Some(scan) = triangle_scan(tri, region, w, h) else {
+        return Ok(());
+    };
     // Reject before entering the loops, including the first over-budget box.
-    let samples = u64::from(xs.end - xs.start) * u64::from(ys.end - ys.start);
-    *remaining = remaining.checked_sub(samples).ok_or(RasterError::Limit)?;
+    *remaining = remaining
+        .checked_sub(scan.samples())
+        .ok_or(RasterError::Limit)?;
+    let TriangleScan { p, area, xs, ys } = scan;
+    let c = [tri.v[0].rgb, tri.v[1].rgb, tri.v[2].rgb];
     let inv = 1.0 / area;
     // An edge a→b is a "top or left" edge (its zero-coverage pixels are filled).
     let tl = |a: (f32, f32), b: (f32, f32)| -> bool { a.1 > b.1 || (a.1 == b.1 && a.0 < b.0) };
@@ -683,6 +759,42 @@ mod tests {
     }
 
     #[test]
+    fn mesh_preflight_preserves_sparse_detail_and_limits_overlap() {
+        let triangles = [unit_triangle(); 65];
+        let sparse = Rect::new(0.0, 0.0, 32.0, 32.0);
+        let full = Rect::new(0.0, 0.0, 1.0, 1.0);
+        // Same triangle count but very different pixel-center footprints.
+        assert_eq!(
+            fit_mesh_size(&triangles, sparse, 8000, 8000, &mut || false),
+            Ok((8000, 8000))
+        );
+        assert_eq!(
+            fit_mesh_size(&triangles, full, 8000, 8000, &mut || false),
+            Err(RasterError::Limit)
+        );
+        assert_eq!(
+            fit_mesh_size(&triangles[..64], full, 8000, 8000, &mut || false),
+            Ok((1000, 1000))
+        );
+    }
+
+    #[test]
+    fn mesh_preflight_checks_deadline_during_a_long_pass() {
+        let mut polls = 0;
+        let result = fit_mesh_size(
+            &[unit_triangle(); 512],
+            Rect::new(0.0, 0.0, 32.0, 32.0),
+            8000,
+            8000,
+            &mut || {
+                polls += 1;
+                polls == 2
+            },
+        );
+        assert_eq!(result, Err(RasterError::TimedOut));
+    }
+
+    #[test]
     fn mesh_scan_limit_is_absolute_and_checked_before_paint() {
         assert_eq!(mesh_scan_budget(8000, 8000), 128_000_000);
         assert_eq!(mesh_scan_budget(16, 16), 16 * 16 * MESH_COVERAGE_BUDGET);
@@ -693,7 +805,7 @@ mod tests {
             4,
             4,
             &unit_triangle(),
-            &|x, y| (4.0 * x, 4.0 * y),
+            Rect::new(0.0, 0.0, 1.0, 1.0),
             &mut remaining,
             &mut || Ok(()),
         );

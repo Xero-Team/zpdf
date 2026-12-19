@@ -4778,10 +4778,18 @@ impl<'a> ContentInterpreter<'a> {
         self.emit_shading_image_with_placement(def, region, false)
     }
 
-    /// Compute raster dimensions `(w, h)` for a shading covering `eff_w × eff_h`
-    /// page-space points, honoring [`Self::with_shading_scale`] when set and
-    /// capping by the configured raster pixel budget.
-    fn shading_raster_dimensions(&mut self, eff_w: f64, eff_h: f64) -> Option<(u32, u32)> {
+    /// Return the same rectangle for sampling and placement, together with
+    /// the raster dimensions allowed by the device scale and image budgets.
+    fn shading_raster_layout(&mut self, mut region: Rect, mesh: bool) -> Option<(Rect, u32, u32)> {
+        let m = self.shading_space_to_page;
+        let page_w = (m.a * region.width()).hypot(m.b * region.width());
+        let page_h = (m.c * region.height()).hypot(m.d * region.height());
+        let (eff_w, eff_h) =
+            if page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0 {
+                (page_w, page_h)
+            } else {
+                (region.width(), region.height())
+            };
         if !(eff_w.is_finite() && eff_h.is_finite() && eff_w > 0.0 && eff_h > 0.0) {
             return None;
         }
@@ -4792,6 +4800,33 @@ impl<'a> ContentInterpreter<'a> {
             let render_scale = f64::from(self.shading_render_scale);
             let mut w_f = (eff_w * render_scale).ceil().max(1.0);
             let mut h_f = (eff_h * render_scale).ceil().max(1.0);
+            // A cropped page-space mesh must sample the same pixel centers
+            // as the full page. The device origin is at the page's top left.
+            // Keep the path and /BBox clips unchanged. Reusable pattern cells
+            // with a separate transform have no single page pixel origin.
+            if mesh && m == Matrix::identity() {
+                let page = self.display_list.page_rect.normalize();
+                let left = ((region.x0 - page.x0) * render_scale).floor();
+                let right = ((region.x1 - page.x0) * render_scale).ceil();
+                let top = ((page.y1 - region.y1) * render_scale).floor();
+                let bottom = ((page.y1 - region.y0) * render_scale).ceil();
+                let aligned = Rect::new(
+                    page.x0 + left / render_scale,
+                    page.y1 - bottom / render_scale,
+                    page.x0 + right / render_scale,
+                    page.y1 - top / render_scale,
+                );
+                if aligned.x1 > aligned.x0
+                    && aligned.y1 > aligned.y0
+                    && Self::finite_rect(aligned).is_some()
+                {
+                    region = aligned;
+                    // Use the integer spans directly to avoid rounding a
+                    // fractional point extent up by a second pixel.
+                    w_f = right - left;
+                    h_f = bottom - top;
+                }
+            }
             if !w_f.is_finite() || !h_f.is_finite() {
                 return None;
             }
@@ -4835,7 +4870,7 @@ impl<'a> ContentInterpreter<'a> {
                     h = (max_pixels_u64 / u64::from(w)).max(1) as u32;
                 }
             }
-            return Some((w, h));
+            return Some((region, w, h));
         }
         // Legacy fallback when no target render scale was supplied.
         // In standalone Type 3 glyph replay (`self.file.is_none()`), glyph
@@ -4850,7 +4885,7 @@ impl<'a> ContentInterpreter<'a> {
         };
         let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
         let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
-        Some((w, h))
+        Some((region, w, h))
     }
 
     fn emit_shading_image_with_placement(
@@ -4928,16 +4963,8 @@ impl<'a> ContentInterpreter<'a> {
             return false;
         }
         let embed_inline = self.image_cache.is_none() && !self.active_type3_glyphs.is_empty();
-        let m = self.shading_space_to_page;
-        let page_w = (m.a * region.width()).hypot(m.b * region.width());
-        let page_h = (m.c * region.height()).hypot(m.d * region.height());
-        let (eff_w, eff_h) =
-            if page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0 {
-                (page_w, page_h)
-            } else {
-                (region.width(), region.height())
-            };
-        let Some((w, h)) = self.shading_raster_dimensions(eff_w, eff_h) else {
+        let mesh = matches!(def.kind, crate::shading::ShadingKind::Mesh { .. });
+        let Some((region, w, h)) = self.shading_raster_layout(region, mesh) else {
             return false;
         };
         // Gradient/mesh evaluation is CPU work here, and the result reaches a
@@ -4945,13 +4972,13 @@ impl<'a> ContentInterpreter<'a> {
         // shading's cost can be attributed. (Both backends paint only
         // `Paint::Solid`; a `Paint::Shading` never reaches them.)
         let shading_started = zpdf_core::time::Instant::now();
-        let result = crate::shading::rasterize_checked(def, region, w, h, || {
+        let result = crate::shading::rasterize_for_page(def, region, w, h, || {
             self.deadline
                 .is_some_and(|end| zpdf_core::time::Instant::now() >= end)
         });
         self.stats.shading_ns += shading_started.elapsed().as_nanos() as u64;
-        let buf = match result {
-            Ok(buf) => buf,
+        let (w, h, buf) = match result {
+            Ok(raster) => raster,
             Err(RasterError::TimedOut) => {
                 self.timed_out = true;
                 tracing::warn!(
@@ -15218,10 +15245,18 @@ mod tests {
         interp.retained_image_bytes = 8;
         interp.type3_inline_fallback_bytes = 12;
         // Only 25 full pixels fit. A thin raster exercises the final clamp.
-        assert_eq!(interp.shading_raster_dimensions(100.0, 1.0), Some((25, 1)));
-        assert_eq!(interp.shading_raster_dimensions(100.0, 100.0), Some((5, 5)));
+        let thin = Rect::new(0.0, 0.0, 100.0, 1.0);
+        let square = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(
+            interp.shading_raster_layout(thin, false),
+            Some((thin, 25, 1))
+        );
+        assert_eq!(
+            interp.shading_raster_layout(square, false),
+            Some((square, 5, 5))
+        );
         interp.type3_inline_fallback_bytes += 100;
-        assert_eq!(interp.shading_raster_dimensions(100.0, 1.0), None);
+        assert_eq!(interp.shading_raster_layout(thin, false), None);
         assert!(interp.stats.diagnostics.resource_limit_reached);
     }
 

@@ -57,13 +57,19 @@ fn hard_stop_axial_pdf(stop: f64) -> Vec<u8> {
 }
 
 fn shading_page(shading: Vec<u8>) -> Vec<u8> {
+    shading_page_with_box(shading, "0 0 612 792", b"/Sh1 sh")
+}
+
+fn shading_page_with_box(shading: Vec<u8>, media_box: &str, content: &[u8]) -> Vec<u8> {
     assemble_pdf(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}] /Contents 4 0 R \
           /Resources << /Shading << /Sh1 5 0 R >> >> >>"
-            .to_vec(),
-        stream_obj("", b"/Sh1 sh"),
+        )
+        .into_bytes(),
+        stream_obj("", content),
         shading,
     ])
 }
@@ -183,9 +189,108 @@ fn shading_without_room_for_one_pixel_reports_the_limit_before_rasterizing() {
 }
 
 #[test]
+fn cropped_mesh_keeps_the_device_row_and_both_clips() {
+    use RenderCommand::{DrawImage, PopClip, PushClip};
+
+    for (origin, bbox, content) in [
+        (0.0, "", "/Sh1 sh"),
+        (
+            0.5,
+            "/BBox [61.25 99 108.75 103]",
+            "q 75.25 97 50 9 re W n /Sh1 sh Q",
+        ),
+    ] {
+        let mut data = Vec::new();
+        for y in [0, 255] {
+            for x in [0, 255] {
+                data.extend_from_slice(&[x, y, 255, 0, 0]);
+            }
+        }
+        let mesh = stream_obj(
+            &format!(
+                "/ShadingType 5 /ColorSpace /DeviceRGB /VerticesPerRow 2 \
+                /BitsPerCoordinate 8 /BitsPerComponent 8 {bbox} \
+                /Decode [{} {} {} {} 0 1 0 1 0 1]",
+                50.0 + origin,
+                130.0 + origin,
+                100.125 + origin,
+                100.875 + origin
+            ),
+            &data,
+        );
+        let media = format!("{origin} {origin} {} {}", 200.0 + origin, 200.0 + origin);
+        let doc =
+            PdfDocument::open(shading_page_with_box(mesh, &media, content.as_bytes())).unwrap();
+        let mut opts = PageInterpretOptions::default();
+        opts.shading_scale = Some(1.0);
+        let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+        page.ensure_complete().unwrap();
+        let pixels = CpuRenderer::new()
+            .with_images(&page.images)
+            .render_display_list(&page.display_list, 1.0)
+            .unwrap();
+        let pixel = |x: usize, y: usize| pixels.data.as_chunks::<4>().0[y * 200 + x];
+        // Row 99 is centered at page y = origin + 100.5.
+        assert_eq!(pixel(90, 99), [255, 0, 0, 255]);
+        assert_eq!(pixel(90, 98), [255; 4]);
+        assert_eq!(pixel(90, 100), [255; 4]);
+        if !bbox.is_empty() {
+            assert_eq!(pixel(65, 99), [255; 4], "outside the path clip");
+            assert_eq!(pixel(115, 99), [255; 4], "outside the shading BBox");
+            let [PushClip { path, .. }, PushClip { path: bbox, .. }, DrawImage(draw), PopClip, PopClip] =
+                page.display_list.commands.as_slice()
+            else {
+                panic!("expected the path clip and shading BBox around the mesh");
+            };
+            assert!(path.points().iter().any(|pt| pt.x == 75.25));
+            assert!(bbox.points().iter().any(|pt| pt.x == 108.75));
+            assert_eq!((draw.transform.e, draw.transform.f), (74.5, 98.5));
+        }
+    }
+}
+
+#[test]
+fn high_dpi_diagonal_mesh_fits_by_reducing_resolution() {
+    // Four disjoint triangles. At 8× their boxes cost 184,320,000 samples,
+    // above the absolute scan limit but well under the overlap limit.
+    let mut data = Vec::new();
+    for (x, y) in [
+        (0u16, 0u16),
+        (900, 800),
+        (0, 50),
+        (900, 850),
+        (0, 100),
+        (900, 900),
+    ] {
+        data.extend_from_slice(&x.to_be_bytes());
+        data.extend_from_slice(&y.to_be_bytes());
+        data.extend_from_slice(&[255, 0, 0]);
+    }
+    let mesh = stream_obj(
+        "/ShadingType 5 /ColorSpace /DeviceRGB /VerticesPerRow 2 \
+         /BitsPerCoordinate 16 /BitsPerComponent 8 /Decode [0 65535 0 65535 0 1 0 1 0 1]",
+        &data,
+    );
+    let doc = PdfDocument::open(shading_page_with_box(mesh, "0 0 900 900", b"/Sh1 sh")).unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.shading_scale = Some(8.0);
+    let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+    page.ensure_complete().unwrap();
+    let [RenderCommand::DrawImage(draw)] = page.display_list.commands.as_slice() else {
+        panic!("missing diagonal mesh");
+    };
+    let image = page.images.get(draw.image_id).unwrap();
+    assert_eq!(image.width, image.height);
+    assert!((768..7200).contains(&image.width));
+    assert_eq!((draw.transform.a, draw.transform.d), (900.0, 900.0));
+    let center = (image.height / 2 * image.width + image.width / 2) as usize;
+    assert_eq!(image.data.as_chunks::<4>().0[center], [255, 0, 0, 255]);
+}
+
+#[test]
 fn thumbnail_keeps_dense_type5_mesh_after_cropping() {
-    // 32 × 32 cells cover 16 × 16 pt. At 18 DPI the padded raster is only
-    // 5 × 5, so most of its 2,048 triangles contain no sample centers.
+    // The 32 × 32 cells cover four device pixels per side at 18 DPI.
+    // Most of the 2,048 triangles contain no sample centers.
     let mut data = Vec::new();
     for y in 0..=32u32 {
         for x in 0..=32u32 {
@@ -209,8 +314,12 @@ fn thumbnail_keeps_dense_type5_mesh_after_cropping() {
         panic!("missing thumbnail mesh");
     };
     let img = page.images.get(draw.image_id).unwrap();
-    assert_eq!((img.width, img.height), (5, 5));
-    assert_eq!(img.data, [255, 0, 0, 255].repeat(25));
+    // Snapping the padded crop outwards adds one transparent pixel per edge.
+    assert_eq!((img.width, img.height), (6, 6));
+    for (i, pixel) in img.data.as_chunks::<4>().0.iter().enumerate() {
+        let inside = (1..5).contains(&(i % 6)) && (1..5).contains(&(i / 6));
+        assert_eq!(*pixel, if inside { [255, 0, 0, 255] } else { [0; 4] });
+    }
 }
 
 #[test]
