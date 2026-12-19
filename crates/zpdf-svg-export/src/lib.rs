@@ -337,7 +337,7 @@ struct SvgWriter<'a> {
     /// units (`None` when the glyph has no paintable or finite outline).
     /// Each repeated draw references the def with `<use>` (mirroring
     /// `hayro-svg`'s `glyph.rs` deduplication).
-    glyph_defs: HashMap<(FontId, u16), Option<u32>>,
+    glyph_defs: HashMap<(FontId, u16), Option<GlyphDef>>,
     /// Type 3 glyph programs, interpreted once each
     /// (`MAX_CACHED_TYPE3_COMMANDS`, `MAX_CACHED_TYPE3_IMAGE_BYTES`).
     type3_glyphs: HashMap<(FontId, u16), Option<Rc<Type3Glyph>>>,
@@ -489,6 +489,25 @@ const MAX_BACKDROP_FANOUT: usize = 32;
 /// on opaque backdrops, 5 on translucent backdrops) instead of retaining one
 /// `<feImage>` buffer per pass inside an SVG `<filter>`.
 const FLAT_BLEND_GROUP_OP_THRESHOLD: usize = 64;
+
+/// A reusable outline and its unclipped font-unit bounds, including curve controls.
+#[derive(Clone, Copy)]
+struct GlyphDef {
+    id: u32,
+    bounds: zpdf_core::Rect,
+}
+
+impl GlyphDef {
+    /// An affine map reaches each coordinate extremum at a corner of the box.
+    fn fits(&self, [a, b, c, d, e, f]: [f64; 6]) -> bool {
+        let r = self.bounds;
+        [r.x0, r.x1].into_iter().all(|x| {
+            [r.y0, r.y1]
+                .into_iter()
+                .all(|y| coord_ok(a * x + c * y + e) && coord_ok(b * x + d * y + f))
+        })
+    }
+}
 
 /// Integer-snapped SVG user-space bounding box clamped to the page viewport.
 #[derive(Clone, Copy, Debug)]
@@ -5105,10 +5124,7 @@ impl<'a> SvgWriter<'a> {
                 return;
             }
             let glyph = &run.glyphs[0];
-            let Some(def_id) = self.glyph_def_id(run.font_id, font, glyph.glyph_id) else {
-                return;
-            };
-            let Some(m) = self.glyph_instance_svg_matrix(run, glyph, fx, fs) else {
+            let Some((def_id, m)) = self.glyph_placement(run, font, glyph, fx, fs) else {
                 return;
             };
             let placement = self.placement_attrs();
@@ -5135,19 +5151,27 @@ impl<'a> SvgWriter<'a> {
         // sub-0.001 px accuracy, and every valid-origin glyph fits within
         // `MAX_COORD` in font units so each `<use>` carries only `x`/`y` (or a
         // local `scale`).
-        let can_hoist = m_run.iter().all(|v| coord_ok(*v))
-            && m_run[..4].iter().all(|v| v.abs() <= 2.0)
-            && run.glyphs.iter().all(|glyph| {
+        let mut can_hoist =
+            m_run.iter().all(|v| coord_ok(*v)) && m_run[..4].iter().all(|v| v.abs() <= 2.0);
+        if can_hoist {
+            for glyph in &run.glyphs {
+                if self.check_over_budget() {
+                    return;
+                }
                 let (gx, gy) = (glyph.x as f64, glyph.y as f64);
                 let px0 = tm.a * gx + tm.c * gy + tm.e;
                 let py0 = tm.b * gx + tm.d * gy + tm.f;
                 let (sx0, sy0) = self.map(px0, py0);
                 if !coord_ok(sx0) || !coord_ok(sy0) {
                     // Corrupt glyph origin will be skipped either way.
-                    return true;
+                    continue;
                 }
-                coord_ok(gx / fx) && coord_ok(gy / fs)
-            });
+                if !coord_ok(gx / fx) || !coord_ok(gy / fs) {
+                    can_hoist = false;
+                    break;
+                }
+            }
+        }
 
         let mut uses = String::new();
         if can_hoist {
@@ -5155,27 +5179,18 @@ impl<'a> SvgWriter<'a> {
                 if self.check_over_budget() {
                     break;
                 }
-                let Some(def_id) = self.glyph_def_id(run.font_id, font, glyph.glyph_id) else {
+                // Check the full placement even though the SVG splits it
+                // between the parent group and the individual use.
+                let Some((def_id, _)) = self.glyph_placement(run, font, glyph, fx, fs) else {
                     if self.over_budget {
                         break;
                     }
                     continue;
                 };
-                let (gx, gy) = (glyph.x as f64, glyph.y as f64);
-                let px0 = tm.a * gx + tm.c * gy + tm.e;
-                let py0 = tm.b * gx + tm.d * gy + tm.f;
-                let (sx0, sy0) = self.map(px0, py0);
-                let dx = gx / fx;
-                let dy = gy / fs;
+                let dx = glyph.x as f64 / fx;
+                let dy = glyph.y as f64 / fs;
                 let kx = glyph.effective_x_scale() as f64;
-                if !coord_ok(sx0)
-                    || !coord_ok(sy0)
-                    || !coord_ok(dx)
-                    || !coord_ok(dy)
-                    || !coord_ok(kx)
-                    || !coord_ok(m_run[0] * kx)
-                    || !coord_ok(m_run[1] * kx)
-                {
+                if !coord_ok(dx) || !coord_ok(dy) || !coord_ok(kx) {
                     continue;
                 }
                 let _ = write!(uses, "<use href=\"#g{def_id}\"");
@@ -5231,13 +5246,10 @@ impl<'a> SvgWriter<'a> {
                 if self.check_over_budget() {
                     break;
                 }
-                let Some(def_id) = self.glyph_def_id(run.font_id, font, glyph.glyph_id) else {
+                let Some((def_id, m)) = self.glyph_placement(run, font, glyph, fx, fs) else {
                     if self.over_budget {
                         break;
                     }
-                    continue;
-                };
-                let Some(m) = self.glyph_instance_svg_matrix(run, glyph, fx, fs) else {
                     continue;
                 };
                 let _ = write!(uses, "<use href=\"#g{def_id}\" transform=\"");
@@ -5258,13 +5270,14 @@ impl<'a> SvgWriter<'a> {
         }
     }
 
-    fn glyph_instance_svg_matrix(
-        &self,
+    fn glyph_placement(
+        &mut self,
         run: &GlyphRun,
+        font: &LoadedFont,
         glyph: &zpdf_display_list::PositionedGlyph,
         fx: f64,
         fs: f64,
-    ) -> Option<[f64; 6]> {
+    ) -> Option<(u32, [f64; 6])> {
         let tm = &run.transform;
         let s = self.scale;
         let gx_fx = fx * glyph.effective_x_scale() as f64;
@@ -5280,17 +5293,17 @@ impl<'a> SvgWriter<'a> {
             (px0 - self.x0) * s,
             (self.y1 - py0) * s,
         ];
-        m.iter().all(|v| coord_ok(*v)).then_some(m)
+        if !m.iter().all(|v| coord_ok(*v)) {
+            return None;
+        }
+        let def = self.glyph_def(run.font_id, font, glyph.glyph_id)?;
+        // A bad placement must not invalidate the definition for other uses.
+        def.fits(m).then_some((def.id, m))
     }
 
     /// Emit `<path id="g{id}" d="..."/>` in raw font units once per
-    /// `(font_id, glyph_id)` into `<defs>`, returning the def id.
-    fn glyph_def_id(
-        &mut self,
-        font_id: FontId,
-        font: &LoadedFont,
-        glyph_id: u16,
-    ) -> Option<u32> {
+    /// `(font_id, glyph_id)` into `<defs>`, returning the id and bounds.
+    fn glyph_def(&mut self, font_id: FontId, font: &LoadedFont, glyph_id: u16) -> Option<GlyphDef> {
         if let Some(&cached) = self.glyph_defs.get(&(font_id, glyph_id)) {
             return cached;
         }
@@ -5299,19 +5312,24 @@ impl<'a> SvgWriter<'a> {
             return None;
         };
         let mut d = String::new();
+        let mut bounds = None;
         for cmd in &outline.commands {
             if self.check_over_budget() {
                 // Never emit or cache an unfinished glyph def.
                 return None;
             }
             let ok = match *cmd {
-                OutlineCommand::MoveTo(x, y) => push_raw_glyph_cmd(&mut d, 'M', &[(x, y)]),
-                OutlineCommand::LineTo(x, y) => push_raw_glyph_cmd(&mut d, 'L', &[(x, y)]),
+                OutlineCommand::MoveTo(x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'M', &[(x, y)])
+                }
+                OutlineCommand::LineTo(x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'L', &[(x, y)])
+                }
                 OutlineCommand::QuadTo(x1, y1, x, y) => {
-                    push_raw_glyph_cmd(&mut d, 'Q', &[(x1, y1), (x, y)])
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'Q', &[(x1, y1), (x, y)])
                 }
                 OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
-                    push_raw_glyph_cmd(&mut d, 'C', &[(x1, y1), (x2, y2), (x, y)])
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'C', &[(x1, y1), (x2, y2), (x, y)])
                 }
                 OutlineCommand::Close => {
                     d.push('Z');
@@ -5323,14 +5341,15 @@ impl<'a> SvgWriter<'a> {
                 return None;
             }
         }
-        if d.is_empty() {
+        let Some(bounds) = bounds else {
             self.glyph_defs.insert((font_id, glyph_id), None);
             return None;
-        }
+        };
         let id = self.fresh_id();
         let _ = writeln!(self.defs, "<path id=\"g{id}\" d=\"{d}\"/>");
-        self.glyph_defs.insert((font_id, glyph_id), Some(id));
-        Some(id)
+        let def = GlyphDef { id, bounds };
+        self.glyph_defs.insert((font_id, glyph_id), Some(def));
+        Some(def)
     }
 
     fn type3_glyph_to_page(
@@ -7466,7 +7485,12 @@ fn push_svg_glyph_matrix(out: &mut String, m: &[f64; 6]) {
     out.push(')');
 }
 
-fn push_raw_glyph_cmd(d: &mut String, verb: char, points: &[(f64, f64)]) -> bool {
+fn push_raw_glyph_cmd(
+    d: &mut String,
+    bounds: &mut Option<zpdf_core::Rect>,
+    verb: char,
+    points: &[(f64, f64)],
+) -> bool {
     d.push(verb);
     for (i, &(gx, gy)) in points.iter().enumerate() {
         if i > 0 {
@@ -7475,6 +7499,11 @@ fn push_raw_glyph_cmd(d: &mut String, verb: char, points: &[(f64, f64)]) -> bool
         if !coord_ok(gx) || !coord_ok(gy) {
             return false;
         }
+        let r = bounds.get_or_insert_with(|| zpdf_core::Rect::new(gx, gy, gx, gy));
+        r.x0 = r.x0.min(gx);
+        r.y0 = r.y0.min(gy);
+        r.x1 = r.x1.max(gx);
+        r.y1 = r.y1.max(gy);
         push_pair(d, gx, gy);
     }
     true
@@ -7877,6 +7906,139 @@ mod tests {
             transform: Matrix::identity(),
             h_scale: 1.0,
         }
+    }
+
+    fn cache_square_outline(writer: &mut SvgWriter<'_>) {
+        writer.glyph_outlines.insert(
+            (0, 1),
+            Some(Rc::new(GlyphOutline {
+                commands: vec![
+                    OutlineCommand::MoveTo(0.0, 0.0),
+                    OutlineCommand::LineTo(600.0, 0.0),
+                    OutlineCommand::LineTo(600.0, 600.0),
+                    OutlineCommand::LineTo(0.0, 600.0),
+                    OutlineCommand::Close,
+                ],
+                advance_width: 600.0,
+            })),
+        );
+    }
+
+    #[test]
+    fn svg_glyph_use_rejects_oversized_outline_without_poisoning_the_def() {
+        let (fonts, images) = empty_caches();
+        let mut font = LoadedFont::new_placeholder("Square".into());
+        font.units_per_em = 1000.0;
+        let mut writer = SvgWriter::new(
+            page().page_rect,
+            100.0,
+            200.0,
+            &[],
+            &fonts,
+            &images,
+            &SvgOptions::default(),
+        );
+        cache_square_outline(&mut writer);
+        let mut run = one_glyph_run();
+        run.font_size = 1000.0;
+        // The origin, raw points and matrix are all valid, but the transformed
+        // corner reaches 120,000,000 in both the scaled and sheared cases.
+        for tm in [
+            Matrix::scale(200_000.0, 200_000.0),
+            Matrix::new(100_000.0, 0.0, 100_000.0, 1.0, 0.0, 0.0),
+        ] {
+            run.transform = tm;
+            writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+            assert!(
+                !writer.out.contains("<use"),
+                "out-of-range transform {tm:?}"
+            );
+        }
+        run.transform = Matrix::identity();
+        writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+        assert_eq!(writer.defs.matches("<path id=\"g").count(), 1);
+        assert_eq!(writer.out.matches("<use").count(), 1);
+    }
+
+    #[test]
+    fn svg_glyph_use_checks_siblings_with_shared_and_individual_matrices() {
+        let (fonts, images) = empty_caches();
+        let mut font = LoadedFont::new_placeholder("Square".into());
+        font.units_per_em = 1000.0;
+        for scale in [1.0, 4.0] {
+            let mut writer = SvgWriter::new(
+                page().page_rect,
+                100.0,
+                200.0,
+                &[],
+                &fonts,
+                &images,
+                &SvgOptions::default(),
+            );
+            cache_square_outline(&mut writer);
+            let mut run = one_glyph_run();
+            run.font_size = 1000.0;
+            run.transform = Matrix::scale(scale, scale);
+            let valid = run.glyphs[0];
+            // Both the translated outline and the stretched one overflow.
+            // The last glyph lands exactly on the inclusive coordinate limit.
+            run.glyphs = vec![
+                valid,
+                PositionedGlyph {
+                    x: ((MAX_COORD - 200.0) / scale) as f32,
+                    ..valid
+                },
+                PositionedGlyph {
+                    x_scale: 200_000.0,
+                    ..valid
+                },
+                PositionedGlyph {
+                    x: (MAX_COORD / scale - 600.0) as f32,
+                    ..valid
+                },
+            ];
+            writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+            assert_eq!(writer.defs.matches("<path id=\"g").count(), 1);
+            assert_eq!(
+                writer.out.matches("<use").count(),
+                2,
+                "scale {scale}: {}",
+                writer.out
+            );
+            assert!(!writer.out.contains("scale("));
+        }
+    }
+
+    #[test]
+    fn svg_glyph_use_checks_deadline_during_hoist_scan() {
+        let (fonts, images) = empty_caches();
+        let mut font = LoadedFont::new_placeholder("Budget".into());
+        font.units_per_em = 1000.0;
+        let options = SvgOptions {
+            background: None,
+            budget: Some(std::time::Duration::ZERO),
+        };
+        let mut writer = SvgWriter::new(
+            page().page_rect,
+            100.0,
+            200.0,
+            &[],
+            &fonts,
+            &images,
+            &options,
+        );
+        cache_square_outline(&mut writer);
+        let mut run = one_glyph_run();
+        run.glyphs = vec![run.glyphs[0]; 1024];
+        // Simulate expiry after the first clock read. Check 64 must happen
+        // during the scan, before even a single outline is serialized.
+        writer.budget_checks = 1;
+        writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+        assert!(writer.over_budget);
+        assert_eq!(writer.budget_checks, 64);
+        assert!(writer.glyph_defs.is_empty());
+        assert!(!writer.defs.contains("<path"));
+        assert!(!writer.out.contains("<use"));
     }
 
     #[test]
@@ -15636,7 +15798,9 @@ mod tests {
             &images,
             &opts,
         );
-        writer.glyph_outlines.insert((font_id, gid_a), Some(detailed));
+        writer
+            .glyph_outlines
+            .insert((font_id, gid_a), Some(detailed));
         let mut inlined_bytes = 0usize;
         for cmd in &dl.commands {
             if let RenderCommand::DrawGlyphRun(run) = cmd {
