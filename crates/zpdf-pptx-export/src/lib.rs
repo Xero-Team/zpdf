@@ -4620,9 +4620,28 @@ fn compute_bounds(
                 {
                     return CommandBounds::Unknown;
                 }
+                let mut blank_text = String::new();
                 for glyph in &run.glyphs {
                     let Some(outline) = font.glyph_outline(glyph.glyph_id) else {
-                        if glyph_bounds == GlyphBounds::Tight {
+                        if glyph_bounds == GlyphBounds::ControlPoints {
+                            continue;
+                        }
+                        // A valid space advances the next glyph without adding
+                        // ink. Check the drawing face and the PDF's decoded
+                        // text separately: an empty glyph can also hide a letter.
+                        if !font.is_blank_glyph(glyph.glyph_id) {
+                            return CommandBounds::Unknown;
+                        }
+                        let Some(logical) = font_cache.logical_font(run.font_id) else {
+                            return CommandBounds::Unknown;
+                        };
+                        blank_text.clear();
+                        logical.append_decoded_source_code(
+                            glyph.code,
+                            glyph.code_len,
+                            &mut blank_text,
+                        );
+                        if blank_text.is_empty() || !blank_text.chars().all(char::is_whitespace) {
                             return CommandBounds::Unknown;
                         }
                         continue;
@@ -23137,7 +23156,20 @@ mod export_tests {
     }
 
     fn scaled_substitute_slide_with_font(content: &[u8], data: &[u8]) -> PptxSlide {
+        let (dl, fonts) = scaled_substitute_display_list(content, data);
+        display_list_to_slide(
+            &dl,
+            0,
+            &fonts,
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn scaled_substitute_display_list(content: &[u8], data: &[u8]) -> (DisplayList, FontCache) {
         let mut widths = zpdf_font::CidWidths::new(1000.0);
+        widths.set(32, 700.0);
         widths.set(65, 2000.0);
         widths.set(66, 500.0);
         let mut font = LoadedFont::new_substitute(
@@ -23155,14 +23187,69 @@ mod export_tests {
             zpdf_content::interpreter::ContentInterpreter::new(Rect::new(0.0, 0.0, 200.0, 100.0))
                 .with_fonts(&mut fonts)
                 .interpret(content);
-        display_list_to_slide(
-            &dl,
-            0,
-            &fonts,
-            &ImageCache::new(),
-            &ConversionOptions::default(),
-        )
-        .unwrap()
+        (dl, fonts)
+    }
+
+    fn scaled_substitute_xml(slide: PptxSlide) -> String {
+        let presentation = PptxPresentation {
+            slides: vec![slide],
+            width_emu: pt_to_emu(200.0),
+            height_emu: pt_to_emu(100.0),
+        };
+        let bytes = PptxWriter::new(presentation).write_to_bytes().unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        String::from_utf8(zip_entry(&mut zip, "ppt/slides/slide1.xml")).unwrap()
+    }
+
+    #[test]
+    fn fitted_text_keeps_blank_spaces_and_their_advances() {
+        let slide = scaled_substitute_slide(b"BT /F1 40 Tf 20 40 Td (A A) Tj ET");
+        let [SlideElement::TextBox {
+            text,
+            width_emu,
+            fit_to_ink: true,
+            ..
+        }] = slide.elements.as_slice()
+        else {
+            panic!("a valid space must keep the whole line editable");
+        };
+        assert_eq!(text, "A A");
+        // The first A advances 80pt and the space 28pt. The second A adds
+        // 16pt of ink beyond its left bearing, shared with the first A.
+        assert!(width_emu.abs_diff(pt_to_emu(124.0)) <= 1);
+        assert!(scaled_substitute_xml(slide).contains("<a:t>A A</a:t>"));
+    }
+
+    #[test]
+    fn fitted_text_rejects_unreadable_spaces_and_blank_visible_glyphs() {
+        let (mut dl, fonts) = scaled_substitute_display_list(
+            b"BT /F1 40 Tf 20 40 Td (A A) Tj ET",
+            include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf"),
+        );
+        let [RenderCommand::DrawGlyphRun(run)] = dl.commands.as_slice() else {
+            panic!("expected a single run");
+        };
+        let space = run.glyphs[1].glyph_id;
+        assert!(fonts.get(run.font_id).unwrap().is_blank_glyph(space));
+        for (code, gid) in [(b' ', u16::MAX), (b'B', space)] {
+            let RenderCommand::DrawGlyphRun(run) = &mut dl.commands[0] else {
+                unreachable!();
+            };
+            run.glyphs[1].code = u32::from(code);
+            run.glyphs[1].glyph_id = gid;
+            let slide = display_list_to_slide(
+                &dl,
+                0,
+                &fonts,
+                &ImageCache::new(),
+                &ConversionOptions::default(),
+            )
+            .unwrap();
+            assert!(matches!(
+                slide.elements.as_slice(),
+                [SlideElement::Image { .. }]
+            ));
+        }
     }
 
     #[test]
@@ -23304,14 +23391,7 @@ mod export_tests {
         };
         assert!(x_emu.abs_diff(pt_to_emu(23.2)) <= 1);
         assert!(width_emu.abs_diff(pt_to_emu(16.0)) <= 1);
-        let presentation = PptxPresentation {
-            slides: vec![slide],
-            width_emu: pt_to_emu(200.0),
-            height_emu: pt_to_emu(100.0),
-        };
-        let bytes = PptxWriter::new(presentation).write_to_bytes().unwrap();
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-        let xml = String::from_utf8(zip_entry(&mut zip, "ppt/slides/slide1.xml")).unwrap();
+        let xml = scaled_substitute_xml(slide);
         let mut shapes = xml.split("<p:sp>").skip(1);
         let scaled = shapes.next().unwrap();
         assert!(scaled.contains(r#"<a:prstTxWarp prst="textPlain">"#));
