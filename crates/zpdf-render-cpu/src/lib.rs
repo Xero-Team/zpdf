@@ -1859,12 +1859,7 @@ impl<'a> CpuRenderer<'a> {
                         }
                         let base_blends = sub.blend_stack.len();
                         let base_clips = sub.clip_stack.len();
-                        for cmd in &seg.commands.commands {
-                            if sub.over_budget {
-                                break;
-                            }
-                            let _ = sub.execute(cmd);
-                        }
+                        let _ = sub.execute_commands(&seg.commands.commands);
                         while sub.clip_stack.len() > base_clips {
                             sub.pop_clip();
                         }
@@ -1904,9 +1899,7 @@ impl<'a> CpuRenderer<'a> {
                                 a,
                                 whole,
                                 |r, _| {
-                                    for cmd in &m_seg.commands.commands {
-                                        let _ = r.execute(cmd);
-                                    }
+                                    let _ = r.execute_commands(&m_seg.commands.commands);
                                 },
                                 |r, _| {
                                     exec_steps_on_tile(
@@ -4539,6 +4532,20 @@ impl<'a> CpuRenderer<'a> {
         PushBlendOutcome::Pushed
     }
 
+    fn check_deadline(&mut self) -> bool {
+        if self.over_budget {
+            return true;
+        }
+        if let Some(deadline) = self.deadline {
+            if zpdf_core::time::Instant::now() >= deadline {
+                self.over_budget = true;
+                tracing::warn!("render exceeded time budget; truncating page");
+                return true;
+            }
+        }
+        false
+    }
+
     /// Analyze a command slice in one pass to identify:
     /// 1. Full-opacity isolated/non-isolated `Normal` groups that are strictly
     ///    associative with the backdrop (ISO 32000-1 §11.4.3 / §11.4.6) and can
@@ -4550,6 +4557,9 @@ impl<'a> CpuRenderer<'a> {
     ///    retained groups so they can allocate region-bounded offscreen
     ///    surfaces instead of full-page rasters.
     fn plan_blend_groups(&mut self, cmds: &[RenderCommand]) -> Option<BlendGroupPlan> {
+        if self.check_deadline() {
+            return None;
+        }
         if !cmds
             .iter()
             .any(|c| matches!(c, RenderCommand::PushBlendGroup { .. }))
@@ -4583,6 +4593,9 @@ impl<'a> CpuRenderer<'a> {
         let base_shape_only = self.shape_only_pass;
 
         for (idx, cmd) in cmds.iter().enumerate() {
+            if idx & 63 == 0 && self.check_deadline() {
+                return None;
+            }
             match cmd {
                 RenderCommand::PushBlendGroup {
                     blend_mode,
@@ -4845,7 +4858,10 @@ impl<'a> CpuRenderer<'a> {
             }
         };
 
-        for cmd in cmds {
+        for (idx, cmd) in cmds.iter().enumerate() {
+            if idx & 63 == 0 && self.check_deadline() {
+                return None;
+            }
             match cmd {
                 RenderCommand::PushClip { path, .. } => {
                     clip_stack.push(active_clip);
@@ -4953,6 +4969,10 @@ impl<'a> CpuRenderer<'a> {
                     let Some(font) = self.font_cache.and_then(|fc| fc.get(run.font_id)) else {
                         continue;
                     };
+                    if font.is_type3() {
+                        extend(PaintedBounds::whole(w, h), active_clip);
+                        continue;
+                    }
                     if !font.has_font_data() {
                         continue;
                     }
@@ -5025,6 +5045,9 @@ impl<'a> CpuRenderer<'a> {
         let mut idx = 0usize;
         while idx < cmds.len() {
             if plan.skip[idx] {
+                if self.check_deadline() {
+                    // Preserve structural unwinding on the remaining commands.
+                }
                 idx += 1;
                 continue;
             }
@@ -5032,13 +5055,7 @@ impl<'a> CpuRenderer<'a> {
                 if self.pixmap.is_none() {
                     return Err(CpuRenderError::NotInitialized);
                 }
-                if let Some(deadline) = self.deadline {
-                    if zpdf_core::time::Instant::now() >= deadline {
-                        self.over_budget = true;
-                        tracing::warn!("render exceeded time budget; truncating page");
-                    }
-                }
-                if !self.over_budget {
+                if !self.check_deadline() {
                     self.execute_scaled_paint_cmd(&cmds[idx], scale);
                 }
                 idx += 1;
@@ -5061,22 +5078,16 @@ impl<'a> CpuRenderer<'a> {
                     {
                         let will_record_non_isolated =
                             !*isolated && !*knockout && *blend_mode != BlendMode::Normal;
-                        if !will_record_non_isolated {
-                            if let Some(deadline) = self.deadline {
-                                if zpdf_core::time::Instant::now() >= deadline {
-                                    self.over_budget = true;
-                                    tracing::warn!("render exceeded time budget; truncating page");
-                                }
-                            }
-                            if !self.over_budget {
-                                if let Some((pw, ph)) =
-                                    self.pixmap.as_ref().map(|p| (p.width(), p.height()))
-                                {
-                                    let scoped = self.scoped_commands_bounds(
-                                        &cmds[idx + 1..span.pop_idx],
-                                        pw,
-                                        ph,
-                                    );
+                        if !will_record_non_isolated && !self.check_deadline() {
+                            if let Some((pw, ph)) =
+                                self.pixmap.as_ref().map(|p| (p.width(), p.height()))
+                            {
+                                let scoped = self.scoped_commands_bounds(
+                                    &cmds[idx + 1..span.pop_idx],
+                                    pw,
+                                    ph,
+                                );
+                                if !self.over_budget {
                                     if let Some(region) = scoped {
                                         if region.is_empty() {
                                             idx = span.pop_idx + 1;
@@ -15566,6 +15577,50 @@ mod tests {
         assert!(
             ref_peak >= page_bytes * 2,
             "unoptimized reference should have allocated at least one full-page offscreen surface"
+        );
+    }
+
+    #[test]
+    fn clipped_out_retained_group_allocates_no_offscreen_surface() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 1000.0, 1200.0));
+        dl.push(solid_rect(
+            Color::rgb(0.8, 0.85, 0.9),
+            0.0,
+            0.0,
+            1000.0,
+            1200.0,
+        ));
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(10.0, 10.0, 30.0, 30.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: true,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 1000.0, 1200.0),
+            alpha: 1.0,
+            mask: None,
+        });
+        dl.push(solid_rect(
+            Color::rgb(1.0, 0.0, 0.0),
+            500.0,
+            500.0,
+            600.0,
+            600.0,
+        ));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+
+        let (opt, stats, opt_peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (ref_page, ref_peak) = render_unoptimized_reference(&dl, 1.0, None, None);
+        let page_bytes = (opt.width as u64) * (opt.height as u64) * 4;
+
+        assert_eq!(max_channel_diff(&opt, &ref_page), 0);
+        assert_eq!(stats.mask_composite_region_px, 0);
+        assert_eq!(
+            opt_peak, page_bytes,
+            "fully clipped-out retained group must allocate zero offscreen surface bytes (got {opt_peak} vs page {page_bytes}, ref {ref_peak})"
         );
     }
 
