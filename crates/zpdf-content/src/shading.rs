@@ -208,7 +208,7 @@ impl ShadingDef {
             ..
         } = &self.kind
         {
-            let Some(inv) = self.to_page.concat(matrix).inverse() else {
+            let Some(inv) = function_inverse(&self.to_page.concat(matrix)) else {
                 return (w, h);
             };
             while sampler.checked_inputs(*domain, inv, region, w, h).is_none() {
@@ -499,6 +499,27 @@ pub fn rasterize(def: &ShadingDef, region: Rect, w: u32, h: u32) -> Option<Vec<u
     Some(buf)
 }
 
+/// A large /Domain can have a tiny but well-conditioned /Matrix. Test
+/// singularity on unit-length columns, then undo that scaling on the rows
+/// of the inverse, including its translation.
+fn function_inverse(m: &Matrix) -> Option<Matrix> {
+    let sx = m.a.hypot(m.b);
+    let sy = m.c.hypot(m.d);
+    if sx == 0.0 || sy == 0.0 {
+        return None;
+    }
+    let inv = Matrix::new(m.a / sx, m.b / sx, m.c / sy, m.d / sy, m.e, m.f).inverse()?;
+    let result = Matrix::new(
+        inv.a / sx,
+        inv.b / sy,
+        inv.c / sx,
+        inv.d / sy,
+        inv.e / sx,
+        inv.f / sy,
+    );
+    result.is_finite().then_some(result)
+}
+
 /// Rasterize a Type 1 (function-based) shading into a `w`×`h` premultiplied-RGBA
 /// buffer covering page-space `region` (row 0 = top). Points whose mapped domain
 /// coordinates fall outside the domain use the pattern background, if any.
@@ -513,7 +534,7 @@ fn rasterize_function(
     if !domain.iter().all(|v| v.is_finite()) || domain[1] <= domain[0] || domain[3] <= domain[2] {
         return None;
     }
-    let inv = domain_to_page.inverse()?;
+    let inv = function_inverse(domain_to_page)?;
     let inputs = sampler.checked_inputs(domain, inv, region, w, h)?;
     let mut buf = vec![0u8; rgba_len(w, h)?];
     let (rw, rh) = (region.width(), region.height());
@@ -885,6 +906,28 @@ mod tests {
         d.lut.clear();
         let buf = rasterize(&d, Rect::new(0.0, 0.0, 1.0, 1.0), 1, 1).unwrap();
         assert_eq!(buf, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn type1_small_determinant_maps_a_large_domain_and_preserves_the_work_limit() {
+        let mut sampler =
+            FunctionShadingSampler::new(|x, y| Some([(x / 1e8) as f32, (y / 1e8) as f32, 0.0]));
+        sampler.max_samples = 4;
+        let mut def = ramp_def(
+            ShadingKind::Function {
+                domain: [0.0, 1e8, 0.0, 1e8],
+                matrix: Matrix::scale(1e-7, 1e-7),
+                sampler,
+                heap_bytes: 0,
+            },
+            (false, false),
+        );
+        let region = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(def.limit_raster_size(region, 8, 8), (2, 2));
+        let pixels = rasterize(&def, region, 2, 2).unwrap();
+        assert_eq!(&pixels[..4], &[64, 191, 0, 255]);
+        def.to_page = Matrix::new(1.0, 2.0, 2.0, 4.0, 0.0, 0.0);
+        assert!(rasterize(&def, region, 2, 2).is_none());
     }
 
     #[test]

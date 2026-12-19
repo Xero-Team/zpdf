@@ -15,9 +15,10 @@
   n 1-output functions) over `/Domain` mapped through `/Matrix` and the active
   CTM/pattern matrix into the shading raster. Outside `/Domain`, shading
   patterns use their optional `/Background` and direct `sh` leaves the page
-  unchanged. Background pixels do not consume the function evaluation
-  budget. Pattern strokes use stroking opacity. Type 3 glyphs retain
-  stream-backed tint transforms for standalone replay. Separation and
+  unchanged. The foreground uses its own sample grid within the configured
+  image pixel and function evaluation limits. Pattern strokes use stroking
+  opacity. Type 3 glyphs retain stream-backed tint transforms, including
+  stitching functions, for standalone replay. Separation and
   DeviceN spaces with only `/None` colorants produce no marks. (#161)
 
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)

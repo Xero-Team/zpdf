@@ -142,6 +142,33 @@ fn type1_background_only_paints_in_patterns_within_bbox() {
 }
 
 #[test]
+fn type1_subpixel_pattern_foreground_and_background_share_opacity() {
+    let pdf = build_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2048 2048] /Contents 4 0 R \
+         /Resources << /ExtGState << /Fade << /ca 0.5 >> >> /Pattern << /P 5 0 R >> >> >>"
+            .into(),
+        stream("", "/Fade gs /Pattern cs /P scn 0 0 2048 2048 re f"),
+        "<< /PatternType 2 /Shading << /ShadingType 1 /ColorSpace /DeviceRGB \
+         /Background [0 0 1] /Matrix [1 0 0 1 100.25 100.25] /Function 6 0 R >> >>"
+            .into(),
+        calculator("0 1 0 1 0 1", "{ pop pop 1 0 0 }"),
+    ]);
+    let img = render_pdf(&pdf);
+    let red = pixel(&img, 100, 1947);
+    let blue = pixel(&img, 1024, 1024);
+    assert!(
+        red[0] == 255 && red[1].abs_diff(128) <= 1 && red[2] == red[1],
+        "{red:?}"
+    );
+    assert!(
+        blue[2] == 255 && blue[1].abs_diff(128) <= 1 && blue[0] == blue[1],
+        "{blue:?}"
+    );
+}
+
+#[test]
 fn type1_pattern_background_uses_the_shading_tint_transform() {
     let img = render_pdf(&build_pdf(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
@@ -397,7 +424,10 @@ fn type1_standalone_type3_replay_retains_stream_tint_transforms() {
             "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1] /Filter /ASCIIHexDecode",
             "7b20706f70203120302030207d>",
         ),
-        "[/DeviceN [/Spot] /DeviceRGB 6 0 R]".into(),
+        "[/DeviceN [/Spot] /DeviceRGB 8 0 R]".into(),
+        "<< /FunctionType 3 /Domain [0 1] /Functions [6 0 R 6 0 R] \
+         /Bounds [0.5] /Encode [0 1 0 1] >>"
+            .into(),
     ]);
     let file = zpdf::PdfFile::parse(pdf).unwrap();
     let font = zpdf_document::font_loader::load_single_font(&file, zpdf::ObjectId(1, 0)).unwrap();

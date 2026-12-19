@@ -160,6 +160,10 @@ pub struct ContentInterpreter<'a> {
     /// Type 1 definitions still selected by graphics states, including ones
     /// too large for the content cache. Weak entries do not pin sample data.
     live_function_patterns: HashMap<ShadingPatternKey, LiveFunctionPattern>,
+    /// A temporary live-budget fallback invalidates every enclosing command
+    /// list being built, including nested tiles and soft masks. A later build
+    /// may succeed even though the page-wide diagnostic remains set.
+    shading_budget_fallbacks: u64,
     /// Bytes held by the form, tiling pattern and both shading caches.
     content_cache_bytes: usize,
     /// Soft masks built outside tiling patterns (which reuse masks across
@@ -1604,6 +1608,7 @@ impl<'a> ContentInterpreter<'a> {
             max_depth_reached: 0,
             shading_pattern_cache: HashMap::new(),
             live_function_patterns: HashMap::new(),
+            shading_budget_fallbacks: 0,
             content_cache_bytes: 0,
             soft_mask_cache: HashMap::new(),
             form_font_overrides: Vec::new(),
@@ -3555,20 +3560,7 @@ impl<'a> ContentInterpreter<'a> {
             };
             Some((obj, data))
         };
-        match obj {
-            // The Type 3 loader has already decoded and budgeted the tint
-            // stream. No indirect reference remains for parse_object to use.
-            PdfObject::Stream(stream)
-                if self.file.is_none() && stream.dict.get("Filter").is_none() =>
-            {
-                zpdf_color::PdfFunction::parse(
-                    &stream.dict,
-                    Some(stream.data.as_ref()),
-                    &mut resolve,
-                )
-            }
-            _ => zpdf_color::PdfFunction::parse_object(obj, &mut resolve),
-        }
+        zpdf_color::PdfFunction::parse_object(obj, &mut resolve)
     }
 
     /// Initial color for a freshly-selected colorspace (per PDF 8.6.8: all
@@ -4030,6 +4022,18 @@ impl<'a> ContentInterpreter<'a> {
             .unwrap_or_else(Matrix::identity);
 
         if ptype == 2 {
+            // Text-only conversion discards the display list. Do not decode
+            // or activate sampled paints merely selected by scn/SCN. A caller
+            // without an image cache can still need the solid approximation.
+            if self.skip_images
+                && self.skip_type3_painting
+                && dict
+                    .get("Shading")
+                    .and_then(|obj| self.resolve_dict_of(obj))
+                    .is_some_and(|sh| sh.get_i64("ShadingType").ok() == Some(1))
+            {
+                return (None, Color::gray(0.5));
+            }
             // The pattern /Matrix maps pattern space to the defining scope's
             // *default* user space (ISO 32000-1 §8.7.2), so the shading→page
             // transform is scope_base_ctm · matrix.
@@ -4115,6 +4119,7 @@ impl<'a> ContentInterpreter<'a> {
             });
             if total > self.parse_limits.max_decoded_stream_bytes {
                 self.stats.diagnostics.resource_limit_reached = true;
+                self.shading_budget_fallbacks = self.shading_budget_fallbacks.saturating_add(1);
                 return (None, average);
             }
             self.live_function_patterns.insert(
@@ -5192,18 +5197,89 @@ impl<'a> ContentInterpreter<'a> {
             region = clipped;
             bbox_clip_path = Some(mapped);
         }
-        // Spend the work budget on the visible domain. A pattern background
-        // can paint throughout the requested region outside that domain.
-        if matches!(&def.kind, ShadingKind::Function { sampler, .. } if sampler.background.is_none())
-        {
-            let Some(clipped) = def
+        // A background may be orders of magnitude larger than the domain.
+        // Keep the foreground on its own sample grid even at the raster cap.
+        let mut foreground = Some(region);
+        let mut background = None;
+        if let ShadingKind::Function { sampler, .. } = &def.kind {
+            foreground = def
                 .coords_bounds()
-                .and_then(|bounds| intersect(region, bounds))
-            else {
+                .and_then(|bounds| intersect(region, bounds));
+            if foreground != Some(region) {
+                background = sampler.background;
+            }
+            if foreground.is_none() && background.is_none() {
                 return true;
-            };
-            region = clipped;
+            }
         }
+
+        let mark = self.display_list.commands.len();
+        let clipped = bbox_clip_path.is_some();
+        if let Some(path) = bbox_clip_path {
+            self.display_list.push(RenderCommand::PushClip {
+                path,
+                rule: FillRule::NonZero,
+            });
+        }
+        // Composite the two layers as one PDF paint. Apply opacity, blend mode
+        // and the soft mask once, including for strokes and inline glyph images.
+        let grouped = background.is_some()
+            && foreground.is_some()
+            && (alpha != 1.0
+                || self.current.blend_mode != BlendMode::Normal
+                || self.current.soft_mask.is_some());
+        let blend_mode = self.current.blend_mode;
+        let mask = if grouped {
+            let mask = self.current.soft_mask.take();
+            self.current.blend_mode = BlendMode::Normal;
+            self.display_list.push(RenderCommand::PushBlendGroup {
+                blend_mode,
+                isolated: true,
+                knockout: false,
+                bounds: region,
+                alpha,
+                mask: mask.clone(),
+            });
+            mask
+        } else {
+            None
+        };
+        let paint_alpha = if grouped { 1.0 } else { alpha };
+        if let Some([r, g, b]) = background {
+            let mut path = Path::new();
+            path.rect(region);
+            self.emit_painted(RenderCommand::FillPath {
+                path,
+                rule: FillRule::NonZero,
+                paint: Paint::Solid(Color::rgb(r, g, b)),
+                alpha: paint_alpha,
+                overprint: None,
+            });
+        }
+        let painted = foreground.is_none_or(|bounds| {
+            self.emit_shading_raster(def, bounds, placement_dependent, paint_alpha)
+        });
+        if grouped {
+            self.current.blend_mode = blend_mode;
+            self.current.soft_mask = mask;
+            self.display_list.push(RenderCommand::PopBlendGroup);
+        }
+        if clipped {
+            self.display_list.push(RenderCommand::PopClip);
+        }
+        if !painted {
+            self.display_list.truncate_commands(mark);
+        }
+        painted
+    }
+
+    fn emit_shading_raster(
+        &mut self,
+        def: &crate::shading::ShadingDef,
+        region: Rect,
+        placement_dependent: bool,
+        alpha: f32,
+    ) -> bool {
         let embed_inline = self.image_cache.is_none() && !self.active_type3_glyphs.is_empty();
         let m = self.shading_space_to_page;
         let page_w = (m.a * region.width()).hypot(m.b * region.width());
@@ -5225,8 +5301,19 @@ impl<'a> ContentInterpreter<'a> {
         } else {
             (768.0 / long).min(2.0)
         };
-        let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
-        let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
+        let mut w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
+        let mut h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
+        if matches!(def.kind, ShadingKind::Function { .. }) {
+            let limit = self.parse_limits.max_image_pixels;
+            if limit == 0 {
+                self.stats.diagnostics.resource_limit_reached = true;
+                return false;
+            }
+            while u64::from(w) * u64::from(h) > limit {
+                w = w.div_ceil(2);
+                h = h.div_ceil(2);
+            }
+        }
         let (w, h) = def.limit_raster_size(region, w, h);
         // Gradient/mesh evaluation is CPU work here, and the result reaches a
         // render backend as an ordinary image — so this is the only place a
@@ -5257,22 +5344,6 @@ impl<'a> ContentInterpreter<'a> {
             region.y0,
         );
         if embed_inline {
-            if let Some(clip_path) = bbox_clip_path {
-                let mark = self.display_list.commands.len();
-                self.display_list.push(RenderCommand::PushClip {
-                    path: clip_path,
-                    rule: FillRule::NonZero,
-                });
-                if self
-                    .emit_draw_inline_image_at(image, transform, alpha)
-                    .is_some()
-                {
-                    self.display_list.push(RenderCommand::PopClip);
-                    return true;
-                }
-                self.display_list.truncate_commands(mark);
-                return false;
-            }
             return self
                 .emit_draw_inline_image_at(image, transform, alpha)
                 .is_some();
@@ -5286,16 +5357,7 @@ impl<'a> ContentInterpreter<'a> {
                 cache.mark_placement_dependent(image_id);
             }
         }
-        if let Some(clip_path) = bbox_clip_path {
-            self.display_list.push(RenderCommand::PushClip {
-                path: clip_path,
-                rule: FillRule::NonZero,
-            });
-            self.emit_image_draw_with_alpha(image_id, transform, false, alpha);
-            self.display_list.push(RenderCommand::PopClip);
-        } else {
-            self.emit_image_draw_with_alpha(image_id, transform, false, alpha);
-        }
+        self.emit_image_draw_with_alpha(image_id, transform, false, alpha);
         true
     }
 
@@ -5931,8 +5993,11 @@ impl<'a> ContentInterpreter<'a> {
         if let Some(mask) = self.soft_mask_cache.get(&key) {
             return mask.clone();
         }
+        let fallbacks = self.shading_budget_fallbacks;
         let mask = self.build_soft_mask(sm);
-        if self.soft_mask_cache.len() < MAX_CACHED_SOFT_MASKS {
+        if self.shading_budget_fallbacks == fallbacks
+            && self.soft_mask_cache.len() < MAX_CACHED_SOFT_MASKS
+        {
             self.soft_mask_cache.insert(key, mask.clone());
         }
         mask
@@ -10089,6 +10154,7 @@ impl<'a> ContentInterpreter<'a> {
             std::mem::replace(&mut self.image_downscale_scale, cell_downscale_scale);
         let entry_depth = self.form_depth;
         let saved_nesting_limit_hit = std::mem::replace(&mut self.nesting_limit_hit, false);
+        let fallbacks = self.shading_budget_fallbacks;
         let saved_max_depth_reached = std::mem::replace(&mut self.max_depth_reached, entry_depth);
 
         // Pattern-cell initial graphics state inherited from parent stream entry.
@@ -10225,6 +10291,7 @@ impl<'a> ContentInterpreter<'a> {
         if let Some(cache_key) = cache_key {
             if !truncated
                 && !descendant_nesting_hit
+                && self.shading_budget_fallbacks == fallbacks
                 && self.tiling_cell_cache_entries < MAX_CACHED_TILING_CELLS
             {
                 let inherited_pattern_transforms: Vec<(InheritedPatternScope, [u64; 6])> =
@@ -14661,6 +14728,153 @@ mod tests {
             select(&mut interp, "P", "scn");
             assert_eq!(shading(&interp.current.fill_pattern).to_page.a, 1.0);
             assert_eq!(interp.live_function_patterns.len(), 1);
+        }
+    }
+
+    fn type1_live_budget_fixture() -> (PdfFile, ResourceDict, ParseLimits) {
+        let cell = "/Pattern cs /B scn 0 0 10 10 re f";
+        let file = object_file(&[
+            "<< /ShadingType 1 /ColorSpace /DeviceGray /Matrix [10 0 0 10 0 0] /Function 4 0 R >>",
+            "<< /PatternType 2 /Shading 1 0 R >>",
+            "<< /PatternType 2 /Shading 1 0 R >>",
+            &format!(
+                "<< /FunctionType 0 /Domain [0 1 0 1] /Range [0 1] /Size [64 64] \
+                     /BitsPerSample 8 /Length 4096 >>\nstream\n{}\nendstream",
+                "a".repeat(4096)
+            ),
+            &format!(
+                "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] \
+                     /XStep 10 /YStep 10 /Resources << /Pattern << /B 3 0 R >> >> \
+                     /Length {} >>\nstream\n{cell}\nendstream",
+                cell.len()
+            ),
+            &format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] \
+                 /Group << /S /Transparency /CS /DeviceGray >> \
+                 /Resources << /Pattern << /B 3 0 R >> >> \
+                 /Length {} >>\nstream\n{cell}\nendstream",
+                cell.len()
+            ),
+        ]);
+        let mut resources = ResourceDict::default();
+        for (name, id) in [("A", 2), ("B", 3), ("Tile", 5)] {
+            resources.patterns.insert(name.into(), ObjectId(id, 0));
+        }
+        let limits = ParseLimits {
+            max_decoded_stream_bytes: 6144,
+            ..Default::default()
+        };
+        (file, resources, limits)
+    }
+
+    #[test]
+    fn type1_text_only_selection_skips_unused_samplers() {
+        let (file, resources, limits) = type1_live_budget_fixture();
+        let interp = || {
+            ContentInterpreter::new(Rect::new(0.0, 0.0, 20.0, 10.0))
+                .with_document(&file, &resources)
+                .with_limits(&limits)
+        };
+        let mut spans = Vec::new();
+        let (_, stats) = interp()
+            .with_text_sink(&mut spans)
+            .with_skip_images(true)
+            .with_skip_type3_painting(true)
+            .interpret_with_stats(b"/Pattern cs /A scn q /Pattern CS /B SCN Q");
+        assert!(stats.diagnostics.is_text_complete());
+        // Image-free callers needing a display list still get the visual fallback.
+        let (_, stats) = interp().interpret_with_stats(b"/Pattern cs /A scn q /B scn Q");
+        assert!(stats.diagnostics.resource_limit_reached);
+    }
+
+    #[test]
+    fn type1_degraded_tile_retries_after_budget_release() {
+        let (file, resources, limits) = type1_live_budget_fixture();
+        let mut images = ImageCache::new();
+        let (dl, stats) = ContentInterpreter::new(Rect::new(0.0, 0.0, 20.0, 10.0))
+            .with_document(&file, &resources)
+            .with_limits(&limits)
+            .with_images(&mut images)
+            .interpret_with_stats(
+                b"/Pattern cs q /A scn q /Tile scn 0 0 10 10 re f Q Q \
+              /Tile scn 10 0 10 10 re f",
+            );
+        assert!(stats.diagnostics.resource_limit_reached);
+        let draws: Vec<_> = dl
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::FillPath {
+                    paint: Paint::Tiling(t),
+                    ..
+                } => Some(
+                    t.commands
+                        .commands
+                        .iter()
+                        .any(|c| matches!(c, RenderCommand::DrawImage(_))),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(draws, [false, true]);
+    }
+
+    #[test]
+    fn type1_degraded_soft_mask_retries_after_budget_release() {
+        let (file, resources, limits) = type1_live_budget_fixture();
+        let mut images = ImageCache::new();
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            .with_document(&file, &resources)
+            .with_limits(&limits)
+            .with_images(&mut images);
+        let mut sm = PdfDict::new();
+        sm.insert(zpdf_core::PdfName::new("G"), PdfObject::Ref(ObjectId(6, 0)));
+        let gs = Some(ObjectId(7, 0));
+        let has_image = |mask: &SoftMask| {
+            mask.commands
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, RenderCommand::DrawImage(_)))
+        };
+        let (held, _) = interp.resolve_pattern("A", None);
+        let first = interp.build_or_reuse_soft_mask(&sm, gs).unwrap();
+        assert!(!has_image(&first));
+        assert!(interp.stats.diagnostics.resource_limit_reached);
+        drop(held);
+        let second = interp.build_or_reuse_soft_mask(&sm, gs).unwrap();
+        assert!(has_image(&second));
+        let third = interp.build_or_reuse_soft_mask(&sm, gs).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&second.commands, &third.commands));
+    }
+
+    #[test]
+    fn type1_respects_custom_image_pixel_limit_before_rasterization() {
+        let file = object_file(&[
+            "<< /ShadingType 1 /ColorSpace /DeviceGray /Function 2 0 R >>",
+            "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1] /Length 7 >>\nstream\n{ pop }\nendstream",
+        ]);
+        let mut resources = ResourceDict::default();
+        resources.shadings.insert("S".into(), ObjectId(1, 0));
+        for max_image_pixels in [3, 0] {
+            let mut images = ImageCache::new();
+            let (dl, stats) = ContentInterpreter::new(Rect::new(0.0, 0.0, 1.0, 1.0))
+                .with_document(&file, &resources)
+                .with_limits(&ParseLimits {
+                    max_image_pixels,
+                    ..Default::default()
+                })
+                .with_images(&mut images)
+                .interpret_with_stats(b"/S sh");
+            if max_image_pixels == 0 {
+                assert!(images.is_empty() && stats.diagnostics.resource_limit_reached);
+                assert_eq!(stats.shading_rasters, 0);
+            } else {
+                let RenderCommand::DrawImage(draw) = &dl.commands[0] else {
+                    panic!("expected image")
+                };
+                let image = images.get(draw.image_id).unwrap();
+                assert!(u64::from(image.width) * u64::from(image.height) <= max_image_pixels);
+            }
         }
     }
 

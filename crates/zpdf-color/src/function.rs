@@ -114,8 +114,8 @@ impl PdfFunction {
         Self::parse_depth(dict, stream_data, resolve, &mut ParseState::new(), 0)
     }
 
-    /// Convenience: parse from any object shape — dict, stream-backed ref, or
-    /// direct dict-with-data pair already produced by the caller's resolver.
+    /// Parse a dictionary, a stream-backed reference, or an already decoded
+    /// inline stream retained by a detached Type 3 resource.
     pub fn parse_object(obj: &PdfObject, resolve: &mut Resolver<'_>) -> Option<PdfFunction> {
         Self::parse_object_depth(obj, resolve, &mut ParseState::new(), 0)
     }
@@ -133,6 +133,11 @@ impl PdfFunction {
                 Self::parse_depth(dict, data.as_deref(), resolve, state, depth)
             }
             PdfObject::Dict(d) => Self::parse_depth(d, None, resolve, state, depth),
+            // A detached stitching function can contain decoded stream
+            // children. Keep them in the parent's node and depth budget.
+            PdfObject::Stream(s) if s.dict.get("Filter").is_none() => {
+                Self::parse_depth(&s.dict, Some(s.data.as_ref()), resolve, state, depth)
+            }
             _ => None,
         }
     }
@@ -1103,6 +1108,37 @@ mod tests {
 
     fn no_resolve() -> impl FnMut(ObjectId) -> Option<(PdfObject, Option<Vec<u8>>)> {
         |_| None
+    }
+
+    #[test]
+    fn stitching_accepts_decoded_inline_streams_only() {
+        let mut child = dict(vec![
+            ("FunctionType", PdfObject::Integer(4)),
+            ("Domain", arr(&[0.0, 1.0])),
+            ("Range", arr(&[0.0, 1.0])),
+        ]);
+        let parse = |child| {
+            let stream = zpdf_core::PdfStream::new(child, b"{ 1 exch sub }".to_vec());
+            let parent = dict(vec![
+                ("FunctionType", PdfObject::Integer(3)),
+                ("Domain", arr(&[0.0, 1.0])),
+                (
+                    "Functions",
+                    PdfObject::Array(vec![PdfObject::Stream(stream)]),
+                ),
+                ("Encode", arr(&[0.0, 1.0])),
+            ]);
+            PdfFunction::parse(&parent, None, &mut no_resolve())
+        };
+        assert_eq!(
+            parse(child.clone()).unwrap().eval(&[0.25]).unwrap(),
+            vec![0.75]
+        );
+        child.insert(
+            zpdf_core::PdfName::new("Filter"),
+            PdfObject::Name(zpdf_core::PdfName::new("FlateDecode")),
+        );
+        assert!(parse(child).is_none());
     }
 
     #[test]

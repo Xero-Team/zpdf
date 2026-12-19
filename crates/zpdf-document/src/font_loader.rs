@@ -1510,43 +1510,67 @@ fn resolve_type3_color_space(
     let kind = items.first().and_then(|o| o.as_name().ok());
     let mut resolved = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
-        resolved.push(match (kind, i, item) {
-            (Some("Indexed" | "I"), 1, _) => {
+        resolved.push(match (kind, i) {
+            (Some("Indexed" | "I"), 1) => {
                 resolve_type3_color_space(file, item, remaining, depth + 1)?
             }
-            (Some("Separation" | "DeviceN"), 3, PdfObject::Ref(id)) => {
-                let tint = file.resolve_shared(*id).ok()?;
-                if let PdfObject::Stream(stream) = tint.as_ref() {
-                    let data = file.resolve_stream_data_with_limit(*id, remaining).ok()?;
-                    // Retain only the function parameters. The original filter
-                    // and length describe the encoded bytes in the source file.
-                    let mut dict = zpdf_core::PdfDict::new();
-                    for key in [
-                        "FunctionType",
-                        "Domain",
-                        "Range",
-                        "Size",
-                        "BitsPerSample",
-                        "Order",
-                        "Encode",
-                        "Decode",
-                    ] {
-                        if let Some(value) = stream.dict.get(key) {
-                            dict.insert(
-                                zpdf_core::PdfName::new(key),
-                                resolve_pdf_obj_shallow(file, value, 0),
-                            );
-                        }
-                    }
-                    PdfObject::Stream(zpdf_core::PdfStream::new(dict, data))
-                } else {
-                    resolve_pdf_obj_shallow(file, tint.as_ref(), 0)
-                }
+            (Some("Separation" | "DeviceN"), 3) => {
+                // Use the same stream decoding, sharing and depth limits as
+                // the shading's /Function. Keep this cache local until the
+                // enclosing resource is accepted and charged.
+                let mut decode_room = remaining;
+                let (tint, _) = resolve_type3_function_inner(
+                    file,
+                    item,
+                    &mut decode_room,
+                    &mut Type3FormCache::default(),
+                    &mut Vec::new(),
+                    0,
+                )?;
+                let mut inline_room = remaining;
+                inline_type3_tint(&tint, &mut inline_room)?
             }
             _ => resolve_pdf_obj_shallow(file, item, depth + 1),
         });
     }
     Some(PdfObject::Array(resolved))
+}
+
+/// Rebuild the decoded tint as an inline object for detached colour-space
+/// resolution. Bound expansion separately because repeated references in the
+/// function graph become separate dictionary entries in the inline tree.
+fn inline_type3_tint(tint: &zpdf_font::Type3Function, room: &mut u64) -> Option<PdfObject> {
+    use zpdf_font::Type3Function;
+    let dict = match tint {
+        Type3Function::Dict { dict, .. } | Type3Function::Stream { dict, .. } => dict,
+    };
+    *room -= zpdf_font::estimated_pdf_dict_bytes_within(dict, *room)?;
+    let mut dict = dict.clone();
+    match tint {
+        Type3Function::Stream { data, .. } => {
+            *room = room.checked_sub(data.len() as u64)?;
+            for key in ["Filter", "DecodeParms", "DP", "Length"] {
+                dict.0.remove(key);
+            }
+            Some(PdfObject::Stream(zpdf_core::PdfStream {
+                dict,
+                data: data.clone().into(),
+            }))
+        }
+        Type3Function::Dict { children, .. } => {
+            if !children.is_empty() {
+                let mut items = Vec::new();
+                for child in children {
+                    items.push(inline_type3_tint(child, room)?);
+                }
+                dict.insert(
+                    zpdf_core::PdfName::new("Functions"),
+                    PdfObject::Array(items),
+                );
+            }
+            Some(PdfObject::Dict(dict))
+        }
+    }
 }
 
 fn resolve_type3_image_metadata(file: &PdfFile, dict: &zpdf_core::PdfDict) -> zpdf_core::PdfDict {
