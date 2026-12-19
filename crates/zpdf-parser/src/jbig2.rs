@@ -621,11 +621,64 @@ struct GenericParams {
     tpgdon: bool,
     /// Adaptive template pixels A1..A4 (templates 1–3 use only A1).
     at: [(i8, i8); 4],
+    /// Extended template (EXTTEMPLATE=1, GBTEMPLATE=0) AT pixels A1..A12 (T.88 7.4.6.3).
+    ext_at: Option<[(i8, i8); 12]>,
+}
+
+/// Number of context bits for a generic region template (T.88 6.2.5.3).
+#[inline]
+fn gb_context_bits(template: u8) -> u32 {
+    match template {
+        0 => 16,
+        1 => 13,
+        _ => 10,
+    }
+}
+
+/// Number of context bits for a generic refinement template (T.88 6.3.5.3).
+#[inline]
+fn gr_context_bits(r_template: u8) -> u32 {
+    if r_template == 0 {
+        13
+    } else {
+        10
+    }
+}
+
+/// Validate an adaptive template pixel offset (T.88 6.2.5.4 / Figure 7):
+/// it must reference an already-decoded pixel (`y < 0`, or `y == 0 && x < 0`).
+#[inline]
+fn validate_at_pixel(at: (i8, i8)) -> Result<(i8, i8)> {
+    if at.1 > 0 || (at.1 == 0 && at.0 >= 0) {
+        return Err(err(format!(
+            "invalid non-causal adaptive template pixel ({}, {})",
+            at.0, at.1
+        )));
+    }
+    Ok(at)
 }
 
 #[inline]
 fn at_pixel(bm: &Bitmap, x: i64, y: i64, at: (i8, i8)) -> usize {
     bm.get(x + at.0 as i64, y + at.1 as i64) as usize
+}
+
+/// Context bit positions for EXTTEMPLATE AT pixels A1..A12 (T.88 6.2.5.7 /
+/// Figure 3(b)), aligned with `context0`'s nominal layout so the SLTP context
+/// (`0x9B25`) is preserved. Matches `hayro-jbig2` `src/decode/generic.rs`.
+const EXTENDED_TEMPLATE_BITS: [u32; 12] = [1, 13, 9, 14, 12, 5, 2, 3, 11, 4, 15, 10];
+
+/// GB extended template 0 context — 16 bits (4 fixed pixels + 12 AT pixels A1..A12).
+#[inline]
+fn context0_ext(bm: &Bitmap, x: i64, y: i64, at: &[(i8, i8); 12]) -> usize {
+    let mut ctx = (bm.get(x - 1, y) as usize)
+        | (bm.get(x + 1, y - 1) as usize) << 6
+        | (bm.get(x, y - 1) as usize) << 7
+        | (bm.get(x - 1, y - 1) as usize) << 8;
+    for (i, &bit) in EXTENDED_TEMPLATE_BITS.iter().enumerate() {
+        ctx |= at_pixel(bm, x, y, at[i]) << bit;
+    }
+    ctx
 }
 
 /// GB template 0 context — 16 bits, bit layout per T.88 6.2.5.7 (AT pixels
@@ -782,7 +835,11 @@ fn decode_generic_with_skip(
             if iterations > budget {
                 return Err(err("generic region MQ decode exceeded iteration budget"));
             }
-            let ctx = ctx_at(&bm, x as i64, y as i64, &p.at);
+            let ctx = if let Some(ext_at) = &p.ext_at {
+                context0_ext(&bm, x as i64, y as i64, ext_at)
+            } else {
+                ctx_at(&bm, x as i64, y as i64, &p.at)
+            };
             let pixel = mq.decode(cx, ctx)?;
             if pixel == 1 {
                 bm.set(x, y, 1);
@@ -1060,15 +1117,17 @@ fn decode_text_region_arith(
             };
             let t = stript + curt;
             let id = decode_iaid(mq, ctx.iaid, sym_code_len)?;
-            let sym = symbols
-                .get(id)
-                .ok_or_else(|| err(format!("symbol id {id} out of range")))?
-                .clone();
+            let sym_opt = symbols.get(id).cloned();
 
-            // Per-instance refinement (T.88 6.4.11).
+            // Per-instance refinement (T.88 6.4.11). Decode IARI before
+            // skipping an out-of-range symbol ID so the MQ stream stays
+            // synchronized when RI == 0 (matching hayro-jbig2 `decode/text.rs`).
             let refined = if geom.sb_refine {
                 let ri = decode_int(mq, ctx.iari)?.ok_or_else(|| err("unexpected OOB in IARI"))?;
                 if ri != 0 {
+                    let sym = sym_opt
+                        .as_ref()
+                        .ok_or_else(|| err(format!("symbol id {id} out of range")))?;
                     let rdw =
                         decode_int(mq, ctx.iardw)?.ok_or_else(|| err("unexpected OOB in IARDW"))?;
                     let rdh =
@@ -1093,7 +1152,7 @@ fn decode_text_region_arith(
                         ctx.cx_gr,
                         nw as usize,
                         nh as usize,
-                        &sym,
+                        sym,
                         &RefinementParams {
                             template: geom.r_template,
                             tpgron: false,
@@ -1108,6 +1167,15 @@ fn decode_text_region_arith(
                 }
             } else {
                 None
+            };
+
+            let Some(sym) = sym_opt else {
+                warn!(
+                    "JBIG2Decode: text region symbol id {id} out of range ({} symbols); skipping instance",
+                    symbols.len()
+                );
+                inst += 1;
+                continue;
             };
 
             curs += place_instance(&mut bm, &sym, refined, t, curs, geom, pixels)?;
@@ -1848,6 +1916,53 @@ fn declared_region_area(data: &[u8]) -> Option<u64> {
 // Segment processing and page assembly.
 // ---------------------------------------------------------------------------
 
+/// Scan for the byte length of an immediate generic region segment whose header
+/// declared unknown length `0xFFFF_FFFF` (T.88 7.2.7 & 7.4.6.4).
+///
+/// The data part ends with a 2-byte terminator (`0x00 0x00` for MMR,
+/// `0xFF 0xAC` for arithmetic coding) immediately followed by the 4-byte
+/// big-endian actual row count. Reference: `hayro-jbig2` `src/segment.rs`.
+fn scan_unknown_generic_region_length(rest: &[u8]) -> Result<usize> {
+    if rest.len() < 18 {
+        return Err(err(
+            "unknown-length generic region truncated before flags byte",
+        ));
+    }
+    let flags = rest[17];
+    let mmr = flags & 1 != 0;
+    let template = (flags >> 1) & 3;
+    let ext_template = !mmr && template == 0 && (flags & 0x10 != 0);
+    let at_bytes = if mmr {
+        0
+    } else if ext_template {
+        24
+    } else if template == 0 {
+        8
+    } else {
+        2
+    };
+    let start = 18 + at_bytes;
+    if rest.len() < start + 6 {
+        return Err(err("unknown-length generic region missing end marker"));
+    }
+    let end_marker: [u8; 2] = if mmr { [0x00, 0x00] } else { [0xFF, 0xAC] };
+    for pos in start..=rest.len() - 6 {
+        if rest[pos..pos + 2] == end_marker {
+            return Ok(pos + 6);
+        }
+    }
+    Err(err("unknown-length generic region missing end marker"))
+}
+
+/// Retained arithmetic coding contexts from a symbol dictionary segment with
+/// `SDCTXRETAINED` set (T.88 7.4.2.1.1 & 7.4.2.2).
+struct RetainedSymbolContexts {
+    template: u8,
+    r_template: u8,
+    cx_gb: Vec<u8>,
+    cx_gr: Vec<u8>,
+}
+
 /// A decoded pattern dictionary (T.88 6.7): HDPW×HDPH patterns indexed 0..=HDMAX.
 struct PatternDict {
     patterns: Vec<Rc<Bitmap>>,
@@ -1861,6 +1976,9 @@ struct Decoder<'a> {
     /// Exported symbols per symbol-dictionary segment number; `None` records
     /// a dictionary that failed to decode (dependent regions render blank).
     symbol_dicts: HashMap<u32, Option<Vec<Rc<Bitmap>>>>,
+    /// Retained bitmap coding contexts per symbol-dictionary segment number
+    /// when `SDCTXRETAINED` was set (T.88 7.4.2.2).
+    symbol_contexts: HashMap<u32, RetainedSymbolContexts>,
     /// Intermediate region bitmaps keyed by segment number (types 4/20/36/40/42),
     /// with their region geometry, for use as refinement references and for
     /// the (rare) referred-intermediate case.
@@ -1882,6 +2000,7 @@ impl<'a> Decoder<'a> {
             page_auto_height: false,
             page_default_pixel: 0,
             symbol_dicts: HashMap::new(),
+            symbol_contexts: HashMap::new(),
             regions: HashMap::new(),
             pattern_dicts: HashMap::new(),
             huff_tables: HashMap::new(),
@@ -1907,22 +2026,29 @@ impl<'a> Decoder<'a> {
                 return Err(err("segment processing exceeded iteration budget"));
             }
             let h = parse_segment_header(&mut r)?;
-            if h.data_length == 0xFFFF_FFFF {
-                return Err(err(format!(
-                    "segment {} has unknown data length (unsupported)",
-                    h.number
-                )));
-            }
-            let len = h.data_length as usize;
-            let payload = if len <= r.remaining() {
+            let payload = if h.data_length == 0xFFFF_FFFF {
+                // T.88 7.2.7: unknown length is permitted only for immediate
+                // generic region segments (types 38 / 39).
+                if !matches!(h.seg_type, 38 | 39) {
+                    return Err(err(format!(
+                        "segment {} (type {}) has unknown data length (only valid for immediate generic regions)",
+                        h.number, h.seg_type
+                    )));
+                }
+                let len = scan_unknown_generic_region_length(r.rest())?;
                 r.take(len)?
             } else {
-                warn!(
-                    "JBIG2Decode: segment {} declares {len} data bytes but only {} remain",
-                    h.number,
-                    r.remaining()
-                );
-                r.take(r.remaining())?
+                let len = h.data_length as usize;
+                if len <= r.remaining() {
+                    r.take(len)?
+                } else {
+                    warn!(
+                        "JBIG2Decode: segment {} declares {len} data bytes but only {} remain",
+                        h.number,
+                        r.remaining()
+                    );
+                    r.take(r.remaining())?
+                }
             };
             self.process_segment(&h, payload)?;
         }
@@ -1944,19 +2070,24 @@ impl<'a> Decoder<'a> {
         match h.seg_type {
             // Symbol dictionary: a failure poisons only dependent regions.
             0 => {
-                let dict = match self.decode_symbol_dict(h, data) {
-                    Ok(d) => Some(d),
+                let (dict, retained_ctx) = match self.decode_symbol_dict(h, data) {
+                    Ok((d, ctx)) => (Some(d), ctx),
                     Err(e) => {
                         warn!(
                             "JBIG2Decode: symbol dictionary segment {} failed ({e}); \
                              dependent text regions will be blank",
                             h.number
                         );
-                        None
+                        (None, None)
                     }
                 };
                 if let Some(d) = &dict {
                     self.pixels.retain_shared(d, "symbol dictionary")?;
+                }
+                if let Some(ctx) = retained_ctx {
+                    let bytes = (ctx.cx_gb.len() + ctx.cx_gr.len()) as u64;
+                    self.pixels.retain(bytes, "symbol dictionary contexts")?;
+                    self.symbol_contexts.insert(h.number, ctx);
                 }
                 self.symbol_dicts.insert(h.number, dict);
             }
@@ -1976,20 +2107,23 @@ impl<'a> Decoder<'a> {
                 ),
             },
             // Generic region: intermediate (36) stored; immediate (38/39) composes.
-            36 | 38 | 39 => match self.decode_generic_region_segment(data) {
-                Ok((info, bm)) => {
-                    if h.seg_type == 36 {
-                        self.pixels.retain_bitmap(&bm, "intermediate region")?;
-                        self.regions.insert(h.number, (info, bm));
-                    } else {
-                        self.compose_to_page(&info, &bm)?;
+            36 | 38 | 39 => {
+                let unknown_length = h.data_length == 0xFFFF_FFFF;
+                match self.decode_generic_region_segment(data, unknown_length) {
+                    Ok((info, bm)) => {
+                        if h.seg_type == 36 {
+                            self.pixels.retain_bitmap(&bm, "intermediate region")?;
+                            self.regions.insert(h.number, (info, bm));
+                        } else {
+                            self.compose_to_page(&info, &bm)?;
+                        }
                     }
+                    Err(e) => warn!(
+                        "JBIG2Decode: generic region segment {} failed ({e}); region left blank",
+                        h.number
+                    ),
                 }
-                Err(e) => warn!(
-                    "JBIG2Decode: generic region segment {} failed ({e}); region left blank",
-                    h.number
-                ),
-            },
+            }
             // Generic refinement region: intermediate (40) stored; immediate
             // (42/43) composes. The reference is a referred intermediate region
             // or, by default, the page area at the region's location.
@@ -2141,17 +2275,70 @@ impl<'a> Decoder<'a> {
     }
 
     /// Generic region segment (T.88 7.4.6): MMR or arithmetic coding.
-    fn decode_generic_region_segment(&mut self, data: &[u8]) -> Result<(RegionInfo, Bitmap)> {
-        let mut r = Reader::new(data);
-        let info = parse_region_info(&mut r, &self.pixels)?;
+    fn decode_generic_region_segment(
+        &mut self,
+        data: &[u8],
+        unknown_length: bool,
+    ) -> Result<(RegionInfo, Bitmap)> {
+        let (body, unknown_row_count) = if unknown_length {
+            if data.len() < 22 {
+                return Err(err("unknown-length generic region payload too short"));
+            }
+            let (head, tail) = data.split_at(data.len() - 4);
+            let row_count = u32::from_be_bytes(tail.try_into().unwrap()) as usize;
+            (head, Some(row_count))
+        } else {
+            (data, None)
+        };
+
+        let mut r = Reader::new(body);
+        let info = if let Some(row_count) = unknown_row_count {
+            // T.88 7.4.6.4: row_count must be <= declared region height;
+            // validate actual decoded dimensions against safety limits.
+            let width = r.u32()? as usize;
+            let declared_height = r.u32()? as usize;
+            let x = r.u32()? as usize;
+            let y = r.u32()? as usize;
+            let op = r.u8()? & 7;
+            if row_count > declared_height {
+                return Err(err(format!(
+                    "unknown-length generic region row count {row_count} exceeds declared height {declared_height}"
+                )));
+            }
+            if width > MAX_DIMENSION
+                || row_count > MAX_DIMENSION
+                || x > MAX_DIMENSION
+                || y > MAX_DIMENSION
+            {
+                return Err(err(format!(
+                    "implausible region geometry {width}x{row_count}+{x}+{y}"
+                )));
+            }
+            self.pixels.check(width, row_count, "region")?;
+            RegionInfo {
+                width,
+                height: row_count,
+                x,
+                y,
+                op,
+            }
+        } else {
+            parse_region_info(&mut r, &self.pixels)?
+        };
+
         let flags = r.u8()?;
         let mmr = flags & 1 != 0;
         let template = (flags >> 1) & 3;
         let tpgdon = flags & 8 != 0;
+        // T.88 Table 2 / 7.4.6.2: EXTTEMPLATE applies only when MMR=0 and GBTEMPLATE=0.
+        let ext_template = !mmr && template == 0 && (flags & 0x10 != 0);
 
         self.pixels.charge_region(info.width, info.height)?;
 
         if mmr {
+            if info.height == 0 {
+                return Ok((info.clone(), Bitmap::new(info.width, 0, 0)?));
+            }
             // MMR is T.6 (Group 4) with 1 = black, exactly the CCITT decoder's
             // /BlackIs1 true packing; unpack its rows into the native bitmap.
             let params = crate::ccitt::CcittParams {
@@ -2167,14 +2354,23 @@ impl<'a> Decoder<'a> {
         }
 
         let mut at = [(0i8, 0i8); 4];
-        let n_at = if template == 0 { 4 } else { 1 };
-        for slot in at.iter_mut().take(n_at) {
-            *slot = (r.i8()?, r.i8()?);
-        }
+        let ext_at = if ext_template {
+            let mut pixels = [(0i8, 0i8); 12];
+            for slot in &mut pixels {
+                *slot = validate_at_pixel((r.i8()?, r.i8()?))?;
+            }
+            Some(pixels)
+        } else {
+            let n_at = if template == 0 { 4 } else { 1 };
+            for slot in at.iter_mut().take(n_at) {
+                *slot = (r.i8()?, r.i8()?);
+            }
+            None
+        };
         let payload = r.rest();
         let budget = region_iteration_budget(payload.len(), info.width, info.height);
         let mut mq = MqDecoder::new(payload, budget);
-        let mut cx = vec![0u8; 1 << 16];
+        let mut cx = vec![0u8; 1 << gb_context_bits(template)];
         let bm = decode_generic(
             &mut mq,
             &mut cx,
@@ -2184,6 +2380,7 @@ impl<'a> Decoder<'a> {
                 template,
                 tpgdon,
                 at,
+                ext_at,
             },
             budget,
         )?;
@@ -2303,8 +2500,13 @@ impl<'a> Decoder<'a> {
     }
 
     /// Symbol dictionary segment (T.88 6.5 / 7.4.3). Supports arithmetic and
-    /// Huffman entropy coding, and refinement/aggregate (SDREFAGG) symbols.
-    fn decode_symbol_dict(&mut self, h: &SegmentHeader, data: &[u8]) -> Result<Vec<Rc<Bitmap>>> {
+    /// Huffman entropy coding, refinement/aggregate (SDREFAGG) symbols, and
+    /// retained/imported bitmap coding contexts (`SDCTXUSED` / `SDCTXRETAINED`).
+    fn decode_symbol_dict(
+        &mut self,
+        h: &SegmentHeader,
+        data: &[u8],
+    ) -> Result<(Vec<Rc<Bitmap>>, Option<RetainedSymbolContexts>)> {
         let mut r = Reader::new(data);
         let flags = r.u16()?;
         let sd_huff = flags & 1 != 0;
@@ -2314,11 +2516,39 @@ impl<'a> Decoder<'a> {
         let huff_bm_sel = ((flags >> 6) & 1) as usize;
         let huff_agg_sel = ((flags >> 7) & 1) as usize;
         let ctx_used = flags & 0x100 != 0;
+        let ctx_retained = flags & 0x200 != 0;
         let template = ((flags >> 10) & 3) as u8;
         let r_template = ((flags >> 12) & 1) as u8;
-        if ctx_used {
-            return Err(err("imported bitmap coding contexts are unsupported"));
-        }
+
+        // T.88 7.4.2.2 step 3: when SDCTXUSED=1, clone GB/GR contexts from the
+        // last referred symbol dictionary segment (templates must match).
+        let (init_cx_gb, init_cx_gr) = if ctx_used {
+            let Some(prev_num) = h
+                .referred
+                .iter()
+                .rev()
+                .copied()
+                .find(|num| self.symbol_dicts.contains_key(num))
+            else {
+                return Err(err("SDCTXUSED set without a referred symbol dictionary"));
+            };
+            let Some(retained) = self.symbol_contexts.get(&prev_num) else {
+                return Err(err(format!(
+                    "SDCTXUSED refers to symbol dictionary {prev_num} with no retained contexts"
+                )));
+            };
+            if retained.template != template || retained.r_template != r_template {
+                return Err(err(
+                    "SDCTXUSED template mismatch with referred symbol dictionary",
+                ));
+            }
+            (retained.cx_gb.clone(), retained.cx_gr.clone())
+        } else {
+            (
+                vec![0u8; 1 << gb_context_bits(template)],
+                vec![0u8; 1 << gr_context_bits(r_template)],
+            )
+        };
 
         let mut at = [(0i8, 0i8); 4];
         if !sd_huff {
@@ -2402,8 +2632,8 @@ impl<'a> Decoder<'a> {
         }
 
         // Decode the new symbols, then the export flags, off one live stream.
-        let new_syms = if sd_huff {
-            self.decode_symbol_dict_huff(
+        if sd_huff {
+            let exported = self.decode_symbol_dict_huff(
                 r.rest(),
                 num_new,
                 num_ex,
@@ -2411,7 +2641,14 @@ impl<'a> Decoder<'a> {
                 dh_tab.as_ref().unwrap(),
                 dw_tab.as_ref().unwrap(),
                 bmsize_tab.as_ref().unwrap(),
-            )?
+            )?;
+            let retained = ctx_retained.then_some(RetainedSymbolContexts {
+                template,
+                r_template,
+                cx_gb: init_cx_gb,
+                cx_gr: init_cx_gr,
+            });
+            Ok((exported, retained))
         } else {
             self.decode_symbol_dict_arith(
                 r.rest(),
@@ -2424,14 +2661,17 @@ impl<'a> Decoder<'a> {
                 r_template,
                 r_at,
                 sym_code_len,
-            )?
-        };
-        Ok(new_syms)
+                init_cx_gb,
+                init_cx_gr,
+                ctx_retained,
+            )
+        }
     }
 
     /// Arithmetic symbol-dictionary body: decode the new symbols (with optional
     /// refinement/aggregation) then the export flags, all off the live MQ
-    /// stream, returning the exported symbols (T.88 6.5.5–6.5.10).
+    /// stream, returning the exported symbols and optional retained contexts
+    /// (T.88 6.5.5–6.5.10, 7.4.2.2).
     #[allow(clippy::too_many_arguments)]
     fn decode_symbol_dict_arith(
         &mut self,
@@ -2445,11 +2685,12 @@ impl<'a> Decoder<'a> {
         r_template: u8,
         r_at: [(i8, i8); 2],
         sym_code_len: u32,
-    ) -> Result<Vec<Rc<Bitmap>>> {
+        mut cx_gb: Vec<u8>,
+        mut cx_gr: Vec<u8>,
+        ctx_retained: bool,
+    ) -> Result<(Vec<Rc<Bitmap>>, Option<RetainedSymbolContexts>)> {
         let budget = mq_iteration_budget(payload.len());
         let mut mq = MqDecoder::new(payload, budget);
-        let mut cx_gb = vec![0u8; 1 << 16];
-        let mut cx_gr = vec![0u8; 1 << 13];
         let mut iadh = vec![0u8; INT_CTX_SIZE];
         let mut iadw = vec![0u8; INT_CTX_SIZE];
         let mut iaex = vec![0u8; INT_CTX_SIZE];
@@ -2468,6 +2709,7 @@ impl<'a> Decoder<'a> {
             template,
             tpgdon: false,
             at,
+            ext_at: None,
         };
 
         let mut new_syms: Vec<Rc<Bitmap>> = Vec::with_capacity(num_new.min(1024));
@@ -2636,7 +2878,13 @@ impl<'a> Decoder<'a> {
                 exported.len()
             );
         }
-        Ok(exported)
+        let retained = ctx_retained.then_some(RetainedSymbolContexts {
+            template,
+            r_template,
+            cx_gb,
+            cx_gr,
+        });
+        Ok((exported, retained))
     }
 
     /// Huffman symbol-dictionary body (T.88 6.5.8.2.3 / 6.5.9). Height-class
@@ -3049,18 +3297,19 @@ impl<'a> Decoder<'a> {
                     br.read_bits(geom.log_strips) as i64
                 };
                 let t = stript + curt;
-                let id = id_tab
+                let id_raw = id_tab
                     .decode(&mut br)
-                    .ok_or_else(|| err("unexpected OOB in symbol ID"))?
-                    as usize;
-                let sym = symbols
-                    .get(id)
-                    .ok_or_else(|| err(format!("symbol id {id} out of range")))?
-                    .clone();
+                    .ok_or_else(|| err("unexpected OOB in symbol ID"))?;
+                let sym_opt = usize::try_from(id_raw)
+                    .ok()
+                    .and_then(|id| symbols.get(id).cloned());
 
                 let refined = if geom.sb_refine {
                     let ri = br.read_bit();
                     if ri != 0 {
+                        let sym = sym_opt
+                            .as_ref()
+                            .ok_or_else(|| err(format!("symbol id {id_raw} out of range")))?;
                         let rdw = rdw_tab
                             .table()
                             .decode(&mut br)
@@ -3110,7 +3359,7 @@ impl<'a> Decoder<'a> {
                             &mut cx_gr,
                             nw as usize,
                             nh as usize,
-                            &sym,
+                            sym,
                             &RefinementParams {
                                 template: geom.r_template,
                                 tpgron: false,
@@ -3130,6 +3379,15 @@ impl<'a> Decoder<'a> {
                     }
                 } else {
                     None
+                };
+
+                let Some(sym) = sym_opt else {
+                    warn!(
+                        "JBIG2Decode: Huffman text region symbol id {id_raw} out of range ({} symbols); skipping instance",
+                        symbols.len()
+                    );
+                    inst += 1;
+                    continue;
                 };
 
                 curs += place_instance(&mut bm, &sym, refined, t, curs, geom, &mut self.pixels)?;
@@ -3221,6 +3479,7 @@ impl<'a> Decoder<'a> {
                     template,
                     tpgdon: false,
                     at,
+                    ext_at: None,
                 },
                 budget,
             )?
@@ -3411,6 +3670,7 @@ impl<'a> Decoder<'a> {
                         template,
                         tpgdon: false,
                         at,
+                        ext_at: None,
                     },
                     skip.as_ref(),
                     budget,
@@ -3743,7 +4003,11 @@ mod tests {
                 if skip.is_some_and(|s| s.get(x as i64, y as i64) != 0) {
                     continue;
                 }
-                let ctx = ctx_at(bm, x as i64, y as i64, &p.at);
+                let ctx = if let Some(ext_at) = &p.ext_at {
+                    context0_ext(bm, x as i64, y as i64, ext_at)
+                } else {
+                    ctx_at(bm, x as i64, y as i64, &p.at)
+                };
                 enc.encode(cx, ctx, bm.get(x as i64, y as i64));
             }
         }
@@ -3996,6 +4260,7 @@ mod tests {
                 template,
                 tpgdon,
                 at,
+                ext_at: None,
             },
         );
         p.extend_from_slice(&enc.finish());
@@ -4010,6 +4275,7 @@ mod tests {
             template: 0,
             tpgdon: false,
             at,
+            ext_at: None,
         };
         let mut p = Vec::new();
         p.extend_from_slice(&0u16.to_be_bytes()); // flags: arithmetic, template 0
@@ -4226,6 +4492,7 @@ mod tests {
                 template,
                 tpgdon: false,
                 at: nominal_at(template),
+                ext_at: None,
             };
             let mut enc = MqEncoder::new();
             let mut cx = vec![0u8; 1 << 16];
@@ -4250,6 +4517,7 @@ mod tests {
                 template,
                 tpgdon: true,
                 at: nominal_at(template),
+                ext_at: None,
             };
             let mut enc = MqEncoder::new();
             let mut cx = vec![0u8; 1 << 16];
@@ -4271,6 +4539,7 @@ mod tests {
             template: 0,
             tpgdon: false,
             at: [(-1, -1), (1, -2), (-4, 0), (1, -1)],
+            ext_at: None,
         };
         let mut enc = MqEncoder::new();
         let mut cx = vec![0u8; 1 << 16];
@@ -4457,7 +4726,7 @@ mod tests {
         }
         let bm = Bitmap::new(8, 8, 0).unwrap();
         assert!(dec
-            .decode_generic_region_segment(&generic_region_payload(&bm, 0, false))
+            .decode_generic_region_segment(&generic_region_payload(&bm, 0, false), false)
             .is_err());
     }
 
@@ -4829,6 +5098,7 @@ mod tests {
                 template: 0,
                 tpgdon: false,
                 at,
+                ext_at: None,
             },
         );
         payload.extend_from_slice(&enc.finish());
@@ -5469,6 +5739,7 @@ mod tests {
                 template: 0,
                 tpgdon: false,
                 at,
+                ext_at: None,
             },
         );
         pd.extend_from_slice(&enc.finish());
@@ -5510,6 +5781,7 @@ mod tests {
                     template: 0,
                     tpgdon: false,
                     at: at2,
+                    ext_at: None,
                 },
             );
         }
@@ -5649,6 +5921,7 @@ mod tests {
                 template: 0,
                 tpgdon: false,
                 at,
+                ext_at: None,
             },
         );
         pd.extend_from_slice(&enc.finish());
@@ -5826,6 +6099,7 @@ mod tests {
                     template: 0,
                     tpgdon: false,
                     at,
+                    ext_at: None,
                 },
                 Some(&skip),
             );
@@ -6616,5 +6890,387 @@ mod tests {
         assert!(px.charge(1 << 28).is_ok());
         assert!(px.charge(1).is_err());
         assert!(px.charge(0).is_err(), "a spent budget stays spent");
+    }
+
+    /// Cross-check a synthetic JBIG2 stream against `hayro-jbig2` (non-strict)
+    /// and verify byte-identical packed PDF-polarity output with `zpdf`.
+    fn assert_matches_hayro_oracle(stream: &[u8], zpdf_out: &[u8]) {
+        struct Collector {
+            width: usize,
+            rows: Vec<u8>,
+        }
+        impl hayro_jbig2::Decoder for Collector {
+            fn push_pixel(&mut self, black: bool) {
+                self.rows.push(u8::from(black));
+            }
+            fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
+                let count = (chunk_count as usize) * 8;
+                self.rows
+                    .extend(std::iter::repeat_n(u8::from(black), count));
+            }
+            fn next_line(&mut self) {
+                let rem = self.rows.len() % self.width;
+                if rem != 0 {
+                    self.rows.extend(std::iter::repeat_n(0u8, self.width - rem));
+                }
+            }
+        }
+        let settings = hayro_jbig2::DecodeSettings { strict: false };
+        let page = hayro_jbig2::Page::new_embedded(stream, None, &settings)
+            .expect("hayro-jbig2 should parse synthetic stream");
+        let width = page.width() as usize;
+        let height = page.height() as usize;
+        let mut collector = Collector {
+            width,
+            rows: Vec::with_capacity(width * height),
+        };
+        page.decode(&mut collector)
+            .expect("hayro-jbig2 should decode synthetic stream");
+        let stride = width.div_ceil(8);
+        let mut hayro_packed = vec![0xFFu8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                if collector.rows[y * width + x] != 0 {
+                    // PDF 1-bpc polarity: black = 0 bit.
+                    hayro_packed[y * stride + x / 8] &= !(1 << (7 - (x % 8)));
+                }
+            }
+        }
+        assert_eq!(
+            zpdf_out, hayro_packed,
+            "zpdf output diverged from hayro-jbig2 oracle"
+        );
+    }
+
+    #[test]
+    fn unknown_length_immediate_generic_region_arith_and_mmr() {
+        // Issue #171 item 1: immediate generic region (type 38) with data_length = 0xFFFFFFFF
+        // (T.88 7.2.7 & 7.4.6.4), terminated by 0xFF 0xAC (arithmetic) or 0x00 0x00 (MMR)
+        // plus a 4-byte actual row count, followed by another segment on the same page.
+        let top = bitmap_from(&["##..##..", ".##..##.", "..##..##", "#..##..#"]);
+        let bot = bitmap_from(&["........", "########"]);
+
+        // Build arithmetic immediate generic region declaring height 10, actual row_count = 4.
+        let mut payload = region_info(8, 10, 0, 0, 0);
+        payload.push(0x00); // arithmetic, template 0
+        let at = nominal_at(0);
+        for &(ax, ay) in &at {
+            payload.push(ax as u8);
+            payload.push(ay as u8);
+        }
+        let mut enc = MqEncoder::new();
+        let mut cx = vec![0u8; 1 << 16];
+        encode_generic(
+            &mut enc,
+            &mut cx,
+            &top,
+            &GenericParams {
+                template: 0,
+                tpgdon: false,
+                at,
+                ext_at: None,
+            },
+        );
+        payload.extend_from_slice(&enc.finish()); // already ends with 0xFF 0xAC
+        payload.extend_from_slice(&4u32.to_be_bytes()); // actual row count
+
+        // Build segment header with 0xFFFFFFFF data length + raw payload.
+        let mut seg1 = segment(1, 38, &[], 1, &[]);
+        let hdr_len = seg1.len();
+        seg1[hdr_len - 4..].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        seg1.extend_from_slice(&payload);
+
+        // Trailing known-length generic region at y=4 proves the scanner consumed exact bytes.
+        let mut payload2 = region_info(8, 2, 0, 4, 0);
+        payload2.push(0x00);
+        for &(ax, ay) in &at {
+            payload2.push(ax as u8);
+            payload2.push(ay as u8);
+        }
+        let mut enc2 = MqEncoder::new();
+        let mut cx2 = vec![0u8; 1 << 16];
+        encode_generic(
+            &mut enc2,
+            &mut cx2,
+            &bot,
+            &GenericParams {
+                template: 0,
+                tpgdon: false,
+                at,
+                ext_at: None,
+            },
+        );
+        payload2.extend_from_slice(&enc2.finish());
+
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 6, 0));
+        stream.extend_from_slice(&seg1);
+        stream.extend_from_slice(&segment(2, 38, &[], 1, &payload2));
+        let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(
+            out,
+            packed_from(&["##..##..", ".##..##.", "..##..##", "#..##..#", "........", "########",])
+        );
+        assert_matches_hayro_oracle(&stream, &out);
+
+        // MMR unknown-length immediate generic region: all-white 2 rows encoded as V(0), V(0)
+        // (bits 1, 1 -> 0xC0) followed by EOFB (0x00 0x10 0x01? No: 000000000001 x2) and 0x00 0x00 + row_count.
+        // Simpler: two all-black rows via horizontal mode or V(0) after first row:
+        // Row 0: H(0 white, 8 black) = 001 + 00110101 + 000101 = 00100110 10100010 1...
+        // Row 1: V(0) = 1
+        // Followed by 0x00 0x00 terminator + row_count = 2.
+        let mut mmr_payload = region_info(8, 8, 0, 0, 0);
+        mmr_payload.push(0x01); // MMR=1
+                                // Row 0: H(0W, 8B) = 001 (3) + 00110101 (8) + 000101 (6) = 17 bits.
+                                // Row 1: V(0) at col 0 (`1`) + V(0) at col 8 (`1`) = 19 bits total.
+                                // 00100110_10100010_11100000 = [0x26, 0xA2, 0xE0].
+        mmr_payload.extend_from_slice(&[0x26, 0xA2, 0xE0, 0x00, 0x00]);
+        mmr_payload.extend_from_slice(&2u32.to_be_bytes());
+        let mut mmr_seg = segment(1, 38, &[], 1, &[]);
+        let mlen = mmr_seg.len();
+        mmr_seg[mlen - 4..].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        mmr_seg.extend_from_slice(&mmr_payload);
+        let mut mmr_stream = segment(0, 48, &[], 1, &page_info_payload(8, 3, 0));
+        mmr_stream.extend_from_slice(&mmr_seg);
+        let mmr_out = decode_test(&mmr_stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(mmr_out, packed_from(&["########", "########", "........"]));
+        assert_matches_hayro_oracle(&mmr_stream, &mmr_out);
+
+        // Non-immediate-generic segment with 0xFFFFFFFF must still be rejected.
+        let mut bad_stream = segment(0, 48, &[], 1, &page_info_payload(8, 2, 0));
+        let mut bad_seg = segment(1, 0, &[], 1, &[]);
+        let blen = bad_seg.len();
+        bad_seg[blen - 4..].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        bad_stream.extend_from_slice(&bad_seg);
+        assert!(decode_test(&bad_stream, &Jbig2Params { globals: None }).is_err());
+    }
+
+    #[test]
+    fn extended_template_12_at_pixels_decodes_generic_region() {
+        // Issue #171 item 2: EXTTEMPLATE (flags bit 4 = 0x10) with GBTEMPLATE=0
+        // supplies 12 AT pixels (24 bytes) before MQ data (T.88 7.4.6.2 / 7.4.6.3).
+        let img = bitmap_from(&[
+            "#.#.##.#", ".##.#.#.", "##..##..",
+            "##..##..", // repeated row exercises TPGDON alongside EXTTEMPLATE
+            "..####.#", "#....###",
+        ]);
+        // Non-nominal causal AT offsets (distinct from nominal Figure 3(b) so
+        // using regular template 0 would diverge immediately).
+        let ext_at: [(i8, i8); 12] = [
+            (-2, 0),
+            (0, -3),
+            (-2, -1),
+            (-1, -2),
+            (2, -3),
+            (2, -1),
+            (-3, 0),
+            (-5, 0),
+            (1, -2),
+            (4, -1),
+            (-3, -2),
+            (-4, -1),
+        ];
+
+        let mut payload = region_info(8, 6, 0, 0, 0);
+        payload.push(0x18); // MMR=0, GBTEMPLATE=0, TPGDON=1 (0x08), EXTTEMPLATE=1 (0x10)
+        for &(ax, ay) in &ext_at {
+            payload.push(ax as u8);
+            payload.push(ay as u8);
+        }
+        let mut enc = MqEncoder::new();
+        let mut cx = vec![0u8; 1 << 16];
+        encode_generic(
+            &mut enc,
+            &mut cx,
+            &img,
+            &GenericParams {
+                template: 0,
+                tpgdon: true,
+                at: [(0, 0); 4],
+                ext_at: Some(ext_at),
+            },
+        );
+        payload.extend_from_slice(&enc.finish());
+
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 6, 0));
+        stream.extend_from_slice(&segment(1, 38, &[], 1, &payload));
+        let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(
+            out,
+            packed_from(&["#.#.##.#", ".##.#.#.", "##..##..", "##..##..", "..####.#", "#....###",])
+        );
+        assert_matches_hayro_oracle(&stream, &out);
+
+        // Non-causal AT pixel (0, 0) in EXTTEMPLATE fails the region cleanly (page stays white).
+        let mut bad_payload = region_info(8, 2, 0, 0, 0);
+        bad_payload.push(0x10); // EXTTEMPLATE=1
+        bad_payload.extend_from_slice(&[0u8; 24]); // (0, 0) is non-causal
+        bad_payload.extend_from_slice(&[0xFF, 0xAC]);
+        let mut bad_stream = segment(0, 48, &[], 1, &page_info_payload(8, 2, 0));
+        bad_stream.extend_from_slice(&segment(1, 38, &[], 1, &bad_payload));
+        let bad_out = decode_test(&bad_stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(bad_out, vec![0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn symbol_dictionary_context_retained_and_used_across_segments() {
+        // Issue #171 item 3: SDCTXRETAINED (bit 9 = 0x0200) retains GB/GR coding
+        // contexts for a subsequent symbol dictionary with SDCTXUSED (bit 8 = 0x0100)
+        // (T.88 7.4.2.1.1 & 7.4.2.2).
+        let sym_a = bitmap_from(&["####", "#..#", "#..#", "####"]);
+        let sym_b = bitmap_from(&["#..#", ".##.", ".##.", "#..#"]);
+        let sym_c = bitmap_from(&["####", ".##.", ".##.", "####"]);
+        let at = nominal_at(0);
+        let gp = GenericParams {
+            template: 0,
+            tpgdon: false,
+            at,
+            ext_at: None,
+        };
+
+        // Dict 1: SDCTXRETAINED=1 (0x0200), encodes sym_a and sym_b, retains cx_gb.
+        let mut cx_gb = vec![0u8; 1 << 16];
+        let dict1_payload = {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x0200u16.to_be_bytes()); // SDCTXRETAINED=1, template=0
+            for &(ax, ay) in &at {
+                p.push(ax as u8);
+                p.push(ay as u8);
+            }
+            p.extend_from_slice(&2u32.to_be_bytes()); // SDNUMEXSYMS
+            p.extend_from_slice(&2u32.to_be_bytes()); // SDNUMNEWSYMS
+            let mut enc = MqEncoder::new();
+            let mut iadh = vec![0u8; INT_CTX_SIZE];
+            let mut iadw = vec![0u8; INT_CTX_SIZE];
+            let mut iaex = vec![0u8; INT_CTX_SIZE];
+            encode_int(&mut enc, &mut iadh, Some(4)); // height 4
+            encode_int(&mut enc, &mut iadw, Some(4)); // width 4
+            encode_generic(&mut enc, &mut cx_gb, &sym_a, &gp);
+            encode_int(&mut enc, &mut iadw, Some(0)); // width 4
+            encode_generic(&mut enc, &mut cx_gb, &sym_b, &gp);
+            encode_int(&mut enc, &mut iadw, None); // end height class
+            encode_int(&mut enc, &mut iaex, Some(0)); // skip 0
+            encode_int(&mut enc, &mut iaex, Some(2)); // export 2
+            p.extend_from_slice(&enc.finish());
+            p
+        };
+
+        // Dict 2: SDCTXUSED=1 (0x0100), refers to Dict 1, encodes sym_c using
+        // Dict 1's mutated `cx_gb` directly! Exports sym_a (input 0) and sym_c (new 0).
+        let dict2_payload = {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x0100u16.to_be_bytes()); // SDCTXUSED=1, template=0
+            for &(ax, ay) in &at {
+                p.push(ax as u8);
+                p.push(ay as u8);
+            }
+            p.extend_from_slice(&2u32.to_be_bytes()); // SDNUMEXSYMS
+            p.extend_from_slice(&1u32.to_be_bytes()); // SDNUMNEWSYMS
+            let mut enc = MqEncoder::new();
+            let mut iadh = vec![0u8; INT_CTX_SIZE];
+            let mut iadw = vec![0u8; INT_CTX_SIZE];
+            let mut iaex = vec![0u8; INT_CTX_SIZE];
+            encode_int(&mut enc, &mut iadh, Some(4));
+            encode_int(&mut enc, &mut iadw, Some(4));
+            encode_generic(&mut enc, &mut cx_gb, &sym_c, &gp);
+            encode_int(&mut enc, &mut iadw, None);
+            // Export input[0] (sym_a), skip input[1] (sym_b), export new[0] (sym_c).
+            encode_int(&mut enc, &mut iaex, Some(0));
+            encode_int(&mut enc, &mut iaex, Some(1));
+            encode_int(&mut enc, &mut iaex, Some(1));
+            encode_int(&mut enc, &mut iaex, Some(1));
+            p.extend_from_slice(&enc.finish());
+            p
+        };
+
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 4, 0));
+        stream.extend_from_slice(&segment(1, 0, &[], 1, &dict1_payload));
+        stream.extend_from_slice(&segment(2, 0, &[1], 1, &dict2_payload));
+        stream.extend_from_slice(&segment(
+            3,
+            6,
+            &[2],
+            1,
+            &text_region_payload(8, 4, 2, &[(0, 0), (1, 1)]),
+        ));
+        let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(
+            out,
+            packed_from(&["########", "#..#.##.", "#..#.##.", "########",])
+        );
+        assert_matches_hayro_oracle(&stream, &out);
+
+        // Template mismatch on SDCTXUSED (template=1 vs retained template=0) poisons Dict 2.
+        let mut mismatch_payload = Vec::new();
+        mismatch_payload.extend_from_slice(&((1u16 << 10) | 0x0100).to_be_bytes());
+        mismatch_payload.extend_from_slice(&[3u8, (-1i8) as u8]); // 1 AT pixel for template 1
+        mismatch_payload.extend_from_slice(&1u32.to_be_bytes());
+        mismatch_payload.extend_from_slice(&0u32.to_be_bytes());
+        let mut bad_stream = segment(0, 48, &[], 1, &page_info_payload(8, 4, 0));
+        bad_stream.extend_from_slice(&segment(1, 0, &[], 1, &dict1_payload));
+        bad_stream.extend_from_slice(&segment(2, 0, &[1], 1, &mismatch_payload));
+        bad_stream.extend_from_slice(&segment(
+            3,
+            6,
+            &[2],
+            1,
+            &text_region_payload(8, 4, 1, &[(0, 0)]),
+        ));
+        let bad_out = decode_test(&bad_stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(bad_out, vec![0xFF; 4]); // dependent text region stays white
+    }
+
+    #[test]
+    fn out_of_range_symbol_id_skips_only_that_instance() {
+        // Issue #171 item 4: an out-of-range symbol ID in a text region skips
+        // only that instance instead of discarding the whole region.
+        let left = bitmap_from(&["##", "##"]);
+        let right = bitmap_from(&["#.", ".#"]);
+
+        // Arithmetic text region with 3 symbols exported? Use 3 symbols vs 2:
+        // With 3 exported symbols, ceil(log2(3)) = 2 bits, so ID 3 is out of range!
+        let mid = bitmap_from(&["..", ".."]);
+        let mut payload = region_info(8, 2, 0, 0, 0);
+        // flags: SBHUFF=0, SBREFINE=1 (bit 1 = 0x0002), LOGSBSTRIPS=0, REFCORNER=TOPLEFT (1<<4)
+        payload.extend_from_slice(&((1u16 << 4) | 0x0002).to_be_bytes());
+        // Refinement AT pixels (r_template=0 -> 2 AT pixels = 4 bytes).
+        payload.extend_from_slice(&[(-1i8) as u8, (-1i8) as u8, (-1i8) as u8, (-1i8) as u8]);
+        payload.extend_from_slice(&3u32.to_be_bytes()); // 3 instances: valid 0, bad 3, valid 1
+
+        let mut enc = MqEncoder::new();
+        let mut iadt = vec![0u8; INT_CTX_SIZE];
+        let mut iafs = vec![0u8; INT_CTX_SIZE];
+        let mut iads = vec![0u8; INT_CTX_SIZE];
+        let mut iari = vec![0u8; INT_CTX_SIZE];
+        let mut iaid = vec![0u8; 1 << 3]; // sym_code_len = 2
+
+        encode_int(&mut enc, &mut iadt, Some(0)); // STRIPT = 0
+        encode_int(&mut enc, &mut iadt, Some(0)); // strip DT = 0
+        encode_int(&mut enc, &mut iafs, Some(0)); // first S = 0
+                                                  // Instance 0: valid symbol 0 at S = 0 (width 2 -> curs becomes 1), RI = 0.
+        encode_iaid(&mut enc, &mut iaid, 2, 0);
+        encode_int(&mut enc, &mut iari, Some(0));
+        // Instance 1: out-of-range symbol ID 3 (skipped, curs stays 1 + 1 = 2), RI = 0.
+        encode_int(&mut enc, &mut iads, Some(1));
+        encode_iaid(&mut enc, &mut iaid, 2, 3);
+        encode_int(&mut enc, &mut iari, Some(0));
+        // Instance 2: valid symbol 1 at S = 2 + 2 = 4, RI = 0.
+        encode_int(&mut enc, &mut iads, Some(2));
+        encode_iaid(&mut enc, &mut iaid, 2, 1);
+        encode_int(&mut enc, &mut iari, Some(0));
+        encode_int(&mut enc, &mut iads, None); // end strip
+        payload.extend_from_slice(&enc.finish());
+
+        let mut stream = segment(0, 48, &[], 1, &page_info_payload(8, 2, 0));
+        stream.extend_from_slice(&segment(
+            1,
+            0,
+            &[],
+            1,
+            &symbol_dict_payload(&[&left, &right, &mid]),
+        ));
+        stream.extend_from_slice(&segment(2, 6, &[1], 1, &payload));
+        let out = decode_test(&stream, &Jbig2Params { globals: None }).unwrap();
+        assert_eq!(out, packed_from(&["##..#...", "##...#.."]));
+        assert_matches_hayro_oracle(&stream, &out);
     }
 }
