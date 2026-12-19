@@ -7,7 +7,9 @@ use std::io::Write;
 
 use zpdf::cpu::CpuRenderer;
 use zpdf::display_list::RenderCommand;
-use zpdf::{DecodedImage, InterpretedPage, PageInterpretOptions, PdfDocument, RenderBackend};
+use zpdf::{
+    DecodedImage, InterpretedPage, PageInterpretOptions, ParseLimits, PdfDocument, RenderBackend,
+};
 
 fn assemble(objs: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
@@ -94,13 +96,7 @@ fn masked_pdf(content: &[u8], color_obj: Vec<u8>, mask_obj: Vec<u8>) -> Vec<u8> 
     ])
 }
 
-fn stencil_page(
-    content: &[u8],
-    rgb: &[u8],
-    mask_size: (u32, u32),
-    bits: &[u8],
-    options: PageInterpretOptions,
-) -> InterpretedPage {
+fn stencil_pdf(content: &[u8], rgb: &[u8], mask_size: (u32, u32), bits: &[u8]) -> Vec<u8> {
     let color = stream_obj(
         &format!(
             "/Type /XObject /Subtype /Image /Width {} /Height 1 /ColorSpace /DeviceRGB \
@@ -116,7 +112,17 @@ fn stencil_page(
         ),
         bits,
     );
-    let doc = PdfDocument::open(masked_pdf(content, color, mask)).unwrap();
+    masked_pdf(content, color, mask)
+}
+
+fn stencil_page(
+    content: &[u8],
+    rgb: &[u8],
+    mask_size: (u32, u32),
+    bits: &[u8],
+    options: PageInterpretOptions,
+) -> InterpretedPage {
+    let doc = PdfDocument::open(stencil_pdf(content, rgb, mask_size, bits)).unwrap();
     zpdf::interpret_page(&doc, 0, options).unwrap()
 }
 
@@ -182,6 +188,70 @@ fn image_downscale_alone_averages_premultiplied_colors() {
 }
 
 #[test]
+fn capped_copy_survives_promotion() {
+    check_capped_copy_after_promotion(40, 3);
+}
+
+#[test]
+fn capped_copy_survives_failed_promotion() {
+    // Eight bytes for the first copy leave too little for the 32-byte source.
+    check_capped_copy_after_promotion(32, 2);
+}
+
+fn check_capped_copy_after_promotion(budget: u64, expected_draws: usize) {
+    let pdf = stencil_pdf(
+        b"q 2 0 0 1 0 0 cm /Im1 Do Q q 8 0 0 1 4 0 cm /Im1 Do Q 2 0 0 1 14 0 cm /Im1 Do",
+        &[255, 0, 0, 0, 0, 255],
+        (8, 1),
+        &[0xCF],
+    );
+    let limits = ParseLimits {
+        max_image_cache_bytes: budget,
+        ..ParseLimits::default()
+    };
+    let doc = PdfDocument::open_with_limits(pdf, limits).unwrap();
+    let mut options = PageInterpretOptions::default();
+    options.mask_upsample_scale = Some(1.0);
+    let page = zpdf::interpret_page(&doc, 0, options).unwrap();
+    let draws = drawn_images(&page);
+    assert_eq!(draws.len(), expected_draws);
+    assert_eq!(&draws[0].data[..4], &[128, 0, 0, 128]);
+    assert!(std::ptr::eq(draws[0], draws[expected_draws - 1]));
+    assert_eq!(page.images.len(), expected_draws - 1);
+    assert_eq!(page.stats.diagnostics.resource_limit_reached, budget == 32);
+}
+
+#[test]
+fn native_color_floor_does_not_filter_a_mask_twice() {
+    let mut options = PageInterpretOptions::default();
+    options.mask_upsample_scale = Some(1.0);
+    for downscale in [None, Some(1.0)] {
+        options.image_downscale = downscale;
+        for content in [b"/Im1 Do".as_slice(), b"q 3 0 0 1 4 0 cm /Im1 Do Q /Im1 Do"] {
+            let page = stencil_page(content, &[0; 9], (8, 1), &[0xDB], options);
+            if downscale.is_some() {
+                assert_eq!(drawn_images(&page).last().unwrap().data, [0, 0, 0, 64]);
+            }
+            assert_quarter_coverage(&page);
+        }
+    }
+}
+
+// Two of the eight bits paint. Refiltering [85, 128, 85] would give alpha 99
+// instead of 64, whether the CPU or the interpreter does the filtering.
+fn assert_quarter_coverage(page: &InterpretedPage) {
+    let rendered = CpuRenderer::new()
+        .with_images(&page.images)
+        .render_display_list(&page.display_list, 1.0)
+        .unwrap();
+    let bottom_left = (rendered.height - 1) as usize * rendered.width as usize * 4;
+    assert_eq!(
+        &rendered.data[bottom_left..bottom_left + 4],
+        &[191, 191, 191, 255]
+    );
+}
+
+#[test]
 fn smaller_draw_filters_the_original_mask_once() {
     let mut options = PageInterpretOptions::default();
     options.mask_upsample_scale = Some(1.0);
@@ -197,17 +267,7 @@ fn smaller_draw_filters_the_original_mask_once() {
         let draws = drawn_images(&page);
         assert_eq!(draws.len(), 2);
         assert_eq!((draws[0].width, draws[0].height), (3, 3));
-        // Two of the eight bits paint. Refiltering the 3x3 copy gives alpha 99
-        // instead of 64, whether the CPU or the interpreter does the filtering.
-        let rendered = CpuRenderer::new()
-            .with_images(&page.images)
-            .render_display_list(&page.display_list, 1.0)
-            .unwrap();
-        let bottom_left = (rendered.height - 1) as usize * rendered.width as usize * 4;
-        assert_eq!(
-            &rendered.data[bottom_left..bottom_left + 4],
-            &[191, 191, 191, 255]
-        );
+        assert_quarter_coverage(&page);
     }
 }
 
