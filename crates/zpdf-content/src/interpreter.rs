@@ -5,7 +5,7 @@ use zpdf_core::{Matrix, ObjectId, ParseLimits, PdfDict, PdfObject, Point, Rect};
 use zpdf_display_list::*;
 use zpdf_document::page::ResourceDict;
 use zpdf_font::FontCache;
-use zpdf_image::ImageCache;
+use zpdf_image::{ImageCache, MaskUpsampleCap};
 use zpdf_parser::PdfFile;
 
 use crate::shading::ShadingKind;
@@ -92,7 +92,7 @@ pub struct ContentInterpreter<'a> {
     /// `None` ⇒ every conversion keeps the SWOP polynomial (byte-identical to
     /// pre-output-intent behaviour).
     output_intent_cmyk: Option<std::sync::Arc<zpdf_color::IccTransform>>,
-    /// Maps an image XObject's object id and stored size to its entry in
+    /// Maps an image XObject's object id and requested footprint to its entry in
     /// `image_cache`, so an image drawn many times (e.g. a map symbol repeated
     /// thousands of times) is decoded — colour-converted, soft-mask-folded — only
     /// once instead of per `Do`. Without [`Self::with_image_downscale`] every
@@ -106,8 +106,8 @@ pub struct ContentInterpreter<'a> {
     image_mask_cache: HashMap<(ObjectId, [u8; 3], u32, u32), zpdf_display_list::ImageId>,
     /// Decoded size of each stencil in `image_mask_cache`.
     image_mask_sizes: HashMap<ObjectId, (u32, u32)>,
-    /// Decoded size of each image XObject in `image_obj_cache`, and its pixels
-    /// while they are retained to filter further footprints.
+    /// Full size of each image XObject, its first reduced copy if any,
+    /// and its pixels while they are retained to filter further footprints.
     image_sources: HashMap<ObjectId, ImageSource>,
     /// Bytes of the sources retained in `image_sources`. They count against
     /// `max_image_cache_bytes` together with the image cache.
@@ -118,6 +118,13 @@ pub struct ContentInterpreter<'a> {
     /// Destination raster scale for [`Self::with_clip_elision_scale`]; `0.0`
     /// keeps all clip commands (scale-independent display list).
     clip_elision_scale: f32,
+    /// Destination render scale (device pixels per page-space point) for
+    /// [`Self::with_shading_scale`]; `0.0` keeps the legacy scale-independent
+    /// 768 px cap.
+    shading_render_scale: f32,
+    /// Destination render scale (device pixels per page-space point) for
+    /// [`Self::with_mask_upsample_scale`]. Zero disables the cap.
+    mask_upsample_scale: f32,
     rejected_image_objects: HashSet<ObjectId>,
     /// Built shadings by object and colour resource context. Reuse overwrites
     /// `to_page` with the current CTM.
@@ -435,9 +442,24 @@ struct ImageSource {
     /// The source is in the image cache; draws without a cached footprint
     /// use it, and the CPU backend filters it on draw.
     unfiltered: bool,
+    /// Preserve a first draw with special sampling rules across promotion.
+    initial_copy: Option<InitialImageCopy>,
     /// The decoded pixels, kept from the second decode on so that further
     /// footprints need no decode. Counted against the image byte limit.
     retained: Option<zpdf_image::DecodedImage>,
+}
+
+#[derive(Clone, Copy)]
+enum InitialImageCopy {
+    /// A wavelet level may be larger than the requested cache key.
+    Jpx { requested: (u32, u32) },
+    /// External masks disable JPX reduction. A capped mask has different
+    /// pixels from a full source filtered to the same dimensions.
+    CappedMask {
+        cap: MaskUpsampleCap,
+        size: (u32, u32),
+        image_id: zpdf_image::ImageId,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -635,7 +657,7 @@ enum Stored {
 
 /// Bytes of an RGBA image of `size`.
 fn rgba_bytes(size: (u32, u32)) -> u64 {
-    size.0 as u64 * size.1 as u64 * 4
+    (u64::from(size.0) * u64::from(size.1)).saturating_mul(4)
 }
 
 /// Stable identity of one pushed `/Resources` scope on `form_resources`.
@@ -805,6 +827,7 @@ struct TilingCellKey {
     pat_id: ObjectId,
     uncolored_color: Option<[u32; 4]>,
     image_downscale: u32,
+    mask_upsample_scale: u32,
     /// Page-space axis scales of the cell's transform, so enlarged and shrunk
     /// instances of the same pattern never alias each other's shading rasters.
     shading_scale: [u32; 2],
@@ -1114,6 +1137,9 @@ impl PatternPaint {
         matches!(self, Self::Shading(def) if def.produces_no_marks())
     }
 }
+
+/// Per-side limit compatible with the CPU and 8K GPU textures.
+const MAX_SHADING_RASTER_DIM: u32 = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShadingPlacement {
@@ -1691,6 +1717,8 @@ impl<'a> ContentInterpreter<'a> {
             retained_image_bytes: 0,
             image_downscale_scale: 0.0,
             clip_elision_scale: 0.0,
+            shading_render_scale: 0.0,
+            mask_upsample_scale: 0.0,
             rejected_image_objects: HashSet::new(),
             shading_cache: HashMap::new(),
             form_content_cache: HashMap::new(),
@@ -2097,19 +2125,22 @@ impl<'a> ContentInterpreter<'a> {
         self.parse_limits = limits.clone();
     }
 
+    fn remaining_commands(&self) -> usize {
+        self.max_commands
+            .saturating_sub(self.retained_detached_commands)
+            .saturating_sub(self.display_list.commands.len())
+    }
+
     /// True once the page has hit any anti-hang ceiling: emitted commands,
     /// executed operators, or the wall-clock deadline. Checked by the top-level
     /// loop and the recursive form/tiling emitters so a runaway page is
     /// truncated rather than hanging — whether it explodes in emitted commands,
     /// raw call fanout, or per-call time (e.g. per-cell shading rasterization).
     /// The operator loop samples the clock every 16 operators. Long text
-    /// operations also check it while processing their glyphs.
+    /// and shading operations also check it during glyph and scanline work.
     fn over_budget(&mut self) -> bool {
         if self.resource_limit_hit
-            || self
-                .retained_detached_commands
-                .saturating_add(self.display_list.commands.len())
-                >= self.max_commands
+            || self.remaining_commands() == 0
             || self.ops_executed >= self.max_ops
         {
             self.stats.diagnostics.resource_limit_reached = true;
@@ -2134,10 +2165,7 @@ impl<'a> ContentInterpreter<'a> {
     fn cut_short(&self) -> bool {
         self.timed_out
             || self.resource_limit_hit
-            || self
-                .retained_detached_commands
-                .saturating_add(self.display_list.commands.len())
-                >= self.max_commands
+            || self.remaining_commands() == 0
             || self.ops_executed >= self.max_ops
     }
 
@@ -2320,14 +2348,12 @@ impl<'a> ContentInterpreter<'a> {
     /// samples) is stored already filtered to that draw's footprint, so the
     /// image cache does not retain a scan far larger than the area it fills.
     ///
-    /// Defined output: while no image is dropped for the image byte limit, the
-    /// CPU backend rendering the display list at `render_scale` produces the
-    /// same pixels as without this option. A copy is stored only if the
-    /// backend samples it directly; every copy is filtered from the decoded
-    /// source and cached by its size, so an image drawn under several
-    /// transforms never reuses or refilters another draw's copy. Draws that
-    /// cannot use a filtered copy use the source, which the backend filters on
-    /// draw as it would without this option.
+    /// Box filtering produces the same CPU pixels at `render_scale` as
+    /// filtering on draw, provided the image byte limit admits all images.
+    /// JPEG 2000 can instead decode a coarser wavelet level that covers the
+    /// requested footprint. This can differ from box filtering. Palettes,
+    /// tints, external masks and embedded alpha keep native samples through
+    /// colour conversion and premultiplication before filtering.
     ///
     /// Memory: an image's filtered copies never exceed its source size; once
     /// they would, or a draw is not minified, its source is cached and serves
@@ -2376,6 +2402,51 @@ impl<'a> ContentInterpreter<'a> {
     /// lists retain every clip.
     pub fn with_clip_elision_scale(mut self, render_scale: f32) -> Self {
         self.clip_elision_scale = if render_scale.is_finite() && render_scale > 0.0 {
+            render_scale
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Size shading rasters (`sh` and `PatternType 2` shading patterns,
+    /// ISO 32000-1 §8.7.4) from the target `render_scale` (device pixels per
+    /// page-space point, e.g. `dpi / 72.0` or `CpuRenderer::raster_scale`).
+    ///
+    /// At high DPI (e.g. 300 DPI), rasterizing shadings at device resolution
+    /// keeps hard colour stops and mesh boundaries crisp (<= 1 device px wide)
+    /// rather than blurring under the legacy 768 px cap. At thumbnail scales,
+    /// shadings rasterize directly at the small device footprint instead of
+    /// allocating a full 768 px buffer. Dimensions remain bounded by the
+    /// configured pixel limits (`ParseLimits::max_page_pixels`,
+    /// `max_image_pixels`, and [`crate::shading::MAX_RASTER_PIXELS`]) and the
+    /// remaining RGBA capacity of the shared image cache.
+    ///
+    /// Default `0.0` preserves the legacy scale-independent 768 px cap.
+    pub fn with_shading_scale(mut self, render_scale: f32) -> Self {
+        self.shading_render_scale = if render_scale.is_finite() && render_scale > 0.0 {
+            render_scale
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Cap finer `/SMask` and `/Mask` colour-layer upsampling at each draw's
+    /// device-pixel size (`min(mask_size, device_size)`, never below the colour
+    /// layer's native dimensions) for rendering at `render_scale` device pixels
+    /// per page-space point.
+    ///
+    /// At high DPI (where the device footprint meets or exceeds the mask),
+    /// output is unchanged; at low DPI (e.g. 72 dpi MRC scans with 1/4-res
+    /// colour under high-res JBIG2 masks), this avoids upsampling millions of
+    /// RGBA pixels only to box-downscale them immediately afterward. Averaging
+    /// the mask before premultiplication can change pixels near colour edges.
+    /// When the capped image would itself need box filtering, the mask keeps
+    /// its full resolution so the draw filters coverage only once.
+    /// The default `0.0` disables the cap even with [`Self::with_image_downscale`].
+    pub fn with_mask_upsample_scale(mut self, render_scale: f32) -> Self {
+        self.mask_upsample_scale = if render_scale.is_finite() && render_scale > 0.0 {
             render_scale
         } else {
             0.0
@@ -5337,6 +5408,12 @@ impl<'a> ContentInterpreter<'a> {
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
         }
+        // Reserve the outer group and solid fill. The foreground checks
+        // its own commands, including the closing group, before scanning.
+        if self.remaining_commands() < 3 {
+            self.stats.diagnostics.resource_limit_reached = true;
+            return false;
+        }
         let mark = self.display_list.commands.len();
         // Even at full opacity the shape's fractional coverage must apply to
         // the composed pattern once, after the shading covers its background.
@@ -5391,6 +5468,140 @@ impl<'a> ContentInterpreter<'a> {
         painted
     }
 
+    fn shading_pixel_budget(&self) -> u64 {
+        self.parse_limits
+            .max_page_pixels
+            .min(self.parse_limits.max_image_pixels)
+            .min(crate::shading::MAX_RASTER_PIXELS)
+            .min(self.remaining_image_bytes() / 4)
+    }
+
+    /// Snap a crop outwards to whole pixels of the original grid.
+    /// Return integer spans directly to avoid rounding an extent up twice.
+    /// The path and /BBox clips still apply at their exact coordinates.
+    fn align_shading_crop(region: Rect, grid: Rect, sx: f64, sy: f64) -> Option<(Rect, f64, f64)> {
+        let left = ((region.x0 - grid.x0) * sx).floor();
+        let right = ((region.x1 - grid.x0) * sx).ceil();
+        let top = ((grid.y1 - region.y1) * sy).floor();
+        let bottom = ((grid.y1 - region.y0) * sy).ceil();
+        let aligned = Rect::new(
+            grid.x0 + left / sx,
+            grid.y1 - bottom / sy,
+            grid.x0 + right / sx,
+            grid.y1 - top / sy,
+        );
+        (aligned.x1 > aligned.x0 && aligned.y1 > aligned.y0 && Self::finite_rect(aligned).is_some())
+            .then_some((aligned, right - left, bottom - top))
+    }
+
+    /// Return the same rectangle for sampling and placement, together with
+    /// the raster dimensions allowed by the device scale and image budgets.
+    fn shading_raster_layout(
+        &mut self,
+        mut region: Rect,
+        before_geometry_crop: Option<Rect>,
+    ) -> Option<(Rect, u32, u32)> {
+        // A page uses the device grid regardless of shading type. Repeated
+        // tiles use a grid local to the cell, independent of its translation.
+        // Legacy rasters cover the original clip before geometry cropping.
+        let scaled = self.shading_render_scale > 0.0;
+        let grid = if self.file.is_none() {
+            None // standalone Type 3 glyphs have no page grid
+        } else if scaled {
+            Some(self.display_list.page_rect.normalize())
+        } else {
+            before_geometry_crop
+        };
+        let basis = grid.unwrap_or(region);
+        let m = self.shading_space_to_page;
+        let page_w = (m.a * basis.width()).hypot(m.b * basis.width());
+        let page_h = (m.c * basis.height()).hypot(m.d * basis.height());
+        let (eff_w, eff_h) =
+            if page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0 {
+                (page_w, page_h)
+            } else {
+                (basis.width(), basis.height())
+            };
+        if !(eff_w.is_finite() && eff_h.is_finite() && eff_w > 0.0 && eff_h > 0.0) {
+            return None;
+        }
+        if scaled {
+            let render_scale = f64::from(self.shading_render_scale);
+            let mut w_f = (eff_w * render_scale).ceil().max(1.0);
+            let mut h_f = (eff_h * render_scale).ceil().max(1.0);
+            if let Some(grid) = grid {
+                let (sx, sy) = if self.active_tiling_patterns.is_empty() {
+                    (render_scale, render_scale)
+                } else {
+                    // The display list's page rect is the cell's /BBox.
+                    (w_f / grid.width(), h_f / grid.height())
+                };
+                (region, w_f, h_f) = Self::align_shading_crop(region, grid, sx, sy)?;
+            }
+            if !w_f.is_finite() || !h_f.is_finite() {
+                return None;
+            }
+            let max_dim = f64::from(MAX_SHADING_RASTER_DIM);
+            if w_f > max_dim || h_f > max_dim {
+                let k = max_dim / w_f.max(h_f);
+                w_f = (w_f * k).floor().max(1.0);
+                h_f = (h_f * k).floor().max(1.0);
+            }
+            // Check room for the RGBA buffer before scanning. Even a single
+            // pixel must fit, including when a Type 3 glyph stores it inline.
+            let max_pixels_u64 = self.shading_pixel_budget();
+            if max_pixels_u64 == 0 {
+                if self.remaining_image_bytes() < 4 {
+                    self.warn_image_dropped(4);
+                } else {
+                    self.stats.diagnostics.resource_limit_reached = true;
+                }
+                return None;
+            }
+            let max_pixels = max_pixels_u64 as f64;
+            if w_f * h_f > max_pixels {
+                let k = (max_pixels / (w_f * h_f)).sqrt();
+                w_f = (w_f * k).floor().max(1.0);
+                h_f = (h_f * k).floor().max(1.0);
+            }
+            let mut w = (w_f as u32).clamp(1, MAX_SHADING_RASTER_DIM);
+            let mut h = (h_f as u32).clamp(1, MAX_SHADING_RASTER_DIM);
+            // Guarantee `w * h <= max_pixels_u64` even for extreme aspect ratios
+            // where the smaller axis clamped to 1.
+            if u64::from(w) * u64::from(h) > max_pixels_u64 {
+                if w >= h {
+                    w = (max_pixels_u64 / u64::from(h)).max(1) as u32;
+                } else {
+                    h = (max_pixels_u64 / u64::from(w)).max(1) as u32;
+                }
+            }
+            return Some((region, w, h));
+        }
+        // Legacy fallback when no target render scale was supplied.
+        // In standalone Type 3 glyph replay (`self.file.is_none()`), glyph
+        // coordinates can be small (e.g. unit-square `[0..1]`) before `font_size`
+        // scaling, so rasterize at least 256 px along the long edge to preserve
+        // smooth gradients when enlarged on the page.
+        let long = eff_w.max(eff_h);
+        let scale = if self.file.is_none() {
+            (256.0 / long).max(2.0).min(768.0 / long)
+        } else {
+            (768.0 / long).min(2.0)
+        };
+        let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
+        let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
+        if let Some(grid) = grid {
+            let (region, cols, rows) = Self::align_shading_crop(
+                region,
+                grid,
+                f64::from(w) / grid.width(),
+                f64::from(h) / grid.height(),
+            )?;
+            return Some((region, cols as u32, rows as u32));
+        }
+        Some((region, w, h))
+    }
+
     fn emit_shading_image_with_placement(
         &mut self,
         def: &crate::shading::ShadingDef,
@@ -5404,7 +5615,7 @@ impl<'a> ContentInterpreter<'a> {
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
         }
-        let mut region = region;
+        let mut region = region.normalize();
         let intersect = |r: Rect, bounds: Rect| {
             let x0 = r.x0.max(bounds.x0);
             let y0 = r.y0.max(bounds.y0);
@@ -5412,6 +5623,14 @@ impl<'a> ContentInterpreter<'a> {
             let y1 = r.y1.min(bounds.y1);
             (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1, y1))
         };
+        // Clip before sizing the raster. A standalone glyph uses a
+        // placeholder page box and can legitimately paint outside it.
+        if self.file.is_some() {
+            let Some(visible) = intersect(region, self.shading_region()) else {
+                return true;
+            };
+            region = visible;
+        }
         // Honor optional shading dictionary `/BBox` (ISO 32000-1 Table 78) as
         // a temporary clip in the shading's target coordinate system.
         let mut bbox_clip_path: Option<Path> = None;
@@ -5435,6 +5654,7 @@ impl<'a> ContentInterpreter<'a> {
         // Keep the foreground on its own sample grid even at the raster cap.
         let mut foreground = Some(region);
         let mut background = None;
+        let mut before_geometry_crop = None;
         if matches!(def.kind, ShadingKind::Function { .. }) {
             foreground = def
                 .coords_bounds()
@@ -5442,13 +5662,35 @@ impl<'a> ContentInterpreter<'a> {
             if foreground != Some(region) {
                 background = def.background;
             }
-            if foreground.is_none() && background.is_none() {
-                return true;
-            }
+        } else if let Some(bounds) = def.finite_geometry_bounds() {
+            // Keep the original sample grid for cropped meshes and radial
+            // shadings. Type 1 above has its own domain-sized foreground.
+            before_geometry_crop = Some(region);
+            foreground = intersect(region, bounds);
+        }
+        if foreground.is_none() && background.is_none() {
+            return true;
         }
 
-        let mark = self.display_list.commands.len();
+        // The dispatch loop has already charged this operator. It may
+        // paint on the last allowed op if all commands fit.
+        if self.timed_out || self.resource_limit_hit {
+            return false;
+        }
         let clipped = bbox_clip_path.is_some();
+        let grouped = background.is_some()
+            && foreground.is_some()
+            && (alpha != 1.0 || self.needs_paint_group());
+        let needed = usize::from(foreground.is_some())
+            + usize::from(background.is_some())
+            + 2 * usize::from(clipped)
+            + 2 * usize::from(grouped || self.needs_paint_group())
+            + usize::from(placement == ShadingPlacement::OverBackground);
+        if self.remaining_commands() < needed {
+            self.stats.diagnostics.resource_limit_reached = true;
+            return false;
+        }
+        let mark = self.display_list.commands.len();
         if let Some(path) = bbox_clip_path {
             self.display_list.push(RenderCommand::PushClip {
                 path,
@@ -5457,11 +5699,6 @@ impl<'a> ContentInterpreter<'a> {
         }
         // Composite the two layers as one PDF paint. Apply opacity, blend mode
         // and the soft mask once, including for strokes and inline glyph images.
-        let grouped = background.is_some()
-            && foreground.is_some()
-            && (alpha != 1.0
-                || self.current.blend_mode != BlendMode::Normal
-                || self.current.soft_mask.is_some());
         let blend_mode = self.current.blend_mode;
         let mask = if grouped {
             let mask = self.current.soft_mask.take();
@@ -5490,8 +5727,9 @@ impl<'a> ContentInterpreter<'a> {
                 overprint: None,
             });
         }
-        let painted = foreground
-            .is_none_or(|bounds| self.emit_shading_raster(def, bounds, placement, paint_alpha));
+        let painted = foreground.is_none_or(|bounds| {
+            self.emit_shading_raster(def, bounds, before_geometry_crop, placement, paint_alpha)
+        });
         if grouped {
             self.current.blend_mode = blend_mode;
             self.current.soft_mask = mask;
@@ -5509,33 +5747,19 @@ impl<'a> ContentInterpreter<'a> {
     fn emit_shading_raster(
         &mut self,
         def: &crate::shading::ShadingDef,
-        mut region: Rect,
+        region: Rect,
+        before_geometry_crop: Option<Rect>,
         placement: ShadingPlacement,
         alpha: f32,
     ) -> bool {
+        use crate::shading::RasterError;
+
         let embed_inline = self.image_cache.is_none() && !self.active_type3_glyphs.is_empty();
-        let m = self.shading_space_to_page;
-        let page_w = (m.a * region.width()).hypot(m.b * region.width());
-        let page_h = (m.c * region.height()).hypot(m.d * region.height());
-        let (eff_w, eff_h) =
-            if page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0 {
-                (page_w, page_h)
-            } else {
-                (region.width(), region.height())
-            };
-        // Resolution: smooth gradients upscale cleanly; cap the long side.
-        // In standalone Type 3 glyph replay (`self.file.is_none()`), glyph
-        // coordinates can be small (e.g. unit-square `[0..1]`) before `font_size`
-        // scaling, so rasterize at least 256 px along the long edge to preserve
-        // smooth gradients when enlarged on the page.
-        let long = eff_w.max(eff_h);
-        let scale = if self.file.is_none() {
-            (256.0 / long).max(2.0).min(768.0 / long)
-        } else {
-            (768.0 / long).min(2.0)
+        let Some((mut region, mut w, mut h)) =
+            self.shading_raster_layout(region, before_geometry_crop)
+        else {
+            return false;
         };
-        let mut w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
-        let mut h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
         if matches!(def.kind, ShadingKind::Function { .. }) {
             let limit = self.parse_limits.max_image_pixels;
             if limit == 0 {
@@ -5547,16 +5771,33 @@ impl<'a> ContentInterpreter<'a> {
                 h = h.div_ceil(2);
             }
         }
-        let (w, h) = def.limit_raster_size(region, w, h);
         // Gradient/mesh evaluation is CPU work here, and the result reaches a
         // render backend as an ordinary image — so this is the only place a
         // shading's cost can be attributed. (Both backends paint only
         // `Paint::Solid`; a `Paint::Shading` never reaches them.)
         let shading_started = zpdf_core::time::Instant::now();
-        let buf = crate::shading::rasterize(def, region, w, h);
+        let result = crate::shading::rasterize_for_page(def, region, w, h, || {
+            self.deadline
+                .is_some_and(|end| zpdf_core::time::Instant::now() >= end)
+        });
         self.stats.shading_ns += shading_started.elapsed().as_nanos() as u64;
-        let Some(buf) = buf else {
-            return false;
+        let (w, h, buf) = match result {
+            Ok(raster) => raster,
+            Err(RasterError::TimedOut) => {
+                self.timed_out = true;
+                tracing::warn!(
+                    "content interpret exceeded time budget during shading raster; truncating page"
+                );
+                return false;
+            }
+            Err(RasterError::Limit) => {
+                // A failed scan consumes no cache space. Stop the operator
+                // loop so it cannot repeat this work on a clockless target.
+                self.resource_limit_hit = true;
+                tracing::warn!("shading raster exceeded pixel or scan budget; truncating page");
+                return false;
+            }
+            Err(RasterError::Singular) => return false,
         };
         self.stats.shading_rasters += 1;
         let mut image = zpdf_image::DecodedImage {
@@ -5568,7 +5809,15 @@ impl<'a> ContentInterpreter<'a> {
             premultiplied: true,
         };
         if placement == ShadingPlacement::OverBackground {
-            region = pad_shading_edges(&mut image, region);
+            // Filtering benefits from a replicated border when there is
+            // room. Otherwise keep the admitted image and its vector clip.
+            let padded_pixels = u64::from(w + 2) * u64::from(h + 2);
+            if w + 2 <= MAX_SHADING_RASTER_DIM
+                && h + 2 <= MAX_SHADING_RASTER_DIM
+                && padded_pixels <= self.shading_pixel_budget()
+            {
+                region = pad_shading_edges(&mut image, region);
+            }
         }
         // Unit-square image -> page-space region.
         let transform = Matrix::new(
@@ -5993,6 +6242,10 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
+    fn needs_paint_group(&self) -> bool {
+        self.current.blend_mode != BlendMode::Normal || self.current.soft_mask.is_some()
+    }
+
     /// Emit a painting command, bracketed in a blend group when a non-Normal
     /// blend mode or a soft mask is active (backends composite the group with
     /// that mode/mask).
@@ -6001,8 +6254,7 @@ impl<'a> ContentInterpreter<'a> {
             self.type3_oc_suppressed_mark = true;
             return;
         }
-        let grouped =
-            self.current.blend_mode != BlendMode::Normal || self.current.soft_mask.is_some();
+        let grouped = self.needs_paint_group();
         if grouped {
             // A backdrop-dependent tiling pattern painted under an outer blend
             // mode and/or soft mask must evaluate its cell against the live page
@@ -6727,27 +6979,7 @@ impl<'a> ContentInterpreter<'a> {
                 &self.parse_limits,
             ) {
                 Ok(Some(scan)) => {
-                    let size = (scan.image.width, scan.image.height);
-                    self.image_sources.insert(
-                        obj_id,
-                        ImageSource {
-                            width: scan.source_width,
-                            height: scan.source_height,
-                            bytes: rgba_bytes((scan.source_width, scan.source_height)),
-                            intent,
-                            decodes: 1,
-                            filtered_bytes: 0,
-                            unfiltered: false,
-                            retained: None,
-                        },
-                    );
-                    let bytes = scan.image.data.capacity() as u64;
-                    if let Some(image_id) = self.cache_filtered(obj_id, size, scan.image) {
-                        self.emit_image_draw(image_id, transform, false);
-                    } else {
-                        self.warn_image_dropped(bytes);
-                        self.rejected_image_objects.insert(obj_id);
-                    }
+                    self.emit_first_footprint(obj_id, transform, scan, intent, None);
                     return;
                 }
                 Ok(None) => {}
@@ -6760,12 +6992,24 @@ impl<'a> ContentInterpreter<'a> {
         }
         // A soft mask's `/Matte` is a colour in this space.
         let matte_colorspace = smask_ref.and_then(|_| colorspace.clone());
-        let mut image = match zpdf_image::decode_image_xobject_resolved_with_limits(
+        // On the first decode of a JPX XObject with `with_image_downscale`
+        // active, pass the draw's device-pixel footprint as `target_resolution`
+        // so hayro-jpeg2000 can skip higher wavelet levels. If a later draw on
+        // the same page needs a larger footprint (`image_sources` already has
+        // an entry), decode at full resolution once so the retained source
+        // serves every draw without decoding a third time.
+        let jpx_target = if !embed_type3_inline && !self.image_sources.contains_key(&obj_id) {
+            Self::image_device_size(&transform, self.image_downscale_scale)
+        } else {
+            None
+        };
+        let mut decoded = match zpdf_image::decode_image_xobject_for_draw(
             &decoded_data,
             &image_dict,
             self.fill_rgb_u8(),
             colorspace,
             &self.parse_limits,
+            jpx_target,
         ) {
             Ok(img) => img,
             Err(e) => {
@@ -6775,29 +7019,60 @@ impl<'a> ContentInterpreter<'a> {
                 return;
             }
         };
+        // Wavelet reduction is reported against the native codestream, never
+        // the PDF dictionary. The decoder excludes stencils and external masks.
+        if let Some(target) = jpx_target.filter(|_| decoded.is_reduced()) {
+            decoded.image = self.fit_image_to_footprint(decoded.image, &transform);
+            self.emit_first_footprint(obj_id, transform, decoded, intent, Some(target));
+            return;
+        }
+        let mut image = decoded.image;
 
         // /SMask (soft mask) decodes through the full image path — filters,
         // predictors, any bpc, /Decode — and its gray level becomes the alpha.
         // /Mask as a stream ref is a 1-bpc stencil; /Mask colour-key arrays
         // were already handled inside decode_image_xobject_resolved.
-        if let Some(smask_ref) = smask_ref {
+        //
+        // On the first decode of an XObject, cap finer-mask upsampling at the
+        // draw's device-pixel size. If a later draw on the same page needs a
+        // different mask target (`image_sources` already has an entry), decode at
+        // full mask resolution once. The first capped copy remains available
+        // even if the full source exceeds the cache budget.
+        let mask_ref = stream.dict.get_ref("Mask").ok();
+        let max_mask_size = if (smask_ref.is_some() || mask_ref.is_some())
+            && !embed_type3_inline
+            && !self.image_sources.contains_key(&obj_id)
+        {
+            Self::image_device_size(&transform, self.mask_upsample_scale).filter(|&(w, h)| {
+                // The colour layer is the lower bound on the intermediate
+                // size. If it would be filtered again, fold at full resolution.
+                self.samples_mask_directly(&transform, (w.max(image.width), h.max(image.height)))
+            })
+        } else {
+            None
+        };
+        let mask_cap = if let Some(smask_ref) = smask_ref {
             fold_soft_mask(
                 &mut image,
                 smask_ref,
                 matte_colorspace.as_ref(),
                 file,
                 &self.parse_limits,
+                max_mask_size,
                 &mut self.stats.diagnostics,
-            );
-        } else if let Ok(mask_ref) = stream.dict.get_ref("Mask") {
+            )
+        } else if let Some(mask_ref) = mask_ref {
             fold_stencil_mask(
                 &mut image,
                 mask_ref,
                 file,
                 &self.parse_limits,
+                max_mask_size,
                 &mut self.stats.diagnostics,
-            );
-        }
+            )
+        } else {
+            None
+        };
 
         if embed_type3_inline {
             let is_mask = image.is_image_mask;
@@ -6836,11 +7111,47 @@ impl<'a> ContentInterpreter<'a> {
             return;
         }
         // Insert once and remember the id so repeat draws skip the decode above.
-        let Some(image_id) = self.store_decoded_image(obj_id, image, &transform, intent) else {
+        let Some(image_id) = self.store_decoded_image(obj_id, image, &transform, intent, mask_cap)
+        else {
             self.rejected_image_objects.insert(obj_id);
             return;
         };
         self.emit_image_draw(image_id, transform, false);
+    }
+
+    /// Keep the original dimensions for all future lookups. A JPX wavelet
+    /// level is a filtered copy, even if it needed no further box filtering.
+    fn emit_first_footprint(
+        &mut self,
+        obj_id: ObjectId,
+        transform: Matrix,
+        scan: zpdf_image::FootprintScan,
+        intent: zpdf_color::RenderIntent,
+        reduced_footprint: Option<(u32, u32)>,
+    ) {
+        let key = reduced_footprint.unwrap_or((scan.image.width, scan.image.height));
+        self.image_sources.insert(
+            obj_id,
+            ImageSource {
+                width: scan.source_width,
+                height: scan.source_height,
+                bytes: rgba_bytes((scan.source_width, scan.source_height)),
+                intent,
+                decodes: 1,
+                filtered_bytes: 0,
+                unfiltered: false,
+                initial_copy: reduced_footprint
+                    .map(|requested| InitialImageCopy::Jpx { requested }),
+                retained: None,
+            },
+        );
+        let bytes = scan.image.data.capacity() as u64;
+        if let Some(image_id) = self.cache_filtered(obj_id, key, scan.image) {
+            self.emit_image_draw(image_id, transform, false);
+        } else {
+            self.warn_image_dropped(bytes);
+            self.rejected_image_objects.insert(obj_id);
+        }
     }
 
     /// The size an image of `width`×`height` samples is stored at for a draw
@@ -6881,10 +7192,69 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
+    /// Device-pixel extent of a unit-square image at the caller's scale.
+    /// Image downscaling and mask upsampling can be enabled independently.
+    fn image_device_size(transform: &Matrix, scale: f32) -> Option<(u32, u32)> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
+        let s = f64::from(scale);
+        let dev_w = (transform.a.hypot(transform.b) * s).ceil();
+        let dev_h = (transform.c.hypot(transform.d) * s).ceil();
+        if !dev_w.is_finite() || !dev_h.is_finite() || dev_w <= 0.0 || dev_h <= 0.0 {
+            return None;
+        }
+        Some((
+            dev_w.clamp(1.0, u32::MAX as f64) as u32,
+            dev_h.clamp(1.0, u32::MAX as f64) as u32,
+        ))
+    }
+
+    /// Never box-filter a mask twice, whether the filter would run in the
+    /// interpreter or in the CPU backend at the requested render scale.
+    fn samples_mask_directly(&self, transform: &Matrix, size: (u32, u32)) -> bool {
+        let direct =
+            |scale| zpdf_image::box_filter_size(transform, scale, size.0, size.1).is_none();
+        direct(self.mask_upsample_scale)
+            && (self.image_downscale_scale <= 0.0
+                || self.image_downscale_scale == self.mask_upsample_scale
+                || direct(self.image_downscale_scale))
+    }
+
     /// The cached copy of an image XObject this draw can use: its footprint,
     /// or the source once the source is in the image cache.
     fn stored_image(&self, obj_id: ObjectId, transform: &Matrix) -> Option<zpdf_image::ImageId> {
         let source = self.image_sources.get(&obj_id)?;
+        // At exactly half scale the CPU's box filter uses the full source,
+        // but JPX can decode one level down. Look up its request separately.
+        if let Some(InitialImageCopy::Jpx { requested: (w, h) }) = source.initial_copy {
+            if let Some(needed) = Self::image_device_size(transform, self.image_downscale_scale) {
+                let &id = self.image_obj_cache.get(&(obj_id, w, h))?;
+                // The wavelet level covers nearby sizes until the full source
+                // is available. If the source didn't fit after promotion, this
+                // copy can still serve those draws without a third decode.
+                if needed == (w, h)
+                    || (!source.unfiltered
+                        && source.retained.is_none()
+                        && self.image_cache.as_deref()?.get(id).is_some_and(|image| {
+                            needed.0 <= image.width && needed.1 <= image.height
+                        }))
+                {
+                    return Some(id);
+                }
+            }
+        } else if let Some(InitialImageCopy::CappedMask {
+            cap,
+            size,
+            image_id,
+        }) = source.initial_copy
+        {
+            if cap.target_size(Self::image_device_size(transform, self.mask_upsample_scale)) == size
+                && self.samples_mask_directly(transform, size)
+            {
+                return Some(image_id);
+            }
+        }
         let (width, height) = self.image_footprint(transform, source.width, source.height);
         if let Some(&image_id) = self.image_obj_cache.get(&(obj_id, width, height)) {
             return Some(image_id);
@@ -6908,16 +7278,45 @@ impl<'a> ContentInterpreter<'a> {
         image: zpdf_image::DecodedImage,
         transform: &Matrix,
         intent: zpdf_color::RenderIntent,
+        mask_cap: Option<MaskUpsampleCap>,
     ) -> Option<zpdf_image::ImageId> {
         let (width, height) = (image.width, image.height);
         let bytes = u64::try_from(image.data.capacity()).unwrap_or(u64::MAX);
+        if let Some(cap) = mask_cap {
+            // As for a scan decoded at its footprint, record the full source
+            // dimensions immediately and charge this copy once. Folding at a
+            // cap can give different pixels from filtering to the same size.
+            let image_id = self.admit_image(image)?;
+            let full = cap.target_size(None);
+            self.image_sources.insert(
+                obj_id,
+                ImageSource {
+                    width: full.0,
+                    height: full.1,
+                    bytes: rgba_bytes(full),
+                    intent,
+                    decodes: 1,
+                    filtered_bytes: bytes,
+                    unfiltered: false,
+                    initial_copy: Some(InitialImageCopy::CappedMask {
+                        cap,
+                        size: (width, height),
+                        image_id,
+                    }),
+                    retained: None,
+                },
+            );
+            return Some(image_id);
+        }
         // Decoding is deterministic; a different size means the earlier
         // entry no longer describes this stream.
-        let (decodes, filtered_bytes) = match self.image_sources.get(&obj_id) {
-            Some(source) if (source.width, source.height) == (width, height) => {
-                (source.decodes.saturating_add(1), source.filtered_bytes)
-            }
-            _ => (1, 0),
+        let (decodes, filtered_bytes, initial_copy) = match self.image_sources.get(&obj_id) {
+            Some(source) if (source.width, source.height) == (width, height) => (
+                source.decodes.saturating_add(1),
+                source.filtered_bytes,
+                source.initial_copy,
+            ),
+            _ => (1, 0, None),
         };
         self.image_sources.insert(
             obj_id,
@@ -6929,6 +7328,7 @@ impl<'a> ContentInterpreter<'a> {
                 decodes,
                 filtered_bytes,
                 unfiltered: false,
+                initial_copy,
                 retained: None,
             },
         );
@@ -7058,16 +7458,23 @@ impl<'a> ContentInterpreter<'a> {
         true
     }
 
-    /// Whether `bytes` more decoded pixels fit the image byte limit beside
-    /// the cache and the retained sources.
+    /// The cache shares its allowance with retained sources and inline images.
+    fn image_cache_limit(&self) -> u64 {
+        self.max_image_cache_bytes
+            .saturating_sub(self.retained_image_bytes)
+            .saturating_sub(self.type3_inline_fallback_bytes)
+    }
+
+    fn remaining_image_bytes(&self) -> u64 {
+        self.image_cache_limit().saturating_sub(
+            self.image_cache
+                .as_ref()
+                .map_or(0, |cache| cache.bytes_used()),
+        )
+    }
+
     fn image_room(&self, bytes: u64) -> bool {
-        self.image_cache
-            .as_ref()
-            .map_or(0, |cache| cache.bytes_used())
-            .saturating_add(self.retained_image_bytes)
-            .saturating_add(self.type3_inline_fallback_bytes)
-            .saturating_add(bytes)
-            <= self.max_image_cache_bytes
+        bytes <= self.remaining_image_bytes()
     }
 
     /// Paint an `/ImageMask true` stencil with the active fill pattern by
@@ -7741,10 +8148,7 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Admit an image within the byte limit, which retained sources share.
     fn insert_image(&mut self, image: zpdf_image::DecodedImage) -> Option<zpdf_image::ImageId> {
-        let limit = self
-            .max_image_cache_bytes
-            .saturating_sub(self.retained_image_bytes)
-            .saturating_sub(self.type3_inline_fallback_bytes);
+        let limit = self.image_cache_limit();
         self.image_cache
             .as_mut()?
             .try_insert_with_limit(image, limit)
@@ -8399,7 +8803,8 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     fn stroke_style(&self) -> StrokeStyle {
-        let scale = self.ctm_scale_factor();
+        let ctm = &self.current.ctm;
+        let (scale, transform) = StrokeStyle::from_ctm_linear(ctm.a, ctm.b, ctm.c, ctm.d);
         StrokeStyle {
             width: self.current.line_width * scale,
             cap: self.current.line_cap,
@@ -8409,6 +8814,7 @@ impl<'a> ContentInterpreter<'a> {
                 array: d.array.iter().map(|v| v * scale).collect(),
                 phase: d.phase * scale,
             }),
+            transform,
         }
     }
 
@@ -10027,7 +10433,9 @@ impl<'a> ContentInterpreter<'a> {
             LineJoin::Miter => style.miter_limit.clamp(1.0, 100.0),
             _ => std::f32::consts::SQRT_2,
         };
-        let grow = (style.width.max(1.0) as f64 * 0.5 * reach.max(std::f32::consts::SQRT_2) as f64)
+        let grow = (style.page_space_width_bound().max(1.0) as f64
+            * 0.5
+            * reach.max(std::f32::consts::SQRT_2) as f64)
             .max(0.5);
         Some(Rect::new(x0 - grow, y0 - grow, x1 + grow, y1 + grow))
     }
@@ -10206,10 +10614,14 @@ impl<'a> ContentInterpreter<'a> {
         };
 
         // Compute the effective device scale the CPU backend will use when
-        // rasterizing this cell so image downscaling matches `CpuRenderer`
-        // even when `to_page` scales/rotates/shears pattern space.
-        let cell_downscale_scale = if self.image_downscale_scale > 0.0 {
-            let s = self.image_downscale_scale as f64;
+        // rasterizing this cell so image downscaling and mask-upsample caps
+        // match `CpuRenderer` even when `to_page` scales/rotates/shears
+        // pattern space.
+        let cell_scale_for = |outer_scale: f32| -> f32 {
+            if outer_scale <= 0.0 {
+                return 0.0;
+            }
+            let s = outer_scale as f64;
             let abs_x = def.x_step.abs();
             let abs_y = def.y_step.abs();
             let len_x = (s * to_page.a * abs_x).hypot(s * to_page.b * abs_x);
@@ -10239,9 +10651,9 @@ impl<'a> ContentInterpreter<'a> {
             } else {
                 0.0
             }
-        } else {
-            0.0
         };
+        let cell_downscale_scale = cell_scale_for(self.image_downscale_scale);
+        let cell_mask_upsample_scale = cell_scale_for(self.mask_upsample_scale);
 
         let cell_to_page = self.shading_space_to_page.concat(&to_page);
         let shading_scale = [
@@ -10318,6 +10730,7 @@ impl<'a> ContentInterpreter<'a> {
                         .map(f32::to_bits)
                     }),
                     image_downscale: cell_downscale_scale.to_bits(),
+                    mask_upsample_scale: cell_mask_upsample_scale.to_bits(),
                     shading_scale,
                     inherited,
                     resource_scopes: self.form_resource_scopes.clone(),
@@ -10440,6 +10853,8 @@ impl<'a> ContentInterpreter<'a> {
         let saved_soft_mask_cache = std::mem::take(&mut self.soft_mask_cache);
         let saved_image_downscale_scale =
             std::mem::replace(&mut self.image_downscale_scale, cell_downscale_scale);
+        let saved_mask_upsample_scale =
+            std::mem::replace(&mut self.mask_upsample_scale, cell_mask_upsample_scale);
         let entry_depth = self.form_depth;
         let saved_nesting_limit_hit = std::mem::replace(&mut self.nesting_limit_hit, false);
         let fallbacks = self.shading_budget_fallbacks;
@@ -10566,6 +10981,7 @@ impl<'a> ContentInterpreter<'a> {
         self.shading_space_to_page = saved_shading_space_to_page;
         self.soft_mask_cache = saved_soft_mask_cache;
         self.image_downscale_scale = saved_image_downscale_scale;
+        self.mask_upsample_scale = saved_mask_upsample_scale;
         self.pop_form_fonts();
         if pushed_resources {
             self.form_resources.pop();
@@ -12819,6 +13235,7 @@ fn resolve_image_metadata(file: &PdfFile, dict: &zpdf_core::PdfDict) -> zpdf_cor
         "Height",
         "BitsPerComponent",
         "ImageMask",
+        "SMaskInData",
         "Decode",
         "ColorSpace",
         // zpdf-image sniffs /Filter (DCT/JPX detection); an indirect filter
@@ -13550,26 +13967,29 @@ fn parse_image_function(
 /// alpha. Failures leave the image opaque rather than dropping it.
 /// `colorspace` is the image's resolved colour space, which a `/Matte` colour
 /// is given in (`None`: inferred from its component count).
+///
+/// Returns the applied cap for cache reuse across draws.
 fn fold_soft_mask(
     image: &mut zpdf_image::DecodedImage,
     smask_ref: zpdf_core::ObjectId,
     colorspace: Option<&zpdf_image::ResolvedColorSpace>,
     file: &PdfFile,
     limits: &ParseLimits,
+    max_size: Option<(u32, u32)>,
     diagnostics: &mut zpdf_core::ProcessingDiagnostics,
-) {
+) -> Option<MaskUpsampleCap> {
     let obj = match file.resolve_shared(smask_ref) {
         Ok(o) => o,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return;
+            return None;
         }
     };
     let stream = match obj.as_stream() {
         Ok(s) => s,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return;
+            return None;
         }
     };
     let data = match file.resolve_stream_data_shared(smask_ref) {
@@ -13577,7 +13997,7 @@ fn fold_soft_mask(
         Err(e) => {
             diagnostics.record_decode_failure(&e);
             tracing::warn!("failed to decode /SMask stream: {e}");
-            return;
+            return None;
         }
     };
     let dict = resolve_image_metadata(file, &stream.dict);
@@ -13591,41 +14011,49 @@ fn fold_soft_mask(
     ) {
         // A `/Matte` mask means the parent's colours were pre-blended with
         // the matte colour.
-        Ok(mask) => zpdf_image::apply_smask_image_with_matte(
-            image,
-            &mask,
-            zpdf_image::smask_matte(&dict).as_deref(),
-            colorspace,
-        ),
+        Ok(mask) => {
+            let matte = zpdf_image::smask_matte(&dict);
+            zpdf_image::apply_smask_image_with_matte_and_max_size(
+                image,
+                &mask,
+                matte.as_deref(),
+                colorspace,
+                max_size,
+            )
+        }
         Err(e) => {
             diagnostics.record_decode_failure(&e);
             tracing::warn!("failed to decode /SMask image: {e}");
+            None
         }
     }
 }
 
 /// Decode a `/Mask` stencil stream (1 bpc; sample 1 = masked out, `/Decode
 /// [1 0]` inverts) and fold it into `image` as premultiplied alpha.
+///
+/// Returns the applied cap for cache reuse across draws.
 fn fold_stencil_mask(
     image: &mut zpdf_image::DecodedImage,
     mask_ref: zpdf_core::ObjectId,
     file: &PdfFile,
     limits: &ParseLimits,
+    max_size: Option<(u32, u32)>,
     diagnostics: &mut zpdf_core::ProcessingDiagnostics,
-) {
+) -> Option<MaskUpsampleCap> {
     let obj = match file.resolve_shared(mask_ref) {
         Ok(o) => o,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return;
+            return None;
         }
     };
     let stream = match obj.as_stream() {
         Ok(s) => s,
-        Err(_) if matches!(*obj, PdfObject::Array(_)) => return,
+        Err(_) if matches!(*obj, PdfObject::Array(_)) => return None,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return;
+            return None;
         }
     };
     let data = match file.resolve_stream_data_shared(mask_ref) {
@@ -13633,7 +14061,7 @@ fn fold_stencil_mask(
         Err(e) => {
             diagnostics.record_decode_failure(&e);
             tracing::warn!("failed to decode /Mask stencil stream: {e}");
-            return;
+            return None;
         }
     };
     let dict = resolve_image_metadata(file, &stream.dict);
@@ -13641,14 +14069,16 @@ fn fold_stencil_mask(
     let height = dict.get_i64("Height").unwrap_or(0) as u32;
     if width == 0 || height == 0 {
         diagnostics.malformed_content = diagnostics.malformed_content.saturating_add(1);
-        return;
+        return None;
     }
     if u64::from(width) * u64::from(height) > limits.max_image_pixels {
         diagnostics.resource_limit_reached = true;
-        return;
+        return None;
     }
     let invert = zpdf_image::mask_decode_inverts(&dict);
-    zpdf_image::apply_stencil_mask_with_limits(image, &data, width, height, invert, limits);
+    zpdf_image::apply_stencil_mask_with_limits_and_max_size(
+        image, &data, width, height, invert, limits, max_size,
+    )
 }
 
 /// Expand the abbreviated keys/values of an inline-image parameter dict to their
@@ -14088,6 +14518,61 @@ mod tests {
             .with_document(file, resources)
             .with_images(cache)
             .with_image_downscale(1.0)
+    }
+
+    #[test]
+    fn wavelet_copy_keeps_its_request_and_actual_cost_after_promotion() {
+        let id = ObjectId(1, 0);
+        let mut cache = ImageCache::new();
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 128.0, 128.0))
+            .with_images(&mut cache)
+            .with_image_downscale(1.0)
+            .with_image_cache_limit(11_000);
+        let pixels = |side: u32| zpdf_image::DecodedImage {
+            width: side,
+            height: side,
+            data: vec![255; (side * side * 4) as usize],
+            has_alpha: false,
+            is_image_mask: false,
+            premultiplied: false,
+        };
+        let intent = zpdf_color::RenderIntent::default();
+        let first = Matrix::scale(20.0, 20.0);
+        interp.emit_first_footprint(
+            id,
+            first,
+            zpdf_image::FootprintScan {
+                image: pixels(32),
+                source_width: 128,
+                source_height: 128,
+            },
+            intent,
+            Some((20, 20)),
+        );
+        let initial = interp.stored_image(id, &first).unwrap();
+        assert_eq!(
+            interp.stored_image(id, &Matrix::scale(25.0, 25.0)),
+            Some(initial)
+        );
+        let larger = Matrix::scale(40.0, 40.0);
+        assert_eq!(interp.stored_image(id, &larger), None);
+        interp
+            .store_decoded_image(id, pixels(128), &larger, intent, None)
+            .unwrap();
+        let source = &interp.image_sources[&id];
+        assert_eq!(source.decodes, 2);
+        assert!(source.retained.is_none());
+        assert_eq!(source.filtered_bytes, (32 * 32 + 40 * 40) * 4);
+        assert_eq!(
+            source.filtered_bytes,
+            interp.image_cache.as_deref().unwrap().bytes_used()
+        );
+        assert_eq!(interp.stored_image(id, &first), Some(initial));
+        assert_eq!(
+            interp.stored_image(id, &Matrix::scale(25.0, 25.0)),
+            Some(initial)
+        );
+        assert_eq!(interp.stored_image(id, &Matrix::scale(33.0, 33.0)), None);
     }
 
     #[test]
@@ -15386,9 +15871,12 @@ mod tests {
             .unwrap();
         // One calculator would fit at 64², but all three together do not.
         assert!(crate::shading::rasterize(&def, region, 64, 64).is_none());
-        let (w, h) = def.limit_raster_size(region, 64, 64);
+        let (w, h) = def.limit_raster_size(region, 64, 64, || Ok(())).unwrap();
         assert!(w > 0 && w < 64 && h == w);
-        assert_eq!(def.limit_raster_size(region, 2, 2), (2, 2));
+        assert_eq!(
+            def.limit_raster_size(region, 2, 2, || Ok(())).unwrap(),
+            (2, 2)
+        );
         let pixels = crate::shading::rasterize(&def, region, 2, 2).unwrap();
         assert_eq!(&pixels[..4], &[64, 64, 64, 255]);
     }
@@ -16396,6 +16884,92 @@ mod tests {
                 .with_work_timing(true)
                 .interpret_with_stats(content);
             assert_eq!(plain.commands.len(), measured.commands.len());
+        }
+    }
+
+    #[test]
+    fn shading_dimensions_use_only_uncommitted_image_bytes() {
+        let mut images = ImageCache::new();
+        images.insert(zpdf_image::DecodedImage {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+            has_alpha: true,
+            is_image_mask: false,
+            premultiplied: true,
+        });
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_images(&mut images)
+            .with_image_cache_limit(4 + 8 + 12 + 4 * 25 + 3)
+            .with_shading_scale(1.0);
+        interp.retained_image_bytes = 8;
+        interp.type3_inline_fallback_bytes = 12;
+        // Only 25 full pixels fit. A thin raster exercises the final clamp.
+        let thin = Rect::new(0.0, 0.0, 100.0, 1.0);
+        let square = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(
+            interp.shading_raster_layout(thin, None),
+            Some((thin, 25, 1))
+        );
+        assert_eq!(
+            interp.shading_raster_layout(square, None),
+            Some((square, 5, 5))
+        );
+        interp.type3_inline_fallback_bytes += 100;
+        assert_eq!(interp.shading_raster_layout(thin, None), None);
+        assert!(interp.stats.diagnostics.resource_limit_reached);
+    }
+
+    #[test]
+    fn shading_checks_room_for_the_entire_clipped_blend_group() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let def = crate::shading::ShadingDef {
+            kind: crate::shading::ShadingKind::Axial {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 10.0,
+                y1: 0.0,
+            },
+            lut: vec![[1.0, 0.0, 0.0]],
+            extend_start: false,
+            extend_end: false,
+            to_page: Matrix::identity(),
+            bbox: Some(rect),
+            background: None,
+        };
+        for (limit, fits) in [(5, false), (6, true)] {
+            let mut images = ImageCache::new();
+            let mut interp = ContentInterpreter::new(rect)
+                .with_images(&mut images)
+                .with_shading_scale(1.0)
+                .with_command_limit(limit);
+            interp.retained_detached_commands = 1;
+            interp.current.blend_mode = BlendMode::Multiply;
+            assert_eq!(interp.emit_shading_image(&def, rect), fits);
+            assert_eq!(interp.command_count(), if fits { 5 } else { 0 });
+            assert_eq!(interp.stats.diagnostics.resource_limit_reached, !fits);
+            assert_eq!(interp.stats.shading_rasters, u64::from(fits));
+        }
+        // A pattern background adds an isolated group around the fill and
+        // clipped image. The cache fits the image but not its optional border.
+        let pattern = crate::shading::ShadingDef {
+            background: Some([0.0, 0.0, 1.0]),
+            ..def
+        };
+        for (limit, fits) in [(5, false), (6, true)] {
+            let mut images = ImageCache::new();
+            let mut interp = ContentInterpreter::new(rect)
+                .with_images(&mut images)
+                .with_image_cache_limit(400)
+                .with_shading_scale(1.0)
+                .with_command_limit(limit);
+            assert_eq!(
+                interp.emit_shading_image_for_pattern(&pattern, rect, 0.5),
+                fits
+            );
+            assert_eq!(interp.command_count(), if fits { 6 } else { 0 });
+            assert_eq!(interp.stats.diagnostics.resource_limit_reached, !fits);
+            assert_eq!(images.bytes_used(), if fits { 400 } else { 0 });
         }
     }
 

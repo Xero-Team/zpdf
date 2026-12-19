@@ -214,6 +214,8 @@ fn interpret_page_impl(
     if let Some(clip_scale) = clip_elision_scale {
         interpreter = interpreter.with_clip_elision_scale(clip_scale);
     }
+    interpreter = interpreter.with_shading_scale(clip_elision_scale.unwrap_or(scale));
+    interpreter = interpreter.with_mask_upsample_scale(clip_elision_scale.unwrap_or(scale));
     if let Some(oc) = &oc_config {
         interpreter = interpreter.with_optional_content(oc);
     }
