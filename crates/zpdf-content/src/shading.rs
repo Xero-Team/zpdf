@@ -439,10 +439,14 @@ const MESH_COVERAGE_BUDGET: u64 = 64;
 // bounding box. Cap work independently of DPI even on WASM's inert clock.
 const MAX_MESH_SAMPLES: u64 = 2 * MAX_RASTER_PIXELS;
 
+fn mesh_overlap_limit(pixels: u64) -> u64 {
+    // A fan can share one pixel center across many disjoint triangle boxes.
+    // Allow tiny crops the work of an 8×8 raster even on a one-pixel thumbnail.
+    pixels.max(8 * 8).saturating_mul(MESH_COVERAGE_BUDGET)
+}
+
 fn mesh_scan_budget(w: u32, h: u32) -> u64 {
-    (u64::from(w) * u64::from(h))
-        .saturating_mul(MESH_COVERAGE_BUDGET)
-        .min(MAX_MESH_SAMPLES)
+    mesh_overlap_limit(u64::from(w) * u64::from(h)).min(MAX_MESH_SAMPLES)
 }
 
 /// Preflight only when the absolute ceiling can bind before the overlap
@@ -464,7 +468,7 @@ fn fit_mesh_size(
         if pixels * passes <= MAX_MESH_SAMPLES {
             break;
         }
-        let overlap_limit = pixels * MESH_COVERAGE_BUDGET;
+        let overlap_limit = mesh_overlap_limit(pixels);
         let mut samples = 0;
         for (index, tri) in triangles.iter().enumerate() {
             if index.is_multiple_of(256) && expired() {
@@ -902,6 +906,7 @@ mod tests {
     fn mesh_scan_limit_is_absolute_and_checked_before_paint() {
         assert_eq!(mesh_scan_budget(8000, 8000), 128_000_000);
         assert_eq!(mesh_scan_budget(16, 16), 16 * 16 * MESH_COVERAGE_BUDGET);
+        assert_eq!(mesh_scan_budget(1, 1), 8 * 8 * MESH_COVERAGE_BUDGET);
         let mut remaining = 15;
         let mut buf = [0; 4 * 4 * 4];
         let result = raster_triangle(
@@ -976,6 +981,7 @@ mod tests {
             bbox: None,
         };
         assert!(rasterize(&def, Rect::new(0.0, 0.0, 1.0, 1.0), 16, 16).is_none());
+        assert!(rasterize(&def, Rect::new(0.0, 0.0, 1.0, 1.0), 1, 1).is_none());
     }
 
     #[test]

@@ -17,9 +17,12 @@
   - Intersects shading raster regions with the visible clip/page box and
     `ShadingDef::finite_geometry_bounds()` (meshes and non-extended radial
     shadings) so small meshes no longer rasterize across the full clip or page.
-  - Aligns cropped meshes and finite radial gradients to the output pixel
-    grid or the original sampling grid when no scale is supplied. Adjacent
-    triangles share edges without gaps even when their winding differs.
+  - Aligns page shadings to the output pixel grid even under fractional
+    clips. Tiling patterns sample in cell coordinates, so translating the
+    pattern preserves its detail. Without a target scale, finite crops
+    retain the original sampling grid.
+  - Handles triangle fans in tiny thumbnails and fills shared edges
+    without gaps even when adjacent triangles have different winding.
   - Narrows scanlines for thin diagonal triangles, checks the page deadline
     during rasterization and reduces mesh resolution when needed to fit
     the fixed scan budget. The separate overlap limit still applies on all

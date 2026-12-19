@@ -4778,7 +4778,7 @@ impl<'a> ContentInterpreter<'a> {
         self.emit_shading_image_with_placement(def, region, false)
     }
 
-    /// Snap a finite crop outwards to whole pixels of the original grid.
+    /// Snap a crop outwards to whole pixels of the original grid.
     /// Return integer spans directly to avoid rounding an extent up twice.
     /// The path and /BBox clips still apply at their exact coordinates.
     fn align_shading_crop(region: Rect, grid: Rect, sx: f64, sy: f64) -> Option<(Rect, f64, f64)> {
@@ -4803,36 +4803,45 @@ impl<'a> ContentInterpreter<'a> {
         mut region: Rect,
         before_geometry_crop: Option<Rect>,
     ) -> Option<(Rect, u32, u32)> {
+        // A page uses the device grid regardless of shading type. Repeated
+        // tiles use a grid local to the cell, independent of its translation.
+        // Legacy rasters cover the original clip before geometry cropping.
+        let scaled = self.shading_render_scale > 0.0;
+        let grid = if self.file.is_none() {
+            None // standalone Type 3 glyphs have no page grid
+        } else if scaled {
+            Some(self.display_list.page_rect.normalize())
+        } else {
+            before_geometry_crop
+        };
+        let basis = grid.unwrap_or(region);
         let m = self.shading_space_to_page;
-        let page_w = (m.a * region.width()).hypot(m.b * region.width());
-        let page_h = (m.c * region.height()).hypot(m.d * region.height());
+        let page_w = (m.a * basis.width()).hypot(m.b * basis.width());
+        let page_h = (m.c * basis.height()).hypot(m.d * basis.height());
         let (eff_w, eff_h) =
             if page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0 {
                 (page_w, page_h)
             } else {
-                (region.width(), region.height())
+                (basis.width(), basis.height())
             };
         if !(eff_w.is_finite() && eff_h.is_finite() && eff_w > 0.0 && eff_h > 0.0) {
             return None;
         }
-        // Reusable pattern cells with a separate transform have no single
-        // page pixel origin. Standalone glyphs use their own resolution.
-        let page_crop =
-            before_geometry_crop.filter(|_| m == Matrix::identity() && self.file.is_some());
-        if self.shading_render_scale > 0.0 {
+        if scaled {
             /// Per-side cap compatible with both CPU and GPU (8K 2D texture)
             /// backends while covering A4/Letter at 300–600 DPI 1:1.
             const MAX_SHADING_RASTER_DIM: u32 = 8192;
             let render_scale = f64::from(self.shading_render_scale);
             let mut w_f = (eff_w * render_scale).ceil().max(1.0);
             let mut h_f = (eff_h * render_scale).ceil().max(1.0);
-            if page_crop.is_some() {
-                (region, w_f, h_f) = Self::align_shading_crop(
-                    region,
-                    self.display_list.page_rect.normalize(),
-                    render_scale,
-                    render_scale,
-                )?;
+            if let Some(grid) = grid {
+                let (sx, sy) = if self.active_tiling_patterns.is_empty() {
+                    (render_scale, render_scale)
+                } else {
+                    // The display list's page rect is the cell's /BBox.
+                    (w_f / grid.width(), h_f / grid.height())
+                };
+                (region, w_f, h_f) = Self::align_shading_crop(region, grid, sx, sy)?;
             }
             if !w_f.is_finite() || !h_f.is_finite() {
                 return None;
@@ -4884,9 +4893,6 @@ impl<'a> ContentInterpreter<'a> {
         // coordinates can be small (e.g. unit-square `[0..1]`) before `font_size`
         // scaling, so rasterize at least 256 px along the long edge to preserve
         // smooth gradients when enlarged on the page.
-        // The legacy grid covered the clip (including any /BBox) before
-        // geometry cropping. Rounding each axis can give different pitches.
-        let (eff_w, eff_h) = page_crop.map_or((eff_w, eff_h), |r| (r.width(), r.height()));
         let long = eff_w.max(eff_h);
         let scale = if self.file.is_none() {
             (256.0 / long).max(2.0).min(768.0 / long)
@@ -4895,9 +4901,13 @@ impl<'a> ContentInterpreter<'a> {
         };
         let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
         let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
-        if let Some(grid) = page_crop {
-            let (region, cols, rows) =
-                Self::align_shading_crop(region, grid, f64::from(w) / eff_w, f64::from(h) / eff_h)?;
+        if let Some(grid) = grid {
+            let (region, cols, rows) = Self::align_shading_crop(
+                region,
+                grid,
+                f64::from(w) / grid.width(),
+                f64::from(h) / grid.height(),
+            )?;
             return Some((region, cols as u32, rows as u32));
         }
         Some((region, w, h))

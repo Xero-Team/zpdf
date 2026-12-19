@@ -268,6 +268,130 @@ fn cropped_mesh_keeps_the_device_row_and_both_clips() {
 }
 
 #[test]
+fn fractional_axial_clips_keep_the_device_column() {
+    for (bbox, content) in [
+        ("/BBox [0.5 0 100.5 100]", "/Sh1 sh"),
+        ("", "q 0.5 0 100 100 re W n /Sh1 sh Q"),
+    ] {
+        let axial = format!(
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB {bbox} /Coords [50.125 0 50.875 0] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >>"
+        );
+        let doc = PdfDocument::open(shading_page_with_box(
+            axial.into_bytes(),
+            "0 0 200 200",
+            content.as_bytes(),
+        ))
+        .unwrap();
+        let mut opts = PageInterpretOptions::default();
+        opts.shading_scale = Some(1.0);
+        let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+        page.ensure_complete().unwrap();
+        let [RenderCommand::PushClip { path, .. }, RenderCommand::DrawImage(draw), RenderCommand::PopClip] =
+            page.display_list.commands.as_slice()
+        else {
+            panic!("expected a clipped axial shading");
+        };
+        assert!(path.points().iter().any(|p| p.x == 0.5));
+        assert!(path.points().iter().any(|p| p.x == 100.5));
+        let img = page.images.get(draw.image_id).unwrap();
+        assert_eq!((draw.transform.e, img.width, img.height), (0.0, 101, 100));
+        let pixels = img.data.as_chunks::<4>().0;
+        for row in pixels.as_chunks::<101>().0 {
+            assert_eq!(row[50], [255, 0, 0, 255]);
+            assert_eq!(row.iter().filter(|p| p[3] != 0).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn translated_tiling_cell_keeps_its_shading_grid() {
+    for scale in [None, Some(2.0)] {
+        for (zoom, shift) in [(1, 0), (1, 100), (2, 200)] {
+            let pattern = stream_obj(
+                &format!(
+                    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                     /BBox [0 0 100 100] /XStep 100 /YStep 100 /Matrix [{zoom} 0 0 {zoom} {shift} 0] \
+                     /Resources << /Shading << /Sh1 6 0 R >> >>"
+                ),
+                b"/Sh1 sh",
+            );
+            let mesh = red_lattice(
+                [[(0, 0), (65535, 0)], [(0, 65535), (65535, 65535)]],
+                "25 65 50.0625 50.4375",
+            );
+            let doc = PdfDocument::open(assemble_pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+                    /Resources << /Pattern << /P1 5 0 R >> >> >>"
+                    .to_vec(),
+                stream_obj("", b"/Pattern cs /P1 scn 0 0 200 200 re f"),
+                pattern,
+                mesh,
+            ]))
+            .unwrap();
+            let mut opts = PageInterpretOptions::default();
+            opts.shading_scale = scale;
+            let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+            page.ensure_complete().unwrap();
+            let pixels = CpuRenderer::new()
+                .with_images(&page.images)
+                .render_display_list(&page.display_list, 2.0)
+                .unwrap();
+            // Four 80×1 strips at 1× or one 160×2 strip in the magnified cell.
+            let red = pixels
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| **p == [255, 0, 0, 255])
+                .count();
+            assert_eq!(red, 320, "scale {scale:?}, shift {shift}");
+        }
+    }
+}
+
+#[test]
+fn single_pixel_thumbnail_fan_can_share_a_vertex() {
+    // Coordinates are in eighths of a point. All 80 bounding boxes include
+    // the common center at (102,102) but only one triangle owns that sample.
+    let mut data = Vec::new();
+    for edge in 0..4 {
+        let point = |i: u16| match edge {
+            0 => (806 + i, 806),
+            1 => (826, 806 + i),
+            2 => (826 - i, 826),
+            _ => (806, 826 - i),
+        };
+        for i in 0..20 {
+            for (x, y) in [(816, 816), point(i), point(i + 1)] {
+                data.push(0);
+                data.extend_from_slice(&x.to_be_bytes());
+                data.extend_from_slice(&y.to_be_bytes());
+                data.extend_from_slice(&[255, 0, 0]);
+            }
+        }
+    }
+    let mesh = stream_obj(
+        "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerFlag 8 \
+         /BitsPerCoordinate 16 /BitsPerComponent 8 /Decode [0 8191.875 0 8191.875 0 1 0 1 0 1]",
+        &data,
+    );
+    let doc = PdfDocument::open(shading_page_with_box(mesh, "0 0 200 200", b"/Sh1 sh")).unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.shading_scale = Some(0.25);
+    let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+    page.ensure_complete().unwrap();
+    let [RenderCommand::DrawImage(draw)] = page.display_list.commands.as_slice() else {
+        panic!("expected the fan to paint a single pixel");
+    };
+    let img = page.images.get(draw.image_id).unwrap();
+    assert_eq!((img.width, img.height), (1, 1));
+    assert_eq!(img.data, [255, 0, 0, 255]);
+}
+
+#[test]
 fn finite_crops_keep_device_and_legacy_sample_centers() {
     let radial = b"<< /ShadingType 3 /ColorSpace /DeviceRGB \
         /Coords [25 50.25 0.1875 65 50.25 0.1875] \
