@@ -307,17 +307,67 @@ impl ShadingDef {
 
 /// Rasterize the shading into a `w`×`h` premultiplied-RGBA buffer covering
 /// the page-space rect `region` (row 0 = top edge, i.e. `region.y1`).
-/// Returns `None` if the shading-space transform is singular.
+/// Returns `None` for a singular transform or an excessive raster workload.
 pub fn rasterize(def: &ShadingDef, region: Rect, w: u32, h: u32) -> Option<Vec<u8>> {
+    rasterize_checked(def, region, w, h, || false).ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RasterError {
+    Singular,
+    Limit,
+    TimedOut,
+}
+
+/// The interpreter supplies its page deadline. Keep the clock injectable so
+/// cancellation within a single large shading can be tested deterministically.
+pub(crate) fn rasterize_checked(
+    def: &ShadingDef,
+    region: Rect,
+    w: u32,
+    h: u32,
+    mut expired: impl FnMut() -> bool,
+) -> Result<Vec<u8>, RasterError> {
+    let mut check = || {
+        if expired() {
+            Err(RasterError::TimedOut)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    let len = rgba_len(w, h).ok_or(RasterError::Limit)?;
     // Mesh shadings carry their own page-space geometry — Gouraud-rasterize the
     // triangles directly instead of inverse-mapping a parametric ramp.
-    if let ShadingKind::Mesh { triangles } = &def.kind {
-        return rasterize_mesh(triangles, region, w, h);
-    }
-    let inv = def.to_page.inverse()?;
-    let mut buf = vec![0u8; rgba_len(w, h)?];
+    let buf = if let ShadingKind::Mesh { triangles } = &def.kind {
+        let mut buf = vec![0u8; len];
+        rasterize_mesh(&mut buf, triangles, region, w, h, &mut check)?;
+        buf
+    } else {
+        let inv = def.to_page.inverse().ok_or(RasterError::Singular)?;
+        let mut buf = vec![0u8; len];
+        rasterize_gradient(&mut buf, def, inv, region, w, h, &mut check)?;
+        buf
+    };
+    // Include the final short batch even when this is the last page operator.
+    check()?;
+    Ok(buf)
+}
+
+fn rasterize_gradient(
+    buf: &mut [u8],
+    def: &ShadingDef,
+    inv: Matrix,
+    region: Rect,
+    w: u32,
+    h: u32,
+    check: &mut impl FnMut() -> Result<(), RasterError>,
+) -> Result<(), RasterError> {
     let (rw, rh) = (region.width(), region.height());
     for j in 0..h {
+        if j.is_multiple_of(16) {
+            check()?;
+        }
         // Pixel-center page-space y, row 0 at the top.
         let py = region.y1 - (j as f64 + 0.5) / h as f64 * rh;
         for i in 0..w {
@@ -335,17 +385,23 @@ pub fn rasterize(def: &ShadingDef, region: Rect, w: u32, h: u32) -> Option<Vec<u
             }
         }
     }
-    Some(buf)
+    Ok(())
 }
 
 /// Gouraud-rasterize page-space `triangles` into a `w`×`h` premultiplied-RGBA
 /// buffer covering page-space `region` (row 0 = top). Every covered pixel is
 /// opaque, so straight RGB equals premultiplied.
-fn rasterize_mesh(triangles: &[MeshTriangle], region: Rect, w: u32, h: u32) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; rgba_len(w, h)?];
+fn rasterize_mesh(
+    buf: &mut [u8],
+    triangles: &[MeshTriangle],
+    region: Rect,
+    w: u32,
+    h: u32,
+    check: &mut impl FnMut() -> Result<(), RasterError>,
+) -> Result<(), RasterError> {
     let (rw, rh) = (region.width(), region.height());
     if rw <= 0.0 || rh <= 0.0 || w == 0 || h == 0 {
-        return Some(buf);
+        return Ok(());
     }
     let to_px = |x: f32, y: f32| -> (f32, f32) {
         (
@@ -356,22 +412,29 @@ fn rasterize_mesh(triangles: &[MeshTriangle], region: Rect, w: u32, h: u32) -> O
     // Each triangle scans its clipped bounding box, so a mesh of large
     // overlapping triangles costs far more than its triangle count suggests.
     // Real meshes cover the raster a few times over; stop past a budget.
-    let budget = u64::from(w) * u64::from(h) * MESH_COVERAGE_BUDGET;
-    let mut scanned = 0u64;
-    for tri in triangles {
-        scanned = scanned.saturating_add(raster_triangle(&mut buf, w, h, tri, &to_px));
-        if scanned > budget {
-            tracing::warn!(
-                "mesh shading scanned over {MESH_COVERAGE_BUDGET}x its raster; dropping"
-            );
-            return None;
+    let mut remaining = mesh_scan_budget(w, h);
+    for (index, tri) in triangles.iter().enumerate() {
+        // Even a long sequence of subpixel or degenerate triangles takes time.
+        if index.is_multiple_of(256) {
+            check()?;
         }
+        raster_triangle(buf, w, h, tri, &to_px, &mut remaining, check)?;
     }
-    Some(buf)
+    Ok(())
 }
 
 /// Times a mesh shading may scan its raster in total (see [`rasterize_mesh`]).
 const MESH_COVERAGE_BUDGET: u64 = 64;
+
+// Two triangles can tile a maximum-size rectangle, each with a full-raster
+// bounding box. Cap work independently of DPI even on WASM's inert clock.
+const MAX_MESH_SAMPLES: u64 = 2 * MAX_RASTER_PIXELS;
+
+fn mesh_scan_budget(w: u32, h: u32) -> u64 {
+    (u64::from(w) * u64::from(h))
+        .saturating_mul(MESH_COVERAGE_BUDGET)
+        .min(MAX_MESH_SAMPLES)
+}
 
 fn rgba_len(w: u32, h: u32) -> Option<usize> {
     let pixels = u64::from(w).checked_mul(u64::from(h))?;
@@ -383,56 +446,49 @@ fn rgba_len(w: u32, h: u32) -> Option<usize> {
 
 /// Scanline-fill one triangle with barycentric RGB interpolation. The top-left
 /// fill rule ensures pixels on a shared edge are painted by exactly one of the
-/// two adjacent triangles (no seams, no double blend). Returns the number of
-/// pixels scanned (the triangle's bounding box within the raster).
+/// two adjacent triangles (no seams, no double blend).
 fn raster_triangle(
     buf: &mut [u8],
     w: u32,
     h: u32,
     tri: &MeshTriangle,
     to_px: &impl Fn(f32, f32) -> (f32, f32),
-) -> u64 {
+    remaining: &mut u64,
+    check: &mut impl FnMut() -> Result<(), RasterError>,
+) -> Result<(), RasterError> {
     let p = [
         to_px(tri.v[0].x, tri.v[0].y),
         to_px(tri.v[1].x, tri.v[1].y),
         to_px(tri.v[2].x, tri.v[2].y),
     ];
     let c = [tri.v[0].rgb, tri.v[1].rgb, tri.v[2].rgb];
-    let minx = p
-        .iter()
-        .map(|q| q.0)
-        .fold(f32::INFINITY, f32::min)
-        .floor()
-        .max(0.0) as i32;
-    let maxx = p
-        .iter()
-        .map(|q| q.0)
-        .fold(f32::NEG_INFINITY, f32::max)
-        .ceil()
-        .min(w as f32) as i32;
-    let miny = p
-        .iter()
-        .map(|q| q.1)
-        .fold(f32::INFINITY, f32::min)
-        .floor()
-        .max(0.0) as i32;
-    let maxy = p
-        .iter()
-        .map(|q| q.1)
-        .fold(f32::NEG_INFINITY, f32::max)
-        .ceil()
-        .min(h as f32) as i32;
+    // Only centers satisfying lo <= i + 0.5 <= hi can pass the edge tests.
+    // Keep both endpoints inclusive for the top-left rule on shared edges.
+    let centers = |a: f32, b: f32, c: f32, limit: u32| {
+        let lo = f64::from(a.min(b).min(c));
+        let hi = f64::from(a.max(b).max(c));
+        let start = (lo - 0.5).ceil() as u32;
+        let end = ((hi + 0.5).floor() as u32).min(limit);
+        start..end
+    };
+    let xs = centers(p[0].0, p[1].0, p[2].0, w);
+    let ys = centers(p[0].1, p[1].1, p[2].1, h);
     let area = edge(p[0], p[1], p[2]);
-    if area.abs() < 1e-7 {
-        return 0; // degenerate
+    if xs.is_empty() || ys.is_empty() || !area.is_finite() || area.abs() < 1e-7 {
+        return Ok(());
     }
-    let scanned = (maxx - minx).max(0) as u64 * (maxy - miny).max(0) as u64;
+    // Reject before entering the loops, including the first over-budget box.
+    let samples = u64::from(xs.end - xs.start) * u64::from(ys.end - ys.start);
+    *remaining = remaining.checked_sub(samples).ok_or(RasterError::Limit)?;
     let inv = 1.0 / area;
     // An edge a→b is a "top or left" edge (its zero-coverage pixels are filled).
     let tl = |a: (f32, f32), b: (f32, f32)| -> bool { a.1 > b.1 || (a.1 == b.1 && a.0 < b.0) };
     let (tl0, tl1, tl2) = (tl(p[1], p[2]), tl(p[2], p[0]), tl(p[0], p[1]));
-    for y in miny..maxy {
-        for x in minx..maxx {
+    for (row, y) in ys.enumerate() {
+        if row.is_multiple_of(16) {
+            check()?;
+        }
+        for x in xs.clone() {
             let s = (x as f32 + 0.5, y as f32 + 0.5);
             let w0 = edge(p[1], p[2], s);
             let w1 = edge(p[2], p[0], s);
@@ -460,7 +516,7 @@ fn raster_triangle(
             buf[o + 3] = 255;
         }
     }
-    scanned
+    Ok(())
 }
 
 /// Signed area (×2) of triangle `a,b,c` — the edge function for `c` against `a→b`.
@@ -579,11 +635,8 @@ mod tests {
         assert_eq!(buf[3], 255);
     }
 
-    #[test]
-    fn rasterize_mesh_triangle() {
-        // Page-space triangle (0,0)=red, (1,0)=green, (0,1)=blue over the unit
-        // square, rasterized at 4×4. Gouraud interpolation + coverage.
-        let tri = MeshTriangle {
+    fn unit_triangle() -> MeshTriangle {
+        MeshTriangle {
             v: [
                 MeshVertex {
                     x: 0.0,
@@ -601,10 +654,60 @@ mod tests {
                     rgb: [0.0, 0.0, 1.0],
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn shading_deadline_interrupts_a_single_gradient_or_triangle() {
+        let gradient = ShadingKind::Axial {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 0.0,
         };
+        let mesh = ShadingKind::Mesh {
+            triangles: vec![unit_triangle()],
+        };
+        for kind in [gradient, mesh] {
+            let def = ramp_def(kind, (false, false));
+            // A check only on entry, at the triangle boundary and on exit
+            // cannot reach the fifth poll. No reliance on wall-clock timing.
+            let mut polls = 0;
+            let result = rasterize_checked(&def, Rect::new(0.0, 0.0, 1.0, 1.0), 16, 128, || {
+                polls += 1;
+                polls >= 5
+            });
+            assert_eq!(result.unwrap_err(), RasterError::TimedOut);
+            assert_eq!(polls, 5);
+        }
+    }
+
+    #[test]
+    fn mesh_scan_limit_is_absolute_and_checked_before_paint() {
+        assert_eq!(mesh_scan_budget(8000, 8000), 128_000_000);
+        assert_eq!(mesh_scan_budget(16, 16), 16 * 16 * MESH_COVERAGE_BUDGET);
+        let mut remaining = 15;
+        let mut buf = [0; 4 * 4 * 4];
+        let result = raster_triangle(
+            &mut buf,
+            4,
+            4,
+            &unit_triangle(),
+            &|x, y| (4.0 * x, 4.0 * y),
+            &mut remaining,
+            &mut || Ok(()),
+        );
+        assert_eq!(result, Err(RasterError::Limit));
+        assert!(buf.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn rasterize_mesh_triangle() {
+        // Page-space triangle (0,0)=red, (1,0)=green, (0,1)=blue over the unit
+        // square, rasterized at 4×4. Gouraud interpolation + coverage.
         let def = ShadingDef {
             kind: ShadingKind::Mesh {
-                triangles: vec![tri],
+                triangles: vec![unit_triangle()],
             },
             lut: vec![[0.33, 0.33, 0.33]],
             extend_start: false,

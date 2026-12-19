@@ -10,12 +10,15 @@
   and `zpdf-benches`. (#163)
   - Replaces the hardcoded 768 px long-side cap with device-pixel resolution
     capped by the configured raster pixel budget (`max_page_pixels`,
-    `max_image_pixels`, and `MAX_RASTER_PIXELS`) and an 8192 px per-side ceiling,
-    keeping hard colour stops at 300 DPI at most 1 device pixel wide while
-    shrinking thumbnail shading rasters to their device footprint.
+    `max_image_pixels`, and `MAX_RASTER_PIXELS`), the remaining image cache
+    capacity, and an 8192 px per-side ceiling. With enough capacity, hard
+    colour stops at 300 DPI span at most 1 device pixel and thumbnail shadings
+    shrink to their device footprint.
   - Intersects shading raster regions with the visible clip/page box and
     `ShadingDef::finite_geometry_bounds()` (meshes and non-extended radial
     shadings) so small meshes no longer rasterize across the full clip or page.
+  - Checks the page deadline during rasterization. Meshes count only sample
+    centers in triangle bounds and have a fixed scan limit even on WebAssembly.
 
 ### Writer (`zpdf-writer`)
 

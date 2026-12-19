@@ -1916,19 +1916,22 @@ impl<'a> ContentInterpreter<'a> {
         self.parse_limits = limits.clone();
     }
 
+    fn remaining_commands(&self) -> usize {
+        self.max_commands
+            .saturating_sub(self.retained_detached_commands)
+            .saturating_sub(self.display_list.commands.len())
+    }
+
     /// True once the page has hit any anti-hang ceiling: emitted commands,
     /// executed operators, or the wall-clock deadline. Checked by the top-level
     /// loop and the recursive form/tiling emitters so a runaway page is
     /// truncated rather than hanging — whether it explodes in emitted commands,
     /// raw call fanout, or per-call time (e.g. per-cell shading rasterization).
     /// The operator loop samples the clock every 16 operators. Long text
-    /// operations also check it while processing their glyphs.
+    /// and shading operations also check it during glyph and scanline work.
     fn over_budget(&mut self) -> bool {
         if self.resource_limit_hit
-            || self
-                .retained_detached_commands
-                .saturating_add(self.display_list.commands.len())
-                >= self.max_commands
+            || self.remaining_commands() == 0
             || self.ops_executed >= self.max_ops
         {
             self.stats.diagnostics.resource_limit_reached = true;
@@ -1953,10 +1956,7 @@ impl<'a> ContentInterpreter<'a> {
     fn cut_short(&self) -> bool {
         self.timed_out
             || self.resource_limit_hit
-            || self
-                .retained_detached_commands
-                .saturating_add(self.display_list.commands.len())
-                >= self.max_commands
+            || self.remaining_commands() == 0
             || self.ops_executed >= self.max_ops
     }
 
@@ -2212,7 +2212,8 @@ impl<'a> ContentInterpreter<'a> {
     /// shadings rasterize directly at the small device footprint instead of
     /// allocating a full 768 px buffer. Dimensions remain bounded by the
     /// configured pixel limits (`ParseLimits::max_page_pixels`,
-    /// `max_image_pixels`, and [`crate::shading::MAX_RASTER_PIXELS`]).
+    /// `max_image_pixels`, and [`crate::shading::MAX_RASTER_PIXELS`]) and the
+    /// remaining RGBA capacity of the shared image cache.
     ///
     /// Default `0.0` preserves the legacy scale-independent 768 px cap.
     pub fn with_shading_scale(mut self, render_scale: f32) -> Self {
@@ -4780,7 +4781,7 @@ impl<'a> ContentInterpreter<'a> {
     /// Compute raster dimensions `(w, h)` for a shading covering `eff_w × eff_h`
     /// page-space points, honoring [`Self::with_shading_scale`] when set and
     /// capping by the configured raster pixel budget.
-    fn shading_raster_dimensions(&self, eff_w: f64, eff_h: f64) -> Option<(u32, u32)> {
+    fn shading_raster_dimensions(&mut self, eff_w: f64, eff_h: f64) -> Option<(u32, u32)> {
         if !(eff_w.is_finite() && eff_h.is_finite() && eff_w > 0.0 && eff_h > 0.0) {
             return None;
         }
@@ -4800,11 +4801,23 @@ impl<'a> ContentInterpreter<'a> {
                 w_f = (w_f * k).floor().max(1.0);
                 h_f = (h_f * k).floor().max(1.0);
             }
+            // Check room for the RGBA buffer before scanning. Even a single
+            // pixel must fit, including when a Type 3 glyph stores it inline.
+            let cache_pixels = self.remaining_image_bytes() / 4;
+            if cache_pixels == 0 {
+                self.warn_image_dropped(4);
+                return None;
+            }
             let max_pixels_u64 = self
                 .parse_limits
                 .max_page_pixels
                 .min(self.parse_limits.max_image_pixels)
-                .clamp(1, crate::shading::MAX_RASTER_PIXELS);
+                .min(crate::shading::MAX_RASTER_PIXELS)
+                .min(cache_pixels);
+            if max_pixels_u64 == 0 {
+                self.stats.diagnostics.resource_limit_reached = true;
+                return None;
+            }
             let max_pixels = max_pixels_u64 as f64;
             if w_f * h_f > max_pixels {
                 let k = (max_pixels / (w_f * h_f)).sqrt();
@@ -4846,6 +4859,8 @@ impl<'a> ContentInterpreter<'a> {
         region: Rect,
         placement_dependent: bool,
     ) -> bool {
+        use crate::shading::RasterError;
+
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
         }
@@ -4900,17 +4915,17 @@ impl<'a> ContentInterpreter<'a> {
             }
             region = Rect::new(x0, y0, x1, y1);
         }
-        if self.cut_short() {
+        // The dispatch loop has already charged this operator. It may still
+        // emit the image and its balanced clip/group on the last allowed op.
+        if self.timed_out || self.resource_limit_hit {
             return false;
         }
-        if let Some(deadline) = self.deadline {
-            if zpdf_core::time::Instant::now() >= deadline {
-                self.timed_out = true;
-                tracing::warn!(
-                    "content interpret exceeded time budget before shading raster; truncating page"
-                );
-                return false;
-            }
+        let needed = 1
+            + 2 * usize::from(bbox_clip_path.is_some())
+            + 2 * usize::from(self.needs_paint_group());
+        if self.remaining_commands() < needed {
+            self.stats.diagnostics.resource_limit_reached = true;
+            return false;
         }
         let embed_inline = self.image_cache.is_none() && !self.active_type3_glyphs.is_empty();
         let m = self.shading_space_to_page;
@@ -4930,10 +4945,28 @@ impl<'a> ContentInterpreter<'a> {
         // shading's cost can be attributed. (Both backends paint only
         // `Paint::Solid`; a `Paint::Shading` never reaches them.)
         let shading_started = zpdf_core::time::Instant::now();
-        let buf = crate::shading::rasterize(def, region, w, h);
+        let result = crate::shading::rasterize_checked(def, region, w, h, || {
+            self.deadline
+                .is_some_and(|end| zpdf_core::time::Instant::now() >= end)
+        });
         self.stats.shading_ns += shading_started.elapsed().as_nanos() as u64;
-        let Some(buf) = buf else {
-            return false;
+        let buf = match result {
+            Ok(buf) => buf,
+            Err(RasterError::TimedOut) => {
+                self.timed_out = true;
+                tracing::warn!(
+                    "content interpret exceeded time budget during shading raster; truncating page"
+                );
+                return false;
+            }
+            Err(RasterError::Limit) => {
+                // A failed scan consumes no cache space. Stop the operator
+                // loop so it cannot repeat this work on a clockless target.
+                self.resource_limit_hit = true;
+                tracing::warn!("shading raster exceeded pixel or scan budget; truncating page");
+                return false;
+            }
+            Err(RasterError::Singular) => return false,
         };
         self.stats.shading_rasters += 1;
         let image = zpdf_image::DecodedImage {
@@ -5353,6 +5386,10 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
+    fn needs_paint_group(&self) -> bool {
+        self.current.blend_mode != BlendMode::Normal || self.current.soft_mask.is_some()
+    }
+
     /// Emit a painting command, bracketed in a blend group when a non-Normal
     /// blend mode or a soft mask is active (backends composite the group with
     /// that mode/mask).
@@ -5361,7 +5398,7 @@ impl<'a> ContentInterpreter<'a> {
             self.type3_oc_suppressed_mark = true;
             return;
         }
-        if self.current.blend_mode != BlendMode::Normal || self.current.soft_mask.is_some() {
+        if self.needs_paint_group() {
             // A backdrop-dependent tiling pattern painted under an outer blend
             // mode and/or soft mask must evaluate its cell against the live page
             // backdrop BEFORE the outer blend mode and soft mask are applied
@@ -6408,16 +6445,23 @@ impl<'a> ContentInterpreter<'a> {
         true
     }
 
-    /// Whether `bytes` more decoded pixels fit the image byte limit beside
-    /// the cache and the retained sources.
+    /// The cache shares its allowance with retained sources and inline images.
+    fn image_cache_limit(&self) -> u64 {
+        self.max_image_cache_bytes
+            .saturating_sub(self.retained_image_bytes)
+            .saturating_sub(self.type3_inline_fallback_bytes)
+    }
+
+    fn remaining_image_bytes(&self) -> u64 {
+        self.image_cache_limit().saturating_sub(
+            self.image_cache
+                .as_ref()
+                .map_or(0, |cache| cache.bytes_used()),
+        )
+    }
+
     fn image_room(&self, bytes: u64) -> bool {
-        self.image_cache
-            .as_ref()
-            .map_or(0, |cache| cache.bytes_used())
-            .saturating_add(self.retained_image_bytes)
-            .saturating_add(self.type3_inline_fallback_bytes)
-            .saturating_add(bytes)
-            <= self.max_image_cache_bytes
+        bytes <= self.remaining_image_bytes()
     }
 
     /// Paint an `/ImageMask true` stencil with the active fill pattern by
@@ -7065,10 +7109,7 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Admit an image within the byte limit, which retained sources share.
     fn insert_image(&mut self, image: zpdf_image::DecodedImage) -> Option<zpdf_image::ImageId> {
-        let limit = self
-            .max_image_cache_bytes
-            .saturating_sub(self.retained_image_bytes)
-            .saturating_sub(self.type3_inline_fallback_bytes);
+        let limit = self.image_cache_limit();
         self.image_cache
             .as_mut()?
             .try_insert_with_limit(image, limit)
@@ -15156,6 +15197,62 @@ mod tests {
                 .with_work_timing(true)
                 .interpret_with_stats(content);
             assert_eq!(plain.commands.len(), measured.commands.len());
+        }
+    }
+
+    #[test]
+    fn shading_dimensions_use_only_uncommitted_image_bytes() {
+        let mut images = ImageCache::new();
+        images.insert(zpdf_image::DecodedImage {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+            has_alpha: true,
+            is_image_mask: false,
+            premultiplied: true,
+        });
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_images(&mut images)
+            .with_image_cache_limit(4 + 8 + 12 + 4 * 25 + 3)
+            .with_shading_scale(1.0);
+        interp.retained_image_bytes = 8;
+        interp.type3_inline_fallback_bytes = 12;
+        // Only 25 full pixels fit. A thin raster exercises the final clamp.
+        assert_eq!(interp.shading_raster_dimensions(100.0, 1.0), Some((25, 1)));
+        assert_eq!(interp.shading_raster_dimensions(100.0, 100.0), Some((5, 5)));
+        interp.type3_inline_fallback_bytes += 100;
+        assert_eq!(interp.shading_raster_dimensions(100.0, 1.0), None);
+        assert!(interp.stats.diagnostics.resource_limit_reached);
+    }
+
+    #[test]
+    fn shading_checks_room_for_the_entire_clipped_blend_group() {
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let def = crate::shading::ShadingDef {
+            kind: crate::shading::ShadingKind::Axial {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 10.0,
+                y1: 0.0,
+            },
+            lut: vec![[1.0, 0.0, 0.0]],
+            extend_start: false,
+            extend_end: false,
+            to_page: Matrix::identity(),
+            bbox: Some(rect),
+        };
+        for (limit, fits) in [(5, false), (6, true)] {
+            let mut images = ImageCache::new();
+            let mut interp = ContentInterpreter::new(rect)
+                .with_images(&mut images)
+                .with_shading_scale(1.0)
+                .with_command_limit(limit);
+            interp.retained_detached_commands = 1;
+            interp.current.blend_mode = BlendMode::Multiply;
+            assert_eq!(interp.emit_shading_image(&def, rect), fits);
+            assert_eq!(interp.command_count(), if fits { 5 } else { 0 });
+            assert_eq!(interp.stats.diagnostics.resource_limit_reached, !fits);
+            assert_eq!(interp.stats.shading_rasters, u64::from(fits));
         }
     }
 

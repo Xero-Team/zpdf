@@ -45,7 +45,6 @@ fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
 /// Page-size (612×792 pt) axial shading with a hard colour stop at `stop` in
 /// `(0, 1)`: pure red for `t < stop`, pure blue for `t >= stop`.
 fn hard_stop_axial_pdf(stop: f64) -> Vec<u8> {
-    let content = b"/Sh1 sh";
     let shading_dict = format!(
         "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 612 0] /Extend [true true] \
          /Function << /FunctionType 3 /Domain [0 1] /Bounds [{stop}] /Encode [0 1 0 1] \
@@ -54,20 +53,24 @@ fn hard_stop_axial_pdf(stop: f64) -> Vec<u8> {
            << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >> \
          ] >> >>"
     );
+    shading_page(shading_dict.into_bytes())
+}
+
+fn shading_page(shading: Vec<u8>) -> Vec<u8> {
     assemble_pdf(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
           /Resources << /Shading << /Sh1 5 0 R >> >> >>"
             .to_vec(),
-        stream_obj("", content),
-        shading_dict.into_bytes(),
+        stream_obj("", b"/Sh1 sh"),
+        shading,
     ])
 }
 
 /// 612×792 pt page with a small 40×40 pt Type 4 Gouraud mesh drawn via `sh`
 /// with no clip path.
-fn small_mesh_pdf() -> Vec<u8> {
+fn small_mesh_pdf(triangle_count: usize) -> Vec<u8> {
     // 3 vertices (flag = 0) covering (100, 100), (140, 100), (100, 140) in red.
     // Decode: x in [0, 612], y in [0, 792], r/g/b in [0, 1], 16-bit coords, 8-bit comps.
     let enc_x = |x: f64| -> [u8; 2] { ((x / 612.0 * 65535.0).round() as u16).to_be_bytes() };
@@ -82,15 +85,132 @@ fn small_mesh_pdf() -> Vec<u8> {
     let mesh_dict = "/ShadingType 4 /ColorSpace /DeviceRGB \
         /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 \
         /Decode [0 612 0 792 0 1 0 1 0 1]";
-    assemble_pdf(&[
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
-          /Resources << /Shading << /Sh1 5 0 R >> >> >>"
-            .to_vec(),
-        stream_obj("", b"/Sh1 sh"),
-        stream_obj(mesh_dict, &mesh),
-    ])
+    shading_page(stream_obj(mesh_dict, &mesh.repeat(triangle_count)))
+}
+
+fn axial_with_limits(limits: ParseLimits, scale: f32) -> zpdf::InterpretedPage {
+    let doc = PdfDocument::open_with_limits(hard_stop_axial_pdf(0.5), limits).unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.shading_scale = Some(scale);
+    zpdf::interpret_page(&doc, 0, opts).unwrap()
+}
+
+#[test]
+fn shading_can_use_the_last_allowed_operator() {
+    let page = axial_with_limits(
+        ParseLimits {
+            max_page_operators: 1,
+            ..Default::default()
+        },
+        0.25,
+    );
+    page.ensure_complete().unwrap();
+    assert_eq!(page.stats.operators_executed, 1);
+    assert!(matches!(
+        page.display_list.commands.as_slice(),
+        [RenderCommand::DrawImage(_)]
+    ));
+}
+
+#[test]
+fn over_budget_mesh_stops_repeated_scans_without_a_clock() {
+    let doc = PdfDocument::open(small_mesh_pdf(100)).unwrap();
+    let page = doc.page(0).unwrap();
+    let mut images = ImageCache::new();
+    let (dl, stats) = ContentInterpreter::new(page.effective_box())
+        .with_document(doc.file(), &page.resources)
+        .with_images(&mut images)
+        .with_shading_scale(1.0)
+        .interpret_with_stats(b"/Sh1 sh /Sh1 sh");
+    assert_eq!(stats.operators_executed, 1);
+    assert!(stats.diagnostics.resource_limit_reached);
+    assert!(!stats.diagnostics.time_limit_reached);
+    assert!(dl.commands.is_empty() && images.is_empty());
+}
+
+#[test]
+fn expired_shading_deadline_is_reported_at_eof() {
+    let doc = PdfDocument::open(hard_stop_axial_pdf(0.5)).unwrap();
+    let page = doc.page(0).unwrap();
+    let mut images = ImageCache::new();
+    let (dl, stats) = ContentInterpreter::new(page.effective_box())
+        .with_document(doc.file(), &page.resources)
+        .with_images(&mut images)
+        .with_shading_scale(8.0)
+        .with_deadline(zpdf::time::Instant::now())
+        .interpret_with_stats(b"/Sh1 sh");
+    assert!(stats.diagnostics.time_limit_reached);
+    assert!(!stats.diagnostics.resource_limit_reached);
+    assert_eq!(stats.shading_rasters, 0);
+    assert!(dl.commands.is_empty() && images.is_empty());
+}
+
+#[test]
+fn high_dpi_shading_fits_the_image_cache_before_rasterizing() {
+    let limit = 8 << 20;
+    let page = axial_with_limits(
+        ParseLimits {
+            max_image_cache_bytes: limit,
+            ..Default::default()
+        },
+        300.0 / 72.0,
+    );
+    page.ensure_complete().unwrap();
+    assert!(!page.images.is_partial());
+    let [RenderCommand::DrawImage(draw)] = page.display_list.commands.as_slice() else {
+        panic!("expected one downscaled shading");
+    };
+    let img = page.images.get(draw.image_id).unwrap();
+    assert!(page.images.bytes_used() <= limit);
+    assert!(img.height > 768 && img.height < 3300);
+    assert!((f64::from(img.width) / f64::from(img.height) - 612.0 / 792.0).abs() < 0.001);
+}
+
+#[test]
+fn shading_without_room_for_one_pixel_reports_the_limit_before_rasterizing() {
+    let page = axial_with_limits(
+        ParseLimits {
+            max_image_cache_bytes: 3,
+            ..Default::default()
+        },
+        0.25,
+    );
+    assert!(page.stats.diagnostics.resource_limit_reached);
+    assert!(page.images.is_partial());
+    assert_eq!(page.stats.shading_rasters, 0);
+    assert_eq!(page.images.bytes_used(), 0);
+    assert!(page.display_list.commands.is_empty());
+}
+
+#[test]
+fn thumbnail_keeps_dense_type5_mesh_after_cropping() {
+    // 32 × 32 cells cover 16 × 16 pt. At 18 DPI the padded raster is only
+    // 5 × 5, so most of its 2,048 triangles contain no sample centers.
+    let mut data = Vec::new();
+    for y in 0..=32u32 {
+        for x in 0..=32u32 {
+            for coord in [x, y] {
+                data.extend_from_slice(&((coord * 65535 / 32) as u16).to_be_bytes());
+            }
+            data.extend_from_slice(&[255, 0, 0]);
+        }
+    }
+    let mesh = stream_obj(
+        "/ShadingType 5 /ColorSpace /DeviceRGB /VerticesPerRow 33 \
+         /BitsPerCoordinate 16 /BitsPerComponent 8 /Decode [100 116 100 116 0 1 0 1 0 1]",
+        &data,
+    );
+    let doc = PdfDocument::open(shading_page(mesh)).unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.shading_scale = Some(18.0 / 72.0);
+    let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+    page.ensure_complete().unwrap();
+    let [RenderCommand::DrawImage(draw)] = page.display_list.commands.as_slice() else {
+        panic!("missing thumbnail mesh");
+    };
+    let img = page.images.get(draw.image_id).unwrap();
+    assert_eq!((img.width, img.height), (5, 5));
+    assert_eq!(img.data, [255, 0, 0, 255].repeat(25));
 }
 
 #[test]
@@ -154,7 +274,7 @@ fn hard_stop_at_300_dpi_is_at_most_one_device_pixel_wide() {
 
 #[test]
 fn small_mesh_intersects_with_geometry_bounds_instead_of_full_page() {
-    let doc = PdfDocument::open(small_mesh_pdf()).expect("open mesh pdf");
+    let doc = PdfDocument::open(small_mesh_pdf(1)).expect("open mesh pdf");
     let mut opts = PageInterpretOptions::default();
     opts.shading_scale = Some(1.0);
     let page = zpdf::interpret_page(&doc, 0, opts).expect("interpret mesh");
