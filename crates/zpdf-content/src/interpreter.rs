@@ -5,7 +5,7 @@ use zpdf_core::{Matrix, ObjectId, ParseLimits, PdfDict, PdfObject, Point, Rect};
 use zpdf_display_list::*;
 use zpdf_document::page::ResourceDict;
 use zpdf_font::FontCache;
-use zpdf_image::ImageCache;
+use zpdf_image::{ImageCache, MaskUpsampleCap};
 use zpdf_parser::PdfFile;
 
 use crate::shading::ShadingKind;
@@ -92,23 +92,23 @@ pub struct ContentInterpreter<'a> {
     /// `None` ⇒ every conversion keeps the SWOP polynomial (byte-identical to
     /// pre-output-intent behaviour).
     output_intent_cmyk: Option<std::sync::Arc<zpdf_color::IccTransform>>,
-    /// Maps an image XObject's object id and stored size to its entry in
+    /// Maps an image XObject's id, transfer and requested footprint to its entry in
     /// `image_cache`, so an image drawn many times (e.g. a map symbol repeated
     /// thousands of times) is decoded — colour-converted, soft-mask-folded — only
     /// once instead of per `Do`. Without [`Self::with_image_downscale`] every
-    /// draw stores the decoded size. Keyed only for stateless images;
+    /// draw stores the decoded size. Keyed only for colour images;
     /// `/ImageMask` stencils bake in the current fill colour and are never
     /// cached here.
-    image_obj_cache: HashMap<(ObjectId, u32, u32), zpdf_display_list::ImageId>,
+    image_obj_cache: HashMap<(ImageSourceKey, u32, u32), zpdf_display_list::ImageId>,
     /// `/ImageMask` stencils keyed by object id, the fill colour baked into
     /// them and their stored size. A stencil repeated across a page (or a
     /// tiling-pattern cell) in one colour is decoded once instead of per `Do`.
     image_mask_cache: HashMap<(ObjectId, [u8; 3], u32, u32), zpdf_display_list::ImageId>,
     /// Decoded size of each stencil in `image_mask_cache`.
     image_mask_sizes: HashMap<ObjectId, (u32, u32)>,
-    /// Decoded size of each image XObject in `image_obj_cache`, and its pixels
-    /// while they are retained to filter further footprints.
-    image_sources: HashMap<ObjectId, ImageSource>,
+    /// Full size of each image XObject, its first reduced copy if any,
+    /// and its pixels while they are retained to filter further footprints.
+    image_sources: HashMap<ImageSourceKey, ImageSource>,
     /// Bytes of the sources retained in `image_sources`. They count against
     /// `max_image_cache_bytes` together with the image cache.
     retained_image_bytes: u64,
@@ -118,7 +118,14 @@ pub struct ContentInterpreter<'a> {
     /// Destination raster scale for [`Self::with_clip_elision_scale`]; `0.0`
     /// keeps all clip commands (scale-independent display list).
     clip_elision_scale: f32,
-    rejected_image_objects: HashSet<ObjectId>,
+    /// Destination render scale (device pixels per page-space point) for
+    /// [`Self::with_shading_scale`]; `0.0` keeps the legacy scale-independent
+    /// 768 px cap.
+    shading_render_scale: f32,
+    /// Destination render scale (device pixels per page-space point) for
+    /// [`Self::with_mask_upsample_scale`]. Zero disables the cap.
+    mask_upsample_scale: f32,
+    rejected_image_objects: HashSet<ImageSourceKey>,
     /// Built shadings by object and colour resource context. Reuse overwrites
     /// `to_page` with the current CTM.
     shading_cache: HashMap<ShadingCacheKey, crate::shading::ShadingDef>,
@@ -166,7 +173,9 @@ pub struct ContentInterpreter<'a> {
     /// list being built, including nested tiles and soft masks. A later build
     /// may succeed even though the page-wide diagnostic remains set.
     shading_budget_fallbacks: u64,
-    /// Bytes held by the form, tiling pattern and both shading caches.
+    /// Sampled /TR or /TR2 updates with a stable object identity, including resets.
+    transfer_cache: HashMap<TransferCacheKey, TransferUpdate>,
+    /// Bytes held by the form, tiling, shading and ExtGState transfer caches.
     content_cache_bytes: usize,
     /// Soft masks built outside tiling patterns (which reuse masks across
     /// tiles separately), so content that repeats `/GS1 gs` per object builds
@@ -226,7 +235,7 @@ pub struct ContentInterpreter<'a> {
     /// Set when an image draw inside the active Type 3 glyph carries paint
     /// outside the caller's solid fill (non-mask image or `d0`-recolored stencil).
     type3_local_image_paint: bool,
-    /// Caller solid fill color active when entering the innermost Type 3 glyph.
+    /// Effective caller fill after transfer on entry to the innermost Type 3 glyph.
     type3_caller_fill: Option<Color>,
     /// Active Type 3 glyph context `(font_id, glyph_id, inline_image_ordinal)`
     /// used to deduplicate repeated inline bitmap images (e.g. TeX Type 3
@@ -252,13 +261,13 @@ pub struct ContentInterpreter<'a> {
     /// supplied.
     #[allow(clippy::type_complexity)]
     type3_inline_xobject_cache: HashMap<
-        (ObjectId, Option<[u8; 3]>, (u32, u32)),
+        (ObjectId, Type3InlineColorKey, (u32, u32)),
         std::sync::Arc<zpdf_display_list::InlineImage>,
     >,
-    /// Original decoded source dimensions of non-stencil Image XObjects seen
+    /// Original decoded dimensions and stencil flag of Image XObjects seen
     /// on the no-`ImageCache` Type 3 inline path, so footprint lookup uses the
     /// source size rather than a previously downscaled cached copy.
-    type3_inline_xobject_sizes: HashMap<ObjectId, (u32, u32)>,
+    type3_inline_xobject_sizes: HashMap<ObjectId, (u32, u32, bool)>,
     /// Footprints rejected for image budget on the no-`ImageCache` Type 3
     /// XObject path, scoped per `(obj_id, footprint)` so a smaller footprint
     /// of the same object can still be admitted if it fits the remaining budget.
@@ -421,6 +430,10 @@ pub struct ContentInterpreter<'a> {
     work_timing: bool,
 }
 
+/// Transfer runs before downscaling, so each distinct table needs its own
+/// source, footprint copies and two-decode allowance.
+type ImageSourceKey = (ObjectId, Option<TransferFunctions>);
+
 /// A cached image XObject's decoded source.
 struct ImageSource {
     width: u32,
@@ -437,9 +450,24 @@ struct ImageSource {
     /// The source is in the image cache; draws without a cached footprint
     /// use it, and the CPU backend filters it on draw.
     unfiltered: bool,
+    /// Preserve a first draw with special sampling rules across promotion.
+    initial_copy: Option<InitialImageCopy>,
     /// The decoded pixels, kept from the second decode on so that further
     /// footprints need no decode. Counted against the image byte limit.
     retained: Option<zpdf_image::DecodedImage>,
+}
+
+#[derive(Clone, Copy)]
+enum InitialImageCopy {
+    /// A wavelet level may be larger than the requested cache key.
+    Jpx { requested: (u32, u32) },
+    /// External masks disable JPX reduction. A capped mask has different
+    /// pixels from a full source filtered to the same dimensions.
+    CappedMask {
+        cap: MaskUpsampleCap,
+        size: (u32, u32),
+        image_id: zpdf_image::ImageId,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -637,7 +665,7 @@ enum Stored {
 
 /// Bytes of an RGBA image of `size`.
 fn rgba_bytes(size: (u32, u32)) -> u64 {
-    size.0 as u64 * size.1 as u64 * 4
+    (u64::from(size.0) * u64::from(size.1)).saturating_mul(4)
 }
 
 /// Stable identity of one pushed `/Resources` scope on `form_resources`.
@@ -807,10 +835,14 @@ struct TilingCellKey {
     pat_id: ObjectId,
     uncolored_color: Option<[u32; 4]>,
     image_downscale: u32,
+    mask_upsample_scale: u32,
     /// Page-space axis scales of the cell's transform, so enlarged and shrunk
     /// instances of the same pattern never alias each other's shading rasters.
     shading_scale: [u32; 2],
     inherited: InheritedGraphicsStateKey,
+    /// Coloured tiles inherit the page transfer. Soft-mask groups clear it,
+    /// so it does not belong in the shared inherited state key.
+    transfer_fn: Option<TransferFunctions>,
     resource_scopes: Vec<ResourceScopeId>,
     /// True when `image_cache` is absent and we are inside an active Type 3
     /// glyph, where inline/XObject/shading images inside the cell embed as
@@ -878,10 +910,8 @@ const DEFAULT_MAX_ANISOTROPIC_STROKE_POINTS: usize = 2_000_000;
 /// commands per call still terminates promptly.
 const DEFAULT_MAX_OPS: u64 = 4_000_000;
 
-/// Decoded forms, tiling-pattern cells and built shadings kept per page, so a
-/// form or pattern replayed many times (a symbol repeated across a map, a
-/// form drawn in every tile) is inflated once. Past this many bytes further
-/// content is decoded per use again.
+/// Page budget shared by decoded forms, patterns, shadings and sampled ExtGState
+/// transfers. Once full, further content is decoded per use.
 const MAX_CONTENT_CACHE_BYTES: usize = 32 << 20;
 
 /// Maximum retained bytes for cached Type 3 font/CharProc `/Resources` scopes
@@ -1116,6 +1146,9 @@ impl PatternPaint {
         matches!(self, Self::Shading(def) if def.produces_no_marks())
     }
 }
+
+/// Per-side limit compatible with the CPU and 8K GPU textures.
+const MAX_SHADING_RASTER_DIM: u32 = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShadingPlacement {
@@ -1461,17 +1494,92 @@ fn estimate_type3_resource_scope_bytes(scope: &CachedType3ResourceScope) -> usiz
 /// inside a Type 3 glyph. Images whose `/ColorSpace` comes from an inline
 /// resource entry are not cached because distinct enclosing scopes can bind
 /// the same resource name to different inline palettes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Type3InlineColorKey {
     /// `/ImageMask true` stencil tinted with the active fill RGB.
     Mask([u8; 3]),
     /// Non-mask inline image with a self-contained `/ColorSpace` (`cs_ref: None`)
     /// or an indirect `/ColorSpace` resource (`cs_ref: Some(id)`), qualified by
-    /// the effective rendering intent.
+    /// the effective rendering intent and transfer.
     Color {
         cs_ref: Option<ObjectId>,
         intent: zpdf_color::RenderIntent,
+        transfer: Option<TransferFunctions>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TransferCacheKey {
+    ExtGState(ObjectId),
+    /// Inline ExtGStates can share a reference, but only /TR2 accepts /Default.
+    Reference {
+        id: ObjectId,
+        allow_default: bool,
+    },
+}
+
+/// A malformed transfer leaves the previous state alone (`None`). A valid
+/// entry either resets it (`Some(None)`) or supplies replacement tables.
+type TransferUpdate = Option<Option<TransferFunctions>>;
+
+/// Active graphics-state transfer functions from ExtGState `/TR` or `/TR2`
+/// (ISO 32000-1 §10.5, Table 58).
+///
+/// Pre-sampled into three 256-entry RGB lookup tables (`[R, G, B]`). Identity
+/// transfer functions normalize to `None` in `GraphicsState::transfer_fn` so
+/// ordinary documents incur zero per-paint overhead.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TransferFunctions {
+    rgb: std::sync::Arc<[[u8; 256]; 3]>,
+}
+
+impl TransferFunctions {
+    fn from_luts(luts: [[u8; 256]; 3]) -> Option<Self> {
+        let is_identity = luts
+            .iter()
+            .all(|lut| lut.iter().enumerate().all(|(i, &v)| v == i as u8));
+        (!is_identity).then(|| Self {
+            rgb: std::sync::Arc::new(luts),
+        })
+    }
+
+    fn apply_color(&self, c: Color) -> Color {
+        let [r_lut, g_lut, b_lut] = &*self.rgb;
+        let map = |v: f32, lut: &[u8; 256]| -> f32 {
+            let idx = (v.clamp(0.0, 1.0) * 255.0).round() as usize;
+            lut[idx.min(255)] as f32 / 255.0
+        };
+        Color {
+            r: map(c.r, r_lut),
+            g: map(c.g, g_lut),
+            b: map(c.b, b_lut),
+            a: c.a,
+        }
+    }
+
+    fn apply_rgba_bytes(&self, data: &mut [u8], premultiplied: bool) {
+        let [r_lut, g_lut, b_lut] = &*self.rgb;
+        for px in data.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            if a == 0 {
+                continue;
+            }
+            if !premultiplied || a == 255 {
+                px[0] = r_lut[px[0] as usize];
+                px[1] = g_lut[px[1] as usize];
+                px[2] = b_lut[px[2] as usize];
+            } else {
+                let a32 = u32::from(a);
+                let half = a32 / 2;
+                let ur = ((u32::from(px[0]) * 255 + half) / a32).min(255) as usize;
+                let ug = ((u32::from(px[1]) * 255 + half) / a32).min(255) as usize;
+                let ub = ((u32::from(px[2]) * 255 + half) / a32).min(255) as usize;
+                px[0] = ((u32::from(r_lut[ur]) * a32 + 127) / 255) as u8;
+                px[1] = ((u32::from(g_lut[ug]) * a32 + 127) / 255) as u8;
+                px[2] = ((u32::from(b_lut[ub]) * a32 + 127) / 255) as u8;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1514,6 +1622,9 @@ struct GraphicsState {
     /// Colour rendering intent (`ri` operator / ExtGState /RI). Applied when
     /// compiling ICCBased profiles into transforms.
     rendering_intent: zpdf_color::RenderIntent,
+    /// ExtGState `/TR` or `/TR2` transfer functions (ISO 32000-1 §10.5).
+    /// `None` represents `/Identity` / `/Default`.
+    transfer_fn: Option<TransferFunctions>,
     /// ExtGState /op — nonstroking (fill/text-fill/image) overprint (8.6.7).
     fill_overprint: bool,
     /// ExtGState /OP — stroking (and text-stroke) overprint (8.6.7).
@@ -1592,6 +1703,7 @@ impl Default for GraphicsState {
             blend_mode: BlendMode::Normal,
             soft_mask: None,
             rendering_intent: zpdf_color::RenderIntent::RelativeColorimetric,
+            transfer_fn: None,
             fill_overprint: false,
             stroke_overprint: false,
             overprint_mode: 0,
@@ -1693,6 +1805,8 @@ impl<'a> ContentInterpreter<'a> {
             retained_image_bytes: 0,
             image_downscale_scale: 0.0,
             clip_elision_scale: 0.0,
+            shading_render_scale: 0.0,
+            mask_upsample_scale: 0.0,
             rejected_image_objects: HashSet::new(),
             shading_cache: HashMap::new(),
             placed_gradients: HashMap::new(),
@@ -1705,6 +1819,7 @@ impl<'a> ContentInterpreter<'a> {
             nesting_limit_hit: false,
             max_depth_reached: 0,
             shading_pattern_cache: HashMap::new(),
+            transfer_cache: HashMap::new(),
             live_function_patterns: HashMap::new(),
             shading_budget_fallbacks: 0,
             content_cache_bytes: 0,
@@ -2100,19 +2215,22 @@ impl<'a> ContentInterpreter<'a> {
         self.parse_limits = limits.clone();
     }
 
+    fn remaining_commands(&self) -> usize {
+        self.max_commands
+            .saturating_sub(self.retained_detached_commands)
+            .saturating_sub(self.display_list.commands.len())
+    }
+
     /// True once the page has hit any anti-hang ceiling: emitted commands,
     /// executed operators, or the wall-clock deadline. Checked by the top-level
     /// loop and the recursive form/tiling emitters so a runaway page is
     /// truncated rather than hanging — whether it explodes in emitted commands,
     /// raw call fanout, or per-call time (e.g. per-cell shading rasterization).
     /// The operator loop samples the clock every 16 operators. Long text
-    /// operations also check it while processing their glyphs.
+    /// and shading operations also check it during glyph and scanline work.
     fn over_budget(&mut self) -> bool {
         if self.resource_limit_hit
-            || self
-                .retained_detached_commands
-                .saturating_add(self.display_list.commands.len())
-                >= self.max_commands
+            || self.remaining_commands() == 0
             || self.ops_executed >= self.max_ops
         {
             self.stats.diagnostics.resource_limit_reached = true;
@@ -2137,10 +2255,7 @@ impl<'a> ContentInterpreter<'a> {
     fn cut_short(&self) -> bool {
         self.timed_out
             || self.resource_limit_hit
-            || self
-                .retained_detached_commands
-                .saturating_add(self.display_list.commands.len())
-                >= self.max_commands
+            || self.remaining_commands() == 0
             || self.ops_executed >= self.max_ops
     }
 
@@ -2323,14 +2438,12 @@ impl<'a> ContentInterpreter<'a> {
     /// samples) is stored already filtered to that draw's footprint, so the
     /// image cache does not retain a scan far larger than the area it fills.
     ///
-    /// Defined output: while no image is dropped for the image byte limit, the
-    /// CPU backend rendering the display list at `render_scale` produces the
-    /// same pixels as without this option. A copy is stored only if the
-    /// backend samples it directly; every copy is filtered from the decoded
-    /// source and cached by its size, so an image drawn under several
-    /// transforms never reuses or refilters another draw's copy. Draws that
-    /// cannot use a filtered copy use the source, which the backend filters on
-    /// draw as it would without this option.
+    /// Box filtering produces the same CPU pixels at `render_scale` as
+    /// filtering on draw, provided the image byte limit admits all images.
+    /// JPEG 2000 can instead decode a coarser wavelet level that covers the
+    /// requested footprint. This can differ from box filtering. Palettes,
+    /// tints, external masks and embedded alpha keep native samples through
+    /// colour conversion and premultiplication before filtering.
     ///
     /// Memory: an image's filtered copies never exceed its source size; once
     /// they would, or a draw is not minified, its source is cached and serves
@@ -2379,6 +2492,51 @@ impl<'a> ContentInterpreter<'a> {
     /// lists retain every clip.
     pub fn with_clip_elision_scale(mut self, render_scale: f32) -> Self {
         self.clip_elision_scale = if render_scale.is_finite() && render_scale > 0.0 {
+            render_scale
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Size shading rasters (`sh` and `PatternType 2` shading patterns,
+    /// ISO 32000-1 §8.7.4) from the target `render_scale` (device pixels per
+    /// page-space point, e.g. `dpi / 72.0` or `CpuRenderer::raster_scale`).
+    ///
+    /// At high DPI (e.g. 300 DPI), rasterizing shadings at device resolution
+    /// keeps hard colour stops and mesh boundaries crisp (<= 1 device px wide)
+    /// rather than blurring under the legacy 768 px cap. At thumbnail scales,
+    /// shadings rasterize directly at the small device footprint instead of
+    /// allocating a full 768 px buffer. Dimensions remain bounded by the
+    /// configured pixel limits (`ParseLimits::max_page_pixels`,
+    /// `max_image_pixels`, and [`crate::shading::MAX_RASTER_PIXELS`]) and the
+    /// remaining RGBA capacity of the shared image cache.
+    ///
+    /// Default `0.0` preserves the legacy scale-independent 768 px cap.
+    pub fn with_shading_scale(mut self, render_scale: f32) -> Self {
+        self.shading_render_scale = if render_scale.is_finite() && render_scale > 0.0 {
+            render_scale
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Cap finer `/SMask` and `/Mask` colour-layer upsampling at each draw's
+    /// device-pixel size (`min(mask_size, device_size)`, never below the colour
+    /// layer's native dimensions) for rendering at `render_scale` device pixels
+    /// per page-space point.
+    ///
+    /// At high DPI (where the device footprint meets or exceeds the mask),
+    /// output is unchanged; at low DPI (e.g. 72 dpi MRC scans with 1/4-res
+    /// colour under high-res JBIG2 masks), this avoids upsampling millions of
+    /// RGBA pixels only to box-downscale them immediately afterward. Averaging
+    /// the mask before premultiplication can change pixels near colour edges.
+    /// When the capped image would itself need box filtering, the mask keeps
+    /// its full resolution so the draw filters coverage only once.
+    /// The default `0.0` disables the cap even with [`Self::with_image_downscale`].
+    pub fn with_mask_upsample_scale(mut self, render_scale: f32) -> Self {
+        self.mask_upsample_scale = if render_scale.is_finite() && render_scale > 0.0 {
             render_scale
         } else {
             0.0
@@ -3337,12 +3495,12 @@ impl<'a> ContentInterpreter<'a> {
             None
         };
 
-        let resolved;
+        let resolved: std::sync::Arc<PdfObject>;
         let obj = if let PdfObject::Ref(r) = obj {
-            match self.file.map(|f| f.resolve(*r)) {
+            match self.file.map(|f| f.resolve_shared(*r)) {
                 Some(Ok(o)) => {
                     resolved = o;
-                    &resolved
+                    &*resolved
                 }
                 _ => return ActiveColorSpace::DeviceGray,
             }
@@ -3630,33 +3788,43 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Dict view of an object that may be a dict, a stream, or a ref to either.
     fn resolve_dict_of(&self, obj: &PdfObject) -> Option<zpdf_core::PdfDict> {
-        let o = self.resolve_plain(obj);
-        if let Ok(d) = o.as_dict() {
-            return Some(d.clone());
+        match obj {
+            PdfObject::Dict(d) => Some(d.clone()),
+            PdfObject::Stream(s) => Some(s.dict.clone()),
+            PdfObject::Ref(r) => {
+                let o = self.file?.resolve_shared(*r).ok()?;
+                match &*o {
+                    PdfObject::Dict(d) => Some(d.clone()),
+                    PdfObject::Stream(s) => Some(s.dict.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
-        if let Ok(s) = o.as_stream() {
-            return Some(s.dict.clone());
-        }
-        None
     }
 
     /// Parse a PDF function object (with stream data when applicable).
-    fn parse_function(&self, obj: &PdfObject) -> Option<zpdf_color::PdfFunction> {
-        let mut resolve = |id: zpdf_core::ObjectId| {
-            // Detached Type 3 glyphs retain inline tint transforms.
+    fn parse_function(&mut self, obj: &PdfObject) -> Option<zpdf_color::PdfFunction> {
+        let limit = self.parse_limits.max_decoded_stream_bytes;
+        let mut resolve = |id: ObjectId| {
+            // Only indirect references need a file. Detached Type 3 glyphs
+            // retain inline tint transforms.
             let file = self.file?;
-            let o = file.resolve(id).ok()?;
-            let data = if o.as_stream().is_ok() {
-                file.resolve_stream_data(id).ok()
-            } else {
-                None
+            // Record the actual failing object, including a stitching child,
+            // before a caller can cache the unsuccessful parse.
+            let mut report = |error: &zpdf_core::Error| {
+                self.stats.diagnostics.record_object_failure(id, error);
             };
-            // Streams must hand back their dict, not the stream object.
-            let obj = match &o {
-                PdfObject::Stream(s) => PdfObject::Dict(s.dict.clone()),
-                other => other.clone(),
-            };
-            Some((obj, data))
+            match &*file.resolve_shared(id).inspect_err(&mut report).ok()? {
+                PdfObject::Stream(s) => {
+                    let data = file
+                        .resolve_stream_data_with_limit(id, limit)
+                        .inspect_err(report)
+                        .ok()?;
+                    Some((PdfObject::Dict(s.dict.clone()), Some(data)))
+                }
+                other => Some((other.clone(), None)),
+            }
         };
         zpdf_color::PdfFunction::parse_object(obj, &mut resolve)
     }
@@ -4101,10 +4269,10 @@ impl<'a> ContentInterpreter<'a> {
         if let Some(built) = self.shading_pattern_cache.get(&shading_key).cloned() {
             return self.activate_shading_pattern(shading_key, built, true);
         }
-        let Ok(obj) = file.resolve(pat_id) else {
+        let Ok(obj) = file.resolve_shared(pat_id) else {
             return (None, Color::gray(0.5));
         };
-        let dict = match &obj {
+        let dict = match &*obj {
             PdfObject::Stream(s) => &s.dict,
             PdfObject::Dict(d) => d,
             _ => return (None, Color::gray(0.5)),
@@ -4266,7 +4434,7 @@ impl<'a> ContentInterpreter<'a> {
         usage: ShadingUse,
         items: &[T],
         is_array: bool,
-        parse: impl Fn(&Self, &T) -> Option<zpdf_color::PdfFunction>,
+        parse: impl Fn(&mut Self, &T) -> Option<zpdf_color::PdfFunction>,
     ) -> Option<crate::shading::ShadingDef> {
         use crate::shading::{FunctionShadingSampler, ShadingDef};
         let domain = match dict.get("Domain") {
@@ -5174,11 +5342,18 @@ impl<'a> ContentInterpreter<'a> {
             self.type3_oc_suppressed_mark = true;
             return;
         }
-        // Shadings are represented by decoded images in the display list. Text
-        // and table extraction intentionally omit an image cache, so avoid all
-        // function parsing, mesh construction, and raster work when there is no
-        // store in which the resulting pixels could be retained.
+        // Text and table extraction omit the image cache and do not paint
+        // either native gradients or rasterized shadings.
         if self.skip_images || (self.image_cache.is_none() && self.active_type3_glyphs.is_empty()) {
+            return;
+        }
+        // A native gradient never reaches the rasterizer's deadline check.
+        // Check even for a single sh at EOF, after dispatch charged its op.
+        if self
+            .deadline
+            .is_some_and(|end| zpdf_core::time::Instant::now() >= end)
+        {
+            self.timed_out = true;
             return;
         }
         if self.file.is_none() {
@@ -5291,9 +5466,9 @@ impl<'a> ContentInterpreter<'a> {
         {
             Some(mut d) => {
                 let ctm = self.current.ctm;
-                if let Some((id, context)) =
-                    cache_key.filter(|_| d.to_page != ctm && d.gradient.is_some())
-                {
+                if let Some((id, context)) = cache_key.filter(|_| {
+                    self.can_use_native_gradient() && d.to_page != ctm && d.gradient.is_some()
+                }) {
                     let key = (id, matrix_bits(&ctm), context);
                     d.gradient = if let Some(paint) = self.placed_gradients.get(&key) {
                         Some(paint.clone())
@@ -5343,17 +5518,51 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
+    /// PDF transfer functions apply to final samples. A nonlinear /TR or
+    /// /TR2 cannot be reproduced by mapping the stops before interpolation.
+    /// Check at paint time since a cached shading can outlive the graphics state.
+    fn can_use_native_gradient(&self) -> bool {
+        !self.type3_glyph && self.current.transfer_fn.is_none()
+    }
+
+    /// As for raster shadings, check the entire paint before opening its
+    /// /BBox clip or blend group. The dispatch loop already charged the op.
+    fn emit_gradient(&mut self, cmd: RenderCommand, bbox_clip: Option<Path>) {
+        if self.timed_out || self.resource_limit_hit {
+            return;
+        }
+        let clipped = bbox_clip.is_some();
+        let needed = 1 + 2 * usize::from(clipped) + 2 * usize::from(self.needs_paint_group());
+        if self.remaining_commands() < needed {
+            self.stats.diagnostics.resource_limit_reached = true;
+            return;
+        }
+        if let Some(path) = bbox_clip {
+            self.display_list.push(RenderCommand::PushClip {
+                path,
+                rule: FillRule::NonZero,
+            });
+        }
+        self.emit_painted(cmd);
+        if clipped {
+            self.display_list.push(RenderCommand::PopClip);
+        }
+    }
+
     /// Try to emit a native [`Paint::Gradient`] fill over `region` (used by
-    /// `sh` and pattern-clipped text/regions). Returns `true` when emitted (or
-    /// when `/BBox` clips the shading to empty), `false` to fall back to the
-    /// rasterizer.
+    /// `sh` and pattern-clipped text/regions). Returns `false` only when the
+    /// paint needs the raster fallback, never for an empty clip or a limit.
     fn emit_shading_gradient_in_region(
         &mut self,
         def: &crate::shading::ShadingDef,
         region: Rect,
         alpha: f32,
     ) -> bool {
-        if self.type3_glyph || self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
+        if !self.can_use_native_gradient()
+            || self.skip_images
+            || region.width() <= 0.0
+            || region.height() <= 0.0
+        {
             return false;
         }
         let mut target = region;
@@ -5381,25 +5590,16 @@ impl<'a> ContentInterpreter<'a> {
         let Some(grad) = def.as_gradient_paint(target) else {
             return false;
         };
-        let clipped = bbox_clip_path.is_some();
-        if let Some(clip) = bbox_clip_path {
-            self.display_list.push(RenderCommand::PushClip {
-                path: clip,
-                rule: FillRule::NonZero,
-            });
-        }
         let mut rect_path = Path::new();
         rect_path.rect(target);
-        self.emit_painted(RenderCommand::FillPath {
+        let cmd = RenderCommand::FillPath {
             path: rect_path,
             rule: FillRule::NonZero,
             paint: Paint::Gradient(grad),
             alpha,
             overprint: None,
-        });
-        if clipped {
-            self.display_list.push(RenderCommand::PopClip);
-        }
+        };
+        self.emit_gradient(cmd, bbox_clip_path);
         true
     }
 
@@ -5441,6 +5641,12 @@ impl<'a> ContentInterpreter<'a> {
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
         }
+        // Reserve the outer group and solid fill. The foreground checks
+        // its own commands, including the closing group, before scanning.
+        if self.remaining_commands() < 3 {
+            self.stats.diagnostics.resource_limit_reached = true;
+            return false;
+        }
         let mark = self.display_list.commands.len();
         // Even at full opacity the shape's fractional coverage must apply to
         // the composed pattern once, after the shading covers its background.
@@ -5471,7 +5677,7 @@ impl<'a> ContentInterpreter<'a> {
         self.emit_painted(RenderCommand::FillPath {
             path,
             rule: FillRule::NonZero,
-            paint: Paint::Solid(Color::rgb(r, g, b)),
+            paint: Paint::Solid(self.apply_transfer_color(Color::rgb(r, g, b))),
             alpha: 1.0,
             overprint: None,
         });
@@ -5495,6 +5701,140 @@ impl<'a> ContentInterpreter<'a> {
         painted
     }
 
+    fn shading_pixel_budget(&self) -> u64 {
+        self.parse_limits
+            .max_page_pixels
+            .min(self.parse_limits.max_image_pixels)
+            .min(crate::shading::MAX_RASTER_PIXELS)
+            .min(self.remaining_image_bytes() / 4)
+    }
+
+    /// Snap a crop outwards to whole pixels of the original grid.
+    /// Return integer spans directly to avoid rounding an extent up twice.
+    /// The path and /BBox clips still apply at their exact coordinates.
+    fn align_shading_crop(region: Rect, grid: Rect, sx: f64, sy: f64) -> Option<(Rect, f64, f64)> {
+        let left = ((region.x0 - grid.x0) * sx).floor();
+        let right = ((region.x1 - grid.x0) * sx).ceil();
+        let top = ((grid.y1 - region.y1) * sy).floor();
+        let bottom = ((grid.y1 - region.y0) * sy).ceil();
+        let aligned = Rect::new(
+            grid.x0 + left / sx,
+            grid.y1 - bottom / sy,
+            grid.x0 + right / sx,
+            grid.y1 - top / sy,
+        );
+        (aligned.x1 > aligned.x0 && aligned.y1 > aligned.y0 && Self::finite_rect(aligned).is_some())
+            .then_some((aligned, right - left, bottom - top))
+    }
+
+    /// Return the same rectangle for sampling and placement, together with
+    /// the raster dimensions allowed by the device scale and image budgets.
+    fn shading_raster_layout(
+        &mut self,
+        mut region: Rect,
+        before_geometry_crop: Option<Rect>,
+    ) -> Option<(Rect, u32, u32)> {
+        // A page uses the device grid regardless of shading type. Repeated
+        // tiles use a grid local to the cell, independent of its translation.
+        // Legacy rasters cover the original clip before geometry cropping.
+        let scaled = self.shading_render_scale > 0.0;
+        let grid = if self.file.is_none() {
+            None // standalone Type 3 glyphs have no page grid
+        } else if scaled {
+            Some(self.display_list.page_rect.normalize())
+        } else {
+            before_geometry_crop
+        };
+        let basis = grid.unwrap_or(region);
+        let m = self.shading_space_to_page;
+        let page_w = (m.a * basis.width()).hypot(m.b * basis.width());
+        let page_h = (m.c * basis.height()).hypot(m.d * basis.height());
+        let (eff_w, eff_h) =
+            if page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0 {
+                (page_w, page_h)
+            } else {
+                (basis.width(), basis.height())
+            };
+        if !(eff_w.is_finite() && eff_h.is_finite() && eff_w > 0.0 && eff_h > 0.0) {
+            return None;
+        }
+        if scaled {
+            let render_scale = f64::from(self.shading_render_scale);
+            let mut w_f = (eff_w * render_scale).ceil().max(1.0);
+            let mut h_f = (eff_h * render_scale).ceil().max(1.0);
+            if let Some(grid) = grid {
+                let (sx, sy) = if self.active_tiling_patterns.is_empty() {
+                    (render_scale, render_scale)
+                } else {
+                    // The display list's page rect is the cell's /BBox.
+                    (w_f / grid.width(), h_f / grid.height())
+                };
+                (region, w_f, h_f) = Self::align_shading_crop(region, grid, sx, sy)?;
+            }
+            if !w_f.is_finite() || !h_f.is_finite() {
+                return None;
+            }
+            let max_dim = f64::from(MAX_SHADING_RASTER_DIM);
+            if w_f > max_dim || h_f > max_dim {
+                let k = max_dim / w_f.max(h_f);
+                w_f = (w_f * k).floor().max(1.0);
+                h_f = (h_f * k).floor().max(1.0);
+            }
+            // Check room for the RGBA buffer before scanning. Even a single
+            // pixel must fit, including when a Type 3 glyph stores it inline.
+            let max_pixels_u64 = self.shading_pixel_budget();
+            if max_pixels_u64 == 0 {
+                if self.remaining_image_bytes() < 4 {
+                    self.warn_image_dropped(4);
+                } else {
+                    self.stats.diagnostics.resource_limit_reached = true;
+                }
+                return None;
+            }
+            let max_pixels = max_pixels_u64 as f64;
+            if w_f * h_f > max_pixels {
+                let k = (max_pixels / (w_f * h_f)).sqrt();
+                w_f = (w_f * k).floor().max(1.0);
+                h_f = (h_f * k).floor().max(1.0);
+            }
+            let mut w = (w_f as u32).clamp(1, MAX_SHADING_RASTER_DIM);
+            let mut h = (h_f as u32).clamp(1, MAX_SHADING_RASTER_DIM);
+            // Guarantee `w * h <= max_pixels_u64` even for extreme aspect ratios
+            // where the smaller axis clamped to 1.
+            if u64::from(w) * u64::from(h) > max_pixels_u64 {
+                if w >= h {
+                    w = (max_pixels_u64 / u64::from(h)).max(1) as u32;
+                } else {
+                    h = (max_pixels_u64 / u64::from(w)).max(1) as u32;
+                }
+            }
+            return Some((region, w, h));
+        }
+        // Legacy fallback when no target render scale was supplied.
+        // In standalone Type 3 glyph replay (`self.file.is_none()`), glyph
+        // coordinates can be small (e.g. unit-square `[0..1]`) before `font_size`
+        // scaling, so rasterize at least 256 px along the long edge to preserve
+        // smooth gradients when enlarged on the page.
+        let long = eff_w.max(eff_h);
+        let scale = if self.file.is_none() {
+            (256.0 / long).max(2.0).min(768.0 / long)
+        } else {
+            (768.0 / long).min(2.0)
+        };
+        let w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
+        let h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
+        if let Some(grid) = grid {
+            let (region, cols, rows) = Self::align_shading_crop(
+                region,
+                grid,
+                f64::from(w) / grid.width(),
+                f64::from(h) / grid.height(),
+            )?;
+            return Some((region, cols as u32, rows as u32));
+        }
+        Some((region, w, h))
+    }
+
     fn emit_shading_image_with_placement(
         &mut self,
         def: &crate::shading::ShadingDef,
@@ -5508,7 +5848,7 @@ impl<'a> ContentInterpreter<'a> {
         if self.skip_images || region.width() <= 0.0 || region.height() <= 0.0 {
             return false;
         }
-        let mut region = region;
+        let mut region = region.normalize();
         let intersect = |r: Rect, bounds: Rect| {
             let x0 = r.x0.max(bounds.x0);
             let y0 = r.y0.max(bounds.y0);
@@ -5516,6 +5856,14 @@ impl<'a> ContentInterpreter<'a> {
             let y1 = r.y1.min(bounds.y1);
             (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1, y1))
         };
+        // Clip before sizing the raster. A standalone glyph uses a
+        // placeholder page box and can legitimately paint outside it.
+        if self.file.is_some() {
+            let Some(visible) = intersect(region, self.shading_region()) else {
+                return true;
+            };
+            region = visible;
+        }
         // Honor optional shading dictionary `/BBox` (ISO 32000-1 Table 78) as
         // a temporary clip in the shading's target coordinate system.
         let mut bbox_clip_path: Option<Path> = None;
@@ -5539,6 +5887,7 @@ impl<'a> ContentInterpreter<'a> {
         // Keep the foreground on its own sample grid even at the raster cap.
         let mut foreground = Some(region);
         let mut background = None;
+        let mut before_geometry_crop = None;
         if matches!(def.kind, ShadingKind::Function { .. }) {
             foreground = def
                 .coords_bounds()
@@ -5546,13 +5895,35 @@ impl<'a> ContentInterpreter<'a> {
             if foreground != Some(region) {
                 background = def.background;
             }
-            if foreground.is_none() && background.is_none() {
-                return true;
-            }
+        } else if let Some(bounds) = def.finite_geometry_bounds() {
+            // Keep the original sample grid for cropped meshes and radial
+            // shadings. Type 1 above has its own domain-sized foreground.
+            before_geometry_crop = Some(region);
+            foreground = intersect(region, bounds);
+        }
+        if foreground.is_none() && background.is_none() {
+            return true;
         }
 
-        let mark = self.display_list.commands.len();
+        // The dispatch loop has already charged this operator. It may
+        // paint on the last allowed op if all commands fit.
+        if self.timed_out || self.resource_limit_hit {
+            return false;
+        }
         let clipped = bbox_clip_path.is_some();
+        let grouped = background.is_some()
+            && foreground.is_some()
+            && (alpha != 1.0 || self.needs_paint_group());
+        let needed = usize::from(foreground.is_some())
+            + usize::from(background.is_some())
+            + 2 * usize::from(clipped)
+            + 2 * usize::from(grouped || self.needs_paint_group())
+            + usize::from(placement == ShadingPlacement::OverBackground);
+        if self.remaining_commands() < needed {
+            self.stats.diagnostics.resource_limit_reached = true;
+            return false;
+        }
+        let mark = self.display_list.commands.len();
         if let Some(path) = bbox_clip_path {
             self.display_list.push(RenderCommand::PushClip {
                 path,
@@ -5561,11 +5932,6 @@ impl<'a> ContentInterpreter<'a> {
         }
         // Composite the two layers as one PDF paint. Apply opacity, blend mode
         // and the soft mask once, including for strokes and inline glyph images.
-        let grouped = background.is_some()
-            && foreground.is_some()
-            && (alpha != 1.0
-                || self.current.blend_mode != BlendMode::Normal
-                || self.current.soft_mask.is_some());
         let blend_mode = self.current.blend_mode;
         let mask = if grouped {
             let mask = self.current.soft_mask.take();
@@ -5589,13 +5955,14 @@ impl<'a> ContentInterpreter<'a> {
             self.emit_painted(RenderCommand::FillPath {
                 path,
                 rule: FillRule::NonZero,
-                paint: Paint::Solid(Color::rgb(r, g, b)),
+                paint: Paint::Solid(self.apply_transfer_color(Color::rgb(r, g, b))),
                 alpha: paint_alpha,
                 overprint: None,
             });
         }
-        let painted = foreground
-            .is_none_or(|bounds| self.emit_shading_raster(def, bounds, placement, paint_alpha));
+        let painted = foreground.is_none_or(|bounds| {
+            self.emit_shading_raster(def, bounds, before_geometry_crop, placement, paint_alpha)
+        });
         if grouped {
             self.current.blend_mode = blend_mode;
             self.current.soft_mask = mask;
@@ -5613,33 +5980,19 @@ impl<'a> ContentInterpreter<'a> {
     fn emit_shading_raster(
         &mut self,
         def: &crate::shading::ShadingDef,
-        mut region: Rect,
+        region: Rect,
+        before_geometry_crop: Option<Rect>,
         placement: ShadingPlacement,
         alpha: f32,
     ) -> bool {
+        use crate::shading::RasterError;
+
         let embed_inline = self.image_cache.is_none() && !self.active_type3_glyphs.is_empty();
-        let m = self.shading_space_to_page;
-        let page_w = (m.a * region.width()).hypot(m.b * region.width());
-        let page_h = (m.c * region.height()).hypot(m.d * region.height());
-        let (eff_w, eff_h) =
-            if page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0 {
-                (page_w, page_h)
-            } else {
-                (region.width(), region.height())
-            };
-        // Resolution: smooth gradients upscale cleanly; cap the long side.
-        // In standalone Type 3 glyph replay (`self.file.is_none()`), glyph
-        // coordinates can be small (e.g. unit-square `[0..1]`) before `font_size`
-        // scaling, so rasterize at least 256 px along the long edge to preserve
-        // smooth gradients when enlarged on the page.
-        let long = eff_w.max(eff_h);
-        let scale = if self.file.is_none() {
-            (256.0 / long).max(2.0).min(768.0 / long)
-        } else {
-            (768.0 / long).min(2.0)
+        let Some((mut region, mut w, mut h)) =
+            self.shading_raster_layout(region, before_geometry_crop)
+        else {
+            return false;
         };
-        let mut w = ((eff_w * scale).ceil() as u32).clamp(1, 2048);
-        let mut h = ((eff_h * scale).ceil() as u32).clamp(1, 2048);
         if matches!(def.kind, ShadingKind::Function { .. }) {
             let limit = self.parse_limits.max_image_pixels;
             if limit == 0 {
@@ -5651,17 +6004,35 @@ impl<'a> ContentInterpreter<'a> {
                 h = h.div_ceil(2);
             }
         }
-        let (w, h) = def.limit_raster_size(region, w, h);
-        // Gradient/mesh evaluation is CPU work here, and the result reaches a
-        // render backend as an ordinary image — so this is the only place a
-        // shading's cost can be attributed. (Both backends paint only
-        // `Paint::Solid`; a `Paint::Shading` never reaches them.)
+        // Attribute raster fallback work here, before the backend receives
+        // it as an ordinary image. Native gradients do not use this budget.
         let shading_started = zpdf_core::time::Instant::now();
-        let buf = crate::shading::rasterize(def, region, w, h);
+        let result = crate::shading::rasterize_for_page(def, region, w, h, || {
+            self.deadline
+                .is_some_and(|end| zpdf_core::time::Instant::now() >= end)
+        });
         self.stats.shading_ns += shading_started.elapsed().as_nanos() as u64;
-        let Some(buf) = buf else {
-            return false;
+        let (w, h, mut buf) = match result {
+            Ok(raster) => raster,
+            Err(RasterError::TimedOut) => {
+                self.timed_out = true;
+                tracing::warn!(
+                    "content interpret exceeded time budget during shading raster; truncating page"
+                );
+                return false;
+            }
+            Err(RasterError::Limit) => {
+                // A failed scan consumes no cache space. Stop the operator
+                // loop so it cannot repeat this work on a clockless target.
+                self.resource_limit_hit = true;
+                tracing::warn!("shading raster exceeded pixel or scan budget; truncating page");
+                return false;
+            }
+            Err(RasterError::Singular) => return false,
         };
+        if let Some(tr) = &self.current.transfer_fn {
+            tr.apply_rgba_bytes(&mut buf, true);
+        }
         self.stats.shading_rasters += 1;
         let mut image = zpdf_image::DecodedImage {
             width: w,
@@ -5672,7 +6043,15 @@ impl<'a> ContentInterpreter<'a> {
             premultiplied: true,
         };
         if placement == ShadingPlacement::OverBackground {
-            region = pad_shading_edges(&mut image, region);
+            // Filtering benefits from a replicated border when there is
+            // room. Otherwise keep the admitted image and its vector clip.
+            let padded_pixels = u64::from(w + 2) * u64::from(h + 2);
+            if w + 2 <= MAX_SHADING_RASTER_DIM
+                && h + 2 <= MAX_SHADING_RASTER_DIM
+                && padded_pixels <= self.shading_pixel_budget()
+            {
+                region = pad_shading_edges(&mut image, region);
+            }
         }
         // Unit-square image -> page-space region.
         let transform = Matrix::new(
@@ -5786,8 +6165,9 @@ impl<'a> ContentInterpreter<'a> {
         if self.text_sink.is_none() || self.active_actual_text.is_some() || self.oc_suppressed() {
             return None;
         }
-        let dict = self.resolve_property_dict(props)?;
-        let value = self.resolve_plain(dict.get("ActualText")?);
+        let value = self.with_property_dict(props, |dict| {
+            Some(self.resolve_plain(dict.get("ActualText")?))
+        })?;
         let PdfObject::String(value) = value else {
             return None;
         };
@@ -5863,25 +6243,34 @@ impl<'a> ContentInterpreter<'a> {
     /// resolved through the `/Properties` resource), validated to a non-negative
     /// `i32`. `None` when the sequence declares no usable marked-content id.
     fn marked_content_id(&self, props: &PdfObject) -> Option<i32> {
-        let dict = self.resolve_property_dict(props)?;
-        match dict.get("MCID") {
+        self.with_property_dict(props, |dict| match dict.get("MCID") {
             Some(PdfObject::Integer(n)) => i32::try_from(*n).ok().filter(|&m| m >= 0),
             _ => None,
-        }
+        })
     }
 
-    /// Resolve a `BDC` properties operand to its dictionary: an inline dict, a
-    /// name looked up in the `/Properties` resource (inline or by reference), or
-    /// a direct reference. Mirrors [`Self::oc_properties_visible`]'s resolution.
-    fn resolve_property_dict(&self, props: &PdfObject) -> Option<PdfDict> {
+    /// Borrow a `BDC` properties operand's dictionary without deep-cloning
+    /// cached indirect dicts: handles an inline dict, a name looked up in
+    /// `/Properties` (inline or by reference), or a direct reference.
+    fn with_property_dict<R>(
+        &self,
+        props: &PdfObject,
+        f: impl FnOnce(&PdfDict) -> Option<R>,
+    ) -> Option<R> {
         match props {
-            PdfObject::Dict(d) => Some(d.clone()),
+            PdfObject::Dict(d) => f(d),
             PdfObject::Name(n) => match self.lookup_property_resource(n.as_str())? {
-                PdfObject::Dict(d) => Some(d),
-                PdfObject::Ref(id) => self.file?.resolve(id).ok()?.as_dict().ok().cloned(),
+                PdfObject::Dict(d) => f(&d),
+                PdfObject::Ref(id) => {
+                    let obj = self.file?.resolve_shared(id).ok()?;
+                    f(obj.as_dict().ok()?)
+                }
                 _ => None,
             },
-            PdfObject::Ref(r) => self.file?.resolve(*r).ok()?.as_dict().ok().cloned(),
+            PdfObject::Ref(r) => {
+                let obj = self.file?.resolve_shared(*r).ok()?;
+                f(obj.as_dict().ok()?)
+            }
             _ => None,
         }
     }
@@ -5896,14 +6285,18 @@ impl<'a> ContentInterpreter<'a> {
             return true;
         };
         // Track the id so direct OCG refs use set membership.
-        let (id, resolved) = match obj {
-            PdfObject::Ref(r) => match self.file.map(|f| f.resolve(*r)) {
-                Some(Ok(o)) => (Some(*r), o),
+        let resolved: std::sync::Arc<PdfObject>;
+        let (id, target) = match obj {
+            PdfObject::Ref(r) => match self.file.map(|f| f.resolve_shared(*r)) {
+                Some(Ok(o)) => {
+                    resolved = o;
+                    (Some(*r), &*resolved)
+                }
                 _ => return true,
             },
-            other => (None, other.clone()),
+            other => (None, other),
         };
-        let Ok(dict) = resolved.as_dict() else {
+        let Ok(dict) = target.as_dict() else {
             return true;
         };
 
@@ -5946,9 +6339,19 @@ impl<'a> ContentInterpreter<'a> {
         if depth > 8 {
             return true;
         }
-        let arr = match &self.resolve_plain(ve) {
-            PdfObject::Array(a) => a.clone(),
-            _ => return true,
+        let resolved: std::sync::Arc<PdfObject>;
+        let target = match ve {
+            PdfObject::Ref(r) => match self.file.map(|f| f.resolve_shared(*r)) {
+                Some(Ok(o)) => {
+                    resolved = o;
+                    &*resolved
+                }
+                _ => return true,
+            },
+            other => other,
+        };
+        let PdfObject::Array(arr) = target else {
+            return true;
         };
         let Some(PdfObject::Name(op)) = arr.first() else {
             return true;
@@ -5988,17 +6391,27 @@ impl<'a> ContentInterpreter<'a> {
             // A generated form-field appearance takes precedence over a stored
             // /AP stream. A synthetic stream has no object id (`None`), so the
             // form emitter decodes its bytes directly instead of an xref lookup.
-            let (stream, paint_id) = if let Some(gen) = &a.generated {
-                (synthetic_form_stream(gen), None)
-            } else {
-                let Some(ap_id) = a.appearance else { continue };
-                let Ok(PdfObject::Stream(s)) = file.resolve(ap_id) else {
-                    self.stats.diagnostics.missing_resources =
-                        self.stats.diagnostics.missing_resources.saturating_add(1);
-                    continue;
+            let owned_stream: zpdf_core::PdfStream;
+            let shared_obj: std::sync::Arc<PdfObject>;
+            let (stream, paint_id): (&zpdf_core::PdfStream, Option<ObjectId>) =
+                if let Some(gen) = &a.generated {
+                    owned_stream = synthetic_form_stream(gen);
+                    (&owned_stream, None)
+                } else {
+                    let Some(ap_id) = a.appearance else { continue };
+                    let Ok(obj) = file.resolve_shared(ap_id) else {
+                        self.stats.diagnostics.missing_resources =
+                            self.stats.diagnostics.missing_resources.saturating_add(1);
+                        continue;
+                    };
+                    shared_obj = obj;
+                    let PdfObject::Stream(s) = &*shared_obj else {
+                        self.stats.diagnostics.missing_resources =
+                            self.stats.diagnostics.missing_resources.saturating_add(1);
+                        continue;
+                    };
+                    (s, Some(ap_id))
                 };
-                (s, Some(ap_id))
-            };
 
             // Form /BBox, transformed by the form /Matrix, mapped onto /Rect.
             let bbox = stream.dict.get_array("BBox").ok().and_then(|arr| {
@@ -6058,9 +6471,13 @@ impl<'a> ContentInterpreter<'a> {
 
             let saved_ctm = self.current.ctm;
             self.current.ctm = self.base_ctm.concat(&a_mat);
-            self.do_form_xobject(paint_id, &stream, file);
+            self.do_form_xobject(paint_id, stream, file);
             self.current.ctm = saved_ctm;
         }
+    }
+
+    fn needs_paint_group(&self) -> bool {
+        self.current.blend_mode != BlendMode::Normal || self.current.soft_mask.is_some()
     }
 
     /// Emit a painting command, bracketed in a blend group when a non-Normal
@@ -6071,8 +6488,7 @@ impl<'a> ContentInterpreter<'a> {
             self.type3_oc_suppressed_mark = true;
             return;
         }
-        let grouped =
-            self.current.blend_mode != BlendMode::Normal || self.current.soft_mask.is_some();
+        let grouped = self.needs_paint_group();
         if grouped {
             // A backdrop-dependent tiling pattern painted under an outer blend
             // mode and/or soft mask must evaluate its cell against the live page
@@ -6184,7 +6600,7 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     /// `gs_id` identifies the indirect ExtGState (None for inline dicts);
-    /// it keys tiling-pattern soft-mask reuse.
+    /// it keys transfer table and soft-mask reuse.
     fn apply_ext_gstate_dict(&mut self, dict: &zpdf_core::PdfDict, gs_id: Option<ObjectId>) {
         if let Ok(a) = dict.get_f64("ca") {
             self.current.fill_alpha = a as f32;
@@ -6262,6 +6678,17 @@ impl<'a> ContentInterpreter<'a> {
             if let Ok(ri) = dict.get_name("RI") {
                 self.current.rendering_intent = zpdf_color::RenderIntent::from_pdf_name(ri);
             }
+            // /TR2 and /TR: transfer functions (ISO 32000-1 §10.5, Table 58).
+            // `/TR2` takes precedence over `/TR` when both appear in the same dict.
+            let transfer = dict
+                .get("TR2")
+                .map(|tr| (tr, true))
+                .or_else(|| dict.get("TR").map(|tr| (tr, false)));
+            if let Some((tr, allow_default)) = transfer {
+                if let Some(parsed) = self.ext_gstate_transfer(gs_id, tr, allow_default) {
+                    self.current.transfer_fn = parsed;
+                }
+            }
         }
         // /BM: a name or an array of names (use the first supported one).
         let bm_name = match dict.get("BM") {
@@ -6302,6 +6729,119 @@ impl<'a> ContentInterpreter<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Sample one 1-input PDF transfer function into a 256-entry 8-bit LUT.
+    /// Returns `None` if the object is neither `/Identity` nor a valid 1-input
+    /// function that evaluates on `[0, 1]`.
+    fn sample_transfer_channel(&mut self, obj: &PdfObject) -> Option<[u8; 256]> {
+        let identity_lut = || std::array::from_fn(|i| i as u8);
+        if matches!(&self.resolve_plain(obj), PdfObject::Name(n) if n.as_str() == "Identity") {
+            return Some(identity_lut());
+        }
+        let f = self.parse_function(obj)?;
+        let mut lut = [0u8; 256];
+        let mut any_ok = false;
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let x = i as f64 / 255.0;
+            let out = match f.eval(&[x]).and_then(|v| v.first().copied()) {
+                Some(v) => {
+                    any_ok = true;
+                    v
+                }
+                None => x,
+            };
+            *slot = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        any_ok.then_some(lut)
+    }
+
+    fn ext_gstate_transfer(
+        &mut self,
+        gs_id: Option<ObjectId>,
+        obj: &PdfObject,
+        allow_default: bool,
+    ) -> TransferUpdate {
+        let key = match (gs_id, obj) {
+            (Some(id), _) => TransferCacheKey::ExtGState(id),
+            (None, PdfObject::Ref(id)) => TransferCacheKey::Reference {
+                id: *id,
+                allow_default,
+            },
+            _ => return self.parse_ext_gstate_transfer(obj, allow_default),
+        };
+        if let Some(update) = self.transfer_cache.get(&key) {
+            return update.clone();
+        }
+        // Retain only the small lookup tables, never the source sample stream.
+        // Charge even resets and ignored entries so their count is bounded.
+        let update = self.parse_ext_gstate_transfer(obj, allow_default);
+        let bytes = size_of::<(TransferCacheKey, TransferUpdate)>()
+            + match &update {
+                Some(Some(tr)) => std::mem::size_of_val(&*tr.rgb) + 2 * size_of::<usize>(),
+                _ => 0,
+            };
+        if self.reserve_content_cache(bytes) {
+            self.transfer_cache.insert(key, update.clone());
+        }
+        update
+    }
+
+    /// Parse ExtGState `/TR` or `/TR2` (ISO 32000-1 §10.5, Table 58).
+    fn parse_ext_gstate_transfer(
+        &mut self,
+        obj: &PdfObject,
+        allow_default: bool,
+    ) -> TransferUpdate {
+        match self.resolve_plain(obj) {
+            PdfObject::Name(n) if n.as_str() == "Identity" => Some(None),
+            PdfObject::Name(n) if allow_default && n.as_str() == "Default" => Some(None),
+            PdfObject::Name(_) => None,
+            PdfObject::Array(arr) => {
+                if arr.len() != 4 {
+                    return None;
+                }
+                // Validate all 4 entries (ISO 32000-1 Table 58); on an RGB
+                // output device, the first three apply to R, G, and B.
+                let r = self.sample_transfer_channel(&arr[0])?;
+                let g = self.sample_transfer_channel(&arr[1])?;
+                let b = self.sample_transfer_channel(&arr[2])?;
+                let _k = self.sample_transfer_channel(&arr[3])?;
+                Some(TransferFunctions::from_luts([r, g, b]))
+            }
+            _ => {
+                let lut = self.sample_transfer_channel(obj)?;
+                Some(TransferFunctions::from_luts([lut, lut, lut]))
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_transfer_color(&self, c: Color) -> Color {
+        match &self.current.transfer_fn {
+            Some(tr) => tr.apply_color(c),
+            None => c,
+        }
+    }
+
+    /// Apply the transfer after mask folding and before filtering. Stencils
+    /// already use the transferred fill colour from self.fill_rgb_u8().
+    fn apply_image_transfer(&self, image: &mut zpdf_image::DecodedImage) {
+        if !image.is_image_mask {
+            if let Some(tr) = &self.current.transfer_fn {
+                tr.apply_rgba_bytes(&mut image.data, image.premultiplied);
+            }
+        }
+    }
+
+    #[inline]
+    fn effective_fill_color(&self) -> Color {
+        self.apply_transfer_color(self.current.fill_color)
+    }
+
+    #[inline]
+    fn effective_stroke_color(&self) -> Color {
+        self.apply_transfer_color(self.current.stroke_color)
     }
 
     /// Resolve an ExtGState `/SMask`, reusing a cached [`SoftMask`] when the
@@ -6376,8 +6916,8 @@ impl<'a> ContentInterpreter<'a> {
             _ => SoftMaskKind::Luminosity,
         };
         let g_ref = sm.get_ref("G").ok()?;
-        let g_obj = file.resolve(g_ref).ok()?;
-        let PdfObject::Stream(g_stream) = g_obj else {
+        let g_obj = file.resolve_shared(g_ref).ok()?;
+        let PdfObject::Stream(g_stream) = &*g_obj else {
             tracing::debug!("/SMask /G is not a stream");
             return None;
         };
@@ -6401,6 +6941,10 @@ impl<'a> ContentInterpreter<'a> {
         self.current.blend_mode = BlendMode::Normal;
         self.current.fill_alpha = 1.0;
         self.current.stroke_alpha = 1.0;
+        // Soft masks have their own `/TR` transfer function (ISO 32000-1
+        // §11.6.5.2); clear the outer page's output transfer function so it
+        // does not alter mask opacity.
+        self.current.transfer_fn = None;
         // The detached mask display list starts unclipped; clear inherited
         // clip bounds and clip_elision_bounds so clips and shadings inside /G
         // are never clipped or elided against the outer page's clip (which is
@@ -6411,7 +6955,7 @@ impl<'a> ContentInterpreter<'a> {
         // list — attributed as form work, which is where a mask-heavy page's
         // interpret time will show up.
         let work = self.start_work(Some(Work::Form));
-        self.do_form_xobject(Some(g_ref), &g_stream, file);
+        self.do_form_xobject(Some(g_ref), g_stream, file);
         self.tock_work(work);
         self.type3_glyph = saved_type3_glyph;
         self.suppress_color_ops = saved_suppress_color_ops;
@@ -6523,6 +7067,10 @@ impl<'a> ContentInterpreter<'a> {
         self.current.blend_mode = BlendMode::Normal;
         self.current.fill_alpha = 1.0;
         self.current.stroke_alpha = 1.0;
+        // Soft masks have their own `/TR` transfer function (ISO 32000-1
+        // §11.6.5.2); clear the outer page's output transfer function so it
+        // does not alter mask opacity.
+        self.current.transfer_fn = None;
         self.current.clip_bounds = None;
         self.current.clip_elision_bounds = None;
 
@@ -6664,27 +7212,16 @@ impl<'a> ContentInterpreter<'a> {
         }
         let transform = self.current.ctm;
 
+        let source_key = (obj_id, self.current.transfer_fn.clone());
         if embed_type3_inline {
-            if let Some(&(width, height)) = self.image_mask_sizes.get(&obj_id) {
-                if self.current.fill_produces_no_marks() {
+            if let Some(&(width, height, is_mask)) = self.type3_inline_xobject_sizes.get(&obj_id) {
+                if is_mask && self.current.fill_produces_no_marks() {
                     return;
                 }
                 let footprint = self.image_footprint(&transform, width, height);
-                let key = (obj_id, Some(self.fill_rgb_u8()), footprint);
-                if let Some(inline) = self.type3_inline_xobject_cache.get(&key).cloned() {
-                    self.emit_inline_image_draw(inline, transform);
-                    return;
-                }
-                if self
-                    .type3_rejected_xobject_footprints
-                    .contains(&(obj_id, footprint))
-                {
-                    self.type3_image_dropped = true;
-                    return;
-                }
-            } else if let Some(&(width, height)) = self.type3_inline_xobject_sizes.get(&obj_id) {
-                let footprint = self.image_footprint(&transform, width, height);
-                let key = (obj_id, None, footprint);
+                let color =
+                    self.type3_image_color_key(is_mask, None, self.image_intent(&stream.dict));
+                let key = (obj_id, color, footprint);
                 if let Some(inline) = self.type3_inline_xobject_cache.get(&key).cloned() {
                     self.emit_inline_image_draw(inline, transform);
                     return;
@@ -6698,15 +7235,9 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
         } else {
-            // Fast path: this image object is already stored at the size this
-            // draw uses — re-emit it under the current CTM/alpha without
-            // re-decoding (huge win for repeated symbols).
-            if let Some(image_id) = self.stored_image(obj_id, &transform) {
+            // Prefer the exact footprint, then the full source with the same transfer.
+            if let Some(image_id) = self.stored_image(&source_key, &transform) {
                 self.emit_image_draw(image_id, transform, false);
-                return;
-            }
-            if self.rejected_image_objects.contains(&obj_id) {
-                self.type3_image_dropped = true;
                 return;
             }
             if let Some(&(width, height)) = self.image_mask_sizes.get(&obj_id) {
@@ -6720,16 +7251,20 @@ impl<'a> ContentInterpreter<'a> {
                     return;
                 }
             }
+            if self.rejected_image_objects.contains(&source_key) {
+                self.type3_image_dropped = true;
+                return;
+            }
             // A new footprint of a known image comes from its retained source
             // rather than from decoding the stream again.
-            match self.store_from_retained(obj_id, &transform) {
+            match self.store_from_retained(&source_key, &transform) {
                 Stored::Image(image_id) => {
                     self.emit_image_draw(image_id, transform, false);
                     return;
                 }
                 Stored::Skipped => {
                     self.type3_image_dropped = true;
-                    self.rejected_image_objects.insert(obj_id);
+                    self.rejected_image_objects.insert(source_key);
                     return;
                 }
                 Stored::NeedsDecode => {}
@@ -6764,14 +7299,10 @@ impl<'a> ContentInterpreter<'a> {
         // An image's /Intent overrides the graphics-state rendering intent. A
         // second decode keeps the first decode's intent, which every draw of
         // a cached copy would use.
-        let intent = match self.image_sources.get(&obj_id) {
-            Some(source) => source.intent,
-            None => image_dict
-                .get_name("Intent")
-                .ok()
-                .map(zpdf_color::RenderIntent::from_pdf_name)
-                .unwrap_or(self.current.rendering_intent),
-        };
+        let intent = self
+            .image_sources
+            .get(&source_key)
+            .map_or_else(|| self.image_intent(&image_dict), |source| source.intent);
         let colorspace = resolve_image_colorspace(
             Some(file),
             self.icc_cache.as_deref_mut(),
@@ -6785,8 +7316,9 @@ impl<'a> ContentInterpreter<'a> {
         // converted source row, not a full-resolution RGBA allocation. Later
         // sizes retain the existing two-decode/source-retention policy.
         if !embed_type3_inline
+            && source_key.1.is_none()
             && self.image_downscale_scale > 0.0
-            && !self.image_sources.contains_key(&obj_id)
+            && !self.image_sources.contains_key(&source_key)
         {
             match zpdf_image::decode_scan_at_footprint(
                 &decoded_data,
@@ -6797,27 +7329,7 @@ impl<'a> ContentInterpreter<'a> {
                 &self.parse_limits,
             ) {
                 Ok(Some(scan)) => {
-                    let size = (scan.image.width, scan.image.height);
-                    self.image_sources.insert(
-                        obj_id,
-                        ImageSource {
-                            width: scan.source_width,
-                            height: scan.source_height,
-                            bytes: rgba_bytes((scan.source_width, scan.source_height)),
-                            intent,
-                            decodes: 1,
-                            filtered_bytes: 0,
-                            unfiltered: false,
-                            retained: None,
-                        },
-                    );
-                    let bytes = scan.image.data.capacity() as u64;
-                    if let Some(image_id) = self.cache_filtered(obj_id, size, scan.image) {
-                        self.emit_image_draw(image_id, transform, false);
-                    } else {
-                        self.warn_image_dropped(bytes);
-                        self.rejected_image_objects.insert(obj_id);
-                    }
+                    self.emit_first_footprint(source_key, transform, scan, intent, None);
                     return;
                 }
                 Ok(None) => {}
@@ -6830,12 +7342,24 @@ impl<'a> ContentInterpreter<'a> {
         }
         // A soft mask's `/Matte` is a colour in this space.
         let matte_colorspace = smask_ref.and_then(|_| colorspace.clone());
-        let mut image = match zpdf_image::decode_image_xobject_resolved_with_limits(
+        // On the first decode of a JPX XObject with `with_image_downscale`
+        // active, pass the draw's device-pixel footprint as `target_resolution`
+        // so hayro-jpeg2000 can skip higher wavelet levels. If a later draw on
+        // the same page needs a larger footprint (`image_sources` already has
+        // an entry), decode at full resolution once so the retained source
+        // serves every draw without decoding a third time.
+        let jpx_target = if !embed_type3_inline && !self.image_sources.contains_key(&source_key) {
+            Self::image_device_size(&transform, self.image_downscale_scale)
+        } else {
+            None
+        };
+        let mut decoded = match zpdf_image::decode_image_xobject_for_draw(
             &decoded_data,
             &image_dict,
             self.fill_rgb_u8(),
             colorspace,
             &self.parse_limits,
+            jpx_target,
         ) {
             Ok(img) => img,
             Err(e) => {
@@ -6845,44 +7369,74 @@ impl<'a> ContentInterpreter<'a> {
                 return;
             }
         };
+        // Wavelet reduction is reported against the native codestream, never
+        // the PDF dictionary. The decoder excludes stencils and external masks.
+        if let Some(target) = jpx_target.filter(|_| decoded.is_reduced()) {
+            self.apply_image_transfer(&mut decoded.image);
+            decoded.image = self.fit_image_to_footprint(decoded.image, &transform);
+            self.emit_first_footprint(source_key, transform, decoded, intent, Some(target));
+            return;
+        }
+        let mut image = decoded.image;
 
         // /SMask (soft mask) decodes through the full image path — filters,
         // predictors, any bpc, /Decode — and its gray level becomes the alpha.
         // /Mask as a stream ref is a 1-bpc stencil; /Mask colour-key arrays
         // were already handled inside decode_image_xobject_resolved.
-        if let Some(smask_ref) = smask_ref {
+        //
+        // On the first decode of an XObject, cap finer-mask upsampling at the
+        // draw's device-pixel size. If a later draw on the same page needs a
+        // different mask target (`image_sources` already has an entry), decode at
+        // full mask resolution once. The first capped copy remains available
+        // even if the full source exceeds the cache budget.
+        let mask_ref = stream.dict.get_ref("Mask").ok();
+        let max_mask_size = if (smask_ref.is_some() || mask_ref.is_some())
+            && !embed_type3_inline
+            && !self.image_sources.contains_key(&source_key)
+        {
+            Self::image_device_size(&transform, self.mask_upsample_scale).filter(|&(w, h)| {
+                // The colour layer is the lower bound on the intermediate
+                // size. If it would be filtered again, fold at full resolution.
+                self.samples_mask_directly(&transform, (w.max(image.width), h.max(image.height)))
+            })
+        } else {
+            None
+        };
+        let mask_cap = if let Some(smask_ref) = smask_ref {
             fold_soft_mask(
                 &mut image,
                 smask_ref,
                 matte_colorspace.as_ref(),
                 file,
                 &self.parse_limits,
+                max_mask_size,
                 &mut self.stats.diagnostics,
-            );
-        } else if let Ok(mask_ref) = stream.dict.get_ref("Mask") {
+            )
+        } else if let Some(mask_ref) = mask_ref {
             fold_stencil_mask(
                 &mut image,
                 mask_ref,
                 file,
                 &self.parse_limits,
+                max_mask_size,
                 &mut self.stats.diagnostics,
-            );
-        }
+            )
+        } else {
+            None
+        };
+
+        self.apply_image_transfer(&mut image);
 
         if embed_type3_inline {
             let is_mask = image.is_image_mask;
             let (src_w, src_h) = (image.width, image.height);
-            if is_mask {
-                self.image_mask_sizes.insert(obj_id, (src_w, src_h));
-            } else {
-                self.type3_inline_xobject_sizes
-                    .insert(obj_id, (src_w, src_h));
-            }
+            self.type3_inline_xobject_sizes
+                .insert(obj_id, (src_w, src_h, is_mask));
             let footprint = self.image_footprint(&transform, src_w, src_h);
-            let color_key = is_mask.then(|| self.fill_rgb_u8());
+            let color = self.type3_image_color_key(is_mask, None, intent);
             if let Some(inline) = self.emit_draw_inline_image(image) {
                 self.type3_inline_xobject_cache
-                    .insert((obj_id, color_key, footprint), inline);
+                    .insert((obj_id, color, footprint), inline);
             } else {
                 self.type3_rejected_xobject_footprints
                     .insert((obj_id, footprint));
@@ -6891,14 +7445,14 @@ impl<'a> ContentInterpreter<'a> {
         }
 
         // `/ImageMask` stencils bake in the fill colour, so they are cached
-        // per colour, apart from the stateless images below.
+        // per colour, apart from the colour images below.
         if image.is_image_mask {
             self.image_mask_sizes
                 .insert(obj_id, (image.width, image.height));
             let image = self.fit_image_to_footprint(image, &transform);
             let key = (obj_id, self.fill_rgb_u8(), image.width, image.height);
             let Some(image_id) = self.admit_image(image) else {
-                self.rejected_image_objects.insert(obj_id);
+                self.rejected_image_objects.insert(source_key);
                 return;
             };
             self.image_mask_cache.insert(key, image_id);
@@ -6906,11 +7460,48 @@ impl<'a> ContentInterpreter<'a> {
             return;
         }
         // Insert once and remember the id so repeat draws skip the decode above.
-        let Some(image_id) = self.store_decoded_image(obj_id, image, &transform, intent) else {
-            self.rejected_image_objects.insert(obj_id);
+        let Some(image_id) =
+            self.store_decoded_image(&source_key, image, &transform, intent, mask_cap)
+        else {
+            self.rejected_image_objects.insert(source_key);
             return;
         };
         self.emit_image_draw(image_id, transform, false);
+    }
+
+    /// Keep the original dimensions for all future lookups. A JPX wavelet
+    /// level is a filtered copy, even if it needed no further box filtering.
+    fn emit_first_footprint(
+        &mut self,
+        source_key: ImageSourceKey,
+        transform: Matrix,
+        scan: zpdf_image::FootprintScan,
+        intent: zpdf_color::RenderIntent,
+        reduced_footprint: Option<(u32, u32)>,
+    ) {
+        let key = reduced_footprint.unwrap_or((scan.image.width, scan.image.height));
+        self.image_sources.insert(
+            source_key.clone(),
+            ImageSource {
+                width: scan.source_width,
+                height: scan.source_height,
+                bytes: rgba_bytes((scan.source_width, scan.source_height)),
+                intent,
+                decodes: 1,
+                filtered_bytes: 0,
+                unfiltered: false,
+                initial_copy: reduced_footprint
+                    .map(|requested| InitialImageCopy::Jpx { requested }),
+                retained: None,
+            },
+        );
+        let bytes = scan.image.data.capacity() as u64;
+        if let Some(image_id) = self.cache_filtered(&source_key, key, scan.image) {
+            self.emit_image_draw(image_id, transform, false);
+        } else {
+            self.warn_image_dropped(bytes);
+            self.rejected_image_objects.insert(source_key);
+        }
     }
 
     /// The size an image of `width`×`height` samples is stored at for a draw
@@ -6951,18 +7542,81 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
+    /// Device-pixel extent of a unit-square image at the caller's scale.
+    /// Image downscaling and mask upsampling can be enabled independently.
+    fn image_device_size(transform: &Matrix, scale: f32) -> Option<(u32, u32)> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
+        let s = f64::from(scale);
+        let dev_w = (transform.a.hypot(transform.b) * s).ceil();
+        let dev_h = (transform.c.hypot(transform.d) * s).ceil();
+        if !dev_w.is_finite() || !dev_h.is_finite() || dev_w <= 0.0 || dev_h <= 0.0 {
+            return None;
+        }
+        Some((
+            dev_w.clamp(1.0, u32::MAX as f64) as u32,
+            dev_h.clamp(1.0, u32::MAX as f64) as u32,
+        ))
+    }
+
+    /// Never box-filter a mask twice, whether the filter would run in the
+    /// interpreter or in the CPU backend at the requested render scale.
+    fn samples_mask_directly(&self, transform: &Matrix, size: (u32, u32)) -> bool {
+        let direct =
+            |scale| zpdf_image::box_filter_size(transform, scale, size.0, size.1).is_none();
+        direct(self.mask_upsample_scale)
+            && (self.image_downscale_scale <= 0.0
+                || self.image_downscale_scale == self.mask_upsample_scale
+                || direct(self.image_downscale_scale))
+    }
+
     /// The cached copy of an image XObject this draw can use: its footprint,
     /// or the source once the source is in the image cache.
-    fn stored_image(&self, obj_id: ObjectId, transform: &Matrix) -> Option<zpdf_image::ImageId> {
-        let source = self.image_sources.get(&obj_id)?;
+    fn stored_image(
+        &self,
+        key: &ImageSourceKey,
+        transform: &Matrix,
+    ) -> Option<zpdf_image::ImageId> {
+        let source = self.image_sources.get(key)?;
+        // At exactly half scale the CPU's box filter uses the full source,
+        // but JPX can decode one level down. Look up its request separately.
+        if let Some(InitialImageCopy::Jpx { requested: (w, h) }) = source.initial_copy {
+            if let Some(needed) = Self::image_device_size(transform, self.image_downscale_scale) {
+                let &id = self.image_obj_cache.get(&(key.clone(), w, h))?;
+                // The wavelet level covers nearby sizes until the full source
+                // is available. If the source didn't fit after promotion, this
+                // copy can still serve those draws without a third decode.
+                if needed == (w, h)
+                    || (!source.unfiltered
+                        && source.retained.is_none()
+                        && self.image_cache.as_deref()?.get(id).is_some_and(|image| {
+                            needed.0 <= image.width && needed.1 <= image.height
+                        }))
+                {
+                    return Some(id);
+                }
+            }
+        } else if let Some(InitialImageCopy::CappedMask {
+            cap,
+            size,
+            image_id,
+        }) = source.initial_copy
+        {
+            if cap.target_size(Self::image_device_size(transform, self.mask_upsample_scale)) == size
+                && self.samples_mask_directly(transform, size)
+            {
+                return Some(image_id);
+            }
+        }
         let (width, height) = self.image_footprint(transform, source.width, source.height);
-        if let Some(&image_id) = self.image_obj_cache.get(&(obj_id, width, height)) {
+        if let Some(&image_id) = self.image_obj_cache.get(&(key.clone(), width, height)) {
             return Some(image_id);
         }
         if source.unfiltered {
             return self
                 .image_obj_cache
-                .get(&(obj_id, source.width, source.height))
+                .get(&(key.clone(), source.width, source.height))
                 .copied();
         }
         None
@@ -6974,23 +7628,52 @@ impl<'a> ContentInterpreter<'a> {
     /// limit has room for both, else cached unfiltered when that fits.
     fn store_decoded_image(
         &mut self,
-        obj_id: ObjectId,
+        key: &ImageSourceKey,
         image: zpdf_image::DecodedImage,
         transform: &Matrix,
         intent: zpdf_color::RenderIntent,
+        mask_cap: Option<MaskUpsampleCap>,
     ) -> Option<zpdf_image::ImageId> {
         let (width, height) = (image.width, image.height);
         let bytes = u64::try_from(image.data.capacity()).unwrap_or(u64::MAX);
+        if let Some(cap) = mask_cap {
+            // As for a scan decoded at its footprint, record the full source
+            // dimensions immediately and charge this copy once. Folding at a
+            // cap can give different pixels from filtering to the same size.
+            let image_id = self.admit_image(image)?;
+            let full = cap.target_size(None);
+            self.image_sources.insert(
+                key.clone(),
+                ImageSource {
+                    width: full.0,
+                    height: full.1,
+                    bytes: rgba_bytes(full),
+                    intent,
+                    decodes: 1,
+                    filtered_bytes: bytes,
+                    unfiltered: false,
+                    initial_copy: Some(InitialImageCopy::CappedMask {
+                        cap,
+                        size: (width, height),
+                        image_id,
+                    }),
+                    retained: None,
+                },
+            );
+            return Some(image_id);
+        }
         // Decoding is deterministic; a different size means the earlier
         // entry no longer describes this stream.
-        let (decodes, filtered_bytes) = match self.image_sources.get(&obj_id) {
-            Some(source) if (source.width, source.height) == (width, height) => {
-                (source.decodes.saturating_add(1), source.filtered_bytes)
-            }
-            _ => (1, 0),
+        let (decodes, filtered_bytes, initial_copy) = match self.image_sources.get(key) {
+            Some(source) if (source.width, source.height) == (width, height) => (
+                source.decodes.saturating_add(1),
+                source.filtered_bytes,
+                source.initial_copy,
+            ),
+            _ => (1, 0, None),
         };
         self.image_sources.insert(
-            obj_id,
+            key.clone(),
             ImageSource {
                 width,
                 height,
@@ -6999,6 +7682,7 @@ impl<'a> ContentInterpreter<'a> {
                 decodes,
                 filtered_bytes,
                 unfiltered: false,
+                initial_copy,
                 retained: None,
             },
         );
@@ -7006,12 +7690,12 @@ impl<'a> ContentInterpreter<'a> {
         if size == (width, height) || filtered_bytes.saturating_add(rgba_bytes(size)) > bytes {
             // An unminified draw, or the object's filtered copies would
             // outgrow its source: cache the source itself.
-            return self.cache_unfiltered(obj_id, image);
+            return self.cache_unfiltered(key, image);
         }
         let filtered = zpdf_image::box_downscale(&image, size.0, size.1);
         let filtered_len = u64::try_from(filtered.data.capacity()).unwrap_or(u64::MAX);
         if decodes == 1 {
-            let image_id = self.cache_filtered(obj_id, size, filtered);
+            let image_id = self.cache_filtered(key, size, filtered);
             if image_id.is_none() {
                 self.warn_image_dropped(filtered_len);
             }
@@ -7019,20 +7703,20 @@ impl<'a> ContentInterpreter<'a> {
         }
         if self.image_room(filtered_len.saturating_add(bytes)) {
             self.retained_image_bytes = self.retained_image_bytes.saturating_add(bytes);
-            if let Some(source) = self.image_sources.get_mut(&obj_id) {
+            if let Some(source) = self.image_sources.get_mut(key) {
                 source.retained = Some(image);
             }
             return self
-                .cache_filtered(obj_id, size, filtered)
-                .or_else(|| self.cache_retained(obj_id));
+                .cache_filtered(key, size, filtered)
+                .or_else(|| self.cache_retained(key));
         }
         // No room to keep the source beside a filtered copy: cache it
         // unfiltered if it fits, else keep just this footprint. Later sizes
         // are then skipped rather than decoded a third time.
         if self.image_room(bytes) {
-            return self.cache_unfiltered(obj_id, image);
+            return self.cache_unfiltered(key, image);
         }
-        let image_id = self.cache_filtered(obj_id, size, filtered);
+        let image_id = self.cache_filtered(key, size, filtered);
         if image_id.is_none() {
             self.warn_image_dropped(filtered_len);
         }
@@ -7040,8 +7724,8 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     /// Store this draw's footprint from the object's retained source.
-    fn store_from_retained(&mut self, obj_id: ObjectId, transform: &Matrix) -> Stored {
-        let Some(source) = self.image_sources.get(&obj_id) else {
+    fn store_from_retained(&mut self, key: &ImageSourceKey, transform: &Matrix) -> Stored {
+        let Some(source) = self.image_sources.get(key) else {
             return Stored::NeedsDecode;
         };
         let Some(pixels) = &source.retained else {
@@ -7049,7 +7733,8 @@ impl<'a> ContentInterpreter<'a> {
                 // After its second decode the source fit the byte limit
                 // neither retained nor cached: draw only the cached sizes.
                 tracing::warn!(
-                    "image {obj_id:?}: no room to keep the source for another size; skipping draw"
+                    "image {:?}: no room to keep the source for another size; skipping draw",
+                    key.0
                 );
                 self.stats.diagnostics.resource_limit_reached = true;
                 return Stored::Skipped;
@@ -7060,14 +7745,14 @@ impl<'a> ContentInterpreter<'a> {
         let size = self.image_footprint(transform, full.0, full.1);
         if size != full && source.filtered_bytes.saturating_add(rgba_bytes(size)) <= source.bytes {
             let filtered = zpdf_image::box_downscale(pixels, size.0, size.1);
-            if let Some(image_id) = self.cache_filtered(obj_id, size, filtered) {
+            if let Some(image_id) = self.cache_filtered(key, size, filtered) {
                 return Stored::Image(image_id);
             }
         }
         // An unminified draw, filtered copies that would outgrow the source,
         // or no room for another copy: from now on the object draws its
         // source, which the CPU backend filters on draw.
-        match self.cache_retained(obj_id) {
+        match self.cache_retained(key) {
             Some(image_id) => Stored::Image(image_id),
             None => Stored::Skipped,
         }
@@ -7076,44 +7761,44 @@ impl<'a> ContentInterpreter<'a> {
     /// Admit a filtered copy of an image XObject.
     fn cache_filtered(
         &mut self,
-        obj_id: ObjectId,
+        key: &ImageSourceKey,
         size: (u32, u32),
         filtered: zpdf_image::DecodedImage,
     ) -> Option<zpdf_image::ImageId> {
         let bytes = u64::try_from(filtered.data.capacity()).unwrap_or(u64::MAX);
         let image_id = self.insert_image(filtered)?;
-        if let Some(source) = self.image_sources.get_mut(&obj_id) {
+        if let Some(source) = self.image_sources.get_mut(key) {
             source.filtered_bytes = source.filtered_bytes.saturating_add(bytes);
         }
         self.image_obj_cache
-            .insert((obj_id, size.0, size.1), image_id);
+            .insert((key.clone(), size.0, size.1), image_id);
         Some(image_id)
     }
 
     /// Move the retained source into the image cache. Its bytes were already
     /// counted against the limit, so only an exhausted id space can fail.
-    fn cache_retained(&mut self, obj_id: ObjectId) -> Option<zpdf_image::ImageId> {
-        let image = self.image_sources.get_mut(&obj_id)?.retained.take()?;
+    fn cache_retained(&mut self, key: &ImageSourceKey) -> Option<zpdf_image::ImageId> {
+        let image = self.image_sources.get_mut(key)?.retained.take()?;
         self.retained_image_bytes = self
             .retained_image_bytes
             .saturating_sub(u64::try_from(image.data.capacity()).unwrap_or(u64::MAX));
-        self.cache_unfiltered(obj_id, image)
+        self.cache_unfiltered(key, image)
     }
 
     /// Cache the source; later draws of the object without a cached
     /// footprint use it.
     fn cache_unfiltered(
         &mut self,
-        obj_id: ObjectId,
+        key: &ImageSourceKey,
         image: zpdf_image::DecodedImage,
     ) -> Option<zpdf_image::ImageId> {
         let size = (image.width, image.height);
         let image_id = self.admit_image(image)?;
-        if let Some(source) = self.image_sources.get_mut(&obj_id) {
+        if let Some(source) = self.image_sources.get_mut(key) {
             source.unfiltered = true;
         }
         self.image_obj_cache
-            .insert((obj_id, size.0, size.1), image_id);
+            .insert((key.clone(), size.0, size.1), image_id);
         Some(image_id)
     }
 
@@ -7128,16 +7813,23 @@ impl<'a> ContentInterpreter<'a> {
         true
     }
 
-    /// Whether `bytes` more decoded pixels fit the image byte limit beside
-    /// the cache and the retained sources.
+    /// The cache shares its allowance with retained sources and inline images.
+    fn image_cache_limit(&self) -> u64 {
+        self.max_image_cache_bytes
+            .saturating_sub(self.retained_image_bytes)
+            .saturating_sub(self.type3_inline_fallback_bytes)
+    }
+
+    fn remaining_image_bytes(&self) -> u64 {
+        self.image_cache_limit().saturating_sub(
+            self.image_cache
+                .as_ref()
+                .map_or(0, |cache| cache.bytes_used()),
+        )
+    }
+
     fn image_room(&self, bytes: u64) -> bool {
-        self.image_cache
-            .as_ref()
-            .map_or(0, |cache| cache.bytes_used())
-            .saturating_add(self.retained_image_bytes)
-            .saturating_add(self.type3_inline_fallback_bytes)
-            .saturating_add(bytes)
-            <= self.max_image_cache_bytes
+        bytes <= self.remaining_image_bytes()
     }
 
     /// Paint an `/ImageMask true` stencil with the active fill pattern by
@@ -7270,6 +7962,18 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
+    fn track_type3_image_paint(&mut self, is_image_mask: bool) {
+        if !self.active_type3_glyphs.is_empty()
+            && (!is_image_mask
+                || self.current.fill_pattern.is_some()
+                || self
+                    .type3_caller_fill
+                    .is_some_and(|caller| !colors_close(self.effective_fill_color(), caller)))
+        {
+            self.type3_local_image_paint = true;
+        }
+    }
+
     fn emit_image_draw(
         &mut self,
         image_id: zpdf_image::ImageId,
@@ -7293,15 +7997,7 @@ impl<'a> ContentInterpreter<'a> {
         is_image_mask: bool,
         alpha: f32,
     ) {
-        if !self.active_type3_glyphs.is_empty()
-            && (!is_image_mask
-                || self.current.fill_pattern.is_some()
-                || self
-                    .type3_caller_fill
-                    .is_some_and(|caller| !colors_close(self.current.fill_color, caller)))
-        {
-            self.type3_local_image_paint = true;
-        }
+        self.track_type3_image_paint(is_image_mask);
         if is_image_mask {
             if let Some(pat) = self.current.fill_pattern.clone() {
                 let mask_cmd = RenderCommand::DrawImage(ImageDraw {
@@ -7337,15 +8033,7 @@ impl<'a> ContentInterpreter<'a> {
         transform: Matrix,
         alpha: f32,
     ) {
-        if !self.active_type3_glyphs.is_empty()
-            && (!image.is_image_mask
-                || self.current.fill_pattern.is_some()
-                || self
-                    .type3_caller_fill
-                    .is_some_and(|caller| !colors_close(self.current.fill_color, caller)))
-        {
-            self.type3_local_image_paint = true;
-        }
+        self.track_type3_image_paint(image.is_image_mask);
         if image.is_image_mask {
             if let Some(pat) = self.current.fill_pattern.clone() {
                 let mask_cmd = RenderCommand::DrawInlineImage(zpdf_display_list::InlineImageDraw {
@@ -7365,6 +8053,31 @@ impl<'a> ContentInterpreter<'a> {
                 alpha,
             },
         ));
+    }
+
+    fn image_intent(&self, dict: &zpdf_core::PdfDict) -> zpdf_color::RenderIntent {
+        dict.get_name("Intent")
+            .ok()
+            .map(zpdf_color::RenderIntent::from_pdf_name)
+            .unwrap_or(self.current.rendering_intent)
+    }
+
+    fn type3_image_color_key(
+        &self,
+        is_mask: bool,
+        cs_ref: Option<ObjectId>,
+        intent: zpdf_color::RenderIntent,
+    ) -> Type3InlineColorKey {
+        if is_mask {
+            // The effective fill already includes the transfer.
+            Type3InlineColorKey::Mask(self.fill_rgb_u8())
+        } else {
+            Type3InlineColorKey::Color {
+                cs_ref,
+                intent,
+                transfer: self.current.transfer_fn.clone(),
+            }
+        }
     }
 
     fn do_inline_image(&mut self, dict: zpdf_core::PdfDict, data: Vec<u8>) {
@@ -7407,11 +8120,7 @@ impl<'a> ContentInterpreter<'a> {
         if self.image_cache.is_none() && !embed_type3_inline {
             return;
         }
-        let intent = norm
-            .get_name("Intent")
-            .ok()
-            .map(zpdf_color::RenderIntent::from_pdf_name)
-            .unwrap_or(self.current.rendering_intent);
+        let intent = self.image_intent(&norm);
         // Resolve any named non-device `/ColorSpace` resource BEFORE checking
         // the Type 3 inline-image cache so placements inheriting different
         // colour spaces or rendering intents never alias each other's pixels.
@@ -7436,55 +8145,40 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
         }
-        let color_key = if is_mask {
-            Some(Type3InlineColorKey::Mask(self.fill_rgb_u8()))
-        } else {
-            match resolved_named_cs {
-                // Named resource resolved to a concrete indirect object id.
-                Some(Some(cs_id)) => Some(Type3InlineColorKey::Color {
-                    cs_ref: Some(cs_id),
-                    intent,
-                }),
-                // Named resource resolved to an inline object or was missing:
-                // skip cross-placement pixel reuse because enclosing scopes can
-                // bind different inline palettes under the same resource name.
-                Some(None) => None,
-                // Self-contained device/array/absent `/ColorSpace`.
-                None => Some(Type3InlineColorKey::Color {
-                    cs_ref: None,
-                    intent,
-                }),
-            }
-        };
-        let type3_cache_key =
-            if let (Some((font_id, glyph_id, idx)), Some(color_key)) = (type3_slot, color_key) {
-                let w = norm
-                    .get_i64("Width")
-                    .ok()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0);
-                let h = norm
-                    .get_i64("Height")
-                    .ok()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0);
-                let footprint = self.image_footprint(&self.current.ctm, w, h);
-                let key = (font_id, glyph_id, idx, color_key, footprint);
-                if embed_type3_inline {
-                    if let Some(image) = self.type3_inline_fallback_cache.get(&key) {
-                        self.emit_inline_image_draw(std::sync::Arc::clone(image), self.current.ctm);
-                        return;
-                    }
-                } else if let Some(&(image_id, cached_is_mask)) =
-                    self.type3_inline_image_cache.get(&key)
-                {
-                    self.emit_image_draw(image_id, self.current.ctm, cached_is_mask);
+        // A missing or inline named resource may refer to different palettes
+        // across scopes. Only self-contained or indirect spaces are reusable.
+        let type3_cache_key = if let Some((font_id, glyph_id, idx)) =
+            type3_slot.filter(|_| resolved_named_cs != Some(None))
+        {
+            let color_key =
+                self.type3_image_color_key(is_mask, resolved_named_cs.flatten(), intent);
+            let w = norm
+                .get_i64("Width")
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let h = norm
+                .get_i64("Height")
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let footprint = self.image_footprint(&self.current.ctm, w, h);
+            let key = (font_id, glyph_id, idx, color_key, footprint);
+            if embed_type3_inline {
+                if let Some(image) = self.type3_inline_fallback_cache.get(&key) {
+                    self.emit_inline_image_draw(std::sync::Arc::clone(image), self.current.ctm);
                     return;
                 }
-                Some(key)
-            } else {
-                None
-            };
+            } else if let Some(&(image_id, cached_is_mask)) =
+                self.type3_inline_image_cache.get(&key)
+            {
+                self.emit_image_draw(image_id, self.current.ctm, cached_is_mask);
+                return;
+            }
+            Some(key)
+        } else {
+            None
+        };
         let decoded = match zpdf_parser::filters::decode_stream_borrowed_with_limits(
             &data,
             &norm,
@@ -7513,7 +8207,8 @@ impl<'a> ContentInterpreter<'a> {
             colorspace,
             &self.parse_limits,
         ) {
-            Ok(img) => {
+            Ok(mut img) => {
+                self.apply_image_transfer(&mut img);
                 if embed_type3_inline {
                     if let Some(inline) = self.emit_draw_inline_image(img) {
                         if let Some(key) = type3_cache_key {
@@ -7537,7 +8232,7 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Current fill colour as 8-bit RGB, for painting `/ImageMask` stencils.
     fn fill_rgb_u8(&self) -> [u8; 3] {
-        let c = self.current.fill_color;
+        let c = self.effective_fill_color();
         let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         [to_u8(c.r), to_u8(c.g), to_u8(c.b)]
     }
@@ -7627,6 +8322,7 @@ impl<'a> ContentInterpreter<'a> {
                 );
             }
         }
+        self.apply_image_transfer(&mut decoded);
         self.emit_draw_image(decoded);
     }
 
@@ -7811,13 +8507,11 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Admit an image within the byte limit, which retained sources share.
     fn insert_image(&mut self, image: zpdf_image::DecodedImage) -> Option<zpdf_image::ImageId> {
-        let limit = self
-            .max_image_cache_bytes
-            .saturating_sub(self.retained_image_bytes)
-            .saturating_sub(self.type3_inline_fallback_bytes);
+        let limit = self.image_cache_limit();
+        let stencil_ink = image.is_image_mask.then(|| self.fill_rgb_u8());
         self.image_cache
             .as_mut()?
-            .try_insert_with_limit(image, limit)
+            .try_insert_with_stencil_ink(image, limit, stencil_ink)
     }
 
     fn warn_image_dropped(&mut self, bytes: u64) {
@@ -8147,21 +8841,28 @@ impl<'a> ContentInterpreter<'a> {
         form_id: Option<ObjectId>,
         file: &PdfFile,
     ) {
-        let (res_dict, owner) = match form_dict.get("Resources") {
+        match form_dict.get("Resources") {
             Some(PdfObject::Dict(res)) => {
-                (Some(res.clone()), form_id.map(InlineFontOwner::Container))
+                self.load_fonts_from_resources_dict(
+                    res,
+                    form_id.map(InlineFontOwner::Container),
+                    file,
+                );
             }
-            Some(PdfObject::Ref(r)) => (
-                file.resolve(*r)
-                    .ok()
-                    .and_then(|o| o.as_dict().ok().cloned()),
-                Some(InlineFontOwner::ResourcesDict(*r)),
-            ),
-            _ => (None, None),
-        };
-        match res_dict {
-            Some(res) => self.load_fonts_from_resources_dict(&res, owner, file),
-            None => self.form_font_overrides.push(HashMap::new()),
+            Some(PdfObject::Ref(r)) => {
+                if let Ok(obj) = file.resolve_shared(*r) {
+                    if let Ok(res) = obj.as_dict() {
+                        self.load_fonts_from_resources_dict(
+                            res,
+                            Some(InlineFontOwner::ResourcesDict(*r)),
+                            file,
+                        );
+                        return;
+                    }
+                }
+                self.form_font_overrides.push(HashMap::new());
+            }
+            _ => self.form_font_overrides.push(HashMap::new()),
         }
     }
 
@@ -8184,17 +8885,20 @@ impl<'a> ContentInterpreter<'a> {
         owner: Option<InlineFontOwner>,
         file: &PdfFile,
     ) -> Vec<CachedFontBinding> {
-        let fonts_dict = match res_dict.get("Font") {
-            Some(PdfObject::Dict(f)) => Some(f.clone()),
-            Some(PdfObject::Ref(r)) => file
-                .resolve(*r)
-                .ok()
-                .and_then(|o| o.as_dict().ok().cloned()),
-            _ => None,
-        };
-
-        let Some(fonts) = fonts_dict else {
-            return Vec::new();
+        let shared_fonts: std::sync::Arc<PdfObject>;
+        let fonts = match res_dict.get("Font") {
+            Some(PdfObject::Dict(f)) => f,
+            Some(PdfObject::Ref(r)) => {
+                let Ok(obj) = file.resolve_shared(*r) else {
+                    return Vec::new();
+                };
+                shared_fonts = obj;
+                let Ok(f) = shared_fonts.as_dict() else {
+                    return Vec::new();
+                };
+                f
+            }
+            _ => return Vec::new(),
         };
 
         // Build page font ObjectId mapping for collision detection
@@ -9934,7 +10638,7 @@ impl<'a> ContentInterpreter<'a> {
                         && (self.image_cache.is_some() || !self.active_type3_glyphs.is_empty())
                     {
                         if let Some(bounds) = Self::path_bounds(&outline) {
-                            if !self.type3_glyph && def.bbox.is_none() {
+                            if self.can_use_native_gradient() && def.bbox.is_none() {
                                 if let Some(grad) = def.as_gradient_paint(bounds) {
                                     let cmd = RenderCommand::FillPath {
                                         path: outline,
@@ -9943,7 +10647,7 @@ impl<'a> ContentInterpreter<'a> {
                                         alpha: self.current.stroke_alpha,
                                         overprint: None,
                                     };
-                                    self.emit_painted(cmd);
+                                    self.emit_gradient(cmd, None);
                                     return;
                                 }
                             }
@@ -9973,7 +10677,7 @@ impl<'a> ContentInterpreter<'a> {
         let paint = if self.type3_glyph && !self.current.stroke_color_explicit {
             Paint::Inherited
         } else {
-            Paint::Solid(self.current.stroke_color)
+            Paint::Solid(self.effective_stroke_color())
         };
         let cmd = RenderCommand::FillPath {
             path: outline,
@@ -10035,7 +10739,7 @@ impl<'a> ContentInterpreter<'a> {
                         && (self.image_cache.is_some() || !self.active_type3_glyphs.is_empty())
                     {
                         if let Some(bounds) = Self::stroke_region_bounds(&page_path, &style) {
-                            if !self.type3_glyph && def.bbox.is_none() {
+                            if self.can_use_native_gradient() && def.bbox.is_none() {
                                 if let Some(grad) = def.as_gradient_paint(bounds) {
                                     let cmd = RenderCommand::StrokePath {
                                         path: page_path,
@@ -10044,7 +10748,7 @@ impl<'a> ContentInterpreter<'a> {
                                         alpha: self.current.stroke_alpha,
                                         overprint: None,
                                     };
-                                    self.emit_painted(cmd);
+                                    self.emit_gradient(cmd, None);
                                     return;
                                 }
                             }
@@ -10074,7 +10778,7 @@ impl<'a> ContentInterpreter<'a> {
         let paint = if self.type3_glyph && !self.current.stroke_color_explicit {
             Paint::Inherited
         } else {
-            Paint::Solid(self.current.stroke_color)
+            Paint::Solid(self.effective_stroke_color())
         };
         let cmd = RenderCommand::StrokePath {
             path: page_path,
@@ -10163,7 +10867,8 @@ impl<'a> ContentInterpreter<'a> {
                         if let Some(bounds) = Self::path_bounds(&page_path) {
                             // Native gradient fill when no /Background needs to
                             // show outside /BBox and /Extend covers the shape.
-                            if !self.type3_glyph && (def.bbox.is_none() || def.background.is_none())
+                            if self.can_use_native_gradient()
+                                && (def.bbox.is_none() || def.background.is_none())
                             {
                                 let mut target_bounds = bounds;
                                 let mut bbox_clip: Option<Path> = None;
@@ -10195,13 +10900,6 @@ impl<'a> ContentInterpreter<'a> {
                                     return;
                                 }
                                 if let Some(grad) = def.as_gradient_paint(target_bounds) {
-                                    let has_bbox = bbox_clip.is_some();
-                                    if let Some(clip) = bbox_clip {
-                                        self.display_list.push(RenderCommand::PushClip {
-                                            path: clip,
-                                            rule: FillRule::NonZero,
-                                        });
-                                    }
                                     let cmd = RenderCommand::FillPath {
                                         path: page_path,
                                         rule,
@@ -10209,10 +10907,7 @@ impl<'a> ContentInterpreter<'a> {
                                         alpha: self.current.fill_alpha,
                                         overprint: None,
                                     };
-                                    self.emit_painted(cmd);
-                                    if has_bbox {
-                                        self.display_list.push(RenderCommand::PopClip);
-                                    }
+                                    self.emit_gradient(cmd, bbox_clip);
                                     return;
                                 }
                             }
@@ -10252,7 +10947,7 @@ impl<'a> ContentInterpreter<'a> {
         let paint = if self.type3_glyph && !self.current.fill_color_explicit {
             Paint::Inherited
         } else {
-            Paint::Solid(self.current.fill_color)
+            Paint::Solid(self.effective_fill_color())
         };
         let cmd = RenderCommand::FillPath {
             path: page_path,
@@ -10362,10 +11057,14 @@ impl<'a> ContentInterpreter<'a> {
         };
 
         // Compute the effective device scale the CPU backend will use when
-        // rasterizing this cell so image downscaling matches `CpuRenderer`
-        // even when `to_page` scales/rotates/shears pattern space.
-        let cell_downscale_scale = if self.image_downscale_scale > 0.0 {
-            let s = self.image_downscale_scale as f64;
+        // rasterizing this cell so image downscaling and mask-upsample caps
+        // match `CpuRenderer` even when `to_page` scales/rotates/shears
+        // pattern space.
+        let cell_scale_for = |outer_scale: f32| -> f32 {
+            if outer_scale <= 0.0 {
+                return 0.0;
+            }
+            let s = outer_scale as f64;
             let abs_x = def.x_step.abs();
             let abs_y = def.y_step.abs();
             let len_x = (s * to_page.a * abs_x).hypot(s * to_page.b * abs_x);
@@ -10395,9 +11094,9 @@ impl<'a> ContentInterpreter<'a> {
             } else {
                 0.0
             }
-        } else {
-            0.0
         };
+        let cell_downscale_scale = cell_scale_for(self.image_downscale_scale);
+        let cell_mask_upsample_scale = cell_scale_for(self.mask_upsample_scale);
 
         let cell_to_page = self.shading_space_to_page.concat(&to_page);
         let shading_scale = [
@@ -10428,14 +11127,19 @@ impl<'a> ContentInterpreter<'a> {
             cell_state.stroke_cs = ActiveColorSpace::DeviceGray;
         }
         if uncolored {
-            cell_state.fill_color = pattern_color;
-            cell_state.stroke_color = pattern_color;
+            let transferred = self.apply_transfer_color(pattern_color);
+            cell_state.fill_color = transferred;
+            cell_state.stroke_color = transferred;
             cell_state.fill_cs = ActiveColorSpace::DeviceGray;
             cell_state.stroke_cs = ActiveColorSpace::DeviceGray;
-            // Uncolored cell colour is the pattern's base-space tint, not
-            // tracked as a colorant; overprint is off inside the cell.
+            // Uncolored cell colour is the pattern's base-space tint, already
+            // transferred here; keep cell transfer identity so it is not
+            // applied twice.
+            cell_state.transfer_fn = None;
             cell_state.fill_colorant = None;
             cell_state.stroke_colorant = None;
+        } else {
+            cell_state.transfer_fn = self.current.transfer_fn.clone();
         }
         let cell_font_id = self.base_font_id;
 
@@ -10474,8 +11178,10 @@ impl<'a> ContentInterpreter<'a> {
                         .map(f32::to_bits)
                     }),
                     image_downscale: cell_downscale_scale.to_bits(),
+                    mask_upsample_scale: cell_mask_upsample_scale.to_bits(),
                     shading_scale,
                     inherited,
+                    transfer_fn: cell_state.transfer_fn.clone(),
                     resource_scopes: self.form_resource_scopes.clone(),
                     embed_type3_inline_images: self.image_cache.is_none()
                         && !self.active_type3_glyphs.is_empty(),
@@ -10596,6 +11302,8 @@ impl<'a> ContentInterpreter<'a> {
         let saved_soft_mask_cache = std::mem::take(&mut self.soft_mask_cache);
         let saved_image_downscale_scale =
             std::mem::replace(&mut self.image_downscale_scale, cell_downscale_scale);
+        let saved_mask_upsample_scale =
+            std::mem::replace(&mut self.mask_upsample_scale, cell_mask_upsample_scale);
         let entry_depth = self.form_depth;
         let saved_nesting_limit_hit = std::mem::replace(&mut self.nesting_limit_hit, false);
         let fallbacks = self.shading_budget_fallbacks;
@@ -10722,6 +11430,7 @@ impl<'a> ContentInterpreter<'a> {
         self.shading_space_to_page = saved_shading_space_to_page;
         self.soft_mask_cache = saved_soft_mask_cache;
         self.image_downscale_scale = saved_image_downscale_scale;
+        self.mask_upsample_scale = saved_mask_upsample_scale;
         self.pop_form_fonts();
         if pushed_resources {
             self.form_resources.pop();
@@ -10820,7 +11529,9 @@ impl<'a> ContentInterpreter<'a> {
             if self.skip_type3_painting {
                 return;
             }
-            let paint_color = self.current.fill_color;
+            // Verify expanded artwork and publish replacement text in the
+            // same colour space. The glyph still inherits the raw fill.
+            let paint_color = self.effective_fill_color();
             let alpha = self.current.fill_alpha;
             let overprint =
                 self.overprint_descriptor(self.current.fill_overprint, self.current.fill_colorant);
@@ -10837,7 +11548,7 @@ impl<'a> ContentInterpreter<'a> {
             return;
         }
         // GlyphRun is a fill operation. Stroke modes use actual outline paths.
-        let paint_color = self.current.fill_color;
+        let paint_color = self.effective_fill_color();
         self.emit_glyph_run_with_paint(
             font_id,
             font_size,
@@ -10866,7 +11577,7 @@ impl<'a> ContentInterpreter<'a> {
         let fonts_dict = self.resolve_dict_of(res_dict.get("Font")?)?;
         match fonts_dict.get(font_name)? {
             PdfObject::Dict(d) => Some(d.clone()),
-            PdfObject::Ref(r) => file.resolve(*r).ok()?.as_dict().ok().cloned(),
+            PdfObject::Ref(r) => file.resolve_shared(*r).ok()?.as_dict().ok().cloned(),
             _ => None,
         }
     }
@@ -10884,7 +11595,7 @@ impl<'a> ContentInterpreter<'a> {
         let fonts_dict = self.resolve_dict_of(res_dict.get("Font")?)?;
         match fonts_dict.get(font_name)? {
             PdfObject::Dict(d) => Some(d.clone()),
-            PdfObject::Ref(r) => file.resolve(*r).ok()?.as_dict().ok().cloned(),
+            PdfObject::Ref(r) => file.resolve_shared(*r).ok()?.as_dict().ok().cloned(),
             _ => None,
         }
     }
@@ -10987,7 +11698,7 @@ impl<'a> ContentInterpreter<'a> {
                 .cloned();
             let (font_dict, owner_id) = match source {
                 Some(zpdf_font::Type3Source::Object(id)) => (
-                    file.resolve(id)
+                    file.resolve_shared(id)
                         .ok()
                         .and_then(|o| o.as_dict().ok().cloned()),
                     Some(id),
@@ -12993,6 +13704,7 @@ fn resolve_image_metadata(file: &PdfFile, dict: &zpdf_core::PdfDict) -> zpdf_cor
         "Height",
         "BitsPerComponent",
         "ImageMask",
+        "SMaskInData",
         "Decode",
         "ColorSpace",
         // zpdf-image sniffs /Filter (DCT/JPX detection); an indirect filter
@@ -13534,11 +14246,11 @@ fn resolve_image_colorspace(
     if depth > 4 {
         return None;
     }
-    let resolved;
+    let resolved: std::sync::Arc<PdfObject>;
     let cs = match cs? {
         PdfObject::Ref(r) => {
-            resolved = file?.resolve(*r).ok()?;
-            &resolved
+            resolved = file?.resolve_shared(*r).ok()?;
+            &*resolved
         }
         other => other,
     };
@@ -13552,11 +14264,11 @@ fn resolve_image_colorspace(
             match head {
                 "ICCBased" => {
                     let elem = arr.get(1)?;
-                    let profile;
+                    let profile: std::sync::Arc<PdfObject>;
                     let (stream_ref, stream_obj) = match elem {
                         PdfObject::Ref(r) => {
-                            profile = file?.resolve(*r).ok()?;
-                            (Some(*r), &profile)
+                            profile = file?.resolve_shared(*r).ok()?;
+                            (Some(*r), &*profile)
                         }
                         other => (None, other),
                     };
@@ -13625,9 +14337,13 @@ fn resolve_image_colorspace(
                     let n = if head == "Separation" {
                         1
                     } else {
+                        let resolved_names: std::sync::Arc<PdfObject>;
                         let names = match arr.get(1)? {
-                            PdfObject::Ref(r) => file?.resolve(*r).ok()?,
-                            other => other.clone(),
+                            PdfObject::Ref(r) => {
+                                resolved_names = file?.resolve_shared(*r).ok()?;
+                                &*resolved_names
+                            }
+                            other => other,
                         };
                         names.as_array().ok()?.len()
                     };
@@ -13650,9 +14366,13 @@ fn resolve_image_colorspace(
                     })
                 }
                 "CalGray" | "CalRGB" => {
+                    let resolved_params: std::sync::Arc<PdfObject>;
                     let params = match arr.get(1)? {
-                        PdfObject::Ref(r) => file?.resolve(*r).ok()?,
-                        other => other.clone(),
+                        PdfObject::Ref(r) => {
+                            resolved_params = file?.resolve_shared(*r).ok()?;
+                            &*resolved_params
+                        }
+                        other => other,
                     };
                     let params = params.as_dict().ok()?;
                     let mut resolve = |id| file.and_then(|f| f.resolve(id).ok());
@@ -13669,9 +14389,13 @@ fn resolve_image_colorspace(
                     })
                 }
                 "Lab" => {
+                    let resolved_params: std::sync::Arc<PdfObject>;
                     let params = match arr.get(1)? {
-                        PdfObject::Ref(r) => file?.resolve(*r).ok()?,
-                        other => other.clone(),
+                        PdfObject::Ref(r) => {
+                            resolved_params = file?.resolve_shared(*r).ok()?;
+                            &*resolved_params
+                        }
+                        other => other,
                     };
                     Some(zpdf_image::lab_colorspace(params.as_dict().ok()?))
                 }
@@ -13691,14 +14415,14 @@ fn parse_image_function(
 ) -> Option<zpdf_color::PdfFunction> {
     let mut resolve = |id: zpdf_core::ObjectId| {
         let file = file?;
-        let o = file.resolve(id).ok()?;
+        let o = file.resolve_shared(id).ok()?;
         let data = if o.as_stream().is_ok() {
             file.resolve_stream_data(id).ok()
         } else {
             None
         };
         // Streams must hand back their dict, not the stream object.
-        let obj = match &o {
+        let obj = match &*o {
             PdfObject::Stream(s) => PdfObject::Dict(s.dict.clone()),
             other => other.clone(),
         };
@@ -13712,26 +14436,29 @@ fn parse_image_function(
 /// alpha. Failures leave the image opaque rather than dropping it.
 /// `colorspace` is the image's resolved colour space, which a `/Matte` colour
 /// is given in (`None`: inferred from its component count).
+///
+/// Returns the applied cap for cache reuse across draws.
 fn fold_soft_mask(
     image: &mut zpdf_image::DecodedImage,
     smask_ref: zpdf_core::ObjectId,
     colorspace: Option<&zpdf_image::ResolvedColorSpace>,
     file: &PdfFile,
     limits: &ParseLimits,
+    max_size: Option<(u32, u32)>,
     diagnostics: &mut zpdf_core::ProcessingDiagnostics,
-) {
+) -> Option<MaskUpsampleCap> {
     let obj = match file.resolve_shared(smask_ref) {
         Ok(o) => o,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return;
+            return None;
         }
     };
     let stream = match obj.as_stream() {
         Ok(s) => s,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return;
+            return None;
         }
     };
     let data = match file.resolve_stream_data_shared(smask_ref) {
@@ -13739,7 +14466,7 @@ fn fold_soft_mask(
         Err(e) => {
             diagnostics.record_decode_failure(&e);
             tracing::warn!("failed to decode /SMask stream: {e}");
-            return;
+            return None;
         }
     };
     let dict = resolve_image_metadata(file, &stream.dict);
@@ -13753,41 +14480,49 @@ fn fold_soft_mask(
     ) {
         // A `/Matte` mask means the parent's colours were pre-blended with
         // the matte colour.
-        Ok(mask) => zpdf_image::apply_smask_image_with_matte(
-            image,
-            &mask,
-            zpdf_image::smask_matte(&dict).as_deref(),
-            colorspace,
-        ),
+        Ok(mask) => {
+            let matte = zpdf_image::smask_matte(&dict);
+            zpdf_image::apply_smask_image_with_matte_and_max_size(
+                image,
+                &mask,
+                matte.as_deref(),
+                colorspace,
+                max_size,
+            )
+        }
         Err(e) => {
             diagnostics.record_decode_failure(&e);
             tracing::warn!("failed to decode /SMask image: {e}");
+            None
         }
     }
 }
 
 /// Decode a `/Mask` stencil stream (1 bpc; sample 1 = masked out, `/Decode
 /// [1 0]` inverts) and fold it into `image` as premultiplied alpha.
+///
+/// Returns the applied cap for cache reuse across draws.
 fn fold_stencil_mask(
     image: &mut zpdf_image::DecodedImage,
     mask_ref: zpdf_core::ObjectId,
     file: &PdfFile,
     limits: &ParseLimits,
+    max_size: Option<(u32, u32)>,
     diagnostics: &mut zpdf_core::ProcessingDiagnostics,
-) {
+) -> Option<MaskUpsampleCap> {
     let obj = match file.resolve_shared(mask_ref) {
         Ok(o) => o,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return;
+            return None;
         }
     };
     let stream = match obj.as_stream() {
         Ok(s) => s,
-        Err(_) if matches!(*obj, PdfObject::Array(_)) => return,
+        Err(_) if matches!(*obj, PdfObject::Array(_)) => return None,
         Err(e) => {
             diagnostics.record_decode_failure(&e);
-            return;
+            return None;
         }
     };
     let data = match file.resolve_stream_data_shared(mask_ref) {
@@ -13795,7 +14530,7 @@ fn fold_stencil_mask(
         Err(e) => {
             diagnostics.record_decode_failure(&e);
             tracing::warn!("failed to decode /Mask stencil stream: {e}");
-            return;
+            return None;
         }
     };
     let dict = resolve_image_metadata(file, &stream.dict);
@@ -13803,14 +14538,16 @@ fn fold_stencil_mask(
     let height = dict.get_i64("Height").unwrap_or(0) as u32;
     if width == 0 || height == 0 {
         diagnostics.malformed_content = diagnostics.malformed_content.saturating_add(1);
-        return;
+        return None;
     }
     if u64::from(width) * u64::from(height) > limits.max_image_pixels {
         diagnostics.resource_limit_reached = true;
-        return;
+        return None;
     }
     let invert = zpdf_image::mask_decode_inverts(&dict);
-    zpdf_image::apply_stencil_mask_with_limits(image, &data, width, height, invert, limits);
+    zpdf_image::apply_stencil_mask_with_limits_and_max_size(
+        image, &data, width, height, invert, limits, max_size,
+    )
 }
 
 /// Expand the abbreviated keys/values of an inline-image parameter dict to their
@@ -14176,6 +14913,113 @@ mod tests {
         assert!(red.data.chunks(4).any(|px| px == [255, 0, 0, 255]));
     }
 
+    fn sampled_transfer_file() -> PdfFile {
+        single_object_file(&format!(
+            "<< /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [1048576] \
+             /BitsPerSample 8 /Length 1048576 >>\nstream\n{}\nendstream",
+            "A".repeat(1 << 20)
+        ))
+    }
+
+    #[test]
+    fn inline_transfer_reuses_the_referenced_function_within_content_budget() {
+        let file = sampled_transfer_file();
+        let mut resources = ResourceDict::default();
+        let mut gs = PdfDict::new();
+        gs.insert(
+            zpdf_core::PdfName::new("TR"),
+            PdfObject::Ref(ObjectId(1, 0)),
+        );
+        resources.ext_g_state_inline.insert("G".into(), gs);
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_document(&file, &resources);
+        interp.apply_ext_gstate("G");
+        let first = interp.current.transfer_fn.clone().unwrap();
+        let used = interp.content_cache_bytes;
+        for _ in 0..1024 {
+            interp.apply_ext_gstate("G");
+            assert!(std::sync::Arc::ptr_eq(
+                &first.rgb,
+                &interp.current.transfer_fn.as_ref().unwrap().rgb
+            ));
+        }
+        assert!((3 * 256..1024).contains(&used));
+        assert_eq!(interp.content_cache_bytes, used);
+    }
+
+    #[test]
+    fn inline_transfer_distinguishes_tr_and_tr2_for_indirect_default() {
+        let file = single_object_file("/Default");
+        let resources = ResourceDict::default();
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_document(&file, &resources);
+        let reference = PdfObject::Ref(ObjectId(1, 0));
+        for _ in 0..2 {
+            assert_eq!(interp.ext_gstate_transfer(None, &reference, false), None);
+            assert_eq!(
+                interp.ext_gstate_transfer(None, &reference, true),
+                Some(None)
+            );
+        }
+    }
+
+    #[test]
+    fn indirect_transfer_reuses_sampled_tables_and_identity_within_content_budget() {
+        use zpdf_core::{PdfDict, PdfName};
+        let file = sampled_transfer_file();
+        let resources = ResourceDict::default();
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_document(&file, &resources);
+        let mut sampled = PdfDict::new();
+        sampled.insert(PdfName::new("TR"), PdfObject::Ref(ObjectId(1, 0)));
+        let mut reset = PdfDict::new();
+        reset.insert(
+            PdfName::new("TR2"),
+            PdfObject::Name(PdfName::new("Default")),
+        );
+        let (sampled_id, reset_id) = (Some(ObjectId(2, 0)), Some(ObjectId(3, 0)));
+        interp.apply_ext_gstate_dict(&sampled, sampled_id);
+        let first = interp.current.transfer_fn.clone().unwrap();
+        assert_eq!(first.rgb[0][0], b'A');
+        let table_bytes = interp.content_cache_bytes;
+        assert!((3 * 256..1024).contains(&table_bytes));
+        interp.apply_ext_gstate_dict(&reset, reset_id);
+        let used = interp.content_cache_bytes;
+        assert!(used > table_bytes);
+        for _ in 0..1024 {
+            interp.apply_ext_gstate_dict(&sampled, sampled_id);
+            assert!(std::sync::Arc::ptr_eq(
+                &first.rgb,
+                &interp.current.transfer_fn.as_ref().unwrap().rgb
+            ));
+            interp.apply_ext_gstate_dict(&reset, reset_id);
+            assert!(interp.current.transfer_fn.is_none());
+        }
+        assert_eq!(interp.content_cache_bytes, used);
+
+        // A malformed /TR preserves whichever transfer was active on each hit.
+        let mut invalid = PdfDict::new();
+        invalid.insert(PdfName::new("TR"), PdfObject::Name(PdfName::new("Default")));
+        interp.apply_ext_gstate_dict(&invalid, Some(ObjectId(6, 0)));
+        assert!(interp.current.transfer_fn.is_none());
+        interp.apply_ext_gstate_dict(&sampled, sampled_id);
+        interp.apply_ext_gstate_dict(&invalid, Some(ObjectId(6, 0)));
+        assert_eq!(interp.current.transfer_fn.as_ref(), Some(&first));
+
+        // A full cache still allows uncached selections, including resets.
+        interp.content_cache_bytes = MAX_CONTENT_CACHE_BYTES;
+        interp.apply_ext_gstate_dict(&sampled, Some(ObjectId(4, 0)));
+        let uncached = interp.current.transfer_fn.clone().unwrap();
+        interp.apply_ext_gstate_dict(&reset, Some(ObjectId(5, 0)));
+        assert!(interp.current.transfer_fn.is_none());
+        interp.apply_ext_gstate_dict(&sampled, Some(ObjectId(4, 0)));
+        assert!(!std::sync::Arc::ptr_eq(
+            &uncached.rgb,
+            &interp.current.transfer_fn.as_ref().unwrap().rgb
+        ));
+        assert_eq!(interp.content_cache_bytes, MAX_CONTENT_CACHE_BYTES);
+    }
+
     // ---- Image footprints for the CPU backend (`with_image_downscale`) ----
 
     const FOOTPRINT_SOURCE: u32 = 64;
@@ -14253,6 +15097,107 @@ mod tests {
     }
 
     #[test]
+    fn transferred_image_reuses_full_source_at_the_byte_limit() {
+        let (file, id) = footprint_image_file();
+        let resources = ResourceDict::default();
+        let mut cache = ImageCache::new();
+        let mut interp =
+            footprint_interpreter(&file, &resources, &mut cache).with_image_cache_limit(16 << 10);
+        interp.current.transfer_fn =
+            TransferFunctions::from_luts([std::array::from_fn(|i| 255 - i as u8); 3]);
+        for side in [64.0, 16.0] {
+            draw_footprint(&mut interp, &file, id, side);
+        }
+        assert_eq!(drawn_sizes(&interp), [(64, 64); 2]);
+        assert!(!interp.stats.diagnostics.resource_limit_reached);
+        assert_eq!(interp.image_sources.values().next().unwrap().decodes, 1);
+        assert_eq!(cache.bytes_used(), 16 << 10);
+    }
+
+    #[test]
+    fn transferred_image_retains_separate_sources_for_new_footprints() {
+        let (file, id) = footprint_image_file();
+        let resources = ResourceDict::default();
+        let mut cache = ImageCache::new();
+        let mut interp = footprint_interpreter(&file, &resources, &mut cache);
+        let inverted = TransferFunctions::from_luts([std::array::from_fn(|i| 255 - i as u8); 3]);
+        for side in [30.0, 20.0, 10.0] {
+            for transfer in [inverted.clone(), None] {
+                interp.current.transfer_fn = transfer;
+                draw_footprint(&mut interp, &file, id, side);
+            }
+        }
+        assert_eq!(interp.image_sources.len(), 2);
+        assert!(interp
+            .image_sources
+            .values()
+            .all(|s| s.decodes == 2 && s.retained.is_some()));
+        assert_eq!(interp.retained_image_bytes, 2 * (16 << 10));
+        let source = |tr| interp.image_sources[&(id, tr)].retained.as_ref().unwrap();
+        assert_eq!(&source(inverted).data[..4], &[255; 4]);
+        assert_eq!(&source(None).data[..4], &[0, 0, 0, 255]);
+        assert_eq!(
+            drawn_sizes(&interp),
+            [(30, 30), (30, 30), (20, 20), (20, 20), (10, 10), (10, 10)]
+        );
+    }
+
+    #[test]
+    fn wavelet_copy_keeps_its_request_and_actual_cost_after_promotion() {
+        let key = (ObjectId(1, 0), None);
+        let mut cache = ImageCache::new();
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 128.0, 128.0))
+            .with_images(&mut cache)
+            .with_image_downscale(1.0)
+            .with_image_cache_limit(11_000);
+        let pixels = |side: u32| zpdf_image::DecodedImage {
+            width: side,
+            height: side,
+            data: vec![255; (side * side * 4) as usize],
+            has_alpha: false,
+            is_image_mask: false,
+            premultiplied: false,
+        };
+        let intent = zpdf_color::RenderIntent::default();
+        let first = Matrix::scale(20.0, 20.0);
+        interp.emit_first_footprint(
+            key.clone(),
+            first,
+            zpdf_image::FootprintScan {
+                image: pixels(32),
+                source_width: 128,
+                source_height: 128,
+            },
+            intent,
+            Some((20, 20)),
+        );
+        let initial = interp.stored_image(&key, &first).unwrap();
+        assert_eq!(
+            interp.stored_image(&key, &Matrix::scale(25.0, 25.0)),
+            Some(initial)
+        );
+        let larger = Matrix::scale(40.0, 40.0);
+        assert_eq!(interp.stored_image(&key, &larger), None);
+        interp
+            .store_decoded_image(&key, pixels(128), &larger, intent, None)
+            .unwrap();
+        let source = &interp.image_sources[&key];
+        assert_eq!(source.decodes, 2);
+        assert!(source.retained.is_none());
+        assert_eq!(source.filtered_bytes, (32 * 32 + 40 * 40) * 4);
+        assert_eq!(
+            source.filtered_bytes,
+            interp.image_cache.as_deref().unwrap().bytes_used()
+        );
+        assert_eq!(interp.stored_image(&key, &first), Some(initial));
+        assert_eq!(
+            interp.stored_image(&key, &Matrix::scale(25.0, 25.0)),
+            Some(initial)
+        );
+        assert_eq!(interp.stored_image(&key, &Matrix::scale(33.0, 33.0)), None);
+    }
+
+    #[test]
     fn footprints_are_filtered_from_the_retained_source() {
         let (file, id) = footprint_image_file();
         let resources = ResourceDict::default();
@@ -14266,7 +15211,7 @@ mod tests {
             drawn_sizes(&interp),
             [(30, 30), (20, 20), (10, 10), (30, 30), (20, 20), (10, 10)],
         );
-        let source = interp.image_sources.get(&id).expect("source entry");
+        let source = interp.image_sources.get(&(id, None)).expect("source entry");
         assert_eq!(
             source.decodes, 2,
             "the 20pt draw decodes again; 10pt does not"
@@ -14278,7 +15223,7 @@ mod tests {
         assert_eq!(images.len(), 3, "one cached copy per size, no source");
         for side in [30, 20, 10] {
             let copy = images
-                .get(interp.image_obj_cache[&(id, side, side)])
+                .get(interp.image_obj_cache[&((id, None), side, side)])
                 .expect("filtered copy");
             assert_eq!(
                 copy.data,
@@ -14310,7 +15255,7 @@ mod tests {
             [(30, 30), (64, 64), (64, 64), (30, 30)],
             "a larger draw never reuses a smaller copy; new sizes use the cached source"
         );
-        let source = &interp.image_sources[&id];
+        let source = &interp.image_sources[&(id, None)];
         assert_eq!(source.decodes, 2);
         assert!(source.unfiltered && source.retained.is_none());
         assert_eq!(interp.retained_image_bytes, 0);
@@ -14326,7 +15271,7 @@ mod tests {
             draw_footprint(&mut interp, &file, id, side);
         }
         assert_eq!(drawn_sizes(&interp), [(64, 64); 3]);
-        assert_eq!(interp.image_sources[&id].decodes, 1);
+        assert_eq!(interp.image_sources[&(id, None)].decodes, 1);
         assert_eq!(interp.image_cache.as_deref().map(ImageCache::len), Some(1));
     }
 
@@ -14341,7 +15286,7 @@ mod tests {
                 draw_footprint(&mut interp, &file, id, 16.0);
             }
             assert_eq!(drawn_sizes(&interp), [(16, 16); 3]);
-            assert_eq!(interp.image_sources[&id].decodes, 1);
+            assert_eq!(interp.image_sources[&(id, None)].decodes, 1);
         }
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.bytes_used(), 16 * 16 * 4);
@@ -14359,7 +15304,7 @@ mod tests {
             draw_footprint(&mut interp, &file, id, side);
         }
         assert_eq!(drawn_sizes(&interp), [(64, 64); 3]);
-        assert_eq!(interp.image_sources[&id].decodes, 1);
+        assert_eq!(interp.image_sources[&(id, None)].decodes, 1);
         assert_eq!(interp.image_cache.as_deref().map(ImageCache::len), Some(1));
     }
 
@@ -14396,7 +15341,7 @@ mod tests {
             .as_deref()
             .map_or(0, ImageCache::bytes_used);
         assert!(used <= limit);
-        assert_eq!(interp.image_sources[&id].decodes, 2);
+        assert_eq!(interp.image_sources[&(id, None)].decodes, 2);
     }
 
     #[test]
@@ -14410,7 +15355,7 @@ mod tests {
             draw_footprint(&mut interp, &file, id, side as f64);
         }
         assert_eq!(drawn_sizes(&interp).len(), 30);
-        let source = &interp.image_sources[&id];
+        let source = &interp.image_sources[&(id, None)];
         assert!(source.unfiltered, "the source replaced further copies");
         assert!(source.filtered_bytes <= source.bytes);
         let used = interp
@@ -14442,9 +15387,9 @@ mod tests {
             [(10, 10), (20, 20), (10, 10), (20, 20)],
             "new sizes after the second decode are skipped; cached sizes still draw"
         );
-        assert_eq!(interp.image_sources[&id].decodes, 2);
-        assert!(interp.image_sources[&id].retained.is_none());
-        assert!(interp.rejected_image_objects.contains(&id));
+        assert_eq!(interp.image_sources[&(id, None)].decodes, 2);
+        assert!(interp.image_sources[&(id, None)].retained.is_none());
+        assert!(interp.rejected_image_objects.contains(&(id, None)));
     }
 
     #[test]
@@ -14456,7 +15401,7 @@ mod tests {
         draw_footprint(&mut interp, &file, id, 30.0);
         interp.current.rendering_intent = zpdf_color::RenderIntent::Perceptual;
         draw_footprint(&mut interp, &file, id, 20.0);
-        let source = &interp.image_sources[&id];
+        let source = &interp.image_sources[&(id, None)];
         assert_eq!(source.decodes, 2);
         assert_eq!(
             source.intent,
@@ -15548,9 +16493,12 @@ mod tests {
             .unwrap();
         // One calculator would fit at 64², but all three together do not.
         assert!(crate::shading::rasterize(&def, region, 64, 64).is_none());
-        let (w, h) = def.limit_raster_size(region, 64, 64);
+        let (w, h) = def.limit_raster_size(region, 64, 64, || Ok(())).unwrap();
         assert!(w > 0 && w < 64 && h == w);
-        assert_eq!(def.limit_raster_size(region, 2, 2), (2, 2));
+        assert_eq!(
+            def.limit_raster_size(region, 2, 2, || Ok(())).unwrap(),
+            (2, 2)
+        );
         let pixels = crate::shading::rasterize(&def, region, 2, 2).unwrap();
         assert_eq!(&pixels[..4], &[64, 64, 64, 255]);
     }
@@ -16590,6 +17538,115 @@ mod tests {
                 .with_work_timing(true)
                 .interpret_with_stats(content);
             assert_eq!(plain.commands.len(), measured.commands.len());
+        }
+    }
+
+    #[test]
+    fn shading_dimensions_use_only_uncommitted_image_bytes() {
+        let mut images = ImageCache::new();
+        images.insert(zpdf_image::DecodedImage {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+            has_alpha: true,
+            is_image_mask: false,
+            premultiplied: true,
+        });
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_images(&mut images)
+            .with_image_cache_limit(4 + 8 + 12 + 4 * 25 + 3)
+            .with_shading_scale(1.0);
+        interp.retained_image_bytes = 8;
+        interp.type3_inline_fallback_bytes = 12;
+        // Only 25 full pixels fit. A thin raster exercises the final clamp.
+        let thin = Rect::new(0.0, 0.0, 100.0, 1.0);
+        let square = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(
+            interp.shading_raster_layout(thin, None),
+            Some((thin, 25, 1))
+        );
+        assert_eq!(
+            interp.shading_raster_layout(square, None),
+            Some((square, 5, 5))
+        );
+        interp.type3_inline_fallback_bytes += 100;
+        assert_eq!(interp.shading_raster_layout(thin, None), None);
+        assert!(interp.stats.diagnostics.resource_limit_reached);
+    }
+
+    #[test]
+    fn shading_checks_room_for_the_entire_clipped_blend_group() {
+        use zpdf_display_list::GradientStop;
+
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let def = crate::shading::ShadingDef {
+            kind: crate::shading::ShadingKind::Axial {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 10.0,
+                y1: 0.0,
+            },
+            lut: vec![[1.0, 0.0, 0.0]],
+            gradient: None,
+            extend_start: false,
+            extend_end: false,
+            to_page: Matrix::identity(),
+            bbox: Some(rect),
+            background: None,
+        };
+        for (limit, fits) in [(5, false), (6, true)] {
+            let mut images = ImageCache::new();
+            let mut interp = ContentInterpreter::new(rect)
+                .with_images(&mut images)
+                .with_shading_scale(1.0)
+                .with_command_limit(limit);
+            interp.retained_detached_commands = 1;
+            interp.current.blend_mode = BlendMode::Multiply;
+            assert_eq!(interp.emit_shading_image(&def, rect), fits);
+            assert_eq!(interp.command_count(), if fits { 5 } else { 0 });
+            assert_eq!(interp.stats.diagnostics.resource_limit_reached, !fits);
+            assert_eq!(interp.stats.shading_rasters, u64::from(fits));
+        }
+        let mut native = def.clone();
+        native.prepare_gradient(vec![
+            GradientStop {
+                offset: 0.0,
+                color: Color::black(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: Color::white(),
+            },
+        ]);
+        for (limit, fits) in [(5, false), (6, true)] {
+            let mut interp = ContentInterpreter::new(rect).with_command_limit(limit);
+            interp.retained_detached_commands = 1;
+            interp.current.blend_mode = BlendMode::Multiply;
+            // A capacity failure must not retry the paint as a raster.
+            assert!(interp.emit_shading_gradient_in_region(&native, rect, 1.0));
+            assert_eq!(interp.command_count(), if fits { 5 } else { 0 });
+            assert_eq!(interp.stats.diagnostics.resource_limit_reached, !fits);
+        }
+        // A pattern background adds an isolated group around the fill and
+        // clipped image. The cache fits the image but not its optional border.
+        let pattern = crate::shading::ShadingDef {
+            background: Some([0.0, 0.0, 1.0]),
+            ..def
+        };
+        for (limit, fits) in [(5, false), (6, true)] {
+            let mut images = ImageCache::new();
+            let mut interp = ContentInterpreter::new(rect)
+                .with_images(&mut images)
+                .with_image_cache_limit(400)
+                .with_shading_scale(1.0)
+                .with_command_limit(limit);
+            assert_eq!(
+                interp.emit_shading_image_for_pattern(&pattern, rect, 0.5),
+                fits
+            );
+            assert_eq!(interp.command_count(), if fits { 6 } else { 0 });
+            assert_eq!(interp.stats.diagnostics.resource_limit_reached, !fits);
+            assert_eq!(images.bytes_used(), if fits { 400 } else { 0 });
         }
     }
 
@@ -19349,5 +20406,69 @@ mod tests {
         assert!((rules[0].pos - 20.0).abs() < 1e-6);
         assert!((rules[0].start - 40.0).abs() < 1e-6);
         assert!((rules[0].end - 240.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inline_ascii_image_end_preserves_unsupported_operator_and_following_paint() {
+        for (filter, black, white) in [("/AHx", "00>", "FF>"), ("/A85", "!!~>", "rr~>")] {
+            let stream = format!(
+                "BI /W 1 /H 1 /CS /G /BPC 8 /F {filter} ID {black} EI \
+                 vendor_operator 10 10 5 5 re f \
+                 BI /W 1 /H 1 /CS /G /BPC 8 /F {filter} ID {white} EI"
+            );
+            let mut images = ImageCache::new();
+            let (dl, stats) = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+                .with_images(&mut images)
+                .interpret_with_stats(stream.as_bytes());
+            assert_eq!(stats.diagnostics.unsupported_features, 1, "{filter}");
+            assert_eq!(stats.diagnostics.malformed_content, 0);
+            let [RenderCommand::DrawImage(first), RenderCommand::FillPath { .. }, RenderCommand::DrawImage(second)] =
+                dl.commands.as_slice()
+            else {
+                panic!("expected both {filter} images and the intervening rectangle");
+            };
+            assert_eq!(images.get(first.image_id).unwrap().data[0], 0);
+            assert_eq!(images.get(second.image_id).unwrap().data[0], 255);
+        }
+    }
+
+    #[test]
+    fn filtered_flate_inline_image_containing_ei_decodes_complete_pixels() {
+        // Issue #178: a valid zlib stored block encoding the 4 grayscale pixels
+        // [0x20, 0x45, 0x49, 0x20] (" EI ") embeds literal ` EI ` inside the
+        // filtered stream. ContentInterpreter must decode all 4 pixels intact.
+        let flate_payload: &[u8] = &[
+            0x78, 0x01, // zlib header
+            0x01, // BFINAL=1, BTYPE=00 (stored)
+            0x04, 0x00, 0xFB, 0xFF, // LEN=4, NLEN=!4
+            b' ', b'E', b'I', b' ', // 2x2 DeviceGray pixels
+            0x02, 0x05, 0x00, 0xCF, // Adler-32(b" EI ")
+        ];
+        let mut stream = b"q 20 0 0 20 0 0 cm BI /W 2 /H 2 /CS /G /BPC 8 /F /Fl ID ".to_vec();
+        stream.extend_from_slice(flate_payload);
+        stream.extend_from_slice(b" EI Q");
+
+        let mut images = zpdf_image::ImageCache::new();
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_images(&mut images)
+            .interpret(&stream);
+        let img_id = dl
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                RenderCommand::DrawImage(draw) => Some(draw.image_id),
+                _ => None,
+            })
+            .expect("Flate inline image containing ` EI ` must decode without truncating");
+        let decoded = images.get(img_id).expect("decoded inline image in cache");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        let grays: Vec<u8> = decoded
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0])
+            .collect();
+        assert_eq!(grays, vec![0x20, 0x45, 0x49, 0x20]);
     }
 }

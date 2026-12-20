@@ -337,6 +337,11 @@ struct SvgWriter<'a> {
     /// (`MAX_CACHED_OUTLINE_COMMANDS`).
     glyph_outlines: HashMap<(FontId, u16), Option<Rc<GlyphOutline>>>,
     glyph_outline_commands: usize,
+    /// `<path id="g{id}"/>` defs already written for outline glyphs in font
+    /// units (`None` when the glyph has no paintable or finite outline).
+    /// Each repeated draw references the def with `<use>` (mirroring
+    /// `hayro-svg`'s `glyph.rs` deduplication).
+    glyph_defs: HashMap<(FontId, u16), Option<GlyphDef>>,
     /// Type 3 glyph programs, interpreted once each
     /// (`MAX_CACHED_TYPE3_COMMANDS`, `MAX_CACHED_TYPE3_IMAGE_BYTES`).
     type3_glyphs: HashMap<(FontId, u16), Option<Rc<Type3Glyph>>>,
@@ -494,6 +499,25 @@ const MAX_BACKDROP_FANOUT: usize = 32;
 /// on opaque backdrops, 5 on translucent backdrops) instead of retaining one
 /// `<feImage>` buffer per pass inside an SVG `<filter>`.
 const FLAT_BLEND_GROUP_OP_THRESHOLD: usize = 64;
+
+/// A reusable outline and its unclipped font-unit bounds, including curve controls.
+#[derive(Clone, Copy)]
+struct GlyphDef {
+    id: u32,
+    bounds: zpdf_core::Rect,
+}
+
+impl GlyphDef {
+    /// An affine map reaches each coordinate extremum at a corner of the box.
+    fn fits(&self, [a, b, c, d, e, f]: [f64; 6]) -> bool {
+        let r = self.bounds;
+        [r.x0, r.x1].into_iter().all(|x| {
+            [r.y0, r.y1]
+                .into_iter()
+                .all(|y| coord_ok(a * x + c * y + e) && coord_ok(b * x + d * y + f))
+        })
+    }
+}
 
 /// Integer-snapped SVG user-space bounding box clamped to the page viewport.
 #[derive(Clone, Copy, Debug)]
@@ -747,6 +771,7 @@ impl<'a> SvgWriter<'a> {
             tiling_backdrop_cache: HashMap::new(),
             glyph_outlines: HashMap::new(),
             glyph_outline_commands: 0,
+            glyph_defs: HashMap::new(),
             type3_glyphs: HashMap::new(),
             type3_glyph_commands: 0,
             type3_glyph_image_bytes: 0,
@@ -5411,20 +5436,267 @@ impl<'a> SvgWriter<'a> {
         Some((d, bounds))
     }
 
-    /// Outline fonts: all glyphs of the run merge into one nonzero-filled path.
+    /// Outline fonts: emit each distinct glyph outline once into `<defs>` in
+    /// font units and place instances with `<use>`.
     fn emit_outline_run(&mut self, run: &GlyphRun, font: &LoadedFont, color: &Color, opacity: f32) {
-        let Some((d, _)) = self.outline_run_path_data(run, font) else {
+        let upem = font.units_per_em;
+        let font_size = run.font_size as f64;
+        let h_scale = run.h_scale as f64;
+        if !(upem.is_finite() && upem > 0.0)
+            || !font_size.is_finite()
+            || font_size == 0.0
+            || !h_scale.is_finite()
+            || h_scale == 0.0
+            || run.glyphs.is_empty()
+        {
             return;
+        }
+
+        let tm = &run.transform;
+        let s = self.scale;
+        let fs = font_size / upem;
+        let fx = fs * h_scale;
+        let m_run = [
+            tm.a * fx * s,
+            -tm.b * fx * s,
+            tm.c * fs * s,
+            -tm.d * fs * s,
+            (tm.e - self.x0) * s,
+            (self.y1 - tm.f) * s,
+        ];
+
+        // Single-glyph run: one `<use>` with its full matrix avoids an extra `<g>`.
+        if run.glyphs.len() == 1 {
+            if self.check_over_budget() {
+                return;
+            }
+            let glyph = &run.glyphs[0];
+            let Some((def_id, m)) = self.glyph_placement(run, font, glyph, fx, fs) else {
+                return;
+            };
+            let placement = self.placement_attrs();
+            let wrapped = !placement.is_empty();
+            if wrapped {
+                let _ = write!(self.out, "<g{placement}>");
+            }
+            let _ = write!(self.out, "<use href=\"#g{def_id}\" fill=\"");
+            self.out.push_str(&hex_color(color));
+            self.out.push('"');
+            push_opacity(&mut self.out, "fill-opacity", opacity);
+            self.out.push_str(" transform=\"");
+            push_svg_glyph_matrix(&mut self.out, &m);
+            self.out.push_str("\"/>");
+            if wrapped {
+                self.out.push_str("</g>");
+            }
+            self.out.push('\n');
+            return;
+        }
+
+        // Hoist the shared run transform onto `<g>` whenever the run matrix is
+        // valid, linear scale stays <= 2 so 3-decimal font-unit offsets keep
+        // sub-0.001 px accuracy, and every valid-origin glyph fits within
+        // `MAX_COORD` in font units so each `<use>` carries only `x`/`y` (or a
+        // local `scale`).
+        let mut can_hoist =
+            m_run.iter().all(|v| coord_ok(*v)) && m_run[..4].iter().all(|v| v.abs() <= 2.0);
+        if can_hoist {
+            for glyph in &run.glyphs {
+                if self.check_over_budget() {
+                    return;
+                }
+                let (gx, gy) = (glyph.x as f64, glyph.y as f64);
+                let px0 = tm.a * gx + tm.c * gy + tm.e;
+                let py0 = tm.b * gx + tm.d * gy + tm.f;
+                let (sx0, sy0) = self.map(px0, py0);
+                if !coord_ok(sx0) || !coord_ok(sy0) {
+                    // Corrupt glyph origin will be skipped either way.
+                    continue;
+                }
+                if !coord_ok(gx / fx) || !coord_ok(gy / fs) {
+                    can_hoist = false;
+                    break;
+                }
+            }
+        }
+
+        let mut uses = String::new();
+        if can_hoist {
+            for glyph in &run.glyphs {
+                if self.check_over_budget() {
+                    break;
+                }
+                // Check the full placement even though the SVG splits it
+                // between the parent group and the individual use.
+                let Some((def_id, _)) = self.glyph_placement(run, font, glyph, fx, fs) else {
+                    if self.over_budget {
+                        break;
+                    }
+                    continue;
+                };
+                let dx = glyph.x as f64 / fx;
+                let dy = glyph.y as f64 / fs;
+                let kx = glyph.effective_x_scale() as f64;
+                if !coord_ok(dx) || !coord_ok(dy) || !coord_ok(kx) {
+                    continue;
+                }
+                let _ = write!(uses, "<use href=\"#g{def_id}\"");
+                let has_dx = dx.abs() >= 0.0005;
+                let has_dy = dy.abs() >= 0.0005;
+                if (kx - 1.0).abs() <= 1e-6 {
+                    if has_dx {
+                        uses.push_str(" x=\"");
+                        push_num(&mut uses, dx);
+                        uses.push('"');
+                    }
+                    if has_dy {
+                        uses.push_str(" y=\"");
+                        push_num(&mut uses, dy);
+                        uses.push('"');
+                    }
+                } else {
+                    uses.push_str(" transform=\"");
+                    if has_dx || has_dy {
+                        uses.push_str("translate(");
+                        push_pair(&mut uses, dx, dy);
+                        uses.push_str(") ");
+                    }
+                    uses.push_str("scale(");
+                    push_glyph_matrix_num(&mut uses, kx);
+                    uses.push_str(" 1)\"");
+                }
+                uses.push_str("/>\n");
+            }
+            if uses.is_empty() {
+                return;
+            }
+            let placement = self.placement_attrs();
+            let wrapped = !placement.is_empty();
+            if wrapped {
+                let _ = write!(self.out, "<g{placement}>");
+            }
+            self.out.push_str("<g fill=\"");
+            self.out.push_str(&hex_color(color));
+            self.out.push('"');
+            push_opacity(&mut self.out, "fill-opacity", opacity);
+            self.out.push_str(" transform=\"");
+            push_svg_glyph_matrix(&mut self.out, &m_run);
+            self.out.push_str("\">\n");
+            self.out.push_str(&uses);
+            self.out.push_str("</g>");
+            if wrapped {
+                self.out.push_str("</g>");
+            }
+            self.out.push('\n');
+        } else {
+            for glyph in &run.glyphs {
+                if self.check_over_budget() {
+                    break;
+                }
+                let Some((def_id, m)) = self.glyph_placement(run, font, glyph, fx, fs) else {
+                    if self.over_budget {
+                        break;
+                    }
+                    continue;
+                };
+                let _ = write!(uses, "<use href=\"#g{def_id}\" transform=\"");
+                push_svg_glyph_matrix(&mut uses, &m);
+                uses.push_str("\"/>\n");
+            }
+            if uses.is_empty() {
+                return;
+            }
+            let placement = self.placement_attrs();
+            let _ = write!(self.out, "<g{placement} fill=\"");
+            self.out.push_str(&hex_color(color));
+            self.out.push('"');
+            push_opacity(&mut self.out, "fill-opacity", opacity);
+            self.out.push_str(">\n");
+            self.out.push_str(&uses);
+            self.out.push_str("</g>\n");
+        }
+    }
+
+    fn glyph_placement(
+        &mut self,
+        run: &GlyphRun,
+        font: &LoadedFont,
+        glyph: &zpdf_display_list::PositionedGlyph,
+        fx: f64,
+        fs: f64,
+    ) -> Option<(u32, [f64; 6])> {
+        let tm = &run.transform;
+        let s = self.scale;
+        let gx_fx = fx * glyph.effective_x_scale() as f64;
+        let tx0 = glyph.x as f64;
+        let ty0 = glyph.y as f64;
+        let px0 = tm.a * tx0 + tm.c * ty0 + tm.e;
+        let py0 = tm.b * tx0 + tm.d * ty0 + tm.f;
+        let m = [
+            tm.a * gx_fx * s,
+            -tm.b * gx_fx * s,
+            tm.c * fs * s,
+            -tm.d * fs * s,
+            (px0 - self.x0) * s,
+            (self.y1 - py0) * s,
+        ];
+        if !m.iter().all(|v| coord_ok(*v)) {
+            return None;
+        }
+        let def = self.glyph_def(run.font_id, font, glyph.glyph_id)?;
+        // A bad placement must not invalidate the definition for other uses.
+        def.fits(m).then_some((def.id, m))
+    }
+
+    /// Emit `<path id="g{id}" d="..."/>` in raw font units once per
+    /// `(font_id, glyph_id)` into `<defs>`, returning the id and bounds.
+    fn glyph_def(&mut self, font_id: FontId, font: &LoadedFont, glyph_id: u16) -> Option<GlyphDef> {
+        if let Some(&cached) = self.glyph_defs.get(&(font_id, glyph_id)) {
+            return cached;
+        }
+        let Some(outline) = self.glyph_outline(font_id, font, glyph_id) else {
+            self.glyph_defs.insert((font_id, glyph_id), None);
+            return None;
         };
-        self.out.push_str("<path d=\"");
-        self.out.push_str(&d);
-        self.out.push_str("\" fill=\"");
-        self.out.push_str(&hex_color(color));
-        self.out.push('"');
-        push_opacity(&mut self.out, "fill-opacity", opacity);
-        let placement = self.placement_attrs();
-        self.out.push_str(&placement);
-        self.out.push_str("/>\n");
+        let mut d = String::new();
+        let mut bounds = None;
+        for cmd in &outline.commands {
+            if self.check_over_budget() {
+                // Never emit or cache an unfinished glyph def.
+                return None;
+            }
+            let ok = match *cmd {
+                OutlineCommand::MoveTo(x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'M', &[(x, y)])
+                }
+                OutlineCommand::LineTo(x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'L', &[(x, y)])
+                }
+                OutlineCommand::QuadTo(x1, y1, x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'Q', &[(x1, y1), (x, y)])
+                }
+                OutlineCommand::CurveTo(x1, y1, x2, y2, x, y) => {
+                    push_raw_glyph_cmd(&mut d, &mut bounds, 'C', &[(x1, y1), (x2, y2), (x, y)])
+                }
+                OutlineCommand::Close => {
+                    d.push('Z');
+                    true
+                }
+            };
+            if !ok {
+                self.glyph_defs.insert((font_id, glyph_id), None);
+                return None;
+            }
+        }
+        let Some(bounds) = bounds else {
+            self.glyph_defs.insert((font_id, glyph_id), None);
+            return None;
+        };
+        let id = self.fresh_id();
+        let _ = writeln!(self.defs, "<path id=\"g{id}\" d=\"{d}\"/>");
+        let def = GlyphDef { id, bounds };
+        self.glyph_defs.insert((font_id, glyph_id), Some(def));
+        Some(def)
     }
 
     fn type3_glyph_to_page(
@@ -7524,6 +7796,73 @@ fn push_matrix_num(out: &mut String, v: f64) {
     }
 }
 
+/// Format a glyph affine matrix linear entry with up to 9 decimals (or
+/// scientific notation for sub-1e-4 magnitudes) so `font_size / upem` scales
+/// stay sub-pixel accurate even across wide text runs.
+fn push_glyph_matrix_num(out: &mut String, v: f64) {
+    let v = if v == 0.0 { 0.0 } else { v };
+    if v == 0.0 {
+        out.push('0');
+        return;
+    }
+    if v.abs() < 1e-4 {
+        let _ = write!(out, "{v:.8e}");
+        return;
+    }
+    let r = (v * 1_000_000_000.0).round() / 1_000_000_000.0;
+    if r == r.trunc() && r.abs() < 1e15 {
+        let _ = write!(out, "{}", r as i64);
+    } else {
+        let mut s = format!("{r:.9}");
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+        out.push_str(&s);
+    }
+}
+
+fn push_svg_glyph_matrix(out: &mut String, m: &[f64; 6]) {
+    out.push_str("matrix(");
+    for (i, &v) in m[..4].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        push_glyph_matrix_num(out, v);
+    }
+    out.push(' ');
+    push_num(out, m[4]);
+    out.push(' ');
+    push_num(out, m[5]);
+    out.push(')');
+}
+
+fn push_raw_glyph_cmd(
+    d: &mut String,
+    bounds: &mut Option<zpdf_core::Rect>,
+    verb: char,
+    points: &[(f64, f64)],
+) -> bool {
+    d.push(verb);
+    for (i, &(gx, gy)) in points.iter().enumerate() {
+        if i > 0 {
+            d.push(' ');
+        }
+        if !coord_ok(gx) || !coord_ok(gy) {
+            return false;
+        }
+        let r = bounds.get_or_insert_with(|| zpdf_core::Rect::new(gx, gy, gx, gy));
+        r.x0 = r.x0.min(gx);
+        r.y0 = r.y0.min(gy);
+        r.x1 = r.x1.max(gx);
+        r.y1 = r.y1.max(gy);
+        push_pair(d, gx, gy);
+    }
+    true
+}
+
 fn push_pair(out: &mut String, x: f64, y: f64) {
     push_num(out, x);
     out.push(' ');
@@ -7923,6 +8262,139 @@ mod tests {
         }
     }
 
+    fn cache_square_outline(writer: &mut SvgWriter<'_>) {
+        writer.glyph_outlines.insert(
+            (0, 1),
+            Some(Rc::new(GlyphOutline {
+                commands: vec![
+                    OutlineCommand::MoveTo(0.0, 0.0),
+                    OutlineCommand::LineTo(600.0, 0.0),
+                    OutlineCommand::LineTo(600.0, 600.0),
+                    OutlineCommand::LineTo(0.0, 600.0),
+                    OutlineCommand::Close,
+                ],
+                advance_width: 600.0,
+            })),
+        );
+    }
+
+    #[test]
+    fn svg_glyph_use_rejects_oversized_outline_without_poisoning_the_def() {
+        let (fonts, images) = empty_caches();
+        let mut font = LoadedFont::new_placeholder("Square".into());
+        font.units_per_em = 1000.0;
+        let mut writer = SvgWriter::new(
+            page().page_rect,
+            100.0,
+            200.0,
+            &[],
+            &fonts,
+            &images,
+            &SvgOptions::default(),
+        );
+        cache_square_outline(&mut writer);
+        let mut run = one_glyph_run();
+        run.font_size = 1000.0;
+        // The origin, raw points and matrix are all valid, but the transformed
+        // corner reaches 120,000,000 in both the scaled and sheared cases.
+        for tm in [
+            Matrix::scale(200_000.0, 200_000.0),
+            Matrix::new(100_000.0, 0.0, 100_000.0, 1.0, 0.0, 0.0),
+        ] {
+            run.transform = tm;
+            writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+            assert!(
+                !writer.out.contains("<use"),
+                "out-of-range transform {tm:?}"
+            );
+        }
+        run.transform = Matrix::identity();
+        writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+        assert_eq!(writer.defs.matches("<path id=\"g").count(), 1);
+        assert_eq!(writer.out.matches("<use").count(), 1);
+    }
+
+    #[test]
+    fn svg_glyph_use_checks_siblings_with_shared_and_individual_matrices() {
+        let (fonts, images) = empty_caches();
+        let mut font = LoadedFont::new_placeholder("Square".into());
+        font.units_per_em = 1000.0;
+        for scale in [1.0, 4.0] {
+            let mut writer = SvgWriter::new(
+                page().page_rect,
+                100.0,
+                200.0,
+                &[],
+                &fonts,
+                &images,
+                &SvgOptions::default(),
+            );
+            cache_square_outline(&mut writer);
+            let mut run = one_glyph_run();
+            run.font_size = 1000.0;
+            run.transform = Matrix::scale(scale, scale);
+            let valid = run.glyphs[0];
+            // Both the translated outline and the stretched one overflow.
+            // The last glyph lands exactly on the inclusive coordinate limit.
+            run.glyphs = vec![
+                valid,
+                PositionedGlyph {
+                    x: ((MAX_COORD - 200.0) / scale) as f32,
+                    ..valid
+                },
+                PositionedGlyph {
+                    x_scale: 200_000.0,
+                    ..valid
+                },
+                PositionedGlyph {
+                    x: (MAX_COORD / scale - 600.0) as f32,
+                    ..valid
+                },
+            ];
+            writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+            assert_eq!(writer.defs.matches("<path id=\"g").count(), 1);
+            assert_eq!(
+                writer.out.matches("<use").count(),
+                2,
+                "scale {scale}: {}",
+                writer.out
+            );
+            assert!(!writer.out.contains("scale("));
+        }
+    }
+
+    #[test]
+    fn svg_glyph_use_checks_deadline_during_hoist_scan() {
+        let (fonts, images) = empty_caches();
+        let mut font = LoadedFont::new_placeholder("Budget".into());
+        font.units_per_em = 1000.0;
+        let options = SvgOptions {
+            background: None,
+            budget: Some(std::time::Duration::ZERO),
+        };
+        let mut writer = SvgWriter::new(
+            page().page_rect,
+            100.0,
+            200.0,
+            &[],
+            &fonts,
+            &images,
+            &options,
+        );
+        cache_square_outline(&mut writer);
+        let mut run = one_glyph_run();
+        run.glyphs = vec![run.glyphs[0]; 1024];
+        // Simulate expiry after the first clock read. Check 64 must happen
+        // during the scan, before even a single outline is serialized.
+        writer.budget_checks = 1;
+        writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
+        assert!(writer.over_budget);
+        assert_eq!(writer.budget_checks, 64);
+        assert!(writer.glyph_defs.is_empty());
+        assert!(!writer.defs.contains("<path"));
+        assert!(!writer.out.contains("<use"));
+    }
+
     #[test]
     fn outline_and_type3_replay_check_deadlines_inside_one_glyph() {
         let (fonts, images) = empty_caches();
@@ -7958,7 +8430,8 @@ mod tests {
             writer.budget_checks = 62;
             writer.emit_outline_run(&run, &font, &Color::black(), 1.0);
             assert_eq!(writer.over_budget, budget.is_some());
-            assert_eq!(writer.out.contains("<path"), budget.is_none());
+            assert_eq!(writer.out.contains("<use"), budget.is_none());
+            assert_eq!(writer.defs.contains("<path"), budget.is_none());
 
             let mut writer = SvgWriter::new(
                 page().page_rect,
@@ -15603,6 +16076,272 @@ mod tests {
         assert!(
             (wide_w / narrow_w - 4.0).abs() < 0.3,
             "2x vs 0.5x stretched glyphs must have ~4:1 width ratio ({wide_w} vs {narrow_w})"
+        );
+    }
+
+    #[test]
+    fn svg_glyph_use_deduplicates_outlines_and_shrinks_text_heavy_output() {
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            std::sync::Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        // Build a synthetic glyph with a detailed 40-segment curved outline so
+        // the size difference mirrors real serif/sans-serif Latin or CJK fonts.
+        let mut detailed_cmds = Vec::with_capacity(42);
+        detailed_cmds.push(OutlineCommand::MoveTo(500.0, 700.0));
+        for i in 1..=40 {
+            let a0 = (i as f64 - 0.5) * std::f64::consts::TAU / 40.0;
+            let a1 = (i as f64) * std::f64::consts::TAU / 40.0;
+            detailed_cmds.push(OutlineCommand::QuadTo(
+                500.0 + 380.0 * a0.cos(),
+                350.0 + 350.0 * a0.sin(),
+                500.0 + 320.0 * a1.cos(),
+                350.0 + 300.0 * a1.sin(),
+            ));
+        }
+        detailed_cmds.push(OutlineCommand::Close);
+        let detailed = Rc::new(GlyphOutline {
+            commands: detailed_cmds,
+            advance_width: 600.0,
+        });
+
+        // 20 lines x 40 repeated glyphs = 800 instances of 1 glyph outline.
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 420.0, 320.0));
+        for line in 0..20 {
+            let mut glyphs = Vec::with_capacity(40);
+            for col in 0..40 {
+                glyphs.push(PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: col as f32 * 9.5,
+                    y: 0.0,
+                    advance: 9.5,
+                    x_scale: 1.0,
+                });
+            }
+            dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+                font_id,
+                font_size: 12.0,
+                glyphs,
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+                transform: Matrix::translate(16.0, 300.0 - line as f64 * 14.0),
+                h_scale: 1.0,
+            }));
+        }
+
+        // Measure deduplicated SVG vs inlined path data on the detailed outline.
+        let opts = SvgOptions::default();
+        let images = ImageCache::new();
+        let mut writer = SvgWriter::new(
+            dl.page_rect,
+            420.0,
+            320.0,
+            &dl.commands,
+            &fonts,
+            &images,
+            &opts,
+        );
+        writer
+            .glyph_outlines
+            .insert((font_id, gid_a), Some(detailed));
+        let mut inlined_bytes = 0usize;
+        for cmd in &dl.commands {
+            if let RenderCommand::DrawGlyphRun(run) = cmd {
+                let f = fonts.get(run.font_id).expect("font");
+                let (d, _) = writer
+                    .outline_run_path_data(run, f)
+                    .expect("inlined path data");
+                inlined_bytes += d.len() + 32;
+            }
+        }
+        writer.emit_commands(&dl.commands, EmitDepth::default());
+        let dedup_svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 320\"><defs>{}</defs>{}</svg>",
+            writer.defs, writer.out
+        );
+
+        assert_eq!(
+            writer.defs.matches("<path id=\"g").count(),
+            1,
+            "repeated glyph must be defined exactly once in <defs>"
+        );
+        assert_eq!(
+            writer.out.matches("<use href=\"#g").count(),
+            800,
+            "every glyph instance must reference the <defs> glyph with <use>"
+        );
+        assert!(
+            dedup_svg.len() * 10 < inlined_bytes,
+            "deduplicated SVG ({} B) should be >10x smaller than inlined paths ({} B)",
+            dedup_svg.len(),
+            inlined_bytes
+        );
+
+        // Also verify real-font SVG output matches the CPU renderer via resvg.
+        let svg = display_list_to_svg(&dl, &fonts, &images, &opts);
+        assert_eq!(svg.matches("<path id=\"g").count(), 1);
+        assert_eq!(svg.matches("<use href=\"#g").count(), 800);
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid deduplicated SVG");
+        let mut svg_pix = resvg::tiny_skia::Pixmap::new(420, 320).expect("pixmap");
+        svg_pix.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                420.0 / tree.size().width(),
+                320.0 / tree.size().height(),
+            ),
+            &mut svg_pix.as_mut(),
+        );
+        let mut cpu = zpdf_render_cpu::CpuRenderer::new().with_fonts(&fonts);
+        let cpu_page = cpu.render_display_list(&dl, 1.0).expect("cpu render");
+        let mismatched = svg_pix
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu_page.data.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+            })
+            .count();
+        assert!(
+            mismatched < 40,
+            "deduplicated glyph SVG diverged from CPU on {mismatched} pixels"
+        );
+    }
+
+    #[test]
+    fn svg_glyph_use_preserves_clip_blend_and_corrupt_sibling_isolation() {
+        let font_bytes = include_bytes!("../../zpdf-font/tests/fixtures/coverage-primary.ttf");
+        let font = zpdf_font::LoadedFont::new_substitute(
+            zpdf_font::PdfFontType::TrueType,
+            "ZpdfCoveragePrimary".into(),
+            std::sync::Arc::from(font_bytes.as_slice()),
+            0,
+            zpdf_font::CidWidths::new(1000.0),
+        )
+        .expect("substitute font");
+        let gid_a = font.code_to_gid(b'A' as u16).expect("gid A");
+        let mut fonts = FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 200.0, 120.0));
+        // Colored backdrop to verify Multiply blending crosses an active clip.
+        dl.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 200.0, 120.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::rgb(0.2, 0.8, 0.9)),
+            alpha: 1.0,
+            overprint: None,
+        });
+        // Active page-space clip covering only the left half (x = 0..100).
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(0.0, 0.0, 100.0, 120.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            alpha: 1.0,
+            isolated: false,
+            knockout: false,
+            mask: None,
+            bounds: Rect::new(0.0, 0.0, 200.0, 120.0),
+        });
+        // Multi-glyph run spanning across the clip edge, plus one corrupt glyph.
+        dl.push(RenderCommand::DrawGlyphRun(GlyphRun {
+            font_id,
+            font_size: 72.0,
+            glyphs: vec![
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 20.0,
+                    y: 25.0,
+                    advance: 50.0,
+                    x_scale: 1.0,
+                },
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: f32::NAN,
+                    y: 25.0,
+                    advance: 50.0,
+                    x_scale: 1.0,
+                },
+                PositionedGlyph {
+                    glyph_id: gid_a,
+                    code_len: 1,
+                    code: b'A' as u32,
+                    x: 115.0,
+                    y: 25.0,
+                    advance: 50.0,
+                    x_scale: 1.0,
+                },
+            ],
+            paint: Paint::Solid(Color::rgb(0.9, 0.3, 0.2)),
+            alpha: 0.7,
+            overprint: None,
+            transform: Matrix::identity(),
+            h_scale: 1.0,
+        }));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+
+        let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
+        assert_eq!(svg.matches("<path id=\"g").count(), 1);
+        assert_eq!(svg.matches("<use href=\"#g").count(), 2);
+
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
+            .expect("valid clipped blended SVG");
+        let mut svg_pix = resvg::tiny_skia::Pixmap::new(200, 120).expect("pixmap");
+        svg_pix.fill(resvg::tiny_skia::Color::WHITE);
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(
+                200.0 / tree.size().width(),
+                120.0 / tree.size().height(),
+            ),
+            &mut svg_pix.as_mut(),
+        );
+
+        let mut cpu = zpdf_render_cpu::CpuRenderer::new().with_fonts(&fonts);
+        let cpu_page = cpu.render_display_list(&dl, 1.0).expect("cpu render");
+
+        let mismatched = svg_pix
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu_page.data.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+            })
+            .count();
+        assert!(
+            mismatched < 10,
+            "clipped+blended deduplicated glyph SVG diverged from CPU on {mismatched} pixels"
+        );
+        // Right half (x >= 110) must stay pure backdrop cyan, clipped cleanly.
+        let right_idx = ((60 * 200 + 135) * 4) as usize;
+        let px = &svg_pix.data()[right_idx..right_idx + 4];
+        assert!(
+            px[0] < 70 && px[1] > 190 && px[2] > 210,
+            "glyph outside page-space clip leaked into right half: {px:?}"
         );
     }
 

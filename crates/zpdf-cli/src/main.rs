@@ -1424,7 +1424,7 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
     let (args, password) = extract_password(args);
     if args.is_empty() {
         eprintln!(
-            "Usage: zpdf render <file.pdf> [-p <page>] [-o <output.png>] [--dpi <dpi>] [--backend cpu|wgpu] [--stats] [--password <pw>]"
+            "Usage: zpdf render <file.pdf> [-p <page>] [-o <output.png>] [--dpi <dpi>] [--backend cpu|wgpu] [--aliasing-threshold <0..=255>] [--stats] [--password <pw>]"
         );
         process::exit(1);
     }
@@ -1434,6 +1434,7 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
     let mut output = String::from("output.png");
     let mut dpi: f32 = 150.0;
     let mut backend = String::from("cpu");
+    let mut aliasing_threshold: Option<u8> = None;
     let mut stats = false;
 
     let mut i = 1;
@@ -1473,7 +1474,25 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
                     process::exit(2);
                 });
             }
+            "--aliasing-threshold" => {
+                i += 1;
+                aliasing_threshold = Some(
+                    args.get(i)
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or_else(|| {
+                            eprintln!("--aliasing-threshold requires an integer in 0..=255");
+                            process::exit(2);
+                        }),
+                );
+            }
             "--stats" => stats = true,
+            arg if arg.starts_with("--aliasing-threshold=") => {
+                let raw = &arg["--aliasing-threshold=".len()..];
+                aliasing_threshold = Some(raw.parse::<u8>().unwrap_or_else(|_| {
+                    eprintln!("--aliasing-threshold requires an integer in 0..=255");
+                    process::exit(2);
+                }));
+            }
             _ => {}
         }
         i += 1;
@@ -1481,6 +1500,10 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
 
     if !dpi.is_finite() || dpi <= 0.0 {
         eprintln!("--dpi must be a finite number greater than zero");
+        process::exit(2);
+    }
+    if aliasing_threshold.is_some() && backend != "cpu" {
+        eprintln!("--aliasing-threshold is only supported with --backend cpu");
         process::exit(2);
     }
 
@@ -1520,6 +1543,8 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
     let mut options = zpdf::PageInterpretOptions::default();
     options.image_downscale = image_downscale;
     options.clip_elision_scale = image_downscale;
+    options.shading_scale = image_downscale.or(Some(scale));
+    options.mask_upsample_scale = image_downscale.or(Some(scale));
     let zpdf::InterpretedPage {
         stats: interpretation_stats,
         display_list,
@@ -1563,6 +1588,7 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
         "cpu" => {
             let mut renderer = zpdf::cpu::CpuRenderer::new()
                 .with_limits(doc.file().limits())
+                .with_aliasing_threshold(aliasing_threshold)
                 .with_fonts(&font_cache)
                 .with_images(&image_cache);
             let start = std::time::Instant::now();
