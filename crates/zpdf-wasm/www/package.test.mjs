@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
 import * as bindings from "./pkg/zpdf_wasm.js";
+import { showDocument } from "./demo-view.mjs";
 import { sourceFingerprint, artifactFingerprints } from "./package-fingerprint.mjs";
 
 await bindings.default({
@@ -31,6 +32,10 @@ function fixture() {
     `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
     "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [10 35 90 60] /P 3 0 R >>",
   ];
+  return pdfBytes(objects);
+}
+
+function pdfBytes(objects) {
   let out = "%PDF-1.7\n";
   const offsets = [];
   for (const [i, body] of objects.entries()) {
@@ -43,6 +48,32 @@ function fixture() {
   out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   return Buffer.from(out);
 }
+
+test("demo clears the previous page and skips rendering an empty PDF", () => {
+  const pdf = bindings.Pdf.open(pdfBytes([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [] /Count 0 >>",
+  ]));
+  const controls = ["prev", "next", "zoom-in", "zoom-out", "btn-text", "btn-svg"];
+  const elements = {
+    "page-canvas": { width: 120, height: 80, hidden: false },
+    "text-out": { textContent: "HELLO" },
+    sidebar: { classList: { remove() {} } },
+  };
+  const get = id => elements[id] ??= {};
+  try {
+    showDocument(pdf.page_count, get, () => assert.fail("rendered page zero"));
+    assert.deepEqual(get("page-canvas"), { width: 0, height: 0, hidden: true });
+    assert.equal(get("text-out").textContent, "");
+    assert.equal(get("page-label").textContent, "0 / 0");
+    assert.match(get("status").textContent, /empty document/i);
+    for (const id of controls) assert.equal(get(id).disabled, true);
+    let rendered = false;
+    showDocument(1, get, () => { rendered = true; });
+    assert.ok(rendered);
+    for (const id of controls) assert.equal(get(id).disabled, false);
+  } finally { pdf.free(); }
+});
 
 test("packaged exports include editing and font registration", () => {
   for (const name of ["Pdf", "PdfEditor", "PageBitmap", "OptimizeOptions", "optimize", "split_pages"]) {
