@@ -175,7 +175,7 @@ pub struct ContentInterpreter<'a> {
     shading_budget_fallbacks: u64,
     /// Sampled /TR or /TR2 updates with a stable object identity, including resets.
     transfer_cache: HashMap<TransferCacheKey, TransferUpdate>,
-    /// Bytes held by the form, tiling, shading and ExtGState transfer caches.
+    /// Bytes held by form, tiling, shading, colour-space and transfer caches.
     content_cache_bytes: usize,
     /// Soft masks built outside tiling patterns (which reuse masks across
     /// tiles separately), so content that repeats `/GS1 gs` per object builds
@@ -409,7 +409,7 @@ pub struct ContentInterpreter<'a> {
     cmyk_cache: RefCell<Option<CmykCacheEntry>>,
     /// Indirect colour spaces may themselves reference local names. Keep only
     /// the last context for each object to avoid retaining a copy per form.
-    cs_cache: HashMap<ObjectId, (ColorContext, ActiveColorSpace)>,
+    cs_cache: HashMap<ObjectId, CachedColorSpace>,
     /// Maximum operand stack depth (M3 security fix).
     max_operand_stack_depth: usize,
     /// Maximum retained `q` graphics-state depth.
@@ -689,6 +689,12 @@ struct ColorContext {
     intent: zpdf_color::RenderIntent,
 }
 
+struct CachedColorSpace {
+    context: ColorContext,
+    space: ActiveColorSpace,
+    bytes: usize,
+}
+
 /// Cacheable snapshot of the inherited graphics state that affects both
 /// soft-mask `/G` forms and tiling pattern cells (stroke width/cap/join/miter/
 /// dash, fill/stroke colours, overprint, colour space, rendering intent, and
@@ -910,8 +916,8 @@ const DEFAULT_MAX_ANISOTROPIC_STROKE_POINTS: usize = 2_000_000;
 /// commands per call still terminates promptly.
 const DEFAULT_MAX_OPS: u64 = 4_000_000;
 
-/// Page budget shared by decoded forms, patterns, shadings and sampled ExtGState
-/// transfers. Once full, further content is decoded per use.
+/// Page budget shared by decoded forms, patterns, shadings, colour spaces and
+/// sampled ExtGState transfers. Once full, further content is decoded per use.
 const MAX_CONTENT_CACHE_BYTES: usize = 32 << 20;
 
 /// Maximum retained bytes for cached Type 3 font/CharProc `/Resources` scopes
@@ -966,6 +972,53 @@ enum ActiveColorSpace {
 }
 
 impl ActiveColorSpace {
+    /// Charge the whole cached space, including overprint metadata discarded by
+    /// the shading sampler. Shared tables are conservatively counted per entry.
+    fn cache_bytes(&self) -> usize {
+        use std::mem::{size_of, size_of_val};
+        let mut bytes = size_of::<Self>();
+        match self {
+            Self::Indexed { base, lookup, .. } => {
+                bytes = bytes
+                    .saturating_add(base.cache_bytes())
+                    .saturating_add(lookup.len());
+            }
+            Self::Pattern { base: Some(base) } => {
+                bytes = bytes.saturating_add(base.cache_bytes());
+            }
+            Self::Tint {
+                alternate,
+                transform,
+                names,
+                colorants,
+                ..
+            } => {
+                bytes = bytes
+                    .saturating_add(alternate.cache_bytes())
+                    .saturating_add(size_of_val(names.as_ref()));
+                for name in names.iter() {
+                    bytes = bytes.saturating_add(name.capacity());
+                }
+                if let Some(f) = transform {
+                    bytes = bytes
+                        .saturating_add(size_of_val(f.as_ref()))
+                        .saturating_add(f.heap_bytes());
+                }
+                if let Some(maps) = colorants {
+                    bytes = bytes.saturating_add(size_of_val(maps.as_ref()));
+                    for map in maps.iter() {
+                        if let ColorantMap::Spot(spot) = map {
+                            bytes = bytes.saturating_add(spot.cache_bytes());
+                        }
+                    }
+                }
+            }
+            // ICC transforms are already held by the document's ICC cache.
+            _ => {}
+        }
+        bytes
+    }
+
     fn components(&self) -> usize {
         match self {
             Self::DeviceGray | Self::CalGray(_) => 1,
@@ -3483,11 +3536,11 @@ impl<'a> ContentInterpreter<'a> {
 
         // Check cache for indirect refs (common: same ColorSpace object reused)
         let cache_key = if let PdfObject::Ref(r) = obj {
-            if let Some((context, cached)) = self.cs_cache.get(r) {
-                if context.resource_scopes == self.form_resource_scopes
-                    && context.intent == self.current.rendering_intent
+            if let Some(cached) = self.cs_cache.get(r) {
+                if cached.context.resource_scopes == self.form_resource_scopes
+                    && cached.context.intent == self.current.rendering_intent
                 {
-                    return cached.clone();
+                    return cached.space.clone();
                 }
             }
             Some(*r)
@@ -3674,10 +3727,26 @@ impl<'a> ContentInterpreter<'a> {
             _ => ActiveColorSpace::DeviceGray,
         };
 
-        // Cache the result if it came from an indirect reference
+        // Colour spaces can outlive a rejected shading, so budget their tables
+        // independently. Replacing a resource context frees its charge.
         if let Some(key) = cache_key {
-            self.cs_cache
-                .insert(key, (self.color_context(), result.clone()));
+            if let Some(old) = self.cs_cache.remove(&key) {
+                self.content_cache_bytes -= old.bytes;
+            }
+            let bytes = result.cache_bytes().saturating_add(
+                std::mem::size_of::<(ObjectId, ColorContext, usize)>()
+                    + std::mem::size_of_val(self.form_resource_scopes.as_slice()),
+            );
+            if self.reserve_content_cache(bytes) {
+                self.cs_cache.insert(
+                    key,
+                    CachedColorSpace {
+                        context: self.color_context(),
+                        space: result.clone(),
+                        bytes,
+                    },
+                );
+            }
         }
         result
     }
@@ -3803,6 +3872,53 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
+    /// PdfFunction expects direct numbers. Resolve only the flat arrays read
+    /// by sampled and calculator functions, without walking arbitrary objects.
+    fn resolve_function_arrays(&mut self, dict: &mut PdfDict) -> Option<()> {
+        let keys: &[&str] = match dict.get_i64("FunctionType").ok()? {
+            0 => &["Domain", "Range", "Size", "Encode", "Decode"],
+            4 => &["Domain", "Range"],
+            _ => return Some(()),
+        };
+        let file = self.file?;
+        let mut resolve = |id| {
+            file.resolve_shared(id)
+                .inspect_err(|e| self.stats.diagnostics.record_object_failure(id, e))
+                .ok()
+        };
+        for &key in keys {
+            let Some(value) = dict.0.get_mut(key) else {
+                continue;
+            };
+            let shared;
+            let items = if let PdfObject::Ref(id) = value {
+                shared = resolve(*id)?;
+                shared.as_array().ok()?
+            } else {
+                value.as_array().ok()?
+            };
+            // Match PdfFunction's bound before following any element references.
+            if items.len() > 2 * zpdf_color::function::MAX_FUNCTION_COMPONENTS {
+                return None;
+            }
+            if matches!(value, PdfObject::Array(_))
+                && !items.iter().any(|v| matches!(v, PdfObject::Ref(_)))
+            {
+                continue;
+            }
+            let mut numbers = Vec::with_capacity(items.len());
+            for item in items {
+                let n = match item {
+                    PdfObject::Ref(id) => resolve(*id)?.as_f64().ok()?,
+                    _ => item.as_f64().ok()?,
+                };
+                numbers.push(PdfObject::Real(n));
+            }
+            *value = PdfObject::Array(numbers);
+        }
+        Some(())
+    }
+
     /// Parse a PDF function object (with stream data when applicable).
     fn parse_function(&mut self, obj: &PdfObject) -> Option<zpdf_color::PdfFunction> {
         let limit = self.parse_limits.max_decoded_stream_bytes;
@@ -3821,7 +3937,9 @@ impl<'a> ContentInterpreter<'a> {
                         .resolve_stream_data_with_limit(id, limit)
                         .inspect_err(report)
                         .ok()?;
-                    Some((PdfObject::Dict(s.dict.clone()), Some(data)))
+                    let mut dict = s.dict.clone();
+                    self.resolve_function_arrays(&mut dict)?;
+                    Some((PdfObject::Dict(dict), Some(data)))
                 }
                 other => Some((other.clone(), None)),
             }
@@ -13190,21 +13308,20 @@ impl<'a> ContentInterpreter<'a> {
                             bounds.x1.ceil() + 1.0,
                             bounds.y1.ceil() + 1.0,
                         );
-                        let emitted = (def.bbox.is_none() || def.background.is_none())
+                        let gradient = (def.bbox.is_none() || def.background.is_none())
                             && self.emit_shading_gradient_in_region(
                                 &def,
                                 padded,
                                 self.current.fill_alpha,
                             );
-                        if !emitted {
-                            self.emit_shading_image_for_pattern(
+                        let emitted = gradient
+                            || self.emit_shading_image_for_pattern(
                                 &def,
                                 bounds,
                                 self.current.fill_alpha,
                             );
-                        }
                         self.display_list.push(RenderCommand::PopClip);
-                        true
+                        emitted
                     }
                     (Some(PatternPaint::Tiling { def, base_ctm }), Some((clip_path, bounds))) => {
                         if self.oc_suppressed() {
@@ -16170,6 +16287,52 @@ mod tests {
     }
 
     #[test]
+    fn type1_indirect_tints_share_the_content_cache_budget() {
+        // Each colour space parses a fresh table from the same sampled stream.
+        let file = object_file(&[
+            "<< /ShadingType 1 /ColorSpace 3 0 R /Function 5 0 R >>",
+            "<< /ShadingType 1 /ColorSpace 4 0 R /Function 5 0 R >>",
+            "[/Separation /SpotA /DeviceGray 6 0 R]",
+            "[/Separation /SpotB /DeviceGray 6 0 R]",
+            "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1] /Length 7 >>\nstream\n{ pop }\nendstream",
+            &format!(
+                "<< /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [4096] \
+                    /BitsPerSample 8 /Length 4096 >>\nstream\n{}\nendstream",
+                "a".repeat(4096)
+            ),
+        ]);
+        let mut resources = ResourceDict::default();
+        resources.shadings.insert("A".into(), ObjectId(1, 0));
+        resources.shadings.insert("B".into(), ObjectId(2, 0));
+        let mut images = ImageCache::new();
+        let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 1.0, 1.0))
+            .with_document(&file, &resources)
+            .with_images(&mut images);
+        // Allow one table, but no additional cached shading or second table.
+        let before = MAX_CONTENT_CACHE_BYTES - 6144;
+        interp.content_cache_bytes = before;
+        interp.paint_shading_op("A");
+        let after = interp.content_cache_bytes;
+        interp.paint_shading_op("B");
+        interp.paint_shading_op("A");
+        assert_eq!(interp.stats.shading_rasters, 3);
+        assert_eq!(interp.cs_cache.len(), 1);
+        assert!(interp.cs_cache.contains_key(&ObjectId(3, 0)));
+        assert!(interp.shading_cache.is_empty());
+        assert!(after >= before + 4096);
+        assert_eq!(interp.content_cache_bytes, after);
+
+        // Replacing the entry for another rendering intent reuses its budget.
+        interp.current.rendering_intent = zpdf_color::RenderIntent::Perceptual;
+        interp.paint_shading_op("A");
+        assert_eq!(
+            interp.cs_cache[&ObjectId(3, 0)].context,
+            interp.color_context()
+        );
+        assert_eq!(interp.content_cache_bytes, after);
+    }
+
+    #[test]
     fn type1_sample_data_counts_against_both_shading_caches() {
         let file = object_file(&[
             "<< /ShadingType 1 /ColorSpace /DeviceGray /Function 3 0 R >>",
@@ -16331,6 +16494,46 @@ mod tests {
             ..Default::default()
         };
         (file, resources, limits)
+    }
+
+    #[test]
+    fn type1_text_falls_back_to_solid_when_the_image_cache_is_full() {
+        let (file, resources, mut limits) = type1_live_budget_fixture();
+        let mut fonts = FontCache::new();
+        let mut font = zpdf_font::LoadedFont::new_with_data(
+            zpdf_font::PdfFontType::Type0CidType2,
+            "Sub".into(),
+            hex_bytes(FONT_PRESENT_HEX),
+            zpdf_font::CidWidths::new(1000.0),
+        );
+        font.cid_cmap = Some(zpdf_font::cmap::CidCMap::identity(0));
+        fonts.insert("F".into(), font);
+        for bytes in [4096, 0] {
+            limits.max_image_cache_bytes = bytes;
+            let mut images = ImageCache::new();
+            let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+                .with_document(&file, &resources)
+                .with_fonts(&mut fonts)
+                .with_images(&mut images)
+                .with_limits(&limits)
+                .interpret(b"/Pattern cs /A scn BT /F 10 Tf 0 Tr <0003> Tj ET");
+            let commands = dl.commands.as_slice();
+            if bytes == 0 {
+                assert!(matches!(commands, [
+                    RenderCommand::PushClip { .. }, RenderCommand::PopClip,
+                    RenderCommand::DrawGlyphRun(run)
+                ] if matches!(run.paint, Paint::Solid(_)) && run.glyphs.len() == 1));
+            } else {
+                assert!(matches!(
+                    commands,
+                    [
+                        RenderCommand::PushClip { .. },
+                        RenderCommand::DrawImage(_),
+                        RenderCommand::PopClip
+                    ]
+                ));
+            }
+        }
     }
 
     #[test]
