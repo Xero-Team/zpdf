@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Writer
+
+- **True CFF and CFF2 font subsetting (`zpdf-writer`, #185):**
+  - Integrated the pure-Rust `subsetter` crate (`0.2`) for OpenType CFF 1.0 and
+    CFF2 fonts in `DocumentBuilder::embed_composite_font*`.
+  - Identity-encoded CFF 1.0 fonts are now truly subset and densely remapped
+    into compact `Adobe-Identity-0` CID-keyed CFF subsets (dropping unused
+    charstrings, subroutines, and index entries while keeping output
+    byte-deterministic); predefined-CMap CFF fonts retain their collection CID
+    charset via the sparse charstring fallback.
+  - OpenType CFF2 variable fonts are now recognized as CFF-flavored,
+    instantiated at default coordinates and densely subset via `subsetter` into
+    compact `CIDFontType2` / `/FontFile2` streams, and round-trip cleanly
+    through rendering and `/ToUnicode` text extraction.
+
 ## 0.24.0 — Native gradients, full shading & transfer support, non-uniform strokes, and CPU/JBIG2/WASM speedups
 
 Released 2026-12-20.

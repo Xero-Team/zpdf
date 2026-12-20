@@ -101,25 +101,23 @@ fn cid_keyed_cff_writer_keeps_nonidentity_charset() {
         fixtures::CID_CFF.to_vec(),
         zpdf_font::CidWidths::new(1000.0),
     );
+    let expected_orig_cids = [7u16, 400, 655];
     let mut seen = Vec::new();
     for command in &setup.dl.commands {
         if let zpdf::display_list::RenderCommand::DrawGlyphRun(run) = command {
             let font = setup.font_cache.get(run.font_id).unwrap();
             assert!(!font.is_substitute);
-            for glyph in &run.glyphs {
+            for (glyph, &orig_cid) in run.glyphs.iter().zip(&expected_orig_cids) {
                 seen.push(glyph.glyph_id);
                 assert_eq!(
                     format!("{:?}", font.glyph_outline(glyph.glyph_id).unwrap().commands),
-                    format!(
-                        "{:?}",
-                        original.glyph_outline(glyph.glyph_id).unwrap().commands
-                    )
+                    format!("{:?}", original.glyph_outline(orig_cid).unwrap().commands)
                 );
                 assert_eq!(glyph.advance, 10.0);
             }
         }
     }
-    assert_eq!(seen, [7, 400, 655]);
+    assert_eq!(seen, [1, 2, 3]);
 }
 
 #[test]

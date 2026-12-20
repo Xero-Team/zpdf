@@ -24,7 +24,67 @@
 //! which keeps them private over there; the writer keeps its own copy so it
 //! can mutate and stays self-contained.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// Output of true CFF / CFF2 subsetting via the `subsetter` crate.
+pub(crate) struct RemappedCffSubset {
+    /// Subsetted OpenType bytes (`OTTO` CFF1 with `Adobe-Identity-0` CID
+    /// mapping, or a TrueType `glyf`/`loca` sfnt when a CFF2 variable font is
+    /// instantiated at its default coordinates).
+    pub data: Vec<u8>,
+    /// Output PDF font program flavor (`OpenTypeCff` for CFF1; `TrueType` for
+    /// CFF2 converted to `glyf` outlines by `subsetter`).
+    pub output_program: crate::builder::FontProgram,
+    /// Deterministic mapping from original GID to remapped subset GID (which
+    /// equals the CID under `Identity-H`/`Identity-V`). Always maps `0 -> 0`.
+    pub old_to_new: HashMap<u16, u16>,
+}
+
+/// Truly subset an OpenType CFF or CFF2 font using the pure-Rust `subsetter`
+/// crate, densely remapping kept glyphs in ascending original-GID order for
+/// byte-deterministic output.
+///
+/// - CFF 1.0 (`CFF ` table) produces a compact CID-keyed `Adobe-Identity-0`
+///   OpenType CFF font (`FontProgram::OpenTypeCff`).
+/// - CFF2 (`CFF2` table) instantiates the default variation coordinates and
+///   emits a compact TrueType `glyf`/`loca` font (`FontProgram::TrueType`).
+/// - Returns `None` if the input lacks `CFF `/`CFF2` tables or `subsetter`
+///   cannot subset it (callers fall back to [`subset_cff`] or the full font).
+pub(crate) fn subset_cff_remapped(font: &[u8], keep: &HashSet<u16>) -> Option<RemappedCffSubset> {
+    let is_cff2 = find_cff2_table(font).is_some();
+    if !is_cff2 && find_cff_table(font).is_none() {
+        return None;
+    }
+
+    let mut sorted_gids: Vec<u16> = keep.iter().copied().filter(|&g| g != 0).collect();
+    sorted_gids.sort_unstable();
+
+    let mut remapper = subsetter::GlyphRemapper::new();
+    for &gid in &sorted_gids {
+        remapper.remap(gid);
+    }
+
+    let (data, output_program) = if is_cff2 {
+        let data = subsetter::subset_with_variations(font, 0, &[], &remapper).ok()?;
+        (data, crate::builder::FontProgram::TrueType)
+    } else {
+        let data = subsetter::subset(font, 0, &remapper).ok()?;
+        (data, crate::builder::FontProgram::OpenTypeCff)
+    };
+
+    let mut old_to_new = HashMap::with_capacity(sorted_gids.len() + 1);
+    old_to_new.insert(0, 0);
+    for &gid in &sorted_gids {
+        let new_gid = remapper.get(gid)?;
+        old_to_new.insert(gid, new_gid);
+    }
+
+    Some(RemappedCffSubset {
+        data,
+        output_program,
+        old_to_new,
+    })
+}
 
 /// Subset `font` to the glyphs in `keep` (plus GID 0 / .notdef). Returns the
 /// rebuilt font bytes, or `None` when the font is not CFF / is CFF2 / is
@@ -114,8 +174,8 @@ pub(crate) fn is_raw_cff(data: &[u8]) -> bool {
 /// differs and is not subset here.
 const CFF2_MAJOR: u8 = 2;
 
-/// (offset, length) of the `CFF ` table in an OTF sfnt directory, or `None`.
-fn find_cff_table(data: &[u8]) -> Option<(usize, usize)> {
+/// (offset, length) of a named table in an sfnt directory, or `None`.
+fn find_sfnt_table(data: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
     if data.len() < 12 {
         return None;
     }
@@ -125,7 +185,7 @@ fn find_cff_table(data: &[u8]) -> Option<(usize, usize)> {
         if rec + 16 > data.len() {
             break;
         }
-        if &data[rec..rec + 4] == b"CFF " {
+        if &data[rec..rec + 4] == tag {
             let offset =
                 u32::from_be_bytes([data[rec + 8], data[rec + 9], data[rec + 10], data[rec + 11]])
                     as usize;
@@ -141,6 +201,16 @@ fn find_cff_table(data: &[u8]) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// (offset, length) of the `CFF ` table in an OTF sfnt directory, or `None`.
+fn find_cff_table(data: &[u8]) -> Option<(usize, usize)> {
+    find_sfnt_table(data, b"CFF ")
+}
+
+/// (offset, length) of the `CFF2` table in an OTF sfnt directory, or `None`.
+pub(crate) fn find_cff2_table(data: &[u8]) -> Option<(usize, usize)> {
+    find_sfnt_table(data, b"CFF2")
 }
 
 /// End offset of the CFF INDEX at `pos` (count + offsets + data), or `None`.
@@ -449,10 +519,10 @@ pub(crate) fn wrap_cff_in_otf(cff_data: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// Detect whether an sfnt/CFF byte slice is CFF-flavored (has a `CFF ` table
-/// or is raw CFF). Used by the builder to pick the embedding kind.
+/// Detect whether an sfnt/CFF byte slice is CFF-flavored (has a `CFF ` or
+/// `CFF2` table, or is raw CFF). Used by the builder to pick the embedding kind.
 pub(crate) fn is_cff_flavored(font: &[u8]) -> bool {
-    find_cff_table(font).is_some() || is_raw_cff(font)
+    find_cff_table(font).is_some() || find_cff2_table(font).is_some() || is_raw_cff(font)
 }
 
 #[cfg(test)]

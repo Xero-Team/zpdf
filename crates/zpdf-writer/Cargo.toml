@@ -26,6 +26,8 @@ flate2.workspace = true
 tracing.workspace = true
 # TrueType/CFF parsing for font embedding in DocumentBuilder.
 ttf-parser.workspace = true
+# True CFF/CFF2 glyph subsetting and remapping for embedded OpenType fonts.
+subsetter.workspace = true
 # Pure-Rust signing (RustCrypto) for CMS/PKCS#7 signature creation:
 # RSA PKCS#1 v1.5 and ECDSA P-256, SHA-256 digests.
 # Use RSA 0.10-compatible digests with DigestInfo OIDs.
