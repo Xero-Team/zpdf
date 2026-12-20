@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Dependencies
+
+- Upgrade `hayro-jpeg2000` (`0.5.0` → `0.6.0`), `wgpu` (`30` → `31`),
+  `hayro-jbig2` (`0.4` → `0.5`, test-only), and `resvg` (`0.50` → `0.51`,
+  test-only), migrating call sites and rebuilding the browser WASM package.
+  (#206, #207, #208, #209)
+
 ## 0.24.0 — Native gradients, full shading & transfer support, non-uniform strokes, and CPU/JBIG2/WASM speedups
 
 Released 2026-12-20.
