@@ -289,10 +289,24 @@ fn type1_requires_exact_geometry_and_function_shapes() {
             "[0 1 0 1]".into(),
             "[1 0 0 1 0 0]".into(),
             "[8 0 R 7 0 R 7 0 R]".into(),
+            stream(
+                "/FunctionType 4 /Domain 9 0 R /Range 13 0 R",
+                "{ pop pop 1 0 0 }",
+            ),
+            "[0 1 0 1 0 1]".into(),
+            stream(
+                "/FunctionType 0 /Domain 9 0 R /Range 13 0 R /Size 15 0 R \
+                 /Encode 9 0 R /Decode 13 0 R /BitsPerSample 8",
+                &"\x7f\0\0".repeat(4),
+            ),
+            "[2 16 0 R]".into(),
+            "2".into(),
         ]);
         pixel(&render_pdf(&pdf), 5, 5)
     };
     assert_eq!(draw("/Function 6 0 R"), [255, 0, 0, 255]);
+    assert_eq!(draw("/Domain 9 0 R /Function 12 0 R"), [255, 0, 0, 255]);
+    assert_eq!(draw("/Domain 9 0 R /Function 14 0 R"), [127, 0, 0, 255]);
     assert_eq!(
         draw("/Domain 9 0 R /Matrix 10 0 R /Function 11 0 R"),
         [255, 0, 0, 255]

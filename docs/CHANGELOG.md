@@ -76,6 +76,9 @@
   opacity. Type 3 glyphs retain stream-backed tint transforms, including
   stitching functions, for standalone replay. Separation and
   DeviceN spaces with only `/None` colorants produce no marks. (#161)
+  - Count cached tint tables against the page content budget, keep patterned
+    text visible with a solid fill when the raster cannot be stored, and resolve
+    indirect numeric arrays in sampled and calculator functions. (#217)
 - Interpolate the scalar `/Function` parameter `t` across mesh shadings
   (Types 4–7) and evaluate `/Function` per rasterized pixel (with a per-row
   cache) instead of pre-resolving vertex RGBs, preserving intermediate colours
