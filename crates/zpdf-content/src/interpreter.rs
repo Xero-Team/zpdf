@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 use zpdf_core::{Matrix, ObjectId, ParseLimits, PdfDict, PdfObject, Point, Rect};
 use zpdf_display_list::*;
@@ -410,6 +411,9 @@ pub struct ContentInterpreter<'a> {
     /// Indirect colour spaces may themselves reference local names. Keep only
     /// the last context for each object to avoid retaining a copy per form.
     cs_cache: HashMap<ObjectId, CachedColorSpace>,
+    /// Selections still held by fill, stroke or a saved graphics state. These
+    /// weak entries cannot pin an oversized tint after the last selection ends.
+    live_color_spaces: HashMap<(ObjectId, ColorContext), Weak<ActiveColorSpace>>,
     /// Maximum operand stack depth (M3 security fix).
     max_operand_stack_depth: usize,
     /// Maximum retained `q` graphics-state depth.
@@ -1665,8 +1669,8 @@ struct GraphicsState {
     /// clip elision; elision requires `Some(_)` so removing a redundant clip
     /// never turns a masked draw into an unmasked one.
     clip_elision_bounds: Option<DeviceClipBounds>,
-    fill_cs: ActiveColorSpace,
-    stroke_cs: ActiveColorSpace,
+    fill_cs: Arc<ActiveColorSpace>,
+    stroke_cs: Arc<ActiveColorSpace>,
     fill_pattern: Option<PatternPaint>,
     stroke_pattern: Option<PatternPaint>,
     blend_mode: BlendMode,
@@ -1749,8 +1753,8 @@ impl Default for GraphicsState {
             clip_depth: 0,
             clip_bounds: None,
             clip_elision_bounds: None,
-            fill_cs: ActiveColorSpace::DeviceGray,
-            stroke_cs: ActiveColorSpace::DeviceGray,
+            fill_cs: ActiveColorSpace::DeviceGray.into(),
+            stroke_cs: ActiveColorSpace::DeviceGray.into(),
             fill_pattern: None,
             stroke_pattern: None,
             blend_mode: BlendMode::Normal,
@@ -1943,6 +1947,7 @@ impl<'a> ContentInterpreter<'a> {
             last_clock_op: 0,
             cmyk_cache: RefCell::new(None),
             cs_cache: HashMap::new(),
+            live_color_spaces: HashMap::new(),
             max_operand_stack_depth: 10_000, // M3: Match ParseLimits::default()
             max_graphics_state_depth: 256,
             max_marked_content_depth: 128,
@@ -3111,7 +3116,7 @@ impl<'a> ContentInterpreter<'a> {
             "g" => {
                 let gray = self.pop_f64() as f32;
                 self.current.fill_color = Color::gray(gray);
-                self.current.fill_cs = ActiveColorSpace::DeviceGray;
+                *Arc::make_mut(&mut self.current.fill_cs) = ActiveColorSpace::DeviceGray;
                 self.current.fill_pattern = None;
                 self.current.fill_colorant = Some(gray_colorant(gray));
                 self.current.fill_color_explicit = true;
@@ -3119,7 +3124,7 @@ impl<'a> ContentInterpreter<'a> {
             "G" => {
                 let gray = self.pop_f64() as f32;
                 self.current.stroke_color = Color::gray(gray);
-                self.current.stroke_cs = ActiveColorSpace::DeviceGray;
+                *Arc::make_mut(&mut self.current.stroke_cs) = ActiveColorSpace::DeviceGray;
                 self.current.stroke_pattern = None;
                 self.current.stroke_colorant = Some(gray_colorant(gray));
                 self.current.stroke_color_explicit = true;
@@ -3129,7 +3134,7 @@ impl<'a> ContentInterpreter<'a> {
                 let g = self.pop_f64() as f32;
                 let r = self.pop_f64() as f32;
                 self.current.fill_color = Color::rgb(r, g, b);
-                self.current.fill_cs = ActiveColorSpace::DeviceRGB;
+                *Arc::make_mut(&mut self.current.fill_cs) = ActiveColorSpace::DeviceRGB;
                 self.current.fill_pattern = None;
                 self.current.fill_colorant = None;
                 self.current.fill_color_explicit = true;
@@ -3139,7 +3144,7 @@ impl<'a> ContentInterpreter<'a> {
                 let g = self.pop_f64() as f32;
                 let r = self.pop_f64() as f32;
                 self.current.stroke_color = Color::rgb(r, g, b);
-                self.current.stroke_cs = ActiveColorSpace::DeviceRGB;
+                *Arc::make_mut(&mut self.current.stroke_cs) = ActiveColorSpace::DeviceRGB;
                 self.current.stroke_pattern = None;
                 self.current.stroke_colorant = None;
                 self.current.stroke_color_explicit = true;
@@ -3151,7 +3156,7 @@ impl<'a> ContentInterpreter<'a> {
                 let c_val = self.pop_f64();
                 let (r, g, b) = self.cmyk_to_display(c_val, m_val, y_val, k_val);
                 self.current.fill_color = Color::rgb(r as f32, g as f32, b as f32);
-                self.current.fill_cs = ActiveColorSpace::DeviceCMYK;
+                *Arc::make_mut(&mut self.current.fill_cs) = ActiveColorSpace::DeviceCMYK;
                 self.current.fill_pattern = None;
                 self.current.fill_colorant = Some(cmyk_colorant(c_val, m_val, y_val, k_val));
                 self.current.fill_color_explicit = true;
@@ -3163,7 +3168,7 @@ impl<'a> ContentInterpreter<'a> {
                 let c_val = self.pop_f64();
                 let (r, g, b) = self.cmyk_to_display(c_val, m_val, y_val, k_val);
                 self.current.stroke_color = Color::rgb(r as f32, g as f32, b as f32);
-                self.current.stroke_cs = ActiveColorSpace::DeviceCMYK;
+                *Arc::make_mut(&mut self.current.stroke_cs) = ActiveColorSpace::DeviceCMYK;
                 self.current.stroke_pattern = None;
                 self.current.stroke_colorant = Some(cmyk_colorant(c_val, m_val, y_val, k_val));
                 self.current.stroke_color_explicit = true;
@@ -3174,7 +3179,7 @@ impl<'a> ContentInterpreter<'a> {
                 self.current.fill_pattern = None;
                 // Per spec, cs resets the color to the space's initial value
                 // (black / index 0 / tint 1.0 all paint-as-dark; Pattern has none).
-                if !matches!(self.current.fill_cs, ActiveColorSpace::Pattern { .. }) {
+                if !matches!(*self.current.fill_cs, ActiveColorSpace::Pattern { .. }) {
                     self.current.fill_color = self.initial_color(&self.current.fill_cs);
                     let cs = self.current.fill_cs.clone();
                     self.current.fill_colorant = self.initial_colorant(&cs);
@@ -3189,7 +3194,7 @@ impl<'a> ContentInterpreter<'a> {
                 let name = self.pop_name();
                 self.current.stroke_cs = self.resolve_color_space(&name);
                 self.current.stroke_pattern = None;
-                if !matches!(self.current.stroke_cs, ActiveColorSpace::Pattern { .. }) {
+                if !matches!(*self.current.stroke_cs, ActiveColorSpace::Pattern { .. }) {
                     self.current.stroke_color = self.initial_color(&self.current.stroke_cs);
                     let cs = self.current.stroke_cs.clone();
                     self.current.stroke_colorant = self.initial_colorant(&cs);
@@ -3199,7 +3204,8 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
             "sc" | "scn" => {
-                if let ActiveColorSpace::Pattern { base } = self.current.fill_cs.clone() {
+                let cs = self.current.fill_cs.clone();
+                if let ActiveColorSpace::Pattern { base } = cs.as_ref() {
                     let name = self.pop_name();
                     let previous = self.current.fill_pattern.take();
                     let (pattern, mut approx) = self.resolve_pattern(&name, previous);
@@ -3212,7 +3218,6 @@ impl<'a> ContentInterpreter<'a> {
                     self.current.fill_color = approx;
                     self.current.fill_colorant = None;
                 } else {
-                    let cs = self.current.fill_cs.clone();
                     let (color, colorant) = self.pop_color_and_colorant(&cs);
                     self.current.fill_color = color;
                     self.current.fill_colorant = colorant;
@@ -3220,7 +3225,8 @@ impl<'a> ContentInterpreter<'a> {
                 self.current.fill_color_explicit = true;
             }
             "SC" | "SCN" => {
-                if let ActiveColorSpace::Pattern { base } = self.current.stroke_cs.clone() {
+                let cs = self.current.stroke_cs.clone();
+                if let ActiveColorSpace::Pattern { base } = cs.as_ref() {
                     let name = self.pop_name();
                     let previous = self.current.stroke_pattern.take();
                     let (pattern, mut approx) = self.resolve_pattern(&name, previous);
@@ -3231,7 +3237,6 @@ impl<'a> ContentInterpreter<'a> {
                     self.current.stroke_color = approx;
                     self.current.stroke_colorant = None;
                 } else {
-                    let cs = self.current.stroke_cs.clone();
                     let (color, colorant) = self.pop_color_and_colorant(&cs);
                     self.current.stroke_color = color;
                     self.current.stroke_colorant = colorant;
@@ -3502,7 +3507,7 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
-    fn resolve_color_space(&mut self, name: &str) -> ActiveColorSpace {
+    fn resolve_color_space(&mut self, name: &str) -> Arc<ActiveColorSpace> {
         self.resolve_color_space_depth(name, 0)
     }
 
@@ -3510,7 +3515,7 @@ impl<'a> ContentInterpreter<'a> {
     /// definition. A resource name met again inside a definition (`/CS0 /CS0`,
     /// or an Indexed base naming its own resource) keeps counting, so a cycle
     /// ends at the depth limit instead of overflowing the stack.
-    fn resolve_color_space_depth(&mut self, name: &str, depth: u8) -> ActiveColorSpace {
+    fn resolve_color_space_depth(&mut self, name: &str, depth: u8) -> Arc<ActiveColorSpace> {
         match name {
             "DeviceGray" | "G" => ActiveColorSpace::DeviceGray,
             "DeviceRGB" | "RGB" => ActiveColorSpace::DeviceRGB,
@@ -3521,11 +3526,23 @@ impl<'a> ContentInterpreter<'a> {
                 // before advancing to its parent; indirect refs pass through as
                 // `PdfObject::Ref` so `cs_cache` can reuse resolved spaces.
                 let Some(obj) = self.lookup_color_space_resource(name) else {
-                    return ActiveColorSpace::DeviceGray;
+                    return ActiveColorSpace::DeviceGray.into();
                 };
+                if let PdfObject::Ref(id) = obj {
+                    let key = (id, self.color_context());
+                    if let Some(live) = self.live_color_spaces.get(&key).and_then(Weak::upgrade) {
+                        return live;
+                    }
+                    let space = Arc::new(self.resolve_color_space_obj(&obj, depth));
+                    // Only live selections and the next insertion occupy slots.
+                    self.live_color_spaces.retain(|_, w| w.strong_count() != 0);
+                    self.live_color_spaces.insert(key, Arc::downgrade(&space));
+                    return space;
+                }
                 self.resolve_color_space_obj(&obj, depth)
             }
         }
+        .into()
     }
 
     /// Resolve a colorspace object (name or array) into an evaluatable space.
@@ -3561,7 +3578,9 @@ impl<'a> ContentInterpreter<'a> {
             obj
         };
         let arr = match obj {
-            PdfObject::Name(n) => return self.resolve_color_space_depth(&n.0, depth + 1),
+            PdfObject::Name(n) => {
+                return Arc::unwrap_or_clone(self.resolve_color_space_depth(&n.0, depth + 1))
+            }
             PdfObject::Array(arr) => arr,
             _ => return ActiveColorSpace::DeviceGray,
         };
@@ -11238,18 +11257,18 @@ impl<'a> ContentInterpreter<'a> {
         cell_state.soft_mask = None;
         cell_state.fill_pattern = None;
         cell_state.stroke_pattern = None;
-        if matches!(cell_state.fill_cs, ActiveColorSpace::Pattern { .. }) {
-            cell_state.fill_cs = ActiveColorSpace::DeviceGray;
+        if matches!(*cell_state.fill_cs, ActiveColorSpace::Pattern { .. }) {
+            cell_state.fill_cs = ActiveColorSpace::DeviceGray.into();
         }
-        if matches!(cell_state.stroke_cs, ActiveColorSpace::Pattern { .. }) {
-            cell_state.stroke_cs = ActiveColorSpace::DeviceGray;
+        if matches!(*cell_state.stroke_cs, ActiveColorSpace::Pattern { .. }) {
+            cell_state.stroke_cs = ActiveColorSpace::DeviceGray.into();
         }
         if uncolored {
             let transferred = self.apply_transfer_color(pattern_color);
             cell_state.fill_color = transferred;
             cell_state.stroke_color = transferred;
-            cell_state.fill_cs = ActiveColorSpace::DeviceGray;
-            cell_state.stroke_cs = ActiveColorSpace::DeviceGray;
+            cell_state.fill_cs = ActiveColorSpace::DeviceGray.into();
+            cell_state.stroke_cs = ActiveColorSpace::DeviceGray.into();
             // Uncolored cell colour is the pattern's base-space tint, already
             // transferred here; keep cell transfer identity so it is not
             // applied twice.
@@ -13298,6 +13317,10 @@ impl<'a> ContentInterpreter<'a> {
                 // Type 3 fonts.
                 let painted = match (text_pattern, glyph_clip) {
                     (Some(PatternPaint::Shading(def)), Some((clip_path, bounds))) => {
+                        let mark = self.display_list.commands.len();
+                        // Reserve PopClip while the shading checks its own command cost.
+                        let limit = self.max_commands;
+                        self.max_commands = limit.saturating_sub(1);
                         self.display_list.push(RenderCommand::PushClip {
                             path: clip_path,
                             rule: FillRule::NonZero,
@@ -13320,7 +13343,12 @@ impl<'a> ContentInterpreter<'a> {
                                 bounds,
                                 self.current.fill_alpha,
                             );
-                        self.display_list.push(RenderCommand::PopClip);
+                        self.max_commands = limit;
+                        if emitted && self.display_list.commands.len() > mark + 1 {
+                            self.display_list.push(RenderCommand::PopClip);
+                        } else {
+                            self.display_list.truncate_commands(mark);
+                        }
                         emitted
                     }
                     (Some(PatternPaint::Tiling { def, base_ctm }), Some((clip_path, bounds))) => {
@@ -13361,12 +13389,25 @@ impl<'a> ContentInterpreter<'a> {
                     _ => false,
                 };
                 if !painted {
+                    // A single show can split into many fallback-font runs. Each
+                    // run and its optional blend group must fit as a unit.
+                    let needed = 1 + 2 * usize::from(self.needs_paint_group());
+                    let mut emit = |id, glyphs| {
+                        if self.remaining_commands() < needed {
+                            self.stats.diagnostics.resource_limit_reached = true;
+                            return false;
+                        }
+                        self.emit_solid_glyph_run(id, font_size, glyphs, combined, h_scale);
+                        true
+                    };
                     if let Some(runs) = resolved_runs {
                         for (id, glyphs) in runs {
-                            self.emit_solid_glyph_run(id, font_size, glyphs, combined, h_scale);
+                            if !emit(id, glyphs) {
+                                break;
+                            }
                         }
                     } else {
-                        self.emit_solid_glyph_run(font_id, font_size, glyphs, combined, h_scale);
+                        emit(font_id, glyphs);
                     }
                 } else if let Some(runs) = resolved_runs {
                     // Runs without outlines (Type 3 CharProcs) lie outside the
@@ -16333,6 +16374,50 @@ mod tests {
     }
 
     #[test]
+    fn uncached_tint_is_shared_only_while_selected_in_the_same_context() {
+        use std::sync::Arc;
+        let file = object_file(&[
+            "[/Separation /Spot /DeviceGray 2 0 R]",
+            "<< /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [2] \
+             /BitsPerSample 8 /Length 2 >>\nstream\nab\nendstream",
+        ]);
+        let mut resources = ResourceDict::default();
+        resources.color_spaces.insert("Spot".into(), ObjectId(1, 0));
+        let mut interp =
+            ContentInterpreter::new(Rect::new(0.0, 0.0, 1.0, 1.0)).with_document(&file, &resources);
+        interp.content_cache_bytes = MAX_CONTENT_CACHE_BYTES;
+        let select = |interp: &mut ContentInterpreter, op| {
+            interp.push_operand(PdfObject::Name(zpdf_core::PdfName::new("Spot")));
+            interp.execute_operator(op);
+        };
+        let tint = |cs: &ActiveColorSpace| {
+            let ActiveColorSpace::Tint {
+                transform: Some(f), ..
+            } = cs
+            else {
+                panic!("expected sampled tint");
+            };
+            Arc::downgrade(f)
+        };
+        interp.execute_operator("q");
+        select(&mut interp, "cs");
+        let first = tint(&interp.current.fill_cs);
+        interp.execute_operator("q");
+        interp.current.rendering_intent = zpdf_color::RenderIntent::Perceptual;
+        select(&mut interp, "cs");
+        assert!(!first.ptr_eq(&tint(&interp.current.fill_cs)));
+        interp.current.rendering_intent = zpdf_color::RenderIntent::RelativeColorimetric;
+        select(&mut interp, "CS");
+        assert!(first.ptr_eq(&tint(&interp.current.stroke_cs)));
+        select(&mut interp, "cs");
+        assert!(first.ptr_eq(&tint(&interp.current.fill_cs)));
+        assert!(interp.cs_cache.is_empty());
+        interp.execute_operator("Q");
+        interp.execute_operator("Q");
+        assert!(first.upgrade().is_none());
+    }
+
+    #[test]
     fn type1_sample_data_counts_against_both_shading_caches() {
         let file = object_file(&[
             "<< /ShadingType 1 /ColorSpace /DeviceGray /Function 3 0 R >>",
@@ -16508,30 +16593,54 @@ mod tests {
         );
         font.cid_cmap = Some(zpdf_font::cmap::CidCMap::identity(0));
         fonts.insert("F".into(), font);
-        for bytes in [4096, 0] {
+        for (bytes, limit, blend) in [
+            (4096, 3, BlendMode::Normal),
+            (0, 2, BlendMode::Normal),
+            (0, 1, BlendMode::Normal),
+            (4096, 2, BlendMode::Normal),
+            (0, 2, BlendMode::Multiply),
+            (0, 3, BlendMode::Multiply),
+        ] {
             limits.max_image_cache_bytes = bytes;
             let mut images = ImageCache::new();
-            let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0))
+            let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0))
                 .with_document(&file, &resources)
                 .with_fonts(&mut fonts)
                 .with_images(&mut images)
                 .with_limits(&limits)
-                .interpret(b"/Pattern cs /A scn BT /F 10 Tf 0 Tr <0003> Tj ET");
+                .with_command_limit(limit);
+            interp.current.blend_mode = blend;
+            let (dl, stats) =
+                interp.interpret_with_stats(b"/Pattern cs /A scn BT /F 10 Tf 0 Tr <0003> Tj ET");
             let commands = dl.commands.as_slice();
-            if bytes == 0 {
-                assert!(matches!(commands, [
-                    RenderCommand::PushClip { .. }, RenderCommand::PopClip,
-                    RenderCommand::DrawGlyphRun(run)
-                ] if matches!(run.paint, Paint::Solid(_)) && run.glyphs.len() == 1));
-            } else {
-                assert!(matches!(
+            assert!(
+                commands.len() <= limit,
+                "got {} commands for limit {limit}",
+                commands.len()
+            );
+            match (bytes, limit, blend) {
+                (4096, 3, _) => assert!(matches!(
                     commands,
                     [
                         RenderCommand::PushClip { .. },
                         RenderCommand::DrawImage(_),
                         RenderCommand::PopClip
                     ]
-                ));
+                )),
+                (_, 2, BlendMode::Multiply) => {
+                    assert!(commands.is_empty());
+                    assert!(stats.diagnostics.resource_limit_reached);
+                }
+                (_, 3, BlendMode::Multiply) => assert!(matches!(
+                    commands,
+                    [
+                        RenderCommand::PushBlendGroup { .. },
+                        RenderCommand::DrawGlyphRun(_),
+                        RenderCommand::PopBlendGroup
+                    ]
+                )),
+                _ => assert!(matches!(commands, [RenderCommand::DrawGlyphRun(run)]
+                    if matches!(run.paint, Paint::Solid(_)) && run.glyphs.len() == 1)),
             }
         }
     }

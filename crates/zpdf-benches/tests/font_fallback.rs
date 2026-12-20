@@ -72,6 +72,17 @@ fn one_show_alternating_provider_faces_preserves_positions_and_widths() {
         assert_eq!(glyph.advance, advance);
         assert!((glyph.x_scale - advance / 10.0).abs() < 1e-5);
     }
+    // The operator loop cannot stop a single Tj between fallback faces.
+    let (limited, stats) = ContentInterpreter::new(page.effective_box())
+        .with_fonts(&mut fonts)
+        .with_command_limit(2)
+        .interpret_with_stats(content.as_bytes());
+    assert_eq!(limited.commands.len(), 2);
+    assert!(limited
+        .commands
+        .iter()
+        .all(|cmd| matches!(cmd, zpdf::display_list::RenderCommand::DrawGlyphRun(_))));
+    assert!(stats.diagnostics.resource_limit_reached);
 }
 
 #[test]
