@@ -1700,8 +1700,8 @@ fn type3_explicit_g0_char_proc_renders_glyph() {
 #[test]
 fn type3_color_xobject_uses_source_dimensions_in_both_draw_orders_without_image_cache() {
     // 64x64 RGB Image XObject with alternating 2px vertical red/blue stripes.
-    // Downscaling to 10x10 averages the stripes into purple; keeping the 64x64
-    // source for a 40x40 draw preserves distinct red and blue detail.
+    // Both draws shrink the source. The 10×10 copy mixes the stripes into
+    // purple, while the 40×40 filter still resolves pure red and blue.
     let mut rgb = Vec::with_capacity(64 * 64 * 3);
     for _y in 0..64 {
         for x in 0..64 {
@@ -1779,17 +1779,15 @@ fn type3_color_xobject_uses_source_dimensions_in_both_draw_orders_without_image_
         } else {
             (draws[1], draws[0], draws[3], draws[2])
         };
-        assert!(
-            small1.image.width < 64 && small1.image.height < 64,
-            "10x10 draw must downscale below 64x64 (small_first={small_first}), got {}x{}",
-            small1.image.width,
-            small1.image.height
-        );
+        assert_eq!((small1.image.width, small1.image.height), (10, 10));
+        assert_eq!(&small1.image.data[..4], &[159, 0, 96, 255]);
         assert_eq!(
             (large1.image.width, large1.image.height),
-            (64, 64),
-            "40x40 draw must retain 64x64 source instead of reusing 10x10 thumbnail (small_first={small_first})"
+            (40, 40),
+            "large draw must filter the original source (small_first={small_first})"
         );
+        assert_eq!(&large1.image.data[..8], &[255, 0, 0, 255, 64, 0, 191, 255]);
+        assert_eq!(&large1.image.data[16..20], &[0, 0, 255, 255]);
         assert!(
             std::sync::Arc::ptr_eq(&small1.image, &small2.image),
             "repeat 10x10 draw must hit the no-cache inline cache (small_first={small_first})"
@@ -1814,7 +1812,7 @@ fn type3_xobject_oversized_footprint_budget_rejection_allows_smaller_footprint()
         &rgb,
     );
 
-    // Draw 40x40 (needs 16 KiB -> exceeds 2 KiB budget), repeat 40x40 (skipped),
+    // Draw 40x40 (needs 6,400 bytes, exceeding 2 KiB), repeat 40x40 (skipped),
     // then draw 10x10 (downscales to 10x10 = 400 B -> fits remaining 2 KiB budget).
     let content = b"BT /F1 40 Tf 0 0 Td (A) Tj ET\n\
                     BT /F1 40 Tf 45 0 Td (A) Tj ET\n\

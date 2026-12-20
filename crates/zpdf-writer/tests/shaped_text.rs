@@ -414,6 +414,10 @@ fn build_test_face_with_cmap(
         tables.push((*b"GPOS", gpos));
         tables.push((*b"GSUB", gsub));
     }
+    build_sfnt(0x0001_0000u32.to_be_bytes(), tables)
+}
+
+fn build_sfnt(flavor: [u8; 4], mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
     tables.sort_unstable_by_key(|(tag, _)| *tag);
 
     let n = tables.len() as u16;
@@ -422,7 +426,7 @@ fn build_test_face_with_cmap(
     let range_shift = n * 16 - search_range;
 
     let mut sfnt = Vec::new();
-    sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    sfnt.extend_from_slice(&flavor);
     sfnt.extend_from_slice(&n.to_be_bytes());
     sfnt.extend_from_slice(&search_range.to_be_bytes());
     sfnt.extend_from_slice(&entry_selector.to_be_bytes());
@@ -537,6 +541,38 @@ fn one_ligature_gid_preserves_each_source_on_every_page() {
         let (glyphs, text) = inspect_page(&pdf, index);
         assert!(glyphs.iter().all(|g| g.0 == 9));
         assert_eq!(text, *expected);
+    }
+}
+
+#[test]
+fn cff1_remaps_a_gsub_only_ligature_and_preserves_both_source_clusters() {
+    // In the fixture, GID 3 has CID 655. Only the ligature survives shaping,
+    // so it must become code 1 in the dense subset, even without a cmap entry.
+    let raw = ttf_parser::RawFace::parse(
+        include_bytes!("../../zpdf-font/tests/fixtures/coverage-cid.otf"),
+        0,
+    )
+    .unwrap();
+    let mut tables = Vec::new();
+    for record in raw.table_records {
+        let tag = record.tag.to_bytes();
+        let mut data = raw.table(record.tag).unwrap().to_vec();
+        if &tag == b"cmap" {
+            data = build_cmap_format4(&[(0x66, 1), (0x69, 2)]);
+        } else if &tag == b"head" {
+            data[8..12].fill(0);
+        }
+        tables.push((tag, data));
+    }
+    tables.push((*b"GSUB", build_gsub_ligature(1, 2, 3)));
+    let face = build_sfnt(*b"OTTO", tables);
+    let sources = ["fi", "f\u{200d}i"];
+    let pdf = shaped_pages(vec![face], &sources);
+    for (index, source) in sources.iter().enumerate() {
+        let (glyphs, text) = inspect_page(&pdf, index);
+        assert_eq!(glyphs.len(), 1);
+        assert_eq!(glyphs[0].0, 1);
+        assert_eq!(&text, source);
     }
 }
 

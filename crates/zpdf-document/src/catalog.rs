@@ -27,34 +27,28 @@ impl Catalog {
             Self::collect_page_refs(file, pages_ref, &mut page_refs, &mut visited, 0)?;
         }
 
-        // Fallback: the /Root or /Pages tree was missing, null, or yielded no
-        // leaves — but the page objects often physically exist in the file (a
-        // broken xref, a catalog stranded in an /ObjStm, a /Root aimed at the
-        // wrong object, or a tree pruned by the cycle/depth guards). Mainstream
-        // readers degrade to a whole-document scan for /Type /Page; do the same.
         if page_refs.is_empty() {
-            warn!("page tree unreachable via /Pages; scanning all objects for /Type /Page");
-            page_refs = file.find_resolved_objects_matching_dict(MAX_PAGE_COUNT, |d| {
-                d.get_name("Type").map(|t| t == "Page").unwrap_or(false)
-            })?;
-        }
-
-        // Last resort: fuzzed files often byte-flip or drop the page's /Type
-        // (e.g. it parses as a Stream, or the type name is corrupted). Accept
-        // any "page-shaped" dict — carries /MediaBox or /Contents, is not a
-        // page-tree node (/Kids) or catalog (/Pages). Only reached when the
-        // document is already otherwise unopenable, so the loose heuristic
-        // cannot regress healthy files.
-        if page_refs.is_empty() {
-            warn!("no /Type /Page objects; scanning for page-shaped dicts");
-            page_refs = Self::scan_page_like(file)?;
-        }
-
-        if page_refs.is_empty() {
-            return Err(Error::InvalidObject(
-                0,
-                "page tree contains no usable pages".into(),
-            ));
+            let is_page = |d: &zpdf_core::PdfDict| d.get_name("Type").ok() == Some("Page");
+            if pages_ref.is_some_and(|id| Self::is_explicit_empty_pages_tree(file, id)) {
+                // Only real orphan pages contradict an explicitly empty tree.
+                // A raw repair scan can mistake text inside /Title for an object.
+                page_refs = file.find_live_objects_matching_dict(MAX_PAGE_COUNT, is_page)?;
+            } else {
+                // A broken tree may still have pages missing from the xref, or
+                // pages whose /Type was itself damaged.
+                warn!("page tree unreachable via /Pages; scanning all objects for /Type /Page");
+                page_refs = file.find_resolved_objects_matching_dict(MAX_PAGE_COUNT, is_page)?;
+                if page_refs.is_empty() {
+                    warn!("no /Type /Page objects; scanning for page-shaped dicts");
+                    page_refs = Self::scan_page_like(file)?;
+                }
+                if page_refs.is_empty() {
+                    return Err(Error::InvalidObject(
+                        0,
+                        "page tree contains no usable pages".into(),
+                    ));
+                }
+            }
         }
 
         // Reverse index for destination resolution. First occurrence wins, so a
@@ -98,6 +92,47 @@ impl Catalog {
         let root_ref = file.trailer.get_ref("Root").ok()?;
         let root = file.resolve(root_ref).ok()?;
         root.as_dict().ok()?.get_ref("Pages").ok()
+    }
+
+    /// Return `true` when `/Root` is a valid `/Catalog` pointing to a well-formed
+    /// empty `/Pages` root (`<< /Type /Pages /Kids [] /Count 0 >>`, ISO 32000-1
+    /// §7.7.3.2). Broken trees (dangling kids, non-zero `/Count`, missing `/Kids`,
+    /// or non-Catalog root) still return `false` and fail to open when no pages
+    /// can be recovered.
+    fn is_explicit_empty_pages_tree(file: &PdfFile, pages_ref: ObjectId) -> bool {
+        let Ok(root_ref) = file.trailer.get_ref("Root") else {
+            return false;
+        };
+        let Ok(root_obj) = file.resolve_shared(root_ref) else {
+            return false;
+        };
+        let Ok(root_dict) = root_obj.as_dict() else {
+            return false;
+        };
+        if root_dict.get_name("Type").ok() != Some("Catalog") {
+            return false;
+        }
+        let Ok(pages_obj) = file.resolve_shared(pages_ref) else {
+            return false;
+        };
+        let Ok(pages_dict) = pages_obj.as_dict() else {
+            return false;
+        };
+        if pages_dict.get_name("Type").ok() != Some("Pages") {
+            return false;
+        }
+        if pages_dict.get_i64("Count").ok() != Some(0) {
+            return false;
+        }
+        match pages_dict.get("Kids") {
+            Some(PdfObject::Array(kids)) => kids.is_empty(),
+            Some(PdfObject::Ref(kids_ref)) => file
+                .resolve_shared(*kids_ref)
+                .ok()
+                .and_then(|obj| obj.as_array().ok().map(|a| a.is_empty()))
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     fn collect_page_refs(
@@ -252,12 +287,75 @@ mod tests {
     }
 
     #[test]
-    fn empty_page_tree_is_an_error() {
-        assert!(PdfDocument::open(build_pdf(&[
+    fn explicit_empty_page_tree_opens_with_zero_pages() {
+        let doc = PdfDocument::open(build_pdf(&[
             "<< /Type /Catalog /Pages 2 0 R >>",
             "<< /Type /Pages /Kids [] /Count 0 >>",
         ]))
-        .is_err());
+        .expect("explicit 0-page tree should open");
+        assert_eq!(doc.page_count(), 0);
+        assert!(doc.page(0).is_err());
+    }
+
+    #[test]
+    fn explicit_empty_tree_recovers_only_live_page_dictionaries() {
+        let mut pdf = build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [] /Count 0 >>",
+            "<< /Type /Page /MediaBox [0 0 100 100] >>",
+            "3 0 R", // An alias is not a second page dictionary.
+        ]);
+        pdf.extend_from_slice(b"5 0 obj\n<< /Type /Page >>\nendobj\n");
+        let doc = PdfDocument::open(pdf).unwrap();
+        assert_eq!(doc.page_count(), 1);
+        assert!(doc.page(0).is_ok());
+
+        let doc = PdfDocument::open(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [] /Count 0 >>",
+            "<< /Contents (not a page) >>",
+        ]))
+        .unwrap();
+        assert_eq!(doc.page_count(), 0);
+    }
+
+    #[test]
+    fn broken_tree_still_recovers_pages_outside_the_live_xref() {
+        for page in [
+            "<< /Type /Page /MediaBox [0 0 10 10] >>",
+            "<< /MediaBox [0 0 10 10] >>",
+        ] {
+            let mut pdf = build_pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [99 0 R] /Count 1 >>",
+            ]);
+            pdf.extend_from_slice(format!("3 0 obj\n{page}\nendobj\n").as_bytes());
+            assert_eq!(PdfDocument::open(pdf).unwrap().page_count(), 1, "{page}");
+        }
+    }
+
+    #[test]
+    fn broken_empty_page_trees_remain_errors() {
+        for objects in [
+            vec![
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [99 0 R] /Count 1 >>",
+            ],
+            vec![
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [] /Count 2 >>",
+            ],
+            vec![
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Count 0 >>",
+            ],
+            vec!["<< /Type /Catalog >>"],
+        ] {
+            assert!(
+                PdfDocument::open(build_pdf(&objects)).is_err(),
+                "broken empty tree {objects:?} must still fail to open"
+            );
+        }
     }
 
     #[test]

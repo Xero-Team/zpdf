@@ -398,3 +398,518 @@ fn predefined_cmap_corpus_round_trips() {
         "predefined-CMap CJK text did not round-trip: {text:?}"
     );
 }
+
+const COVERAGE_CID_OTF: &[u8] = include_bytes!("../../zpdf-font/tests/fixtures/coverage-cid.otf");
+
+/// Build a conforming multi-glyph OpenType CFF2 variable font (`OTTO` with
+/// `CFF2`, `fvar`, `cmap`, `head`, `hhea`, `hmtx`, `maxp`, `name`, `post`)
+/// containing `.notdef` plus 10 distinct rectangle glyphs mapped to `'A'..='J'`.
+fn synthetic_cff2_variable_otf(extra_cff: Option<&[u8]>) -> Vec<u8> {
+    fn encode_cff2_index(items: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+        if items.is_empty() {
+            return out;
+        }
+        out.push(2);
+        let mut offset = 1u16;
+        out.extend_from_slice(&offset.to_be_bytes());
+        for item in items {
+            offset = offset.checked_add(item.len() as u16).unwrap();
+            out.extend_from_slice(&offset.to_be_bytes());
+        }
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+    fn encode_cs_int(out: &mut Vec<u8>, v: i32) {
+        if (-107..=107).contains(&v) {
+            out.push((v + 139) as u8);
+        } else if (108..=1131).contains(&v) {
+            let d = v - 108;
+            out.push((247 + d / 256) as u8);
+            out.push((d % 256) as u8);
+        } else if (-1131..=-108).contains(&v) {
+            let d = -v - 108;
+            out.push((251 + d / 256) as u8);
+            out.push((d % 256) as u8);
+        } else {
+            panic!("unexpected test charstring int {v}");
+        }
+    }
+    fn push_i32(out: &mut Vec<u8>, v: i32) {
+        out.push(29);
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    // 11 glyphs: gid 0 = .notdef, gids 1..=10 = 'A'..='J' with distinct widths
+    // and variable `blend` deltas on the right edge.
+    let mut glyph_cs: Vec<Vec<u8>> = vec![Vec::new()];
+    for i in 1..=10i32 {
+        let mut cs = Vec::new();
+        let w = 200 + i * 30;
+        let h = 500 + i * 20;
+        encode_cs_int(&mut cs, 100);
+        encode_cs_int(&mut cs, 100);
+        cs.push(21); // rmoveto
+        encode_cs_int(&mut cs, w);
+        encode_cs_int(&mut cs, 100);
+        encode_cs_int(&mut cs, 1);
+        cs.push(16); // blend
+        encode_cs_int(&mut cs, 0);
+        cs.push(5); // rlineto
+        encode_cs_int(&mut cs, 0);
+        encode_cs_int(&mut cs, h);
+        cs.push(5); // rlineto
+        encode_cs_int(&mut cs, -w);
+        encode_cs_int(&mut cs, -100);
+        encode_cs_int(&mut cs, 1);
+        cs.push(16); // blend
+        encode_cs_int(&mut cs, 0);
+        cs.push(5); // rlineto
+        glyph_cs.push(cs);
+    }
+    let cs_refs: Vec<&[u8]> = glyph_cs.iter().map(Vec::as_slice).collect();
+    let char_strings = encode_cff2_index(&cs_refs);
+    let global_subrs = encode_cff2_index(&[]);
+
+    // 1-axis VariationStore (`wght` 400..900).
+    let mut vstore = Vec::new();
+    vstore.extend_from_slice(&30u16.to_be_bytes());
+    vstore.extend_from_slice(&1u16.to_be_bytes());
+    vstore.extend_from_slice(&12u32.to_be_bytes());
+    vstore.extend_from_slice(&1u16.to_be_bytes());
+    vstore.extend_from_slice(&22u32.to_be_bytes());
+    vstore.extend_from_slice(&1u16.to_be_bytes());
+    vstore.extend_from_slice(&1u16.to_be_bytes());
+    vstore.extend_from_slice(&0i16.to_be_bytes());
+    vstore.extend_from_slice(&0x4000i16.to_be_bytes());
+    vstore.extend_from_slice(&0x4000i16.to_be_bytes());
+    vstore.extend_from_slice(&0u16.to_be_bytes());
+    vstore.extend_from_slice(&0u16.to_be_bytes());
+    vstore.extend_from_slice(&1u16.to_be_bytes());
+    vstore.extend_from_slice(&0u16.to_be_bytes());
+
+    let mut fd = Vec::new();
+    push_i32(&mut fd, 0);
+    push_i32(&mut fd, 0);
+    fd.push(18); // Private
+    let fd_array = encode_cff2_index(&[&fd]);
+
+    let build_top = |cs_off: usize, fd_arr_off: usize, vstore_off: usize| -> Vec<u8> {
+        let mut d = Vec::new();
+        push_i32(&mut d, cs_off as i32);
+        d.push(17); // CharStrings
+        push_i32(&mut d, fd_arr_off as i32);
+        d.extend_from_slice(&[12, 36]); // FDArray
+        push_i32(&mut d, vstore_off as i32);
+        d.push(24); // vstore
+        d
+    };
+    let top_len = build_top(0, 0, 0).len();
+    let cs_off = 5 + top_len + global_subrs.len();
+    let fd_arr_off = cs_off + char_strings.len();
+    let vstore_off = fd_arr_off + fd_array.len();
+    let top = build_top(cs_off, fd_arr_off, vstore_off);
+
+    let mut cff2 = vec![2u8, 0, 5];
+    cff2.extend_from_slice(&(top.len() as u16).to_be_bytes());
+    cff2.extend_from_slice(&top);
+    cff2.extend_from_slice(&global_subrs);
+    cff2.extend_from_slice(&char_strings);
+    cff2.extend_from_slice(&fd_array);
+    cff2.extend_from_slice(&vstore);
+
+    // Format 4 cmap mapping 'A'..='J' (0x41..=0x4A) -> gids 1..=10.
+    let mut cmap_sub = Vec::new();
+    cmap_sub.extend_from_slice(&4u16.to_be_bytes()); // format 4
+    cmap_sub.extend_from_slice(&32u16.to_be_bytes()); // length
+    cmap_sub.extend_from_slice(&0u16.to_be_bytes()); // language
+    cmap_sub.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 = 2 * 2
+    cmap_sub.extend_from_slice(&4u16.to_be_bytes()); // searchRange
+    cmap_sub.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
+    cmap_sub.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+    cmap_sub.extend_from_slice(&0x004Au16.to_be_bytes()); // endCode[0] = 'J'
+    cmap_sub.extend_from_slice(&0xFFFFu16.to_be_bytes()); // endCode[1]
+    cmap_sub.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    cmap_sub.extend_from_slice(&0x0041u16.to_be_bytes()); // startCode[0] = 'A'
+    cmap_sub.extend_from_slice(&0xFFFFu16.to_be_bytes()); // startCode[1]
+    cmap_sub.extend_from_slice(&(-0x40i16).to_be_bytes()); // idDelta[0]: 0x41 - 0x40 = 1
+    cmap_sub.extend_from_slice(&1i16.to_be_bytes()); // idDelta[1]
+    cmap_sub.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[0]
+    cmap_sub.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[1]
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&1u16.to_be_bytes());
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // Windows
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // Unicode BMP
+    cmap.extend_from_slice(&12u32.to_be_bytes());
+    cmap.extend_from_slice(&cmap_sub);
+
+    let mut fvar = Vec::new();
+    fvar.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    fvar.extend_from_slice(&16u16.to_be_bytes());
+    fvar.extend_from_slice(&2u16.to_be_bytes());
+    fvar.extend_from_slice(&1u16.to_be_bytes());
+    fvar.extend_from_slice(&20u16.to_be_bytes());
+    fvar.extend_from_slice(&0u16.to_be_bytes());
+    fvar.extend_from_slice(&8u16.to_be_bytes());
+    fvar.extend_from_slice(b"wght");
+    fvar.extend_from_slice(&(400i32 << 16).to_be_bytes());
+    fvar.extend_from_slice(&(400i32 << 16).to_be_bytes());
+    fvar.extend_from_slice(&(900i32 << 16).to_be_bytes());
+    fvar.extend_from_slice(&0u16.to_be_bytes());
+    fvar.extend_from_slice(&256u16.to_be_bytes());
+
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[40..42].copy_from_slice(&1000i16.to_be_bytes());
+    head[42..44].copy_from_slice(&1000i16.to_be_bytes());
+
+    let num_glyphs = 11u16;
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+    let mut hmtx = Vec::new();
+    for g in 0..num_glyphs {
+        let adv = 500 + g * 20;
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&100i16.to_be_bytes());
+    }
+
+    let mut maxp = Vec::new();
+    maxp.extend_from_slice(&0x0000_5000u32.to_be_bytes());
+    maxp.extend_from_slice(&num_glyphs.to_be_bytes());
+
+    // Minimal `name` table with PostScript name (nameID 6) = "SynthCFF2Var".
+    let ps_utf16: Vec<u8> = "SynthCFF2Var"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let mut name = Vec::new();
+    name.extend_from_slice(&0u16.to_be_bytes()); // format 0
+    name.extend_from_slice(&1u16.to_be_bytes()); // count = 1
+    name.extend_from_slice(&18u16.to_be_bytes()); // stringOffset = 6 + 12
+    name.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+    name.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+    name.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+    name.extend_from_slice(&6u16.to_be_bytes()); // nameID = PostScript name
+    name.extend_from_slice(&(ps_utf16.len() as u16).to_be_bytes());
+    name.extend_from_slice(&0u16.to_be_bytes()); // offset
+    name.extend_from_slice(&ps_utf16);
+
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+    let mut tables: Vec<(&[u8; 4], &[u8])> = vec![
+        (b"CFF2", &cff2),
+        (b"cmap", &cmap),
+        (b"fvar", &fvar),
+        (b"head", &head),
+        (b"hhea", &hhea),
+        (b"hmtx", &hmtx),
+        (b"maxp", &maxp),
+        (b"name", &name),
+        (b"post", &post),
+    ];
+    if let Some(cff) = extra_cff {
+        tables.insert(0, (b"CFF ", cff));
+    }
+    let n = tables.len() as u16;
+    let mut sfnt = Vec::new();
+    sfnt.extend_from_slice(b"OTTO");
+    sfnt.extend_from_slice(&n.to_be_bytes());
+    sfnt.extend_from_slice(&128u16.to_be_bytes());
+    sfnt.extend_from_slice(&3u16.to_be_bytes());
+    sfnt.extend_from_slice(&(n * 16 - 128).to_be_bytes());
+    let mut offset = 12 + tables.len() * 16;
+    for &(tag, data) in &tables {
+        sfnt.extend_from_slice(tag);
+        sfnt.extend_from_slice(&0u32.to_be_bytes());
+        sfnt.extend_from_slice(&(offset as u32).to_be_bytes());
+        sfnt.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        sfnt.extend_from_slice(data);
+        while sfnt.len() % 4 != 0 {
+            sfnt.push(0);
+        }
+    }
+    sfnt
+}
+
+#[test]
+fn cff1_otf_is_truly_subset_remapped_and_round_trips_deterministically() {
+    let orig_face = ttf_parser::Face::parse(COVERAGE_CID_OTF, 0).expect("parse coverage-cid.otf");
+    let orig_glyphs = orig_face.number_of_glyphs();
+    assert!(
+        orig_glyphs >= 3,
+        "fixture must have multiple glyphs to verify subsetting: {orig_glyphs}"
+    );
+    // Pick a single character covered by `coverage-cid.otf`.
+    let ch = (0x20u32..=0x9FFF)
+        .filter_map(char::from_u32)
+        .find(|&c| orig_face.glyph_index(c).is_some_and(|g| g.0 > 0))
+        .expect("at least one mapped character in coverage-cid.otf");
+    let text = ch.to_string();
+
+    let build_once = || {
+        let mut builder = DocumentBuilder::new();
+        let page = builder.add_page(200.0, 120.0);
+        let font = builder
+            .embed_composite_font(COVERAGE_CID_OTF.to_vec())
+            .expect("embed CFF1 OTF");
+        builder
+            .add_text_embedded(page, &text, 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+            .expect("add text");
+        builder.build().expect("build PDF")
+    };
+
+    let pdf1 = build_once();
+    let pdf2 = build_once();
+    assert_eq!(pdf1, pdf2, "CFF1 subset PDF output must be deterministic");
+
+    let doc = PdfDocument::open(pdf1.clone()).expect("open subset PDF");
+    let (embedded_bytes, program) =
+        first_embedded_type0_program(&doc).expect("embedded Type0 program");
+    assert_eq!(program, FontProgram::OpenTypeCff);
+    let sub_face = ttf_parser::Face::parse(&embedded_bytes, 0).expect("parse subset CFF1");
+    assert_eq!(
+        sub_face.number_of_glyphs(),
+        2,
+        "subset CFF1 must densely remap .notdef + 1 used glyph (got {} from {})",
+        sub_face.number_of_glyphs(),
+        orig_glyphs
+    );
+    assert!(
+        embedded_bytes.len() < COVERAGE_CID_OTF.len(),
+        "subset CFF1 ({} B) must be smaller than original ({} B)",
+        embedded_bytes.len(),
+        COVERAGE_CID_OTF.len()
+    );
+
+    // Round-trip text extraction and glyph outline rendering.
+    assert!(
+        page0_text(&pdf1).contains(&text),
+        "extracted text must round-trip: {:?}",
+        page0_text(&pdf1)
+    );
+    let page = doc.page(0).expect("page 0");
+    let fonts = doc.load_page_fonts(&page);
+    let (_, loaded) = fonts.get_by_name("F1").expect("F1 loaded");
+    let outline = loaded
+        .glyph_outline(1)
+        .expect("remapped GID 1 must have a valid CFF1 outline");
+    assert!(
+        !outline.commands.is_empty(),
+        "remapped CFF1 outline must paint"
+    );
+}
+
+#[test]
+fn missing_hmtx_keeps_the_sparse_cff_program_and_codes_together() {
+    // Remove hmtx from the directory while keeping the other records sorted.
+    let mut otf = COVERAGE_CID_OTF.to_vec();
+    let hmtx = otf[12..]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .find(|record| &record[..4] == b"hmtx")
+        .unwrap();
+    hmtx[..4].copy_from_slice(b"hmty");
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let font = builder.embed_composite_font(otf).unwrap();
+    builder
+        .add_text_embedded(page, "A", 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    let pdf = builder.build().unwrap();
+    let doc = PdfDocument::open(pdf.clone()).unwrap();
+    let (bytes, program) = first_embedded_type0_program(&doc).unwrap();
+    let face = ttf_parser::Face::parse(&bytes, 0).expect("embedded font must reopen");
+    assert_eq!(program, FontProgram::OpenTypeCff);
+    let gid = face.glyph_index('A').unwrap();
+    assert_eq!(face.tables().cff.unwrap().glyph_cid(gid), Some(7));
+    assert!(face.glyph_bounding_box(gid).is_some());
+    assert!(String::from_utf8_lossy(&pdf).contains("<0007> Tj"));
+    assert_eq!(page0_text(&pdf), "A");
+}
+
+fn dual_cff_otf() -> Vec<u8> {
+    let face = ttf_parser::RawFace::parse(COVERAGE_CID_OTF, 0).unwrap();
+    let cff = face.table(ttf_parser::Tag::from_bytes(b"CFF ")).unwrap();
+    synthetic_cff2_variable_otf(Some(cff))
+}
+
+#[test]
+fn dual_cff_tables_embed_the_cff1_subset_as_opentype() {
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let font = builder.embed_composite_font(dual_cff_otf()).unwrap();
+    builder
+        .add_text_embedded(page, "B", 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    let pdf = builder.build().unwrap();
+    let doc = PdfDocument::open(pdf.clone()).unwrap();
+    let (bytes, program) = first_embedded_type0_program(&doc).unwrap();
+    let subset = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    assert!(subset.tables().cff.is_some());
+    assert_eq!(subset.number_of_glyphs(), 2);
+    assert_eq!(program, FontProgram::OpenTypeCff);
+    assert!(String::from_utf8_lossy(&pdf).contains("/CIDFontType0"));
+}
+
+#[test]
+fn dual_cff_tables_preserve_predefined_cmap_validation() {
+    // The CFF1 fixture uses Adobe-Identity, which cannot back a GB1 CMap.
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let font = builder
+        .embed_composite_font_predefined(dual_cff_otf(), PredefinedOrdering::Gb, false)
+        .unwrap();
+    builder
+        .add_text_embedded(page, "B", 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    let err = builder.build().expect_err("incompatible CFF collection");
+    assert!(err.to_string().contains("CFF collection does not match"));
+}
+
+#[test]
+fn failed_cff2_conversion_cannot_back_a_predefined_cmap() {
+    // ttf-parser accepts the face, but subsetter needs the full post version.
+    let mut otf = synthetic_cff2_variable_otf(None);
+    let post = otf[12..]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .find(|record| &record[..4] == b"post")
+        .unwrap();
+    post[12..16].copy_from_slice(&2u32.to_be_bytes());
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let font = builder
+        .embed_composite_font_predefined(otf, PredefinedOrdering::Gb, false)
+        .unwrap();
+    builder
+        .add_text_embedded(page, "A", 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    let err = builder.build().expect_err("CFF2 requires a CID-to-GID map");
+    assert!(err.to_string().contains("CFF2"));
+}
+
+#[test]
+fn cff2_scalar_and_shaped_text_share_the_remapped_truetype_subset() {
+    use zpdf_font::{system::SubstituteHints, FontProvider};
+    use zpdf_writer::ShapedTextOptions;
+
+    let provider = FontProvider::memory_only();
+    provider
+        .register(synthetic_cff2_variable_otf(None), 0)
+        .unwrap();
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let black = (0.0, 0.0, 0.0);
+    let advance = builder
+        .add_shaped_text_with_fonts(
+            page,
+            "HH",
+            10.0,
+            60.0,
+            &provider,
+            SubstituteHints::default(),
+            20.0,
+            black,
+            ShapedTextOptions::default(),
+        )
+        .unwrap();
+    builder
+        .add_text_with_fonts(
+            page,
+            "B",
+            10.0 + advance,
+            60.0,
+            &provider,
+            SubstituteHints::default(),
+            20.0,
+            black,
+        )
+        .unwrap();
+
+    let pdf = builder.build().unwrap();
+    let doc = PdfDocument::open(pdf.clone()).unwrap();
+    let (bytes, program) = first_embedded_type0_program(&doc).unwrap();
+    assert_eq!(program, FontProgram::TrueType);
+    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    assert_eq!(face.number_of_glyphs(), 3);
+    // GIDs 2 (B) and 8 (H) become 1 and 2 in the same subset.
+    assert_eq!(face.glyph_hor_advance(ttf_parser::GlyphId(1)), Some(540));
+    assert_eq!(face.glyph_hor_advance(ttf_parser::GlyphId(2)), Some(660));
+    assert_eq!(page0_text(&pdf).trim(), "HHB");
+}
+
+#[test]
+fn cff2_variable_otf_is_subset_and_round_trips_deterministically() {
+    let cff2_otf = synthetic_cff2_variable_otf(None);
+    assert_eq!(
+        classify_font_program(&cff2_otf),
+        Some(FontProgram::OpenTypeCff)
+    );
+    let orig_face = ttf_parser::Face::parse(&cff2_otf, 0).expect("parse synthetic CFF2");
+    assert_eq!(orig_face.number_of_glyphs(), 11);
+
+    let build_once = || {
+        let mut builder = DocumentBuilder::new();
+        let page = builder.add_page(200.0, 120.0);
+        let font = builder
+            .embed_composite_font(cff2_otf.clone())
+            .expect("embed CFF2 OTF");
+        builder
+            .add_text_embedded(page, "BH", 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+            .expect("add text");
+        builder.build().expect("build PDF")
+    };
+
+    let pdf1 = build_once();
+    let pdf2 = build_once();
+    assert_eq!(pdf1, pdf2, "CFF2 subset PDF output must be deterministic");
+
+    let doc = PdfDocument::open(pdf1.clone()).expect("open CFF2 subset PDF");
+    let (embedded_bytes, program) =
+        first_embedded_type0_program(&doc).expect("embedded Type0 program");
+    // `subsetter` instantiates CFF2 into compact TrueType `glyf`/`loca`.
+    assert_eq!(program, FontProgram::TrueType);
+    let sub_face = ttf_parser::Face::parse(&embedded_bytes, 0).expect("parse subset CFF2->TTF");
+    assert_eq!(
+        sub_face.number_of_glyphs(),
+        3,
+        "subset CFF2 must densely remap .notdef + 'B' + 'H' (3 glyphs, down from 11)"
+    );
+    assert!(
+        embedded_bytes.len() < cff2_otf.len(),
+        "subset CFF2 ({} B) must be smaller than original ({} B)",
+        embedded_bytes.len(),
+        cff2_otf.len()
+    );
+
+    // Round-trip text extraction and glyph outlines.
+    assert_eq!(page0_text(&pdf1).trim(), "BH");
+    let page = doc.page(0).expect("page 0");
+    let fonts = doc.load_page_fonts(&page);
+    let (_, loaded) = fonts.get_by_name("F1").expect("F1 loaded");
+    for gid in [1u16, 2u16] {
+        let outline = loaded
+            .glyph_outline(gid)
+            .unwrap_or_else(|| panic!("remapped CFF2 gid {gid} must have an outline"));
+        assert!(
+            !outline.commands.is_empty(),
+            "remapped CFF2 gid {gid} outline must paint"
+        );
+    }
+}

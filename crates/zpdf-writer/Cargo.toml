@@ -26,6 +26,8 @@ flate2.workspace = true
 tracing.workspace = true
 # TrueType/CFF parsing for font embedding in DocumentBuilder.
 ttf-parser.workspace = true
+# True CFF/CFF2 glyph subsetting and remapping for embedded OpenType fonts.
+subsetter.workspace = true
 # OpenType shaping and Unicode BiDi reordering for shaped text authoring.
 rustybuzz.workspace = true
 unicode-bidi.workspace = true

@@ -211,4 +211,24 @@ mod tests {
         assert_eq!(parsed.lookup(12), Some("B"));
         assert_eq!(parsed.lookup(20), Some("\u{0644}\u{0627}"));
     }
+
+    #[test]
+    fn ranges_stop_when_the_utf16_prefix_changes() {
+        let mappings = [
+            (1, '\u{FFFF}'),
+            (2, '\u{10000}'),
+            (3, '\u{203FE}'),
+            (4, '\u{203FF}'),
+            (5, '\u{20400}'),
+            (6, '\u{20401}'),
+        ];
+        let cmap = build_tounicode_cmap(&mappings);
+        let parsed = zpdf_font::cmap::ToUnicodeMap::parse(&cmap);
+        for (code, ch) in mappings {
+            assert_eq!(parsed.lookup(code.into()), Some(ch.to_string().as_str()));
+        }
+        let body = String::from_utf8(cmap).unwrap();
+        assert!(body.contains("<0003> <0004> <D840DFFE>"));
+        assert!(body.contains("<0005> <0006> <D841DC00>"));
+    }
 }

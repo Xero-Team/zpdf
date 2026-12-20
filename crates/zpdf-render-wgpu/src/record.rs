@@ -74,6 +74,7 @@ pub enum PageOp {
         range: MeshRange,
         image_id: ImageKey,
         clip_ref: u32,
+        interpolate: bool,
     },
     /// Draw a repeating rasterized tiling-pattern quad (from the textured arena,
     /// sampling `synthetic_tiles[tile_id]`), testing `stencil == clip_ref`.
@@ -536,17 +537,18 @@ impl PageRecorder {
 
     /// Store (or reuse) a decoded inline Type 3 glyph image under `key`
     /// (honoring `max_gpu_texture_bytes`) and record an image quad referencing it.
-    pub fn add_type3_image_cached(
+    pub fn add_type3_image_cached_filtered(
         &mut self,
         key: Option<Type3ImageKey>,
         quad: [TexturedVertex; 4],
+        interpolate: bool,
         make_img: impl FnOnce() -> zpdf_image::DecodedImage,
     ) {
         if !self.can_record() {
             return;
         }
         if let Some(image_id) = key.and_then(|k| self.type3_image_cache.get(&k).copied()) {
-            self.add_image(quad, image_id);
+            self.add_image_with_key_filtered(quad, ImageKey::Cache(image_id), interpolate);
             return;
         }
         let img = make_img();
@@ -571,7 +573,7 @@ impl PageRecorder {
         if let Some(k) = key {
             self.type3_image_cache.insert(k, image_id);
         }
-        self.add_image(quad, image_id);
+        self.add_image_with_key_filtered(quad, ImageKey::Cache(image_id), interpolate);
     }
 
     /// Interpret a Type3 occurrence with the document's content policy and
@@ -717,23 +719,24 @@ impl PageRecorder {
         });
     }
 
-    /// Record an image quad (4 textured vertices) at the current clip depth.
+    #[cfg(test)]
     pub fn add_image(&mut self, quad: [TexturedVertex; 4], image_id: u32) {
-        self.add_image_with_key(quad, ImageKey::Cache(image_id));
+        self.add_image_with_key_filtered(quad, ImageKey::Cache(image_id), true);
     }
 
-    pub fn add_page_image(
+    pub fn add_page_image_filtered(
         &mut self,
         quad: [TexturedVertex; 4],
         image_id: u32,
         image: &zpdf_image::DecodedImage,
+        interpolate: bool,
     ) {
         if self.page_image_ids.insert(image_id) {
             self.page_texture_bytes = self
                 .page_texture_bytes
                 .saturating_add((image.width as u64 * image.height as u64).saturating_mul(4));
         }
-        self.add_image(quad, image_id);
+        self.add_image_with_key_filtered(quad, ImageKey::Cache(image_id), interpolate);
     }
 
     /// Only allocate pixels on a cache miss with room in the page budget.
@@ -779,11 +782,11 @@ impl PageRecorder {
         Some(idx)
     }
 
-    /// Record an inline image quad, deduplicating textures by Arc identity.
-    pub fn add_inline_image(
+    pub fn add_inline_image_filtered(
         &mut self,
         quad: [TexturedVertex; 4],
         image: std::sync::Arc<zpdf_display_list::InlineImage>,
+        interpolate: bool,
     ) {
         if !self.can_record() {
             return;
@@ -798,10 +801,19 @@ impl PageRecorder {
             self.inline_image_ids.insert(ptr, idx);
             idx
         };
-        self.add_image_with_key(quad, ImageKey::Inline(idx));
+        self.add_image_with_key_filtered(quad, ImageKey::Inline(idx), interpolate);
     }
 
     pub fn add_image_with_key(&mut self, quad: [TexturedVertex; 4], image_id: ImageKey) {
+        self.add_image_with_key_filtered(quad, image_id, true);
+    }
+
+    pub fn add_image_with_key_filtered(
+        &mut self,
+        quad: [TexturedVertex; 4],
+        image_id: ImageKey,
+        interpolate: bool,
+    ) {
         if !self.reserve_geometry::<TexturedVertex>(
             self.tex_vertices.len(),
             self.tex_indices.len(),
@@ -829,6 +841,7 @@ impl PageRecorder {
             },
             image_id,
             clip_ref: self.clip_depth,
+            interpolate,
         });
     }
 

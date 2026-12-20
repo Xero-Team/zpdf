@@ -12,6 +12,10 @@ homepage.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["embed-standard-14-fonts"]
+embed-standard-14-fonts = ["zpdf/embed-standard-14-fonts"]
+
 [dependencies]
 zpdf = { workspace = true, features = ["cpu-render"] }
 zpdf-svg-export.workspace = true

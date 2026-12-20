@@ -2,7 +2,61 @@
 
 ## Unreleased
 
-### Writer
+### Compatibility
+
+- **Breaking (`zpdf-display-list`, pre-1.0):** `ImageDraw` and
+  `InlineImageDraw` add a public `interpolate: bool` field carrying the PDF
+  image dictionary's `/Interpolate` (or inline `/I`) flag (default `false` per
+  ISO 32000-1 Table 89). Exhaustive struct literals must initialize
+  `interpolate`. (#168)
+
+### Rendering
+
+- **Nearest-neighbour image magnification and fractional box filter below 1×
+  (#168):**
+  - Carry the PDF `/Interpolate` (and inline `/I`) flag through
+    `zpdf-content`, `zpdf-display-list`, `zpdf-render-cpu`, `zpdf-render-wgpu`,
+    and `zpdf-svg-export` (synthesized shading rasters stay interpolated).
+  - Magnified images without `/Interpolate true` now use nearest-neighbour
+    sampling across CPU (`FilterQuality::Nearest`), GPU (`FilterMode::Nearest`
+    magnification sampler), and SVG (`style="image-rendering:pixelated"`),
+    keeping QR codes, barcodes, and pixel art crisp while `/Interpolate true`
+    continues to sample bilinearly.
+  - Upgraded `zpdf-image`'s box pre-downscaler (`box_filter_size`,
+    `box_downscale_rgba`, and streaming `decode_scan_at_footprint`) to exact
+    fractional area-averaging and lowered its activation threshold from `< 0.5×`
+    to `< 1.0×` so thin strokes in sub-unit downscales remain continuous.
+
+### Writer and document (`zpdf-writer`, `zpdf-document`)
+
+- Add opt-in 0-page empty document support to `DocumentBuilder` via
+  `set_allow_empty(bool)`, `with_allow_empty(bool)`, and `allow_empty()`
+  (emits a valid `/Catalog`, `/Pages << /Type /Pages /Kids [] /Count 0 >>`,
+  optional `/Info`/`/Lang`, xref, and trailer per ISO 32000-1 §7.7.3.2, while
+  preserving `build()`'s default `InvalidInput` rejection when no pages were
+  added), and update `zpdf-document` to open well-formed explicit 0-page
+  `/Pages` trees with `page_count() == 0` while still rejecting broken or
+  dangling empty trees. (#203)
+  - Only page dictionaries in the live cross-reference table count as
+    orphan pages for an explicit empty tree. Object-like text in metadata
+    leaves the page count unchanged.
+  - The WASM demo clears the previous page on opening an empty PDF, and
+    `export-pptx --all` reports an empty selection without writing a file.
+
+- **True CFF and CFF2 font subsetting (`zpdf-writer`, #185):**
+  - Integrated the pure-Rust `subsetter` crate (`0.2`) for OpenType CFF 1.0 and
+    CFF2 fonts in `DocumentBuilder::embed_composite_font*`.
+  - Identity-encoded CFF 1.0 fonts are now truly subset and densely remapped
+    into compact `Adobe-Identity-0` CID-keyed CFF subsets (dropping unused
+    charstrings, subroutines, and index entries while keeping output
+    byte-deterministic). Predefined-CMap fonts and CFF1 subsets that exceed
+    the 1 MiB expansion budget retain their CID charset via sparse subsetting.
+  - OpenType CFF2 variable fonts are now recognized as CFF-flavored,
+    instantiated at default coordinates and densely subset via `subsetter` into
+    compact `CIDFontType2` / `/FontFile2` streams, and round-trip cleanly
+    through rendering and `/ToUnicode` text extraction. For predefined CMaps,
+    the writer reports a conversion failure if it cannot preserve the CID
+    mapping. Fonts with both CFF tables use CFF1.
 
 - **OpenType text shaping and Unicode BiDi layout (`zpdf-writer`, #184):**
   - Added pure-Rust `rustybuzz` (`0.20`), `unicode-bidi` (`0.3`) and `unicode-script` (`0.5`)
@@ -20,6 +74,34 @@
     and retains shaped GSUB glyph IDs during TrueType subsetting. Preserves
     joiners and disambiguates clusters sharing a glyph with `/ActualText`.
     Horizontal positioning carries rounding errors into the next adjustment.
+
+### Fonts & WebAssembly
+
+- **Optional bundled Standard-14 font outlines for WASM and font-less hosts
+  (#158):**
+  - Added the opt-in `embed-standard-14-fonts` Cargo feature to `zpdf-font`,
+    `zpdf-document`, and `zpdf` (enabled by default in `zpdf-wasm`), bundling
+    the 14 compact Foxit/PDFium Standard-14 CFF outlines (~265 KiB, BSD-3-Clause
+    license, `crates/zpdf-font/data/standard14/LICENSE_FOXIT`) for Helvetica,
+    Times, Courier, Symbol, and ZapfDingbats (including PostScript aliases such
+    as `ArialMT`, `TimesNewRomanPSMT`, and `CourierNewPSMT`).
+  - Added `LoadedFont::new_standard_bundled` and
+    `FontProvider::with_bundled_standard_14(bool)` /
+    `FontProvider::uses_bundled_standard_14()`. System and explicitly registered
+    application fonts still take priority; `FontProvider::memory_only()` stays
+    strictly empty unless `.with_bundled_standard_14(true)` is enabled.
+  - Bundled faces resolve Unicode glyph aliases in `/Differences` and leave
+    missing glyphs available for provider fallback. Their native CFF advances
+    let the renderer scale outlines to the PDF's explicit `/Widths`.
+  - Non-embedded Standard-14 text now renders out of the box in `zpdf-wasm`
+    without calling `register_font`.
+
+### Dependencies
+
+- Upgrade `hayro-jpeg2000` (`0.5.0` → `0.6.0`), `wgpu` (`30` → `31`),
+  `hayro-jbig2` (`0.4` → `0.5`, test-only), and `resvg` (`0.50` → `0.51`,
+  test-only), migrating call sites and rebuilding the browser WASM package.
+  (#206, #207, #208, #209)
 
 ## 0.24.0 — Native gradients, full shading & transfer support, non-uniform strokes, and CPU/JBIG2/WASM speedups
 

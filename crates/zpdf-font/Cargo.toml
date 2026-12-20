@@ -11,6 +11,13 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+# Bundle the 14 compact Foxit/PDFium Standard-14 Type 1 (.pfb) font programs
+# (~265 KiB, BSD-3-Clause) as substitute outlines when no system or application
+# font supplies a Standard-14 face (useful on WASM and font-less hosts).
+embed-standard-14-fonts = []
+
 [dependencies]
 zpdf-core.workspace = true
 tracing.workspace = true

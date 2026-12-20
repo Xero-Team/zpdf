@@ -1,6 +1,9 @@
-//! CFF (Compact Font Format) sparse subsetting for the writer.
+//! CFF (Compact Font Format) subsetting for the writer.
 //!
-//! Mirrors the TrueType sparse-glyf approach in [`crate::subset`]: keep the
+//! Dense subsetting preflights CFF1 expansion before remapping glyphs.
+//! CFF2-only fonts are instantiated as TrueType at their default coordinates.
+//!
+//! The CFF1 fallback mirrors sparse glyf subsetting in [`crate::subset`]. Keep the
 //! glyph **count** fixed (so CIDs/GIDs and the CharStrings INDEX layout are
 //! unchanged) and replace every unused glyph's charstring with `endchar`
 //! (`0x0E`) bytes, **preserving each entry's length**. Preserving length is
@@ -12,11 +15,6 @@
 //! Top DICT stays valid. Both GIDs and the original CID charset are preserved;
 //! the writer uses the retained CIDs for Identity character codes.
 //!
-//! CFF charstrings are independent (unlike TrueType composite glyphs), so
-//! there is no transitive component closure to do. CFF2 (variable, major
-//! version 2) uses a different charstring format and is left untouched — the
-//! caller then embeds the full font.
-//!
 //! Handles OTF-wrapped CFF (an `OTTO` sfnt with a `CFF ` table — rebuilt via
 //! [`crate::subset::rebuild_sfnt`]) and raw CFF (rebuilt directly). The Index
 //! walker, Top DICT integer parser, `is_raw_cff`, `find_cff_table`, and
@@ -24,7 +22,89 @@
 //! which keeps them private over there; the writer keeps its own copy so it
 //! can mutate and stays self-contained.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+mod preflight;
+
+/// Output of true CFF / CFF2 subsetting via the `subsetter` crate.
+pub(crate) struct RemappedCffSubset {
+    /// Subsetted OpenType bytes (`OTTO` CFF1 with `Adobe-Identity-0` CID
+    /// mapping, or a TrueType `glyf`/`loca` sfnt when a CFF2 variable font is
+    /// instantiated at its default coordinates).
+    pub data: Vec<u8>,
+    /// Output PDF font program flavor (`OpenTypeCff` for CFF1; `TrueType` for
+    /// CFF2 converted to `glyf` outlines by `subsetter`).
+    pub output_program: crate::builder::FontProgram,
+    /// Deterministic mapping from original GID to remapped subset GID (which
+    /// equals the CID under `Identity-H`/`Identity-V`). Always maps `0 -> 0`.
+    pub old_to_new: HashMap<u16, u16>,
+}
+
+/// Truly subset an OpenType CFF or CFF2 font using the pure-Rust `subsetter`
+/// crate, densely remapping kept glyphs in ascending original-GID order for
+/// byte-deterministic output.
+///
+/// - CFF 1.0 (`CFF ` table) produces a compact CID-keyed `Adobe-Identity-0`
+///   OpenType CFF font (`FontProgram::OpenTypeCff`).
+/// - CFF2 (`CFF2` table) instantiates the default variation coordinates and
+///   emits a compact TrueType `glyf`/`loca` font (`FontProgram::TrueType`).
+/// - Returns `None` if the input lacks `CFF `/`CFF2` tables or `subsetter`
+///   cannot subset it (callers fall back to [`subset_cff`] or the full font).
+pub(crate) fn subset_cff_remapped(font: &[u8], keep: &HashSet<u16>) -> Option<RemappedCffSubset> {
+    // The preflight and subsetter must see the same sfnt tables. Subsetter
+    // uses binary search, and would prefer a competing glyf table over CFF.
+    let face = ttf_parser::RawFace::parse(font, 0).ok()?;
+    if font.starts_with(b"ttcf")
+        || !face
+            .table_records
+            .into_iter()
+            .is_sorted_by(|a, b| a.tag < b.tag)
+        || face.table(ttf_parser::Tag::from_bytes(b"glyf")).is_some()
+    {
+        return None;
+    }
+    let version = cff_version(font)?;
+
+    let mut sorted_gids: Vec<u16> = keep.iter().copied().filter(|&g| g != 0).collect();
+    // The remapper's u16 glyph count includes .notdef.
+    if sorted_gids.len() >= usize::from(u16::MAX) {
+        return None;
+    }
+    sorted_gids.sort_unstable();
+
+    let mut remapper = subsetter::GlyphRemapper::new();
+    for &gid in &sorted_gids {
+        remapper.remap(gid);
+    }
+
+    let (data, output_program) = match version {
+        CffVersion::Cff1 => (
+            preflight::subset_cff1(font, &remapper, preflight::MAX_EXPANDED_BYTES)?,
+            crate::builder::FontProgram::OpenTypeCff,
+        ),
+        CffVersion::Cff2 => (
+            subsetter::subset_with_variations(font, 0, &[], &remapper).ok()?,
+            crate::builder::FontProgram::TrueType,
+        ),
+    };
+
+    // Subsetter can succeed without writing hhea when the input lacks hmtx.
+    // Keep the original codes and sparse program together if the result is unreadable.
+    ttf_parser::Face::parse(&data, 0).ok()?;
+
+    let mut old_to_new = HashMap::with_capacity(sorted_gids.len() + 1);
+    old_to_new.insert(0, 0);
+    for &gid in &sorted_gids {
+        let new_gid = remapper.get(gid)?;
+        old_to_new.insert(gid, new_gid);
+    }
+
+    Some(RemappedCffSubset {
+        data,
+        output_program,
+        old_to_new,
+    })
+}
 
 /// Subset `font` to the glyphs in `keep` (plus GID 0 / .notdef). Returns the
 /// rebuilt font bytes, or `None` when the font is not CFF / is CFF2 / is
@@ -114,8 +194,8 @@ pub(crate) fn is_raw_cff(data: &[u8]) -> bool {
 /// differs and is not subset here.
 const CFF2_MAJOR: u8 = 2;
 
-/// (offset, length) of the `CFF ` table in an OTF sfnt directory, or `None`.
-fn find_cff_table(data: &[u8]) -> Option<(usize, usize)> {
+/// (offset, length) of a named table in an sfnt directory, or `None`.
+fn find_sfnt_table(data: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
     if data.len() < 12 {
         return None;
     }
@@ -125,7 +205,7 @@ fn find_cff_table(data: &[u8]) -> Option<(usize, usize)> {
         if rec + 16 > data.len() {
             break;
         }
-        if &data[rec..rec + 4] == b"CFF " {
+        if &data[rec..rec + 4] == tag {
             let offset =
                 u32::from_be_bytes([data[rec + 8], data[rec + 9], data[rec + 10], data[rec + 11]])
                     as usize;
@@ -141,6 +221,26 @@ fn find_cff_table(data: &[u8]) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// (offset, length) of the `CFF ` table in an OTF sfnt directory, or `None`.
+fn find_cff_table(data: &[u8]) -> Option<(usize, usize)> {
+    find_sfnt_table(data, b"CFF ")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CffVersion {
+    Cff1,
+    Cff2,
+}
+
+/// Match `subsetter`'s preference for `CFF ` when both CFF tables are present.
+pub(crate) fn cff_version(data: &[u8]) -> Option<CffVersion> {
+    if find_cff_table(data).is_some() {
+        Some(CffVersion::Cff1)
+    } else {
+        find_sfnt_table(data, b"CFF2").map(|_| CffVersion::Cff2)
+    }
 }
 
 /// End offset of the CFF INDEX at `pos` (count + offsets + data), or `None`.
@@ -212,88 +312,59 @@ fn parse_top_dict_int(dict_data: &[u8], target_key: u16) -> Option<usize> {
         .and_then(|&value| usize::try_from(value).ok())
 }
 
-fn parse_top_dict_operands(dict_data: &[u8], target_key: u16) -> Option<Vec<i64>> {
-    let mut pos = 0;
-    let mut operand_stack: Vec<i64> = Vec::new();
-    while pos < dict_data.len() {
-        let b0 = dict_data[pos];
-        match b0 {
-            0..=21 => {
-                let key = if b0 == 12 {
-                    pos += 1;
-                    if pos >= dict_data.len() {
-                        break;
-                    }
-                    256 + dict_data[pos] as u16
-                } else {
-                    b0 as u16
-                };
-                if key == target_key {
-                    return Some(operand_stack);
-                }
-                operand_stack.clear();
-                pos += 1;
-            }
-            28 => {
-                if pos + 2 >= dict_data.len() {
-                    break;
-                }
-                let val = i16::from_be_bytes([dict_data[pos + 1], dict_data[pos + 2]]) as i64;
-                operand_stack.push(val);
-                pos += 3;
-            }
-            29 => {
-                if pos + 4 >= dict_data.len() {
-                    break;
-                }
-                let val = i32::from_be_bytes([
-                    dict_data[pos + 1],
-                    dict_data[pos + 2],
-                    dict_data[pos + 3],
-                    dict_data[pos + 4],
-                ]) as i64;
-                operand_stack.push(val);
-                pos += 5;
-            }
-            30 => {
-                // Real number — skip nibbles until 0xf.
-                pos += 1;
-                while pos < dict_data.len() {
-                    let byte = dict_data[pos];
-                    pos += 1;
-                    if (byte & 0x0f) == 0x0f || (byte >> 4) == 0x0f {
-                        break;
-                    }
-                }
-                operand_stack.push(0);
-            }
-            32..=246 => {
-                operand_stack.push(b0 as i64 - 139);
-                pos += 1;
-            }
-            247..=250 => {
-                if pos + 1 >= dict_data.len() {
-                    break;
-                }
-                operand_stack.push((b0 as i64 - 247) * 256 + dict_data[pos + 1] as i64 + 108);
-                pos += 2;
-            }
-            251..=254 => {
-                if pos + 1 >= dict_data.len() {
-                    break;
-                }
-                operand_stack.push(-(b0 as i64 - 251) * 256 - dict_data[pos + 1] as i64 - 108);
-                pos += 2;
-            }
-            _ => {
-                pos += 1;
-            }
+fn parse_top_dict_operands(mut data: &[u8], target_key: u16) -> Option<Vec<i64>> {
+    let mut operands = Vec::new();
+    while !data.is_empty() {
+        if next_dict_entry(&mut data, &mut operands)? == target_key {
+            return Some(operands);
         }
-        if operand_stack.len() > 48 {
+    }
+    None
+}
+
+/// Read one DICT entry, retaining integer operands for offsets and SIDs.
+fn next_dict_entry(data: &mut &[u8], operands: &mut Vec<i64>) -> Option<u16> {
+    operands.clear();
+    while let Some((&op, rest)) = data.split_first() {
+        *data = rest;
+        match op {
+            12 => return Some(256 + u16::from(read_bytes::<1>(data)?[0])),
+            30 => {
+                // Skip the real number, but never accept it as a byte offset.
+                loop {
+                    let b = read_bytes::<1>(data)?[0];
+                    if b >> 4 == 0xf || b & 0xf == 0xf {
+                        break;
+                    }
+                }
+                operands.push(i64::MIN);
+            }
+            28 | 29 | 32..=254 => operands.push(i64::from(cff_integer(op, data)?)),
+            _ => return Some(u16::from(op)),
+        }
+        if operands.len() > 48 {
             return None;
         }
     }
     None
+}
+
+fn read_bytes<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
+    let (bytes, rest) = data.split_first_chunk::<N>()?;
+    *data = rest;
+    Some(*bytes)
+}
+
+/// DICT and Type 2 share integer encodings except that Type 2 uses 29 for callgsubr.
+fn cff_integer(op: u8, data: &mut &[u8]) -> Option<i32> {
+    match op {
+        28 => Some(i32::from(i16::from_be_bytes(read_bytes(data)?))),
+        29 => Some(i32::from_be_bytes(read_bytes(data)?)),
+        32..=246 => Some(i32::from(op) - 139),
+        247..=250 => Some(i32::from(op - 247) * 256 + i32::from(read_bytes::<1>(data)?[0]) + 108),
+        251..=254 => Some(-i32::from(op - 251) * 256 - i32::from(read_bytes::<1>(data)?[0]) - 108),
+        _ => None,
+    }
 }
 
 /// Preserve the CFF's Registry/Ordering/Supplement on its PDF descendant.
@@ -449,10 +520,10 @@ pub(crate) fn wrap_cff_in_otf(cff_data: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// Detect whether an sfnt/CFF byte slice is CFF-flavored (has a `CFF ` table
-/// or is raw CFF). Used by the builder to pick the embedding kind.
+/// Detect whether an sfnt/CFF byte slice is CFF-flavored (has a `CFF ` or
+/// `CFF2` table, or is raw CFF). Used by the builder to pick the embedding kind.
 pub(crate) fn is_cff_flavored(font: &[u8]) -> bool {
-    find_cff_table(font).is_some() || is_raw_cff(font)
+    cff_version(font).is_some() || is_raw_cff(font)
 }
 
 #[cfg(test)]
