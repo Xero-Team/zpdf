@@ -1198,6 +1198,7 @@ fn decode_jpx_image(
             strict: true,
             resolve_palette_indices: !is_pdf_indexed,
             target_resolution,
+            cancel: None,
         };
         catch_unwind(AssertUnwindSafe(|| Image::new(data, &settings)))
             .map_err(|_| {
@@ -1312,8 +1313,8 @@ fn decode_jpx_image(
         // `data_u8()` re-interleaves the components back into the same layout
         // 0.3.5 returned, so the downstream per-pixel chunking is unchanged.
         let mut ctx = DecoderContext::default();
-        image.decode(&mut ctx).map(|decoded| {
-            let mut samples = decoded.data_u8();
+        image.decode(&mut ctx).and_then(|decoded| {
+            let mut samples = decoded.data_u8().map_err(|_| DecodeError::Cancelled)?;
             if indexed {
                 // data_u8 normalizes even unresolved palette components to
                 // 0..255. PDF Indexed values are integer indices, not colour
@@ -1326,7 +1327,7 @@ fn decode_jpx_image(
                     pixel[0] = index.round().clamp(0.0, 255.0) as u8;
                 }
             }
-            samples
+            Ok(samples)
         })
     }))
     .map_err(|_| Error::StreamDecode("JPXDecode: decoder panicked decoding codestream".into()))?;
