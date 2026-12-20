@@ -901,6 +901,20 @@ fn empty_document_rejected_by_default_and_allowed_when_opted_in() {
 }
 
 #[test]
+fn empty_document_title_cannot_create_a_page() {
+    for title in [
+        "Example 4 0 obj << /Type /Page >> endobj",
+        "Example 4 0 obj << /MediaBox [0 0 10 10] >> endobj",
+    ] {
+        let mut builder = DocumentBuilder::new().with_allow_empty(true);
+        builder.set_title(title);
+        let doc = PdfDocument::open(builder.build().unwrap()).unwrap();
+        assert_eq!(doc.page_count(), 0, "{title}");
+        assert_eq!(doc.info().unwrap().title.as_deref(), Some(title));
+    }
+}
+
+#[test]
 fn empty_document_supports_metadata_lang_and_rejects_invalid_handles() {
     // Obtain a PageHandle from another builder and ensure an empty allow_empty
     // builder still rejects it.

@@ -27,37 +27,27 @@ impl Catalog {
             Self::collect_page_refs(file, pages_ref, &mut page_refs, &mut visited, 0)?;
         }
 
-        // Fallback: the /Root or /Pages tree was missing, null, or yielded no
-        // leaves — but the page objects often physically exist in the file (a
-        // broken xref, a catalog stranded in an /ObjStm, a /Root aimed at the
-        // wrong object, or a tree pruned by the cycle/depth guards). Mainstream
-        // readers degrade to a whole-document scan for /Type /Page; do the same.
         if page_refs.is_empty() {
-            warn!("page tree unreachable via /Pages; scanning all objects for /Type /Page");
-            page_refs = file.find_resolved_objects_matching_dict(MAX_PAGE_COUNT, |d| {
-                d.get_name("Type").map(|t| t == "Page").unwrap_or(false)
-            })?;
-        }
-
-        // Last resort: fuzzed files often byte-flip or drop the page's /Type
-        // (e.g. it parses as a Stream, or the type name is corrupted). Accept
-        // any "page-shaped" dict — carries /MediaBox or /Contents, is not a
-        // page-tree node (/Kids) or catalog (/Pages). Only reached when the
-        // document is already otherwise unopenable, so the loose heuristic
-        // cannot regress healthy files.
-        if page_refs.is_empty() {
-            warn!("no /Type /Page objects; scanning for page-shaped dicts");
-            page_refs = Self::scan_page_like(file)?;
-        }
-
-        if page_refs.is_empty() {
-            let explicit_empty =
-                pages_ref.is_some_and(|id| Self::is_explicit_empty_pages_tree(file, id));
-            if !explicit_empty {
-                return Err(Error::InvalidObject(
-                    0,
-                    "page tree contains no usable pages".into(),
-                ));
+            let is_page = |d: &zpdf_core::PdfDict| d.get_name("Type").ok() == Some("Page");
+            if pages_ref.is_some_and(|id| Self::is_explicit_empty_pages_tree(file, id)) {
+                // Only real orphan pages contradict an explicitly empty tree.
+                // A raw repair scan can mistake text inside /Title for an object.
+                page_refs = file.find_live_objects_matching_dict(MAX_PAGE_COUNT, is_page)?;
+            } else {
+                // A broken tree may still have pages missing from the xref, or
+                // pages whose /Type was itself damaged.
+                warn!("page tree unreachable via /Pages; scanning all objects for /Type /Page");
+                page_refs = file.find_resolved_objects_matching_dict(MAX_PAGE_COUNT, is_page)?;
+                if page_refs.is_empty() {
+                    warn!("no /Type /Page objects; scanning for page-shaped dicts");
+                    page_refs = Self::scan_page_like(file)?;
+                }
+                if page_refs.is_empty() {
+                    return Err(Error::InvalidObject(
+                        0,
+                        "page tree contains no usable pages".into(),
+                    ));
+                }
             }
         }
 
@@ -305,6 +295,43 @@ mod tests {
         .expect("explicit 0-page tree should open");
         assert_eq!(doc.page_count(), 0);
         assert!(doc.page(0).is_err());
+    }
+
+    #[test]
+    fn explicit_empty_tree_recovers_only_live_page_dictionaries() {
+        let mut pdf = build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [] /Count 0 >>",
+            "<< /Type /Page /MediaBox [0 0 100 100] >>",
+            "3 0 R", // An alias is not a second page dictionary.
+        ]);
+        pdf.extend_from_slice(b"5 0 obj\n<< /Type /Page >>\nendobj\n");
+        let doc = PdfDocument::open(pdf).unwrap();
+        assert_eq!(doc.page_count(), 1);
+        assert!(doc.page(0).is_ok());
+
+        let doc = PdfDocument::open(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [] /Count 0 >>",
+            "<< /Contents (not a page) >>",
+        ]))
+        .unwrap();
+        assert_eq!(doc.page_count(), 0);
+    }
+
+    #[test]
+    fn broken_tree_still_recovers_pages_outside_the_live_xref() {
+        for page in [
+            "<< /Type /Page /MediaBox [0 0 10 10] >>",
+            "<< /MediaBox [0 0 10 10] >>",
+        ] {
+            let mut pdf = build_pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [99 0 R] /Count 1 >>",
+            ]);
+            pdf.extend_from_slice(format!("3 0 obj\n{page}\nendobj\n").as_bytes());
+            assert_eq!(PdfDocument::open(pdf).unwrap().page_count(), 1, "{page}");
+        }
     }
 
     #[test]

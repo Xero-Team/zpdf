@@ -73,6 +73,7 @@
 </main>
 <script type="module">
 import init, { Pdf } from "./pkg/zpdf_wasm.js";
+import { showDocument } from "./demo-view.mjs";
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => { $("status").textContent = msg; };
@@ -104,9 +105,7 @@ async function openFile(file) {
   pageIndex = 0;
   const title = pdf.title;
   document.title = (title ? title + " — " : "") + "zpdf wasm demo";
-  for (const id of ["prev", "next", "zoom-in", "zoom-out", "btn-text", "btn-svg"]) $(id).disabled = false;
-  $("drop-hint").hidden = true;
-  renderPage();
+  showDocument(pdf.page_count, $, renderPage);
 }
 
 function renderPage() {
