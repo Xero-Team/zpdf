@@ -68,6 +68,48 @@ fn text_search_and_tables_exclude_disabled_layers() {
     fs::remove_dir(dir).unwrap();
 }
 
+#[cfg(feature = "cpu")]
+#[test]
+fn render_aliasing_threshold_accepts_both_forms_and_rejects_invalid_arguments() {
+    let dir = std::env::temp_dir().join(format!("zpdf-aliasing-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let input = dir.join("page.pdf");
+    let output = dir.join("out.png");
+    fs::write(&input, fixture()).unwrap();
+    let render = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zpdf"))
+            .arg("render")
+            .arg(&input)
+            .args(["--dpi", "72", "-o"])
+            .arg(&output)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (args, expected) in [
+        (&["--aliasing-threshold", "0"][..], [255, 0, 0, 255]),
+        (&["--aliasing-threshold=255"][..], [255; 4]),
+    ] {
+        let result = render(args);
+        assert!(result.status.success(), "{result:?}");
+        let bitmap = image::open(&output).unwrap().to_rgba8();
+        assert_eq!(bitmap.get_pixel(120, 80).0, expected);
+        fs::remove_file(&output).unwrap();
+    }
+    for args in [
+        &["--aliasing-threshold"][..],
+        &["--aliasing-threshold=256"],
+        &["--aliasing-threshold", "-1"],
+        &["--backend", "wgpu", "--aliasing-threshold", "0"],
+    ] {
+        let result = render(args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--aliasing-threshold"));
+    }
+    fs::remove_file(input).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
 #[test]
 fn cli_exports_keep_annotations_and_hide_disabled_layers() {
     let dir = std::env::temp_dir().join(format!(

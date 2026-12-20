@@ -176,6 +176,45 @@ fn transferred_shading_patterns_map_both_background_and_foreground_once() {
 }
 
 #[test]
+fn thresholded_stencils_keep_the_transferred_ink_across_downscaling() {
+    // The left block has only one painted sample, so its filtered RGB cannot
+    // identify the original ink. Reuse the stencil before and after /TR2.
+    let mut samples = [0xff, 0xff, 0, 0].repeat(16);
+    samples[0] = 0x7f;
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 6 1] /Contents 4 0 R \
+          /Resources << /ExtGState << /Inv << /TR2 5 0 R >> >> /XObject << /St 6 0 R >> >> >>"
+            .to_vec(),
+        stream_obj(
+            "",
+            b"0.6 0.6 0.6 rg q 2 0 0 1 0 0 cm /St Do Q \
+              q /Inv gs 2 0 0 1 2 0 cm /St Do Q q 2 0 0 1 4 0 cm /St Do Q",
+        ),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>".to_vec(),
+        stream_obj(
+            "/Type /XObject /Subtype /Image /Width 32 /Height 16 /ImageMask true /BitsPerComponent 1",
+            &samples,
+        ),
+    ]);
+    let doc = PdfDocument::open(pdf).unwrap();
+    let mut options = PageInterpretOptions::default();
+    options.image_downscale = Some(1.0);
+    options.mask_upsample_scale = Some(1.0);
+    let page = zpdf::interpret_page(&doc, 0, options).unwrap();
+    page.ensure_complete().unwrap();
+    assert_eq!(page.images.bytes_used(), 2 * 2 * 4);
+    let rendered = CpuRenderer::new()
+        .with_images(&page.images)
+        .with_aliasing_threshold(Some(127))
+        .render_display_list(&page.display_list, 1.0)
+        .unwrap();
+    let expected = [255, 153, 255, 102, 255, 153].map(|g| [g, g, g, 255]);
+    assert_eq!(rendered.data, expected.as_flattened());
+}
+
+#[test]
 fn reduced_jpx_and_capped_mask_copies_are_specific_to_the_transfer() {
     // Switch transfers for the same two XObjects, then return to identity.
     let draws = "q 200 0 0 200 0 0 cm /J Do Q q 2 0 0 1 0 0 cm /M Do Q";

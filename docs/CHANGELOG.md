@@ -172,6 +172,15 @@
   fallback for clipped or composited artwork) backends expand strokes and dashes in
   pre-transform user space before mapping to device space. (#165)
 
+### CPU rendering and CLI (`zpdf-render-cpu`, `zpdf-cli`)
+
+- Add opt-in `CpuRenderer::with_aliasing_threshold(Option<u8>)` (and
+  `aliasing_threshold()` getter) modeled after `hayro`'s `aliasing_threshold`,
+  plus `--aliasing-threshold <0..=255>` on `zpdf render`. `None` (default)
+  preserves analytical anti-aliasing; `Some(t)` paints pixels whose geometry
+  coverage exceeds `t` across fills, strokes, outline/Type 3 glyphs, clip and
+  soft masks, and pattern tiles (using nearest-neighbor tile sampling). (#182)
+
 ### Images & Masks (`zpdf-image`, `zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
 
 - Cap finer `/SMask` and `/Mask` colour-layer upsampling at the draw's

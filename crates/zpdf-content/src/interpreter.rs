@@ -8369,9 +8369,10 @@ impl<'a> ContentInterpreter<'a> {
     /// Admit an image within the byte limit, which retained sources share.
     fn insert_image(&mut self, image: zpdf_image::DecodedImage) -> Option<zpdf_image::ImageId> {
         let limit = self.image_cache_limit();
+        let stencil_ink = image.is_image_mask.then(|| self.fill_rgb_u8());
         self.image_cache
             .as_mut()?
-            .try_insert_with_limit(image, limit)
+            .try_insert_with_stencil_ink(image, limit, stencil_ink)
     }
 
     fn warn_image_dropped(&mut self, bytes: u64) {
