@@ -75,9 +75,9 @@ pub fn decode_scan_at_footprint(
         return Ok(None);
     }
     struct Column {
-        start: usize,
-        end: usize,
-        sum: [u64; 3],
+        x0: u32,
+        x1: u32,
+        sum: [u128; 3],
     }
     // Short images can cost more in row/column scratch than in a complete
     // RGBA buffer. Keep the ordinary path unless this actually saves storage.
@@ -118,25 +118,33 @@ pub fn decode_scan_at_footprint(
     let mut row = vec![0; rgba_len(width, 1)?];
     let mut out = vec![0; rgba_len(tw, th)?];
     // Compute covering x intervals once, rather than divide for every row.
-    let mut columns: Vec<_> = (0..u64::from(tw))
+    let (sw64, sh64, tw64, th64) = (
+        u64::from(width),
+        u64::from(height),
+        u64::from(tw),
+        u64::from(th),
+    );
+    let total_w = u128::from(sw64) * u128::from(sh64);
+    let half_w = total_w / 2;
+    let mut columns: Vec<_> = (0..tw64)
         .map(|tx| {
-            let x0 = tx * u64::from(width) / u64::from(tw);
-            let x1 = ((tx + 1) * u64::from(width))
-                .div_ceil(u64::from(tw))
-                .clamp(x0 + 1, u64::from(width));
+            let x_lo = tx * sw64;
+            let x_hi = x_lo + sw64;
+            let x0 = (x_lo / tw64) as u32;
+            let x1 = (x_hi.div_ceil(tw64) as u32).clamp(x0 + 1, width);
             Column {
-                start: x0 as usize * 4,
-                end: x1 as usize * 4,
+                x0,
+                x1,
                 sum: [0; 3],
             }
         })
         .collect();
     let mut last_row = None;
-    for ty in 0..u64::from(th) {
-        let y0 = ty * u64::from(height) / u64::from(th);
-        let y1 = ((ty + 1) * u64::from(height))
-            .div_ceil(u64::from(th))
-            .clamp(y0 + 1, u64::from(height));
+    for ty in 0..th64 {
+        let y_lo = ty * sh64;
+        let y_hi = y_lo + sh64;
+        let y0 = (y_lo / th64) as u32;
+        let y1 = (y_hi.div_ceil(th64) as u32).clamp(y0 + 1, height);
         for column in &mut columns {
             column.sum = [0; 3];
         }
@@ -173,19 +181,31 @@ pub fn decode_scan_at_footprint(
                 }
                 last_row = Some(sy);
             }
-            for column in &mut columns {
-                for px in row[column.start..column.end].as_chunks::<4>().0 {
-                    column.sum[0] += u64::from(px[0]);
-                    column.sum[1] += u64::from(px[1]);
-                    column.sum[2] += u64::from(px[2]);
+            let sy_lo = u64::from(sy) * th64;
+            let sy_hi = sy_lo + th64;
+            let wy = u128::from(y_hi.min(sy_hi) - y_lo.max(sy_lo));
+            for (tx, column) in columns.iter_mut().enumerate() {
+                let x_lo = tx as u64 * sw64;
+                let x_hi = x_lo + sw64;
+                let mut row_sum = [0u64; 3];
+                for sx in column.x0..column.x1 {
+                    let sx_lo = u64::from(sx) * tw64;
+                    let sx_hi = sx_lo + tw64;
+                    let wx = x_hi.min(sx_hi) - x_lo.max(sx_lo);
+                    let px = sx as usize * 4;
+                    row_sum[0] += u64::from(row[px]) * wx;
+                    row_sum[1] += u64::from(row[px + 1]) * wx;
+                    row_sum[2] += u64::from(row[px + 2]) * wx;
                 }
+                column.sum[0] += u128::from(row_sum[0]) * wy;
+                column.sum[1] += u128::from(row_sum[1]) * wy;
+                column.sum[2] += u128::from(row_sum[2]) * wy;
             }
         }
         for (tx, column) in columns.iter().enumerate() {
-            let n = ((column.end - column.start) / 4) as u64 * (y1 - y0);
             let at = (ty as usize * tw as usize + tx) * 4;
             for c in 0..3 {
-                out[at + c] = ((column.sum[c] + n / 2) / n) as u8;
+                out[at + c] = ((column.sum[c] + half_w) / total_w) as u8;
             }
             out[at + 3] = 255;
         }

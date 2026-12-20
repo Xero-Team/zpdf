@@ -517,3 +517,41 @@ fn repeated_images_and_masks_are_defined_once() {
     assert_eq!(svg.matches("<mask ").count(), 1, "{svg}");
     assert_eq!(svg.matches("mask=\"url(#m").count(), 2, "{svg}");
 }
+
+#[test]
+fn magnified_image_interpolate_sets_svg_pixelated_rendering() {
+    let checker = [0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0];
+    let mut default_content = b"q 80 0 0 80 10 60 cm ".to_vec();
+    default_content.extend_from_slice(&inline_img(2, 2, &checker));
+    default_content.extend_from_slice(b" Q");
+
+    let mut interp_content =
+        b"q 80 0 0 80 10 60 cm BI /W 2 /H 2 /CS /RGB /BPC 8 /I true ID ".to_vec();
+    interp_content.extend_from_slice(&checker);
+    interp_content.extend_from_slice(b" EI Q");
+
+    let default_pdf = simple_pdf(&default_content);
+    let interp_pdf = simple_pdf(&interp_content);
+
+    let default_svg = export_svg(default_pdf.clone());
+    assert!(
+        default_svg.contains("style=\"image-rendering:pixelated\""),
+        "magnified non-interpolated image should emit pixelated rendering: {default_svg}"
+    );
+    let interp_svg = export_svg(interp_pdf.clone());
+    assert!(
+        !interp_svg.contains("image-rendering:pixelated"),
+        "interpolated image must not force pixelated rendering: {interp_svg}"
+    );
+
+    let pct_default = compare_svg_vs_cpu("image_nearest", default_pdf);
+    assert!(
+        pct_default <= MAX_DIFF_PCT,
+        "nearest SVG diff {pct_default:.3}% > {MAX_DIFF_PCT}%"
+    );
+    let pct_interp = compare_svg_vs_cpu("image_interp", interp_pdf);
+    assert!(
+        pct_interp <= MAX_DIFF_PCT,
+        "interpolated SVG diff {pct_interp:.3}% > {MAX_DIFF_PCT}%"
+    );
+}

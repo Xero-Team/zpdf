@@ -15,9 +15,12 @@ pub struct Pipelines {
     pub page_bgl: wgpu::BindGroupLayout,
     /// Bind group 1 (textured pipeline): image texture + sampler.
     pub tex_bgl: wgpu::BindGroupLayout,
-    /// Shared bilinear / ClampToEdge sampler (matches the CPU backend's
-    /// `FilterQuality::Bilinear` image sampling).
+    /// Shared bilinear / ClampToEdge sampler for `/Interpolate true` images and
+    /// synthesized gradient rasters.
     pub sampler: wgpu::Sampler,
+    /// Shared nearest-magnification / bilinear-minification sampler for PDF
+    /// images without `/Interpolate true` (ISO 32000-1 Table 89).
+    pub nearest_mag_sampler: wgpu::Sampler,
     /// Shared bilinear / Repeat sampler for rasterized dense tiling patterns.
     pub repeat_sampler: wgpu::Sampler,
     /// Shared nearest / Repeat sampler for 1:1 pixel-aligned dense tiling patterns.
@@ -143,9 +146,17 @@ impl Pipelines {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
-            // Bilinear filtering, matching the CPU backend's
-            // `FilterQuality::Bilinear` image sampling (pdfium-quality scaling).
             mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let nearest_mag_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("zpdf-image-nearest-mag-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
@@ -590,6 +601,7 @@ impl Pipelines {
             page_bgl,
             tex_bgl,
             sampler,
+            nearest_mag_sampler,
             repeat_sampler,
             repeat_nearest_sampler,
             solid_fill,

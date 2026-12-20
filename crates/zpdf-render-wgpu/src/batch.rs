@@ -21,11 +21,11 @@ use crate::record::{ImageKey, MeshRange, PageOp};
 /// this bucket (`batch_ops` never attempts to merge an `Other`-keyed op).
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum BatchKey {
-    Draw(u32),            // clip_ref
-    Image(ImageKey, u32), // image_id, clip_ref
-    Tile(u32, u32),       // tile_id, clip_ref
-    Glyph(u32),           // clip_ref — a page has exactly one atlas, no id needed
-    StampClip(u32),       // ref_value
+    Draw(u32),                  // clip_ref
+    Image(ImageKey, u32, bool), // image_id, clip_ref, interpolate
+    Tile(u32, u32),             // tile_id, clip_ref
+    Glyph(u32),                 // clip_ref — a page has exactly one atlas, no id needed
+    StampClip(u32),             // ref_value
     Other,
 }
 
@@ -33,8 +33,11 @@ fn key_of(op: &PageOp) -> BatchKey {
     match op {
         PageOp::Draw { clip_ref, .. } => BatchKey::Draw(*clip_ref),
         PageOp::Image {
-            image_id, clip_ref, ..
-        } => BatchKey::Image(*image_id, *clip_ref),
+            image_id,
+            clip_ref,
+            interpolate,
+            ..
+        } => BatchKey::Image(*image_id, *clip_ref, *interpolate),
         PageOp::Tile {
             tile_id, clip_ref, ..
         } => BatchKey::Tile(*tile_id, *clip_ref),
@@ -73,13 +76,19 @@ fn try_merge(op: &mut PageOp, next: &PageOp) -> bool {
                 range,
                 image_id,
                 clip_ref,
+                interpolate,
             },
             PageOp::Image {
                 range: r2,
                 image_id: i2,
                 clip_ref: c2,
+                interpolate: interp2,
             },
-        ) if image_id == i2 && clip_ref == c2 && contiguous(range, r2) => {
+        ) if image_id == i2
+            && clip_ref == c2
+            && interpolate == interp2
+            && contiguous(range, r2) =>
+        {
             range.index_count += r2.index_count;
             true
         }
@@ -169,6 +178,7 @@ mod tests {
             },
             image_id: ImageKey::Cache(image_id),
             clip_ref,
+            interpolate: false,
         }
     }
 

@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Compatibility
+
+- **Breaking (`zpdf-display-list`, pre-1.0):** `ImageDraw` and
+  `InlineImageDraw` add a public `interpolate: bool` field carrying the PDF
+  image dictionary's `/Interpolate` (or inline `/I`) flag (default `false` per
+  ISO 32000-1 Table 89). Exhaustive struct literals must initialize
+  `interpolate`. (#168)
+
+### Rendering
+
+- **Nearest-neighbour image magnification and fractional box filter below 1×
+  (#168):**
+  - Carry the PDF `/Interpolate` (and inline `/I`) flag through
+    `zpdf-content`, `zpdf-display-list`, `zpdf-render-cpu`, `zpdf-render-wgpu`,
+    and `zpdf-svg-export` (synthesized shading rasters stay interpolated).
+  - Magnified images without `/Interpolate true` now use nearest-neighbour
+    sampling across CPU (`FilterQuality::Nearest`), GPU (`FilterMode::Nearest`
+    magnification sampler), and SVG (`style="image-rendering:pixelated"`),
+    keeping QR codes, barcodes, and pixel art crisp while `/Interpolate true`
+    continues to sample bilinearly.
+  - Upgraded `zpdf-image`'s box pre-downscaler (`box_filter_size`,
+    `box_downscale_rgba`, and streaming `decode_scan_at_footprint`) to exact
+    fractional area-averaging and lowered its activation threshold from `< 0.5×`
+    to `< 1.0×` so thin strokes in sub-unit downscales remain continuous.
+
 ### Writer and document (`zpdf-writer`, `zpdf-document`)
 
 - Add opt-in 0-page empty document support to `DocumentBuilder` via

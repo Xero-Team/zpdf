@@ -637,8 +637,8 @@ pub fn apply_smask_image(image: &mut DecodedImage, mask: &DecodedImage) {
 /// `max_size` (typically the draw's device-pixel footprint). When `max_size` is
 /// `Some((mw, mh))` with non-zero dimensions and the mask is finer than `image`
 /// on both axes, `image` is upsampled at most to `(aw.min(mw).max(image.width),
-/// ah.min(mh).max(image.height))` and the mask plane is area-averaged (box
-/// downscaled) when reduced by 2× or more on either axis.
+/// ah.min(mh).max(image.height))` and the mask plane is area-averaged
+/// whenever either axis shrinks.
 /// Returns the cap only when it reduced the upsampling target.
 pub fn apply_smask_image_with_max_size(
     image: &mut DecodedImage,
@@ -874,14 +874,8 @@ pub fn apply_stencil_mask_with_limits_and_max_size(
         image.premultiplied = true;
         return cap;
     }
-    // When downscaling a high-resolution 1-bpc stencil by 2× or more on either
-    // axis, box-average packed bits directly without allocating a full-size
-    // unpacked alpha plane.
-    if image.width <= mask_width
-        && image.height <= mask_height
-        && (u64::from(image.width) * 2 <= u64::from(mask_width)
-            || u64::from(image.height) * 2 <= u64::from(mask_height))
-    {
+    // Match filtering the fully decoded RGBA image at every reduction ratio.
+    if image.width <= mask_width && image.height <= mask_height {
         let plane = box_downscale_stencil_bits(
             mask_data,
             mask_width,
@@ -2566,8 +2560,8 @@ fn upsample_for_mask(
     (target != cap.mask && (image.width, image.height) == target).then_some(cap)
 }
 
-/// Fold an 8-bit alpha plane into `image`, bilinearly resampling when the
-/// dimensions differ. Multiplies into any existing alpha and scales RGB by the
+/// Fold an 8-bit alpha plane into `image`, resampling when the dimensions
+/// differ. Multiplies into any existing alpha and scales RGB by the
 /// same factor, keeping the buffer premultiplied (what both render backends
 /// expect of the bytes).
 #[cfg(test)]
@@ -2599,12 +2593,10 @@ fn apply_alpha_plane(image: &mut DecodedImage, alpha: &[u8], aw: u32, ah: u32) {
     let resampled;
     let plane: &[u8] = if (aw, ah) == (image.width, image.height) {
         alpha
-    } else if image.width <= aw
-        && image.height <= ah
-        && (u64::from(image.width) * 2 <= u64::from(aw)
-            || u64::from(image.height) * 2 <= u64::from(ah))
-    {
-        resampled = box_downscale_alpha(alpha, aw, ah, image.width, image.height);
+    } else if image.width <= aw && image.height <= ah {
+        resampled = footprint::box_downscale_alpha(aw, ah, image.width, image.height, |x, y| {
+            alpha[y * aw as usize + x]
+        });
         &resampled
     } else {
         resampled = resample_bilinear(alpha, aw, ah, image.width, image.height);
@@ -2617,38 +2609,7 @@ fn apply_alpha_plane(image: &mut DecodedImage, alpha: &[u8], aw: u32, ah: u32) {
     image.premultiplied = true;
 }
 
-/// Box-filter (area-average) downscale of an 8-bit alpha plane from `sw × sh`
-/// to `tw × th` (`1 <= tw <= sw`, `1 <= th <= sh`), matching `box_downscale_rgba`
-/// so thin strokes in high-resolution MRC masks preserve area coverage.
-fn box_downscale_alpha(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> {
-    debug_assert!(tw >= 1 && th >= 1 && tw <= sw && th <= sh);
-    let Some(len) = (tw as usize).checked_mul(th as usize) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(len);
-    let (sw64, sh64, tw64, th64) = (sw as u64, sh as u64, tw as u64, th as u64);
-    for ty in 0..th64 {
-        let y0 = (ty * sh64 / th64) as usize;
-        let y1 = (((ty + 1) * sh64).div_ceil(th64) as usize).clamp(y0 + 1, sh as usize);
-        for tx in 0..tw64 {
-            let x0 = (tx * sw64 / tw64) as usize;
-            let x1 = (((tx + 1) * sw64).div_ceil(tw64) as usize).clamp(x0 + 1, sw as usize);
-            let mut acc = 0u64;
-            for sy in y0..y1 {
-                let row = sy * sw as usize;
-                for &v in &src[row + x0..row + x1] {
-                    acc += v as u64;
-                }
-            }
-            let n = ((x1 - x0) as u64) * ((y1 - y0) as u64);
-            out.push(((acc + n / 2) / n) as u8);
-        }
-    }
-    out
-}
-
-/// Box-filter (area-average) a packed 1-bpc `/Mask` stencil stream from
-/// `sw × sh` directly into an 8-bit `tw × th` alpha plane.
+/// Read a packed stencil directly, including the default for short rows.
 fn box_downscale_stencil_bits(
     mask_data: &[u8],
     sw: u32,
@@ -2657,36 +2618,19 @@ fn box_downscale_stencil_bits(
     th: u32,
     invert: bool,
 ) -> Vec<u8> {
-    debug_assert!(tw >= 1 && th >= 1 && tw <= sw && th <= sh);
-    let Some(len) = (tw as usize).checked_mul(th as usize) else {
-        return Vec::new();
-    };
     let row_bytes = (sw as usize).div_ceil(8);
-    let mut out = Vec::with_capacity(len);
-    let (sw64, sh64, tw64, th64) = (sw as u64, sh as u64, tw as u64, th as u64);
-    for ty in 0..th64 {
-        let y0 = (ty * sh64 / th64) as usize;
-        let y1 = (((ty + 1) * sh64).div_ceil(th64) as usize).clamp(y0 + 1, sh as usize);
-        for tx in 0..tw64 {
-            let x0 = (tx * sw64 / tw64) as usize;
-            let x1 = (((tx + 1) * sw64).div_ceil(tw64) as usize).clamp(x0 + 1, sw as usize);
-            let mut painted = 0u64;
-            for sy in y0..y1 {
-                let row_off = sy * row_bytes;
-                for sx in x0..x1 {
-                    let byte = mask_data.get(row_off + sx / 8).copied().unwrap_or(0xFF);
-                    let sample = (byte >> (7 - (sx % 8))) & 1;
-                    let masked = (sample == 1) != invert;
-                    if !masked {
-                        painted += 1;
-                    }
-                }
-            }
-            let n = ((x1 - x0) as u64) * ((y1 - y0) as u64);
-            out.push(((painted * 255 + n / 2) / n) as u8);
+    footprint::box_downscale_alpha(sw, sh, tw, th, |x, y| {
+        let byte = mask_data
+            .get(y * row_bytes + x / 8)
+            .copied()
+            .unwrap_or(0xff);
+        let masked = (byte & (0x80 >> (x % 8)) != 0) != invert;
+        if masked {
+            0
+        } else {
+            255
         }
-    }
-    out
+    })
 }
 
 /// Bilinearly upsample `image` (RGBA, not yet premultiplied by a mask) to
@@ -3442,6 +3386,30 @@ mod tests {
                 &[0, 0, 0, 0]
             };
             assert_eq!(pixel(&img, i), want, "pixel {i}");
+        }
+    }
+
+    #[test]
+    fn capped_masks_use_fractional_coverage_even_above_half_scale() {
+        // Three columns shrink to two. Each destination covers half of
+        // the solid middle column, or one third of its own width.
+        let dict = image_dict(1, 1, 8, Some("DeviceGray"));
+        let black = decode_image_xobject(&[0], &dict).unwrap();
+        let mut soft = black.clone();
+        fold_alpha_plane_with_max_size(&mut soft, &[0, 255, 0], 3, 1, Some((2, 1)));
+        assert_eq!(soft.data, [0, 0, 0, 85].repeat(2));
+        for (byte, invert) in [(0b1010_0000, false), (0b0100_0000, true)] {
+            let mut packed = black.clone();
+            apply_stencil_mask_with_limits_and_max_size(
+                &mut packed,
+                &[byte],
+                3,
+                1,
+                invert,
+                &ParseLimits::default(),
+                Some((2, 1)),
+            );
+            assert_eq!(packed.data, soft.data);
         }
     }
 
