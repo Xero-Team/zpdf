@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 #[cfg(feature = "embed-standard-14-fonts")]
+use zpdf::{display_list::RenderCommand, InterpretedPage};
+#[cfg(all(feature = "embed-standard-14-fonts", feature = "cpu-render"))]
 use zpdf::{ContentInterpreter, ImageCache, RenderBackend};
 use zpdf::{FontProvider, PdfDocument};
 
@@ -59,7 +61,7 @@ BT /F5 18 Tf 10 30 Td ( !\"#) Tj ET";
     ])
 }
 
-#[cfg(feature = "embed-standard-14-fonts")]
+#[cfg(all(feature = "embed-standard-14-fonts", feature = "cpu-render"))]
 fn dark_pixels_in_band(page: &zpdf::cpu::RenderedPage, y_top: u32, y_bottom: u32) -> usize {
     let mut dark = 0usize;
     for y in y_top..y_bottom.min(page.height) {
@@ -92,7 +94,7 @@ fn strict_memory_only_provider_keeps_standard14_outline_less() {
     }
 }
 
-#[cfg(feature = "embed-standard-14-fonts")]
+#[cfg(all(feature = "embed-standard-14-fonts", feature = "cpu-render"))]
 #[test]
 fn bundled_standard14_renders_all_five_families_headlessly_without_system_fonts() {
     let provider = Arc::new(FontProvider::memory_only().with_bundled_standard_14(true));
@@ -162,4 +164,82 @@ fn registered_provider_font_takes_priority_over_bundled_standard14() {
     // Times-Roman falls back to the bundled Foxit CFF-in-OTF wrapper.
     assert_eq!(courier.font_data.as_deref(), Some(custom_ttf));
     assert_ne!(times.font_data.as_deref(), Some(custom_ttf));
+}
+
+#[cfg(feature = "embed-standard-14-fonts")]
+fn helvetica_page(provider: FontProvider, entries: &str, text: &str) -> InterpretedPage {
+    let content = format!("BT /F1 40 Tf 10 40 Td ({text}) Tj ET");
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R \
+          /Resources << /Font << /F1 5 0 R >> >> >>"
+            .to_vec(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+        .into_bytes(),
+        format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica {entries} >>").into_bytes(),
+    ]);
+    let doc = PdfDocument::open(pdf)
+        .unwrap()
+        .with_font_provider(Arc::new(provider));
+    let page = zpdf::interpret_page(&doc, 0, Default::default()).unwrap();
+    page.ensure_complete().unwrap();
+    page
+}
+
+#[cfg(feature = "embed-standard-14-fonts")]
+#[test]
+fn bundled_aliases_follow_differences_and_missing_glyphs_use_the_provider() {
+    let provider = FontProvider::memory_only().with_bundled_standard_14(true);
+    let fallback = include_bytes!("../../zpdf-font/tests/fixtures/coverage-cmap.ttf");
+    provider.register(fallback.to_vec(), 0).unwrap();
+    let page = helvetica_page(
+        provider,
+        "/Encoding << /Differences [65 /uni0042 67 /uni4E2D] >>",
+        "ABC",
+    );
+    let (id, font) = page.fonts.get_by_name("F1").unwrap();
+    assert_eq!(font.decode_to_string(b"ABC"), "BB中");
+    let b = font.code_to_gid(66).unwrap();
+    assert_eq!(font.code_to_gid(65), Some(b));
+    assert_eq!(font.code_to_gid(67), None);
+    let [RenderCommand::DrawGlyphRun(latin), RenderCommand::DrawGlyphRun(cjk)] =
+        page.display_list.commands.as_slice()
+    else {
+        panic!("expected separate bundled and fallback runs")
+    };
+    assert_eq!(latin.font_id, id);
+    assert_eq!(latin.glyphs.len(), 2);
+    assert_eq!(latin.glyphs[0].glyph_id, b);
+    assert_eq!(latin.glyphs[1].glyph_id, b);
+    let resolved = page.fonts.get(cjk.font_id).unwrap();
+    assert_eq!(resolved.font_data.as_deref(), Some(fallback.as_slice()));
+    assert_eq!(
+        cjk.glyphs[0].glyph_id,
+        resolved.unicode_glyph('中' as u32).unwrap().0
+    );
+}
+
+#[cfg(feature = "embed-standard-14-fonts")]
+#[test]
+fn bundled_native_advance_is_independent_of_pdf_widths() {
+    let page = helvetica_page(
+        FontProvider::memory_only().with_bundled_standard_14(true),
+        "/FirstChar 87 /LastChar 87 /Widths [472]",
+        "WW",
+    );
+    let [RenderCommand::DrawGlyphRun(run)] = page.display_list.commands.as_slice() else {
+        panic!("expected one bundled run")
+    };
+    let font = page.fonts.get(run.font_id).unwrap();
+    assert_eq!(run.glyphs.len(), 2);
+    for glyph in &run.glyphs {
+        assert_eq!(font.native_glyph_advance_em(glyph.glyph_id), Some(0.944));
+        assert_eq!(glyph.x_scale, 0.5);
+        assert!((glyph.advance - 40.0 * 0.472).abs() < 1e-4);
+    }
+    assert_eq!(run.glyphs[1].x, run.glyphs[0].advance);
 }

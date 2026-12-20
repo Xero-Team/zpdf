@@ -17,6 +17,9 @@
     `FontProvider::uses_bundled_standard_14()`. System and explicitly registered
     application fonts still take priority; `FontProvider::memory_only()` stays
     strictly empty unless `.with_bundled_standard_14(true)` is enabled.
+  - Bundled faces resolve Unicode glyph aliases in `/Differences` and leave
+    missing glyphs available for provider fallback. Their native CFF advances
+    let the renderer scale outlines to the PDF's explicit `/Widths`.
   - Non-embedded Standard-14 text now renders out of the box in `zpdf-wasm`
     without calling `register_font`.
 

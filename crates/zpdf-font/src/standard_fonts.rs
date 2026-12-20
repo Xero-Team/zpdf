@@ -188,6 +188,53 @@ pub(crate) struct BundledOtf {
     pub units_per_em: f64,
 }
 
+/// Supply the mappings a bare CFF lacks, once per bundled face. Its own
+/// charstring widths are in 1000-unit design space, independent of PDF
+/// /Widths and of any /Differences applied by a particular document.
+#[cfg(feature = "embed-standard-14-fonts")]
+fn wrap_bundled_cff(data: &[u8]) -> Option<Vec<u8>> {
+    let cff = ttf_parser::cff::Table::parse(data)?;
+    let mut hmtx = Vec::with_capacity(usize::from(cff.number_of_glyphs()) * 4);
+    let mut unicode = std::collections::BTreeMap::new();
+    for gid in 0..cff.number_of_glyphs() {
+        let id = ttf_parser::GlyphId(gid);
+        hmtx.extend_from_slice(&cff.glyph_width(id)?.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes()); // CFF positions the outline.
+        let Some(text) = cff
+            .glyph_name(id)
+            .and_then(crate::glyph_list::glyph_name_to_string)
+        else {
+            continue;
+        };
+        // A ligature such as fi must not claim the Unicode slot for f.
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            unicode.entry(ch as u32).or_insert(u32::from(gid));
+        }
+    }
+
+    // One Windows Unicode full-repertoire subtable (format 12), with a
+    // single-codepoint group for each scalar in increasing order.
+    let groups = unicode.len() as u32;
+    let mut cmap = Vec::with_capacity(28 + 12 * unicode.len());
+    // Version, subtable count, platform ID, encoding ID.
+    for value in [0u16, 1, 3, 10] {
+        cmap.extend_from_slice(&value.to_be_bytes());
+    }
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // subtable offset
+    cmap.extend_from_slice(&12u16.to_be_bytes()); // format
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    cmap.extend_from_slice(&(16 + 12 * groups).to_be_bytes());
+    cmap.extend_from_slice(&0u32.to_be_bytes()); // language
+    cmap.extend_from_slice(&groups.to_be_bytes());
+    for (scalar, gid) in unicode {
+        cmap.extend_from_slice(&scalar.to_be_bytes());
+        cmap.extend_from_slice(&scalar.to_be_bytes());
+        cmap.extend_from_slice(&gid.to_be_bytes());
+    }
+    Some(crate::wrap_cff_with_tables(data, &cmap, &hmtx))
+}
+
 /// Lazily wrapped OpenType/CFF program for a bundled Standard-14 face, shared
 /// across pages and documents via `Arc<[u8]>`.
 #[cfg(feature = "embed-standard-14-fonts")]
@@ -198,7 +245,7 @@ pub(crate) fn bundled_otf(name: &str) -> Option<&'static BundledOtf> {
     let slot = bundled_slot(name)?;
     WRAPPED[slot]
         .get_or_init(|| {
-            let otf = crate::wrap_cff_in_otf(BUNDLED_CFFS[slot]);
+            let otf = wrap_bundled_cff(BUNDLED_CFFS[slot])?;
             let face = ttf_parser::Face::parse(&otf, 0).ok()?;
             let units_per_em = f64::from(face.units_per_em());
             let builtin_encoding_gids = crate::build_cff_encoding_map(&otf);
@@ -733,6 +780,26 @@ mod tests {
                 } else {
                     assert_eq!(widths.get_opt(u16::from(code)), None, "{name} {code}");
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "embed-standard-14-fonts")]
+    #[test]
+    fn bundled_horizontal_metrics_match_the_cff_glyph_order() {
+        for &(name, _) in STANDARD_FONTS {
+            let cff = ttf_parser::cff::Table::parse(bundled_cff(name).unwrap()).unwrap();
+            let otf = bundled_otf(name).unwrap();
+            let face = ttf_parser::Face::parse(&otf.font_data, 0).unwrap();
+            assert_eq!(face.number_of_glyphs(), cff.number_of_glyphs(), "{name}");
+            for gid in 0..cff.number_of_glyphs() {
+                let id = ttf_parser::GlyphId(gid);
+                let advance = cff.glyph_width(id).unwrap();
+                assert_eq!(
+                    face.glyph_hor_advance(id),
+                    Some(advance),
+                    "{name} gid {gid}"
+                );
             }
         }
     }
