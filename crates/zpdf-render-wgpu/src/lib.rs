@@ -633,7 +633,12 @@ impl<'a> RenderBackend for WgpuRenderer<'a> {
                             draw.alpha,
                         );
                         if image::is_safe_quad(&quad) {
-                            page.recorder.add_page_image(quad, draw.image_id, img);
+                            page.recorder.add_page_image_filtered(
+                                quad,
+                                draw.image_id,
+                                img,
+                                draw.interpolate,
+                            );
                         } else {
                             tracing::warn!(
                                 image_id = draw.image_id,
@@ -662,8 +667,11 @@ impl<'a> RenderBackend for WgpuRenderer<'a> {
                     draw.alpha,
                 );
                 if image::is_safe_quad(&quad) {
-                    page.recorder
-                        .add_inline_image(quad, std::sync::Arc::clone(img));
+                    page.recorder.add_inline_image_filtered(
+                        quad,
+                        std::sync::Arc::clone(img),
+                        draw.interpolate,
+                    );
                 } else {
                     tracing::warn!("skipping out-of-range inline image transform");
                 }
@@ -954,25 +962,24 @@ impl<'a> WgpuRenderer<'a> {
             Some(glyph_atlas::upload_atlas_bind_group(ctx, &rec.glyph_atlas))
         };
 
-        let mut tex_bgs: std::collections::HashMap<record::ImageKey, wgpu::BindGroup> =
+        let mut tex_bgs: std::collections::HashMap<(record::ImageKey, bool), wgpu::BindGroup> =
             std::collections::HashMap::new();
         for image_key in uploadable_images {
-            match image_key {
-                record::ImageKey::Cache(image_id) => {
-                    if let Some(img) = lookup_image(image_id) {
-                        tex_bgs.insert(image_key, image::upload_image_bind_group(ctx, img));
-                    }
-                }
-                record::ImageKey::Inline(idx) => {
-                    if let Some(img) = rec.inline_images.get(idx as usize) {
-                        let pixels =
-                            image::premultiply_rgba_if_needed(&img.data, img.premultiplied);
-                        tex_bgs.insert(
-                            image_key,
-                            image::upload_rgba_bind_group(ctx, img.width, img.height, &pixels),
-                        );
-                    }
-                }
+            let view = match image_key {
+                record::ImageKey::Cache(image_id) => lookup_image(image_id).map(|img| {
+                    image::upload_rgba_texture_view(ctx, img.width, img.height, &img.data)
+                }),
+                record::ImageKey::Inline(idx) => rec.inline_images.get(idx as usize).map(|img| {
+                    let pixels = image::premultiply_rgba_if_needed(&img.data, img.premultiplied);
+                    image::upload_rgba_texture_view(ctx, img.width, img.height, &pixels)
+                }),
+            };
+            if let Some(view) = view {
+                tex_bgs.insert(
+                    (image_key, false),
+                    image::image_bind_group(ctx, &view, false),
+                );
+                tex_bgs.insert((image_key, true), image::image_bind_group(ctx, &view, true));
             }
         }
 
@@ -1231,7 +1238,7 @@ struct ReplayRes<'a> {
     bind_group: &'a wgpu::BindGroup,
     solid: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
     tex: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
-    tex_bgs: &'a std::collections::HashMap<record::ImageKey, wgpu::BindGroup>,
+    tex_bgs: &'a std::collections::HashMap<(record::ImageKey, bool), wgpu::BindGroup>,
     tile_bgs: &'a std::collections::HashMap<u32, wgpu::BindGroup>,
     tile_outputs: &'a [TileOutput],
     /// Glyph-atlas quad buffers, present iff any glyph took the atlas path.
@@ -1253,8 +1260,11 @@ fn replay_ops(pass: &mut wgpu::RenderPass, ops: &[PageOp], res: &ReplayRes) {
                 range,
                 image_id,
                 clip_ref,
+                interpolate,
             } => {
-                let (Some((tvb, tib)), Some(bg1)) = (res.tex, res.tex_bgs.get(image_id)) else {
+                let (Some((tvb, tib)), Some(bg1)) =
+                    (res.tex, res.tex_bgs.get(&(*image_id, *interpolate)))
+                else {
                     continue; // image skipped (too large) or no textured buffers
                 };
                 if cur != Pipe::Textured {
@@ -1497,9 +1507,14 @@ fn record_dl_commands_at(
                     );
                     if image::is_safe_quad(&quad) {
                         if let Some(key) = type3_key {
-                            rec.add_type3_image_cached(key, quad, || img.clone());
+                            rec.add_type3_image_cached_filtered(
+                                key,
+                                quad,
+                                draw.interpolate,
+                                || img.clone(),
+                            );
                         } else {
-                            rec.add_page_image(quad, draw.image_id, img);
+                            rec.add_page_image_filtered(quad, draw.image_id, img, draw.interpolate);
                         }
                     }
                 }
@@ -1520,7 +1535,11 @@ fn record_dl_commands_at(
                         draw.alpha,
                     );
                     if image::is_safe_quad(&quad) {
-                        rec.add_inline_image(quad, std::sync::Arc::clone(img));
+                        rec.add_inline_image_filtered(
+                            quad,
+                            std::sync::Arc::clone(img),
+                            draw.interpolate,
+                        );
                     }
                 }
             }
@@ -4271,8 +4290,8 @@ mod resource_tests {
         let image = std::sync::Arc::new(
             rasterize_gradient_inline_image(&gradient, identity, 1, 1).unwrap(),
         );
-        rec.add_inline_image(quad, image.clone());
-        rec.add_inline_image(quad, image);
+        rec.add_inline_image_filtered(quad, image.clone(), false);
+        rec.add_inline_image_filtered(quad, image, false);
         for (idx, transform) in [identity, tiny_skia::Transform::from_translate(1.0, 0.0)]
             .into_iter()
             .enumerate()
@@ -5759,6 +5778,7 @@ mod resource_tests {
                     }),
                     transform: zpdf_core::Matrix::new(8.0, 0.0, 0.0, 8.0, 0.0, 0.0),
                     alpha: 1.0,
+                    interpolate: false,
                 },
             ));
             dl

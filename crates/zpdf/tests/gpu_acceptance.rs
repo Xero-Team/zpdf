@@ -4578,6 +4578,7 @@ fn gpu_type3_image_mask_remaps_private_image_id_without_page_collision() {
         transform: Matrix::new(20.0, 0.0, 0.0, 20.0, 55.0, 0.0),
         alpha: 1.0,
         is_image_mask: false,
+        interpolate: false,
     }));
 
     let px = |data: &[u8], w: u32, x: u32, y: u32| -> [u8; 3] {

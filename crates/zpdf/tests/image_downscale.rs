@@ -288,30 +288,27 @@ fn single_minified_draw() {
         &ParseLimits::default(),
     );
     assert_eq!(plain, [(300, 200)]);
-    assert_eq!(
-        fitted,
-        [(41, 31)],
-        "f32 footprints round up like the backend"
-    );
+    assert_eq!(fitted, [(40, 30)], "exact fractional ceiling footprint");
 }
 
 #[test]
 fn small_then_large_under_two_transforms() {
     let (plain, fitted) = assert_identical(
-        b"q 40 0 0 30 10 10 cm /Im Do Q q 100 0 0 70 60 10 cm /Im Do Q \
-          q 190 0 0 110 5 85 cm /Im Do Q",
+        b"q 40 0 0 30 10 10 cm /Im Do Q q 190 0 0 110 5 85 cm /Im Do Q \
+          q 300 0 0 200 0 0 cm /Im Do Q",
         1.0,
         &ParseLimits::default(),
     );
     assert_eq!(plain, [(300, 200); 3]);
-    // The unminified draw puts the source in the image cache.
-    assert_eq!(fitted, [(41, 31), (100, 70), (300, 200)]);
+    // Both minified draws (< 1x) are box-filtered; the unminified draw puts
+    // the full source in the image cache.
+    assert_eq!(fitted, [(40, 30), (190, 110), (300, 200)]);
 }
 
 #[test]
 fn large_then_small_under_two_transforms() {
     let (_, fitted) = assert_identical(
-        b"q 190 0 0 110 5 85 cm /Im Do Q q 100 0 0 70 60 10 cm /Im Do Q \
+        b"q 300 0 0 200 0 0 cm /Im Do Q q 190 0 0 110 5 85 cm /Im Do Q \
           q 40 0 0 30 10 10 cm /Im Do Q",
         1.0,
         &ParseLimits::default(),
@@ -333,6 +330,71 @@ fn rotated_and_skewed_transforms() {
         largest(&fitted) < 300 * 200,
         "every draw is minified: {fitted:?}"
     );
+}
+
+#[test]
+fn interpolated_box_filter_keeps_the_half_pixel_translation() {
+    // The four 2×2 blocks shrink to red, green, blue and white. At a half
+    // pixel offset the centre of the page samples all four equally.
+    let mut content = b"2 0 0 2 0.5 0.5 cm BI /W 4 /H 4 /CS /RGB /BPC 8 /I true ID ".to_vec();
+    for row in [[255, 0, 0, 0, 255, 0], [0, 0, 255, 255, 255, 255]] {
+        for _ in 0..2 {
+            for pixel in row.as_chunks::<3>().0 {
+                content.extend_from_slice(pixel);
+                content.extend_from_slice(pixel);
+            }
+        }
+    }
+    content.extend_from_slice(b" EI");
+    let doc = page_pdf("/MediaBox [0 0 3 3]", &content);
+    let (plain, fitted) = assert_identical_pdf(&doc, 1.0, &ParseLimits::default());
+    assert_eq!(plain.sizes, [(4, 4)]);
+    assert_eq!(fitted.sizes, [(2, 2)]);
+    let center = &plain.page.data[16..20];
+    assert!(
+        center[..3].iter().all(|&v| v.abs_diff(128) <= 1),
+        "{center:?}"
+    );
+    assert_eq!(center[3], 255);
+}
+
+#[test]
+fn anisotropic_tile_averages_the_minified_image_axis() {
+    // The cell spans eight device columns. Both rows of the 2×2 image
+    // must contribute even with nearest magnification. In the taller
+    // example, going via an intermediate 8-row copy would blur twice.
+    let tile = |rows, image: &[u8]| {
+        assemble(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 8 {rows}] /Contents 4 0 R \
+                 /Resources << /Pattern << /P 5 0 R >> >> >>"
+            )
+            .into_bytes(),
+            stream_obj("", b"/Pattern cs /P scn 0 0 8 3 re f"),
+            stream_obj(
+                &format!(
+                    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] \
+                     /Matrix [8 0 0 {rows} 0 0] /XStep 1 /YStep 1 /Resources << >>"
+                ),
+                image,
+            ),
+        ])
+    };
+    let pdf = tile(1, b"BI /W 2 /H 2 /CS /G /BPC 8 ID \x00\x00\xff\xff EI");
+    let (plain, _) = assert_identical_pdf(&pdf, 1.0, &ParseLimits::default());
+    assert_eq!(plain.page.data, [128, 128, 128, 255].repeat(8));
+    let pdf = tile(
+        3,
+        b"BI /W 2 /H 15 /CS /G /BPC 8 /F /AHx ID \
+          00000000000000000000 ffffffffffffffffffff 00000000000000000000> EI",
+    );
+    let (plain, fitted) = assert_identical_pdf(&pdf, 1.0, &ParseLimits::default());
+    assert_eq!(fitted.sizes, [(2, 3)]);
+    for y in 0..3 {
+        assert_eq!(plain.page.data[y * 8 * 4], if y == 1 { 255 } else { 0 });
+    }
 }
 
 #[test]
@@ -363,7 +425,7 @@ fn stencil_image_mask() {
         1.0,
         &ParseLimits::default(),
     );
-    assert_eq!(fitted, [(41, 31), (120, 80)]);
+    assert_eq!(fitted, [(40, 30), (120, 80)]);
 }
 
 #[test]
@@ -374,7 +436,7 @@ fn tiling_pattern_cell_image() {
         &ParseLimits::default(),
     );
     assert!(!fitted.is_empty());
-    assert!(fitted.iter().all(|&size| size == (21, 16)), "{fitted:?}");
+    assert!(fitted.iter().all(|&size| size == (20, 15)), "{fitted:?}");
 }
 
 #[test]
@@ -446,9 +508,9 @@ fn footprints_for_another_scale_change_the_raster() {
 
 #[test]
 fn a_sub_pixel_axis_is_filtered_once_from_the_source() {
-    // 0.45 device pixels wide: the footprint keeps one column, and filtering
-    // that 1x310 copy again would give 1x309. The source must stay unfiltered
-    // so the renderer filters it once, as without the option.
+    // 0.45 device pixels wide: the fractional box filter rounds directly to
+    // the exact fixed-point size (1, 309), so the cached image is filtered
+    // once from the source and matches the unfiltered path pixel-for-pixel.
     let pdf = single_image_pdf(
         2,
         2446,
@@ -457,7 +519,7 @@ fn a_sub_pixel_axis_is_filtered_once_from_the_source() {
     );
     let (plain, fitted) = assert_identical_pdf(&pdf, 1.0, &ParseLimits::default());
     assert_eq!(plain.sizes, [(2, 2446)]);
-    assert_eq!(fitted.sizes, [(2, 2446)]);
+    assert_eq!(fitted.sizes, [(1, 309)]);
 }
 
 #[test]

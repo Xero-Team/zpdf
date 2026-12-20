@@ -3351,6 +3351,11 @@ fn cmd_export_pptx(args: &[String]) -> zpdf::Result<()> {
         vec![0] // Default: first page
     };
 
+    let Some(&first_index) = page_indices.first() else {
+        eprintln!("no pages to export to PowerPoint");
+        process::exit(1);
+    };
+
     // Validate page indices
     for &idx in &page_indices {
         if idx >= total_pages {
@@ -3369,7 +3374,7 @@ fn cmd_export_pptx(args: &[String]) -> zpdf::Result<()> {
     let mut pptx_slides = Vec::new();
 
     // Determine slide size from first page
-    let first_page = doc.page(page_indices[0])?;
+    let first_page = doc.page(first_index)?;
     let page_box = first_page.effective_box_points();
     let (width_pt, height_pt) = if first_page.rotate.rem_euclid(180) == 90 {
         (page_box.height(), page_box.width())

@@ -509,11 +509,28 @@ fn try_system_substitute_simple(
     )
 }
 
-/// Standard-14 metrics fallback for simple fonts when no system/provider face
-/// is available and no parsed embedded program remains. Preserves any explicit
-/// PDF `/Widths` or authoritative `/MissingWidth` default.
-fn standard_simple_font(base_font: String, cid_widths: CidWidths) -> Option<LoadedFont> {
-    let mut standard = LoadedFont::new_standard(base_font)?;
+/// Standard-14 fallback for simple fonts when no system/provider face is
+/// available and no parsed embedded program remains. Uses the bundled
+/// Foxit/PDFium Standard-14 outlines when compiled with
+/// `embed-standard-14-fonts` and permitted by `provider`. Preserves any
+/// explicit PDF `/Widths` or authoritative `/MissingWidth` default.
+fn standard_simple_font(
+    base_font: String,
+    cid_widths: CidWidths,
+    provider: Option<&FontProvider>,
+) -> Option<LoadedFont> {
+    let allow_bundled = provider.is_none_or(FontProvider::uses_bundled_standard_14);
+    #[cfg(feature = "embed-standard-14-fonts")]
+    let mut standard = if allow_bundled {
+        LoadedFont::new_standard_bundled(base_font)?
+    } else {
+        LoadedFont::new_standard(base_font)?
+    };
+    #[cfg(not(feature = "embed-standard-14-fonts"))]
+    let mut standard = {
+        let _ = allow_bundled;
+        LoadedFont::new_standard(base_font)?
+    };
     if !cid_widths.is_empty() || cid_widths.has_authoritative_default() {
         standard.cid_widths = cid_widths;
     }
@@ -539,7 +556,7 @@ fn fallback_simple_font(
         cid_widths.clone(),
         provider,
     )
-    .or_else(|| standard_simple_font(base_font.clone(), cid_widths.clone()))
+    .or_else(|| standard_simple_font(base_font.clone(), cid_widths.clone(), provider))
     .unwrap_or_else(|| {
         let mut font = LoadedFont::new_placeholder(base_font);
         font.font_type = font_type;
@@ -1219,7 +1236,7 @@ fn load_simple_font(
                     ) {
                         Some(sub) => (sub, font.has_font_data().then_some(font)),
                         None if !font.has_font_data() => (
-                            standard_simple_font(base_font, cid_widths).unwrap_or(font),
+                            standard_simple_font(base_font, cid_widths, provider).unwrap_or(font),
                             None,
                         ),
                         None => (font, None),

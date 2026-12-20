@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { deflateSync } from "node:zlib";
 import * as bindings from "./pkg/zpdf_wasm.js";
+import { showDocument } from "./demo-view.mjs";
 import { sourceFingerprint, artifactFingerprints } from "./package-fingerprint.mjs";
 
 await bindings.default({
@@ -31,6 +32,10 @@ function fixture() {
     `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
     "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [10 35 90 60] /P 3 0 R >>",
   ];
+  return pdfBytes(objects);
+}
+
+function pdfBytes(objects) {
   let out = "%PDF-1.7\n";
   const offsets = [];
   for (const [i, body] of objects.entries()) {
@@ -43,6 +48,32 @@ function fixture() {
   out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   return Buffer.from(out);
 }
+
+test("demo clears the previous page and skips rendering an empty PDF", () => {
+  const pdf = bindings.Pdf.open(pdfBytes([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [] /Count 0 >>",
+  ]));
+  const controls = ["prev", "next", "zoom-in", "zoom-out", "btn-text", "btn-svg"];
+  const elements = {
+    "page-canvas": { width: 120, height: 80, hidden: false },
+    "text-out": { textContent: "HELLO" },
+    sidebar: { classList: { remove() {} } },
+  };
+  const get = id => elements[id] ??= {};
+  try {
+    showDocument(pdf.page_count, get, () => assert.fail("rendered page zero"));
+    assert.deepEqual(get("page-canvas"), { width: 0, height: 0, hidden: true });
+    assert.equal(get("text-out").textContent, "");
+    assert.equal(get("page-label").textContent, "0 / 0");
+    assert.match(get("status").textContent, /empty document/i);
+    for (const id of controls) assert.equal(get(id).disabled, true);
+    let rendered = false;
+    showDocument(1, get, () => { rendered = true; });
+    assert.ok(rendered);
+    for (const id of controls) assert.equal(get(id).disabled, false);
+  } finally { pdf.free(); }
+});
 
 test("packaged exports include editing and font registration", () => {
   for (const name of ["Pdf", "PdfEditor", "PageBitmap", "OptimizeOptions", "optimize", "split_pages"]) {
@@ -412,4 +443,61 @@ test("packaged redaction saves a fresh document and preserves later edits", () =
       } finally { pdf.free(); }
     }
   } finally { editor.free(); }
+});
+
+test("packaged reader renders bundled Standard-14 outlines without registering external fonts", () => {
+  const content = [
+    "0 0 0 rg",
+    "BT /F1 18 Tf 10 130 Td (Helvetica) Tj ET",
+    "BT /F2 18 Tf 10 95 Td (Times) Tj ET",
+    "BT /F3 18 Tf 10 60 Td (Courier) Tj ET",
+    "BT /F4 18 Tf 10 35 Td (ABp) Tj ET",
+    "BT /F5 18 Tf 10 10 Td (!\"#) Tj ET",
+  ].join("\n");
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 180 160] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R >> >> >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+  ];
+  let out = "%PDF-1.7\n";
+  const offsets = [];
+  for (let i = 0; i < objs.length; i++) {
+    offsets.push(Buffer.byteLength(out));
+    out += `${i + 1} 0 obj\n${objs[i]}\nendobj\n`;
+  }
+  const xref = Buffer.byteLength(out);
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) out += `${String(off).padStart(10, "0")} 00000 n \n`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+
+  const pdf = bindings.Pdf.open(Buffer.from(out));
+  try {
+    const bitmap = pdf.render_page(0, 1);
+    try {
+      const pixels = bitmap.rgba();
+      const darkInBand = (yTop, yBot) => {
+        let dark = 0;
+        for (let y = yTop; y < yBot; y++) {
+          for (let x = 0; x < bitmap.width; x++) {
+            const idx = (y * bitmap.width + x) * 4;
+            if (pixels[idx] < 128 && pixels[idx + 1] < 128 && pixels[idx + 2] < 128) dark++;
+          }
+        }
+        return dark;
+      };
+      assert.ok(darkInBand(10, 45) > 20, "Helvetica must paint dark ink without register_font");
+      assert.ok(darkInBand(45, 80) > 20, "Times-Roman must paint dark ink without register_font");
+      assert.ok(darkInBand(80, 115) > 20, "Courier must paint dark ink without register_font");
+      assert.ok(darkInBand(110, 135) > 10, "Symbol must paint dark ink without register_font");
+      assert.ok(darkInBand(130, 160) > 10, "ZapfDingbats must paint dark ink without register_font");
+    } finally { bitmap.free(); }
+    const svg = pdf.page_svg(0);
+    assert.match(svg, /<path\b/, "SVG export must contain vector glyph outlines");
+  } finally { pdf.free(); }
 });

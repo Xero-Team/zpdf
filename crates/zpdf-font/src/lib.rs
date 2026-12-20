@@ -935,6 +935,21 @@ impl LoadedFont {
         })
     }
 
+    /// Build a Standard-14 font carrying both Adobe Core-14 metrics and the
+    /// bundled Foxit/PDFium substitute CFF outlines (compiled when the
+    /// `embed-standard-14-fonts` feature is enabled).
+    #[cfg(feature = "embed-standard-14-fonts")]
+    pub fn new_standard_bundled(base_font: String) -> Option<Self> {
+        let mut font = Self::new_standard(base_font)?;
+        if let Some(otf) = standard_fonts::bundled_otf(&font.base_font) {
+            font.font_data = Some(Arc::clone(&otf.font_data));
+            font.builtin_encoding_gids = otf.builtin_encoding_gids.clone();
+            font.units_per_em = otf.units_per_em;
+            font.is_substitute = true;
+        }
+        Some(font)
+    }
+
     pub fn new_placeholder(base_font: String) -> Self {
         Self {
             font_type: PdfFontType::Type1,
@@ -1933,12 +1948,18 @@ impl LoadedFont {
             }
         }
 
-        // 2. The embedded CFF program's built-in encoding (charcode → GID),
-        //    for codes the PDF /Encoding doesn't resolve (symbolic fonts, or
-        //    subset fonts whose glyph names the /Encoding tables don't know).
-        if let Some(map) = &self.builtin_encoding_gids {
-            if let Some(&g) = map.get(&code) {
-                return Some(g);
+        // 2. A substitute's CFF bytes do not describe the PDF's remapped
+        //    codes. Leave unresolved names for provider fallback, just as
+        //    for the raw TrueType slots below. Embedded subsets can still
+        //    use their own encoding (including recovered Quartz orphans).
+        let substitute_has_explicit_encoding = self.is_substitute && self.encoding.is_some();
+        if !substitute_has_explicit_encoding {
+            if let Some(&gid) = self
+                .builtin_encoding_gids
+                .as_ref()
+                .and_then(|map| map.get(&code))
+            {
+                return Some(gid);
             }
         }
 
@@ -1949,7 +1970,6 @@ impl LoadedFont {
         //    65 -> `/B`) onto an unrelated glyph (`/A`), while preserving
         //    Windows Symbol / PUA `0xF000 | code` lookup for codes whose
         //    declared glyph name matches their canonical Symbol slot.
-        let substitute_has_explicit_encoding = self.is_substitute && self.encoding.is_some();
         let canonical_symbol_code = self.encoding.as_ref().is_some_and(|enc| {
             enc.is_canonical_symbol_code(code8) || {
                 let base = self.base_font.rsplit('+').next().unwrap_or(&self.base_font);
@@ -3589,16 +3609,12 @@ fn is_raw_cff(data: &[u8]) -> bool {
 }
 
 fn wrap_cff_in_otf(cff_data: &[u8]) -> Vec<u8> {
-    let num_tables: u16 = 5;
-    let search_range: u16 = 64;
-    let entry_selector: u16 = 2;
-    let range_shift: u16 = num_tables * 16 - search_range;
+    wrap_cff_with_tables(cff_data, &[], &[])
+}
 
-    let header_size = 12 + num_tables as usize * 16;
-
-    fn pad4(n: u32) -> Option<u32> {
-        Some(n.checked_add(3)? & !3)
-    }
+/// Embedded CFFs keep their PDF mappings and widths. The bundled faces
+/// supply a Unicode cmap and one four-byte horizontal metric per glyph.
+fn wrap_cff_with_tables(cff_data: &[u8], cmap: &[u8], hmtx: &[u8]) -> Vec<u8> {
     fn compute_checksum(data: &[u8]) -> u32 {
         let mut sum: u32 = 0;
         let chunks = data.len() / 4;
@@ -3620,63 +3636,17 @@ fn wrap_cff_in_otf(cff_data: &[u8]) -> Vec<u8> {
         sum
     }
 
-    let cff_offset = header_size as u32;
-    let Ok(cff_len) = u32::try_from(cff_data.len()) else {
-        return Vec::new();
+    let glyph_count = if hmtx.is_empty() {
+        u16::MAX // Unspecified for bare embedded programs.
+    } else {
+        let Ok(count) = u16::try_from(hmtx.len() / 4) else {
+            return Vec::new();
+        };
+        count
     };
-
-    let Some(cff_padded) = pad4(cff_len) else {
-        return Vec::new();
-    };
-    let Some(head_offset) = cff_offset.checked_add(cff_padded) else {
-        return Vec::new();
-    };
-    let head_len: u32 = 54;
-
-    let Some(head_padded) = pad4(head_len) else {
-        return Vec::new();
-    };
-    let Some(hhea_offset) = head_offset.checked_add(head_padded) else {
-        return Vec::new();
-    };
-    let hhea_len: u32 = 36;
-
-    let Some(hhea_padded) = pad4(hhea_len) else {
-        return Vec::new();
-    };
-    let Some(maxp_offset) = hhea_offset.checked_add(hhea_padded) else {
-        return Vec::new();
-    };
-    let maxp_len: u32 = 6;
-
-    let Some(maxp_padded) = pad4(maxp_len) else {
-        return Vec::new();
-    };
-    let Some(post_offset) = maxp_offset.checked_add(maxp_padded) else {
-        return Vec::new();
-    };
-    let post_len: u32 = 32;
-
-    let Some(total_size) = (post_offset as usize).checked_add(post_len as usize) else {
-        return Vec::new();
-    };
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(total_size).is_err() {
-        return Vec::new();
-    }
-    buf.resize(total_size, 0);
-
-    // OTF header
-    buf[0..4].copy_from_slice(b"OTTO");
-    buf[4..6].copy_from_slice(&num_tables.to_be_bytes());
-    buf[6..8].copy_from_slice(&search_range.to_be_bytes());
-    buf[8..10].copy_from_slice(&entry_selector.to_be_bytes());
-    buf[10..12].copy_from_slice(&range_shift.to_be_bytes());
-
-    // Build table data first so we can compute checksums
 
     // head table
-    let mut head_data = vec![0u8; head_len as usize];
+    let mut head_data = [0u8; 54];
     head_data[0..4].copy_from_slice(&0x00010000u32.to_be_bytes()); // version
     head_data[12..16].copy_from_slice(&0x5F0F3CF5u32.to_be_bytes()); // magicNumber
     head_data[16..18].copy_from_slice(&0x000Bu16.to_be_bytes()); // flags
@@ -3684,45 +3654,64 @@ fn wrap_cff_in_otf(cff_data: &[u8]) -> Vec<u8> {
     head_data[50..52].copy_from_slice(&0u16.to_be_bytes()); // indexToLocFormat
 
     // hhea table
-    let mut hhea_data = vec![0u8; hhea_len as usize];
+    let mut hhea_data = [0u8; 36];
     hhea_data[0..4].copy_from_slice(&0x00010000u32.to_be_bytes()); // version
     hhea_data[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
     hhea_data[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
-    hhea_data[34..36].copy_from_slice(&65535u16.to_be_bytes()); // numberOfHMetrics
+    hhea_data[34..36].copy_from_slice(&glyph_count.to_be_bytes()); // numberOfHMetrics
 
     // maxp table
-    let mut maxp_data = vec![0u8; maxp_len as usize];
+    let mut maxp_data = [0u8; 6];
     maxp_data[0..4].copy_from_slice(&0x00005000u32.to_be_bytes()); // version 0.5
-    maxp_data[4..6].copy_from_slice(&65535u16.to_be_bytes()); // numGlyphs
+    maxp_data[4..6].copy_from_slice(&glyph_count.to_be_bytes()); // numGlyphs
 
     // post table (format 3.0 — no glyph names)
-    let mut post_data = vec![0u8; post_len as usize];
+    let mut post_data = [0u8; 32];
     post_data[0..4].copy_from_slice(&0x00030000u32.to_be_bytes()); // format 3.0
 
-    // Table records (sorted alphabetically: CFF, head, hhea, maxp, post)
-    let mut rec_off = 12;
-    for (tag, toff, tlen, tdata) in [
-        (b"CFF ", cff_offset, cff_len, cff_data as &[u8]),
-        (b"head", head_offset, head_len, &head_data as &[u8]),
-        (b"hhea", hhea_offset, hhea_len, &hhea_data),
-        (b"maxp", maxp_offset, maxp_len, &maxp_data),
-        (b"post", post_offset, post_len, &post_data),
-    ] {
-        buf[rec_off..rec_off + 4].copy_from_slice(tag);
-        let cs = compute_checksum(tdata);
-        buf[rec_off + 4..rec_off + 8].copy_from_slice(&cs.to_be_bytes());
-        buf[rec_off + 8..rec_off + 12].copy_from_slice(&toff.to_be_bytes());
-        buf[rec_off + 12..rec_off + 16].copy_from_slice(&tlen.to_be_bytes());
-        rec_off += 16;
+    // Keep directory tags sorted and table data aligned to four bytes.
+    let tables = [
+        (b"CFF ", cff_data),
+        (b"cmap", cmap),
+        (b"head", &head_data),
+        (b"hhea", &hhea_data),
+        (b"hmtx", hmtx),
+        (b"maxp", &maxp_data),
+        (b"post", &post_data),
+    ];
+    let tables = tables.into_iter().filter(|(_, data)| !data.is_empty());
+    let num_tables = tables.clone().count() as u16;
+    let entry_selector = num_tables.ilog2() as u16;
+    let search_range = 16u16 << entry_selector;
+    let range_shift = num_tables * 16 - search_range;
+    let header_size = 12 + u32::from(num_tables) * 16;
+    let padded = |data: &[u8]| Some(u32::try_from(data.len()).ok()?.checked_add(3)? & !3);
+    let Some(total_size) = tables.clone().try_fold(header_size, |size, (_, data)| {
+        size.checked_add(padded(data)?)
+    }) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(total_size as usize).is_err() {
+        return Vec::new();
     }
+    buf.resize(total_size as usize, 0);
+    buf[0..4].copy_from_slice(b"OTTO");
+    buf[4..6].copy_from_slice(&num_tables.to_be_bytes());
+    buf[6..8].copy_from_slice(&search_range.to_be_bytes());
+    buf[8..10].copy_from_slice(&entry_selector.to_be_bytes());
+    buf[10..12].copy_from_slice(&range_shift.to_be_bytes());
 
-    // Write table data
-    buf[cff_offset as usize..cff_offset as usize + cff_data.len()].copy_from_slice(cff_data);
-    buf[head_offset as usize..head_offset as usize + head_data.len()].copy_from_slice(&head_data);
-    buf[hhea_offset as usize..hhea_offset as usize + hhea_data.len()].copy_from_slice(&hhea_data);
-    buf[maxp_offset as usize..maxp_offset as usize + maxp_data.len()].copy_from_slice(&maxp_data);
-    buf[post_offset as usize..post_offset as usize + post_data.len()].copy_from_slice(&post_data);
-
+    let mut offset = header_size as usize;
+    for (index, (tag, data)) in tables.enumerate() {
+        let record = 12 + index * 16;
+        buf[record..record + 4].copy_from_slice(tag);
+        buf[record + 4..record + 8].copy_from_slice(&compute_checksum(data).to_be_bytes());
+        buf[record + 8..record + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+        buf[record + 12..record + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        buf[offset..offset + data.len()].copy_from_slice(data);
+        offset += data.len().next_multiple_of(4);
+    }
     buf
 }
 

@@ -71,7 +71,8 @@ impl Pdf {
         if let Some(provider) = self.doc.font_provider() {
             return std::sync::Arc::clone(provider);
         }
-        let provider = std::sync::Arc::new(zpdf::FontProvider::memory_only());
+        let provider =
+            std::sync::Arc::new(zpdf::FontProvider::memory_only().with_bundled_standard_14(true));
         self.doc.set_font_provider(std::sync::Arc::clone(&provider));
         provider
     }
