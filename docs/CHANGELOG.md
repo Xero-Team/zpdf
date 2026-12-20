@@ -43,6 +43,21 @@
   - The WASM demo clears the previous page on opening an empty PDF, and
     `export-pptx --all` reports an empty selection without writing a file.
 
+- **True CFF and CFF2 font subsetting (`zpdf-writer`, #185):**
+  - Integrated the pure-Rust `subsetter` crate (`0.2`) for OpenType CFF 1.0 and
+    CFF2 fonts in `DocumentBuilder::embed_composite_font*`.
+  - Identity-encoded CFF 1.0 fonts are now truly subset and densely remapped
+    into compact `Adobe-Identity-0` CID-keyed CFF subsets (dropping unused
+    charstrings, subroutines, and index entries while keeping output
+    byte-deterministic). Predefined-CMap fonts and CFF1 subsets that exceed
+    the 1 MiB expansion budget retain their CID charset via sparse subsetting.
+  - OpenType CFF2 variable fonts are now recognized as CFF-flavored,
+    instantiated at default coordinates and densely subset via `subsetter` into
+    compact `CIDFontType2` / `/FontFile2` streams, and round-trip cleanly
+    through rendering and `/ToUnicode` text extraction. For predefined CMaps,
+    the writer reports a conversion failure if it cannot preserve the CID
+    mapping. Fonts with both CFF tables use CFF1.
+
 ### Fonts & WebAssembly
 
 - **Optional bundled Standard-14 font outlines for WASM and font-less hosts

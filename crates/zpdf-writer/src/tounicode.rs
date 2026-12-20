@@ -34,11 +34,21 @@ pub(crate) fn build_tounicode_cmap(mappings: &[(u16, char)]) -> Vec<u8> {
     while i < sorted.len() {
         let (lo, ch) = sorted[i];
         let start_cp = ch as u32;
+        // A bfrange increments only the last UTF-16 unit. Stop before the
+        // destination grows to two units or its high surrogate changes.
+        let end_cp = if ch.len_utf16() == 1 {
+            0xFFFF
+        } else {
+            start_cp | 0x3FF
+        };
         let mut hi = lo;
         let mut j = i + 1;
         while j < sorted.len() {
             let (cj, chj) = sorted[j];
-            if cj == hi.saturating_add(1) && (chj as u32) == start_cp + (cj - lo) as u32 {
+            if cj == hi.saturating_add(1)
+                && (chj as u32) <= end_cp
+                && (chj as u32) == start_cp + (cj - lo) as u32
+            {
                 hi = cj;
                 j += 1;
             } else {
@@ -137,5 +147,25 @@ mod tests {
         assert!(body.contains("<D83DDE00>"), "body: {body}");
         let parsed = zpdf_font::cmap::ToUnicodeMap::parse(&cmap);
         assert_eq!(parsed.lookup(1), Some("\u{1F600}"));
+    }
+
+    #[test]
+    fn ranges_stop_when_the_utf16_prefix_changes() {
+        let mappings = [
+            (1, '\u{FFFF}'),
+            (2, '\u{10000}'),
+            (3, '\u{203FE}'),
+            (4, '\u{203FF}'),
+            (5, '\u{20400}'),
+            (6, '\u{20401}'),
+        ];
+        let cmap = build_tounicode_cmap(&mappings);
+        let parsed = zpdf_font::cmap::ToUnicodeMap::parse(&cmap);
+        for (code, ch) in mappings {
+            assert_eq!(parsed.lookup(code.into()), Some(ch.to_string().as_str()));
+        }
+        let body = String::from_utf8(cmap).unwrap();
+        assert!(body.contains("<0003> <0004> <D840DFFE>"));
+        assert!(body.contains("<0005> <0006> <D841DC00>"));
     }
 }
