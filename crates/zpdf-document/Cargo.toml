@@ -11,6 +11,10 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+embed-standard-14-fonts = ["zpdf-font/embed-standard-14-fonts"]
+
 [dependencies]
 zpdf-core.workspace = true
 zpdf-parser.workspace = true

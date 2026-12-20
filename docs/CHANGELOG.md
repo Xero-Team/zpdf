@@ -43,6 +43,27 @@
   - The WASM demo clears the previous page on opening an empty PDF, and
     `export-pptx --all` reports an empty selection without writing a file.
 
+### Fonts & WebAssembly
+
+- **Optional bundled Standard-14 font outlines for WASM and font-less hosts
+  (#158):**
+  - Added the opt-in `embed-standard-14-fonts` Cargo feature to `zpdf-font`,
+    `zpdf-document`, and `zpdf` (enabled by default in `zpdf-wasm`), bundling
+    the 14 compact Foxit/PDFium Standard-14 CFF outlines (~265 KiB, BSD-3-Clause
+    license, `crates/zpdf-font/data/standard14/LICENSE_FOXIT`) for Helvetica,
+    Times, Courier, Symbol, and ZapfDingbats (including PostScript aliases such
+    as `ArialMT`, `TimesNewRomanPSMT`, and `CourierNewPSMT`).
+  - Added `LoadedFont::new_standard_bundled` and
+    `FontProvider::with_bundled_standard_14(bool)` /
+    `FontProvider::uses_bundled_standard_14()`. System and explicitly registered
+    application fonts still take priority; `FontProvider::memory_only()` stays
+    strictly empty unless `.with_bundled_standard_14(true)` is enabled.
+  - Bundled faces resolve Unicode glyph aliases in `/Differences` and leave
+    missing glyphs available for provider fallback. Their native CFF advances
+    let the renderer scale outlines to the PDF's explicit `/Widths`.
+  - Non-embedded Standard-14 text now renders out of the box in `zpdf-wasm`
+    without calling `register_font`.
+
 ### Dependencies
 
 - Upgrade `hayro-jpeg2000` (`0.5.0` → `0.6.0`), `wgpu` (`30` → `31`),

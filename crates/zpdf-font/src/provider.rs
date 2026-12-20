@@ -235,6 +235,7 @@ struct Registry {
 /// Documents without an explicit provider retain their existing loading path.
 pub struct FontProvider {
     system_fonts: bool,
+    bundled_standard_14: bool,
     limits: FontProviderLimits,
     registry: RwLock<Registry>,
     /// Original-glyph checks have their own locks, sharded by font identity:
@@ -363,6 +364,7 @@ impl FontProvider {
     pub fn new(system_fonts: bool, limits: FontProviderLimits) -> Self {
         Self {
             system_fonts,
+            bundled_standard_14: system_fonts,
             limits,
             registry: RwLock::new(Registry::default()),
             glyph_checks: (0..GLYPH_CHECK_SHARDS)
@@ -374,6 +376,24 @@ impl FontProvider {
 
     pub fn memory_only() -> Self {
         Self::new(false, FontProviderLimits::default())
+    }
+
+    /// Control whether built-in Standard-14 fallback outlines (when compiled
+    /// with the `embed-standard-14-fonts` feature) may be used for unregistered
+    /// Standard-14 faces when no system or application font matches.
+    ///
+    /// Enabled by default when `system_fonts` is `true` and disabled on
+    /// [`Self::memory_only`] so deterministic empty providers stay strictly
+    /// empty unless opted in.
+    pub fn with_bundled_standard_14(mut self, enabled: bool) -> Self {
+        self.bundled_standard_14 = enabled;
+        self
+    }
+
+    /// Whether built-in Standard-14 fallback outlines are permitted when no
+    /// registered or system font supplies a Standard-14 face.
+    pub fn uses_bundled_standard_14(&self) -> bool {
+        self.bundled_standard_14
     }
 
     /// Changes after a face, pack or new alias has been admitted successfully.
