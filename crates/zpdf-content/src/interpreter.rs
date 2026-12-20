@@ -115,7 +115,7 @@ pub struct ContentInterpreter<'a> {
     retained_image_bytes: u64,
     /// CPU render scale for [`Self::with_image_downscale`]; `0.0` stores
     /// decoded images at their source size.
-    image_downscale_scale: f32,
+    image_downscale_scale: [f32; 2],
     /// Destination raster scale for [`Self::with_clip_elision_scale`]; `0.0`
     /// keeps all clip commands (scale-independent display list).
     clip_elision_scale: f32,
@@ -125,7 +125,7 @@ pub struct ContentInterpreter<'a> {
     shading_render_scale: f32,
     /// Destination render scale (device pixels per page-space point) for
     /// [`Self::with_mask_upsample_scale`]. Zero disables the cap.
-    mask_upsample_scale: f32,
+    mask_upsample_scale: [f32; 2],
     rejected_image_objects: HashSet<ImageSourceKey>,
     /// Built shadings by object and colour resource context. Reuse overwrites
     /// `to_page` with the current CTM.
@@ -844,8 +844,8 @@ const MAX_CACHED_SOFT_MASKS: usize = 256;
 struct TilingCellKey {
     pat_id: ObjectId,
     uncolored_color: Option<[u32; 4]>,
-    image_downscale: u32,
-    mask_upsample_scale: u32,
+    image_downscale: [u32; 2],
+    mask_upsample_scale: [u32; 2],
     /// Page-space axis scales of the cell's transform, so enlarged and shrunk
     /// instances of the same pattern never alias each other's shading rasters.
     shading_scale: [u32; 2],
@@ -1860,10 +1860,10 @@ impl<'a> ContentInterpreter<'a> {
             image_mask_sizes: HashMap::new(),
             image_sources: HashMap::new(),
             retained_image_bytes: 0,
-            image_downscale_scale: 0.0,
+            image_downscale_scale: [0.0; 2],
             clip_elision_scale: 0.0,
             shading_render_scale: 0.0,
-            mask_upsample_scale: 0.0,
+            mask_upsample_scale: [0.0; 2],
             rejected_image_objects: HashSet::new(),
             shading_cache: HashMap::new(),
             placed_gradients: HashMap::new(),
@@ -2492,7 +2492,7 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     /// Prepare images for the CPU backend rendering at `render_scale`: an image
-    /// that backend would box-filter on draw (an axis below 0.5x of its
+    /// that backend would box-filter on draw (an axis below 1x of its
     /// samples) is stored already filtered to that draw's footprint, so the
     /// image cache does not retain a scan far larger than the area it fills.
     ///
@@ -2520,9 +2520,9 @@ impl<'a> ContentInterpreter<'a> {
     /// disables the option.
     pub fn with_image_downscale(mut self, render_scale: f32) -> Self {
         self.image_downscale_scale = if render_scale.is_finite() {
-            render_scale.max(0.0)
+            [render_scale.max(0.0); 2]
         } else {
-            0.0
+            [0.0; 2]
         };
         self
     }
@@ -2595,9 +2595,9 @@ impl<'a> ContentInterpreter<'a> {
     /// The default `0.0` disables the cap even with [`Self::with_image_downscale`].
     pub fn with_mask_upsample_scale(mut self, render_scale: f32) -> Self {
         self.mask_upsample_scale = if render_scale.is_finite() && render_scale > 0.0 {
-            render_scale
+            [render_scale; 2]
         } else {
-            0.0
+            [0.0; 2]
         };
         self
     }
@@ -6217,7 +6217,7 @@ impl<'a> ContentInterpreter<'a> {
         );
         if embed_inline {
             return self
-                .emit_draw_inline_image_at(image, transform, alpha)
+                .emit_draw_inline_image_at(image, transform, alpha, true)
                 .is_some();
         }
         let image = self.fit_image_to_footprint(image, &transform);
@@ -6229,7 +6229,7 @@ impl<'a> ContentInterpreter<'a> {
                 cache.mark_placement_dependent(image_id);
             }
         }
-        self.emit_image_draw_with_alpha(image_id, transform, false, alpha);
+        self.emit_image_draw_with_alpha(image_id, transform, false, alpha, true);
         true
     }
 
@@ -7364,6 +7364,7 @@ impl<'a> ContentInterpreter<'a> {
             return;
         }
         let transform = self.current.ctm;
+        let interpolate = self.image_interpolate(&stream.dict);
 
         let source_key = (obj_id, self.current.transfer_fn.clone());
         if embed_type3_inline {
@@ -7376,7 +7377,7 @@ impl<'a> ContentInterpreter<'a> {
                     self.type3_image_color_key(is_mask, None, self.image_intent(&stream.dict));
                 let key = (obj_id, color, footprint);
                 if let Some(inline) = self.type3_inline_xobject_cache.get(&key).cloned() {
-                    self.emit_inline_image_draw(inline, transform);
+                    self.emit_inline_image_draw(inline, transform, interpolate);
                     return;
                 }
                 if self
@@ -7390,7 +7391,7 @@ impl<'a> ContentInterpreter<'a> {
         } else {
             // Prefer the exact footprint, then the full source with the same transfer.
             if let Some(image_id) = self.stored_image(&source_key, &transform) {
-                self.emit_image_draw(image_id, transform, false);
+                self.emit_image_draw(image_id, transform, false, interpolate);
                 return;
             }
             if let Some(&(width, height)) = self.image_mask_sizes.get(&obj_id) {
@@ -7400,7 +7401,7 @@ impl<'a> ContentInterpreter<'a> {
                 let (width, height) = self.image_footprint(&transform, width, height);
                 let key = (obj_id, self.fill_rgb_u8(), width, height);
                 if let Some(&image_id) = self.image_mask_cache.get(&key) {
-                    self.emit_image_draw(image_id, transform, true);
+                    self.emit_image_draw(image_id, transform, true, interpolate);
                     return;
                 }
             }
@@ -7412,7 +7413,7 @@ impl<'a> ContentInterpreter<'a> {
             // rather than from decoding the stream again.
             match self.store_from_retained(&source_key, &transform) {
                 Stored::Image(image_id) => {
-                    self.emit_image_draw(image_id, transform, false);
+                    self.emit_image_draw(image_id, transform, false, interpolate);
                     return;
                 }
                 Stored::Skipped => {
@@ -7470,19 +7471,28 @@ impl<'a> ContentInterpreter<'a> {
         // sizes retain the existing two-decode/source-retention policy.
         if !embed_type3_inline
             && source_key.1.is_none()
-            && self.image_downscale_scale > 0.0
+            && self.image_downscale_scale[0] > 0.0
             && !self.image_sources.contains_key(&source_key)
         {
+            let (placement, scale) =
+                Self::image_filter_placement(&transform, self.image_downscale_scale);
             match zpdf_image::decode_scan_at_footprint(
                 &decoded_data,
                 &image_dict,
                 colorspace.as_ref(),
-                &transform,
-                self.image_downscale_scale,
+                &placement,
+                scale,
                 &self.parse_limits,
             ) {
                 Ok(Some(scan)) => {
-                    self.emit_first_footprint(source_key, transform, scan, intent, None);
+                    self.emit_first_footprint(
+                        source_key,
+                        transform,
+                        scan,
+                        intent,
+                        None,
+                        interpolate,
+                    );
                     return;
                 }
                 Ok(None) => {}
@@ -7527,7 +7537,14 @@ impl<'a> ContentInterpreter<'a> {
         if let Some(target) = jpx_target.filter(|_| decoded.is_reduced()) {
             self.apply_image_transfer(&mut decoded.image);
             decoded.image = self.fit_image_to_footprint(decoded.image, &transform);
-            self.emit_first_footprint(source_key, transform, decoded, intent, Some(target));
+            self.emit_first_footprint(
+                source_key,
+                transform,
+                decoded,
+                intent,
+                Some(target),
+                interpolate,
+            );
             return;
         }
         let mut image = decoded.image;
@@ -7587,7 +7604,7 @@ impl<'a> ContentInterpreter<'a> {
                 .insert(obj_id, (src_w, src_h, is_mask));
             let footprint = self.image_footprint(&transform, src_w, src_h);
             let color = self.type3_image_color_key(is_mask, None, intent);
-            if let Some(inline) = self.emit_draw_inline_image(image) {
+            if let Some(inline) = self.emit_draw_inline_image(image, interpolate) {
                 self.type3_inline_xobject_cache
                     .insert((obj_id, color, footprint), inline);
             } else {
@@ -7609,7 +7626,7 @@ impl<'a> ContentInterpreter<'a> {
                 return;
             };
             self.image_mask_cache.insert(key, image_id);
-            self.emit_image_draw(image_id, transform, true);
+            self.emit_image_draw(image_id, transform, true, interpolate);
             return;
         }
         // Insert once and remember the id so repeat draws skip the decode above.
@@ -7619,7 +7636,7 @@ impl<'a> ContentInterpreter<'a> {
             self.rejected_image_objects.insert(source_key);
             return;
         };
-        self.emit_image_draw(image_id, transform, false);
+        self.emit_image_draw(image_id, transform, false, interpolate);
     }
 
     /// Keep the original dimensions for all future lookups. A JPX wavelet
@@ -7631,6 +7648,7 @@ impl<'a> ContentInterpreter<'a> {
         scan: zpdf_image::FootprintScan,
         intent: zpdf_color::RenderIntent,
         reduced_footprint: Option<(u32, u32)>,
+        interpolate: bool,
     ) {
         let key = reduced_footprint.unwrap_or((scan.image.width, scan.image.height));
         self.image_sources.insert(
@@ -7650,10 +7668,21 @@ impl<'a> ContentInterpreter<'a> {
         );
         let bytes = scan.image.data.capacity() as u64;
         if let Some(image_id) = self.cache_filtered(&source_key, key, scan.image) {
-            self.emit_image_draw(image_id, transform, false);
+            self.emit_image_draw(image_id, transform, false, interpolate);
         } else {
             self.warn_image_dropped(bytes);
             self.rejected_image_objects.insert(source_key);
+        }
+    }
+
+    /// Keep page-scale arithmetic identical to the CPU renderer. A tile
+    /// with unequal pixel scales needs both axes folded into the transform
+    /// before measuring the footprint, including for streamed decodes.
+    fn image_filter_placement(transform: &Matrix, [sx, sy]: [f32; 2]) -> (Matrix, f32) {
+        if sx == sy {
+            (*transform, sx)
+        } else {
+            (Matrix::scale(sx.into(), sy.into()).concat(transform), 1.0)
         }
     }
 
@@ -7661,17 +7690,14 @@ impl<'a> ContentInterpreter<'a> {
     /// under `transform`: with [`Self::with_image_downscale`], the size the CPU
     /// backend would box-filter the source to; otherwise the decoded size.
     ///
-    /// A filtered copy is used only if the backend samples it directly. When
-    /// an axis spans under half a device pixel the footprint keeps one sample,
-    /// the backend would apply its rule to that copy again, and the other
-    /// axis can round one sample lower. Such a draw keeps the source size so
-    /// that the backend filters once, from the source.
+    /// A filtered copy is used only if the backend samples it directly.
     fn image_footprint(&self, transform: &Matrix, width: u32, height: u32) -> (u32, u32) {
-        let scale = self.image_downscale_scale;
+        let (placement, scale) =
+            Self::image_filter_placement(transform, self.image_downscale_scale);
         if scale > 0.0 {
-            let fixed = zpdf_image::box_filter_size(transform, scale, width, height).filter(
+            let fixed = zpdf_image::box_filter_size(&placement, scale, width, height).filter(
                 |&(width, height)| {
-                    zpdf_image::box_filter_size(transform, scale, width, height).is_none()
+                    zpdf_image::box_filter_size(&placement, scale, width, height).is_none()
                 },
             );
             if let Some(size) = fixed {
@@ -7697,7 +7723,8 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Device-pixel extent of a unit-square image at the caller's scale.
     /// Image downscaling and mask upsampling can be enabled independently.
-    fn image_device_size(transform: &Matrix, scale: f32) -> Option<(u32, u32)> {
+    fn image_device_size(transform: &Matrix, scales: [f32; 2]) -> Option<(u32, u32)> {
+        let (transform, scale) = Self::image_filter_placement(transform, scales);
         if !(scale.is_finite() && scale > 0.0) {
             return None;
         }
@@ -7716,10 +7743,12 @@ impl<'a> ContentInterpreter<'a> {
     /// Never box-filter a mask twice, whether the filter would run in the
     /// interpreter or in the CPU backend at the requested render scale.
     fn samples_mask_directly(&self, transform: &Matrix, size: (u32, u32)) -> bool {
-        let direct =
-            |scale| zpdf_image::box_filter_size(transform, scale, size.0, size.1).is_none();
+        let direct = |scales| {
+            let (placement, scale) = Self::image_filter_placement(transform, scales);
+            zpdf_image::box_filter_size(&placement, scale, size.0, size.1).is_none()
+        };
         direct(self.mask_upsample_scale)
-            && (self.image_downscale_scale <= 0.0
+            && (self.image_downscale_scale[0] <= 0.0
                 || self.image_downscale_scale == self.mask_upsample_scale
                 || direct(self.image_downscale_scale))
     }
@@ -7732,8 +7761,8 @@ impl<'a> ContentInterpreter<'a> {
         transform: &Matrix,
     ) -> Option<zpdf_image::ImageId> {
         let source = self.image_sources.get(key)?;
-        // At exactly half scale the CPU's box filter uses the full source,
-        // but JPX can decode one level down. Look up its request separately.
+        // The JPX cache key uses the originally requested device extent,
+        // which can differ from the size of the selected wavelet level.
         if let Some(InitialImageCopy::Jpx { requested: (w, h) }) = source.initial_copy {
             if let Some(needed) = Self::image_device_size(transform, self.image_downscale_scale) {
                 let &id = self.image_obj_cache.get(&(key.clone(), w, h))?;
@@ -8132,12 +8161,14 @@ impl<'a> ContentInterpreter<'a> {
         image_id: zpdf_image::ImageId,
         transform: Matrix,
         is_image_mask: bool,
+        interpolate: bool,
     ) {
         self.emit_image_draw_with_alpha(
             image_id,
             transform,
             is_image_mask,
             self.current.fill_alpha,
+            interpolate,
         );
     }
 
@@ -8149,6 +8180,7 @@ impl<'a> ContentInterpreter<'a> {
         transform: Matrix,
         is_image_mask: bool,
         alpha: f32,
+        interpolate: bool,
     ) {
         self.track_type3_image_paint(is_image_mask);
         if is_image_mask {
@@ -8158,6 +8190,7 @@ impl<'a> ContentInterpreter<'a> {
                     transform,
                     alpha: 1.0,
                     is_image_mask: true,
+                    interpolate,
                 });
                 if self.emit_patterned_image_mask(mask_cmd, transform, &pat) {
                     return;
@@ -8169,6 +8202,7 @@ impl<'a> ContentInterpreter<'a> {
             transform,
             alpha,
             is_image_mask,
+            interpolate,
         }));
     }
 
@@ -8176,8 +8210,14 @@ impl<'a> ContentInterpreter<'a> {
         &mut self,
         image: std::sync::Arc<zpdf_display_list::InlineImage>,
         transform: Matrix,
+        interpolate: bool,
     ) {
-        self.emit_inline_image_draw_with_alpha(image, transform, self.current.fill_alpha);
+        self.emit_inline_image_draw_with_alpha(
+            image,
+            transform,
+            self.current.fill_alpha,
+            interpolate,
+        );
     }
 
     fn emit_inline_image_draw_with_alpha(
@@ -8185,6 +8225,7 @@ impl<'a> ContentInterpreter<'a> {
         image: std::sync::Arc<zpdf_display_list::InlineImage>,
         transform: Matrix,
         alpha: f32,
+        interpolate: bool,
     ) {
         self.track_type3_image_paint(image.is_image_mask);
         if image.is_image_mask {
@@ -8193,6 +8234,7 @@ impl<'a> ContentInterpreter<'a> {
                     image: std::sync::Arc::clone(&image),
                     transform,
                     alpha: 1.0,
+                    interpolate,
                 });
                 if self.emit_patterned_image_mask(mask_cmd, transform, &pat) {
                     return;
@@ -8204,8 +8246,20 @@ impl<'a> ContentInterpreter<'a> {
                 image,
                 transform,
                 alpha,
+                interpolate,
             },
         ));
+    }
+
+    fn image_interpolate(&self, dict: &zpdf_core::PdfDict) -> bool {
+        match dict.get("Interpolate") {
+            Some(PdfObject::Bool(b)) => *b,
+            Some(PdfObject::Ref(r)) => self
+                .file
+                .and_then(|file| file.resolve_shared(*r).ok())
+                .is_some_and(|obj| matches!(*obj, PdfObject::Bool(true))),
+            _ => false,
+        }
     }
 
     fn image_intent(&self, dict: &zpdf_core::PdfDict) -> zpdf_color::RenderIntent {
@@ -8315,17 +8369,22 @@ impl<'a> ContentInterpreter<'a> {
                 .ok()
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(0);
+            let interpolate = self.image_interpolate(&norm);
             let footprint = self.image_footprint(&self.current.ctm, w, h);
             let key = (font_id, glyph_id, idx, color_key, footprint);
             if embed_type3_inline {
                 if let Some(image) = self.type3_inline_fallback_cache.get(&key) {
-                    self.emit_inline_image_draw(std::sync::Arc::clone(image), self.current.ctm);
+                    self.emit_inline_image_draw(
+                        std::sync::Arc::clone(image),
+                        self.current.ctm,
+                        interpolate,
+                    );
                     return;
                 }
             } else if let Some(&(image_id, cached_is_mask)) =
                 self.type3_inline_image_cache.get(&key)
             {
-                self.emit_image_draw(image_id, self.current.ctm, cached_is_mask);
+                self.emit_image_draw(image_id, self.current.ctm, cached_is_mask, interpolate);
                 return;
             }
             Some(key)
@@ -8361,14 +8420,15 @@ impl<'a> ContentInterpreter<'a> {
             &self.parse_limits,
         ) {
             Ok(mut img) => {
+                let interpolate = self.image_interpolate(&norm);
                 self.apply_image_transfer(&mut img);
                 if embed_type3_inline {
-                    if let Some(inline) = self.emit_draw_inline_image(img) {
+                    if let Some(inline) = self.emit_draw_inline_image(img, interpolate) {
                         if let Some(key) = type3_cache_key {
                             self.type3_inline_fallback_cache.insert(key, inline);
                         }
                     }
-                } else if let Some(image_id) = self.emit_draw_image(img) {
+                } else if let Some(image_id) = self.emit_draw_image(img, interpolate) {
                     if let Some(key) = type3_cache_key {
                         self.type3_inline_image_cache
                             .insert(key, (image_id, is_mask));
@@ -8475,8 +8535,9 @@ impl<'a> ContentInterpreter<'a> {
                 );
             }
         }
+        let interpolate = self.image_interpolate(dict);
         self.apply_image_transfer(&mut decoded);
-        self.emit_draw_image(decoded);
+        self.emit_draw_image(decoded, interpolate);
     }
 
     fn do_type3_form_xobject(&mut self, form: &zpdf_font::Type3FormXObject) {
@@ -8603,7 +8664,11 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
-    fn emit_draw_image(&mut self, image: zpdf_image::DecodedImage) -> Option<zpdf_image::ImageId> {
+    fn emit_draw_image(
+        &mut self,
+        image: zpdf_image::DecodedImage,
+        interpolate: bool,
+    ) -> Option<zpdf_image::ImageId> {
         let transform = self.current.ctm;
         let image = self.fit_image_to_footprint(image, &transform);
         // Inside standalone `for_type3_glyph()` `d0` replay, an `/ImageMask true`
@@ -8613,15 +8678,21 @@ impl<'a> ContentInterpreter<'a> {
         let is_image_mask =
             image.is_image_mask && !(self.type3_glyph && self.current.fill_color_explicit);
         let image_id = self.admit_image(image)?;
-        self.emit_image_draw(image_id, transform, is_image_mask);
+        self.emit_image_draw(image_id, transform, is_image_mask, interpolate);
         Some(image_id)
     }
 
     fn emit_draw_inline_image(
         &mut self,
         image: zpdf_image::DecodedImage,
+        interpolate: bool,
     ) -> Option<std::sync::Arc<zpdf_display_list::InlineImage>> {
-        self.emit_draw_inline_image_at(image, self.current.ctm, self.current.fill_alpha)
+        self.emit_draw_inline_image_at(
+            image,
+            self.current.ctm,
+            self.current.fill_alpha,
+            interpolate,
+        )
     }
 
     fn emit_draw_inline_image_at(
@@ -8629,6 +8700,7 @@ impl<'a> ContentInterpreter<'a> {
         image: zpdf_image::DecodedImage,
         transform: Matrix,
         alpha: f32,
+        interpolate: bool,
     ) -> Option<std::sync::Arc<zpdf_display_list::InlineImage>> {
         let image = self.fit_image_to_footprint(image, &transform);
         let bytes = u64::try_from(image.data.capacity()).unwrap_or(u64::MAX);
@@ -8645,7 +8717,12 @@ impl<'a> ContentInterpreter<'a> {
             is_image_mask: image.is_image_mask,
             premultiplied: image.premultiplied,
         });
-        self.emit_inline_image_draw_with_alpha(std::sync::Arc::clone(&inline), transform, alpha);
+        self.emit_inline_image_draw_with_alpha(
+            std::sync::Arc::clone(&inline),
+            transform,
+            alpha,
+            interpolate,
+        );
         Some(inline)
     }
 
@@ -11213,15 +11290,15 @@ impl<'a> ContentInterpreter<'a> {
         // rasterizing this cell so image downscaling and mask-upsample caps
         // match `CpuRenderer` even when `to_page` scales/rotates/shears
         // pattern space.
-        let cell_scale_for = |outer_scale: f32| -> f32 {
-            if outer_scale <= 0.0 {
-                return 0.0;
+        let cell_scale_for = |[sx, sy]: [f32; 2]| -> [f32; 2] {
+            if sx <= 0.0 || sy <= 0.0 {
+                return [0.0; 2];
             }
-            let s = outer_scale as f64;
+            let (sx, sy) = (f64::from(sx), f64::from(sy));
             let abs_x = def.x_step.abs();
             let abs_y = def.y_step.abs();
-            let len_x = (s * to_page.a * abs_x).hypot(s * to_page.b * abs_x);
-            let len_y = (s * to_page.c * abs_y).hypot(s * to_page.d * abs_y);
+            let len_x = (sx * to_page.a * abs_x).hypot(sy * to_page.b * abs_x);
+            let len_y = (sx * to_page.c * abs_y).hypot(sy * to_page.d * abs_y);
             if len_x.is_finite() && len_y.is_finite() && len_x > 0.0 && len_y > 0.0 {
                 let mut tw = len_x.round().max(1.0);
                 let mut th = len_y.round().max(1.0);
@@ -11238,14 +11315,14 @@ impl<'a> ContentInterpreter<'a> {
                     tw = (tw * k).floor().max(1.0);
                     th = (th * k).floor().max(1.0);
                 }
-                let eff = ((tw / abs_x) as f32).max((th / abs_y) as f32);
-                if eff.is_finite() && eff > 0.0 {
+                let eff = [(tw / abs_x) as f32, (th / abs_y) as f32];
+                if eff.iter().all(|s| s.is_finite() && *s > 0.0) {
                     eff
                 } else {
-                    0.0
+                    [0.0; 2]
                 }
             } else {
-                0.0
+                [0.0; 2]
             }
         };
         let cell_downscale_scale = cell_scale_for(self.image_downscale_scale);
@@ -11330,8 +11407,8 @@ impl<'a> ContentInterpreter<'a> {
                         ]
                         .map(f32::to_bits)
                     }),
-                    image_downscale: cell_downscale_scale.to_bits(),
-                    mask_upsample_scale: cell_mask_upsample_scale.to_bits(),
+                    image_downscale: cell_downscale_scale.map(f32::to_bits),
+                    mask_upsample_scale: cell_mask_upsample_scale.map(f32::to_bits),
                     shading_scale,
                     inherited,
                     transfer_fn: cell_state.transfer_fn.clone(),
@@ -15344,6 +15421,7 @@ mod tests {
             },
             intent,
             Some((20, 20)),
+            false,
         );
         let initial = interp.stored_image(&key, &first).unwrap();
         assert_eq!(
@@ -15420,8 +15498,8 @@ mod tests {
         let resources = ResourceDict::default();
         let mut cache = ImageCache::new();
         let mut interp = footprint_interpreter(&file, &resources, &mut cache);
-        // 40 points is above 0.5x: the second draw needs the source itself.
-        for side in [30.0, 40.0, 10.0, 30.0] {
+        // 64 points is at 1x (unminified): the second draw needs the source itself.
+        for side in [30.0, 64.0, 10.0, 30.0] {
             draw_footprint(&mut interp, &file, id, side);
         }
         assert_eq!(
@@ -15645,7 +15723,72 @@ mod tests {
             filtered > 10_000,
             "the sample stores footprints: {filtered}"
         );
-        assert!(refiltering > 0, "the sample reaches refiltering targets");
+        assert_eq!(
+            refiltering, 0,
+            "exact fractional ceiling footprints are always fixed points"
+        );
+    }
+
+    #[test]
+    fn image_interpolate_flag_is_carried_from_xobjects_and_inline_images() {
+        let samples: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (obj_num, extra) in [
+            (1, ""),
+            (2, " /Interpolate true"),
+            (3, " /Interpolate 4 0 R"),
+        ] {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(
+                format!(
+                    "{obj_num} 0 obj\n<< /Type /XObject /Subtype /Image /Width 2 /Height 2 \
+                     /ColorSpace /DeviceRGB /BitsPerComponent 8{extra} /Length 12 >>\nstream\n"
+                )
+                .as_bytes(),
+            );
+            pdf.extend_from_slice(&samples);
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"4 0 obj\ntrue\nendobj\n");
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 5 >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+
+        let file = PdfFile::parse(pdf).expect("parse test pdf");
+        let mut resources = ResourceDict::default();
+        resources
+            .xobjects
+            .insert("ImDefault".into(), ObjectId(1, 0));
+        resources.xobjects.insert("ImTrue".into(), ObjectId(2, 0));
+        resources.xobjects.insert("ImRef".into(), ObjectId(3, 0));
+
+        let mut cache = ImageCache::new();
+        let content = b"q 20 0 0 20 0 0 cm /ImDefault Do Q \
+                        q 20 0 0 20 20 0 cm /ImTrue Do Q \
+                        q 20 0 0 20 40 0 cm /ImRef Do Q \
+                        q 20 0 0 20 60 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI Q \
+                        q 20 0 0 20 80 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /I true ID \x00\xff\x00 EI Q";
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 120.0, 40.0))
+            .with_document(&file, &resources)
+            .with_images(&mut cache)
+            .interpret(content);
+        let flags: Vec<bool> = dl
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::DrawImage(d) => Some(d.interpolate),
+                RenderCommand::DrawInlineImage(d) => Some(d.interpolate),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, vec![false, true, true, false, true]);
     }
 
     // ---- Ruled-line capture (rule sink for table detection) ----
@@ -17586,14 +17729,17 @@ mod tests {
             let mut interp = ContentInterpreter::new(Rect::new(0.0, 0.0, 10.0, 10.0))
                 .with_images(&mut cache)
                 .with_image_cache_limit(3);
-            interp.emit_draw_image(zpdf_image::DecodedImage {
-                width: 1,
-                height: 1,
-                data: vec![0, 0, 0, 255],
-                has_alpha: false,
-                is_image_mask: false,
-                premultiplied: false,
-            });
+            interp.emit_draw_image(
+                zpdf_image::DecodedImage {
+                    width: 1,
+                    height: 1,
+                    data: vec![0, 0, 0, 255],
+                    has_alpha: false,
+                    is_image_mask: false,
+                    premultiplied: false,
+                },
+                false,
+            );
             assert!(!interp
                 .display_list
                 .commands

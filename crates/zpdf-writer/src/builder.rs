@@ -715,6 +715,8 @@ pub struct DocumentBuilder {
     lang: Option<String>,
     /// Document information dictionary (`/Info`) metadata.
     metadata: DocumentMetadata,
+    /// Whether `build()` emits a valid 0-page PDF when no pages were added.
+    allow_empty: bool,
 }
 
 impl DocumentBuilder {
@@ -726,7 +728,28 @@ impl DocumentBuilder {
             provider_faces: Vec::new(),
             lang: None,
             metadata: DocumentMetadata::default(),
+            allow_empty: false,
         }
+    }
+
+    /// Control whether [`Self::build`] allows building a 0-page document
+    /// (`<< /Type /Pages /Kids [] /Count 0 >>`, ISO 32000-1 §7.7.3.2).
+    ///
+    /// Defaults to `false`, preserving the existing `InvalidInput` error when
+    /// no pages have been added.
+    pub fn set_allow_empty(&mut self, allow: bool) {
+        self.allow_empty = allow;
+    }
+
+    /// Builder-style variant of [`Self::set_allow_empty`].
+    pub fn with_allow_empty(mut self, allow: bool) -> Self {
+        self.allow_empty = allow;
+        self
+    }
+
+    /// Return whether building a 0-page document is currently allowed.
+    pub fn allow_empty(&self) -> bool {
+        self.allow_empty
     }
 
     /// Set the document metadata written to the PDF `/Info` dictionary
@@ -1339,7 +1362,7 @@ impl DocumentBuilder {
     /// Build the PDF and return its bytes.
     pub fn build(&self) -> Result<Vec<u8>> {
         let num_pages = self.pages.len();
-        if num_pages == 0 {
+        if num_pages == 0 && !self.allow_empty {
             return Err(zpdf_core::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "no pages added",

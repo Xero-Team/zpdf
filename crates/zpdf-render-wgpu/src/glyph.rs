@@ -654,23 +654,28 @@ fn render_type3(
                                     placement_bounds: is_dep.then_some(placement_bounds).flatten(),
                                 },
                             );
-                            rec.add_type3_image_cached(key, quad, || {
-                                let mut tinted = src_img.clone();
-                                for px in tinted.data.as_chunks_mut::<4>().0 {
-                                    let pa = px[3];
-                                    if pa == 0 {
-                                        px[0] = 0;
-                                        px[1] = 0;
-                                        px[2] = 0;
-                                        continue;
+                            rec.add_type3_image_cached_filtered(
+                                key,
+                                quad,
+                                draw.interpolate,
+                                || {
+                                    let mut tinted = src_img.clone();
+                                    for px in tinted.data.as_chunks_mut::<4>().0 {
+                                        let pa = px[3];
+                                        if pa == 0 {
+                                            px[0] = 0;
+                                            px[1] = 0;
+                                            px[2] = 0;
+                                            continue;
+                                        }
+                                        let paf = pa as f32;
+                                        px[0] = (r_s * paf).round() as u8;
+                                        px[1] = (g_s * paf).round() as u8;
+                                        px[2] = (b_s * paf).round() as u8;
                                     }
-                                    let paf = pa as f32;
-                                    px[0] = (r_s * paf).round() as u8;
-                                    px[1] = (g_s * paf).round() as u8;
-                                    px[2] = (b_s * paf).round() as u8;
-                                }
-                                tinted
-                            });
+                                    tinted
+                                },
+                            );
                         }
                     } else {
                         let eff_alpha = draw.alpha * image_alpha;
@@ -694,7 +699,12 @@ fn render_type3(
                                     placement_bounds: is_dep.then_some(placement_bounds).flatten(),
                                 },
                             );
-                            rec.add_type3_image_cached(key, quad, || src_img.clone());
+                            rec.add_type3_image_cached_filtered(
+                                key,
+                                quad,
+                                draw.interpolate,
+                                || src_img.clone(),
+                            );
                         }
                     }
                 }
@@ -1076,16 +1086,21 @@ pub fn render_type3_tiling_transformed(
                                 },
                             );
                             if rec.record_subops_clipped_into(&mut mask_ops, |r| {
-                                r.add_type3_image_cached(key, quad, || {
-                                    let mut tinted = src_img.clone();
-                                    for px in tinted.data.as_chunks_mut::<4>().0 {
-                                        let pa = px[3];
-                                        px[0] = pa;
-                                        px[1] = pa;
-                                        px[2] = pa;
-                                    }
-                                    tinted
-                                });
+                                r.add_type3_image_cached_filtered(
+                                    key,
+                                    quad,
+                                    draw.interpolate,
+                                    || {
+                                        let mut tinted = src_img.clone();
+                                        for px in tinted.data.as_chunks_mut::<4>().0 {
+                                            let pa = px[3];
+                                            px[0] = pa;
+                                            px[1] = pa;
+                                            px[2] = pa;
+                                        }
+                                        tinted
+                                    },
+                                );
                             }) {
                                 mask_has_draws = true;
                             }
@@ -1119,7 +1134,12 @@ pub fn render_type3_tiling_transformed(
                                     placement_bounds: is_dep.then_some(placement_bounds).flatten(),
                                 },
                             );
-                            rec.add_type3_image_cached(key, quad, || src_img.clone());
+                            rec.add_type3_image_cached_filtered(
+                                key,
+                                quad,
+                                draw.interpolate,
+                                || src_img.clone(),
+                            );
                         }
                     }
                 }

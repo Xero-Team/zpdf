@@ -75,23 +75,35 @@ enum ScanDictLookup {
     MissingOrNull,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DictScanMode {
+    /// Only dictionary objects listed in the active xref, without aliases.
+    Live,
+    /// Allow repair, respecting explicit nulls and dangling live references.
+    Resolved,
+    /// Also look for repaired versions of null objects.
+    Repair,
+}
+
 /// Shared cumulative work state for whole-file dictionary scans
 /// (`find_objects_matching_dict`).
 struct DictScanState {
+    mode: DictScanMode,
     budget: RefCell<recovery::RecoveryBudget>,
     budget_err: Cell<Option<u64>>,
     length_cache: RefCell<HashMap<ObjectId, Option<i64>>>,
     /// Decoded containers reused across members within this scan even when the
     /// persistent `objstm_cache` is full or disabled. Retained size is bounded
     /// by `budget` (`max_decoded_stream_bytes`) and dropped when the scan ends.
-    scan_objstms: HashMap<u32, Arc<DecodedObjStm>>,
+    scan_objstms: HashMap<u32, Option<Arc<DecodedObjStm>>>,
     charged_objstms: std::collections::HashSet<u32>,
     objstm_lex: HashMap<u32, (u64, u64)>,
 }
 
 impl DictScanState {
-    fn new(data_len: usize, limits: &ParseLimits) -> Self {
+    fn new(data_len: usize, limits: &ParseLimits, mode: DictScanMode) -> Self {
         Self {
+            mode,
             budget: RefCell::new(recovery::RecoveryBudget::new(data_len, limits)),
             budget_err: Cell::new(None),
             length_cache: RefCell::new(HashMap::new()),
@@ -1443,7 +1455,7 @@ impl PdfFile {
         max_results: usize,
         predicate: impl FnMut(&PdfDict) -> bool,
     ) -> Result<Vec<ObjectId>> {
-        self.find_objects_matching_dict_inner(max_results, true, predicate)
+        self.find_objects_matching_dict_inner(max_results, DictScanMode::Repair, predicate)
     }
 
     /// Like [`Self::find_objects_matching_dict`], but matches [`Self::resolve`]
@@ -1456,13 +1468,24 @@ impl PdfFile {
         max_results: usize,
         predicate: impl FnMut(&PdfDict) -> bool,
     ) -> Result<Vec<ObjectId>> {
-        self.find_objects_matching_dict_inner(max_results, false, predicate)
+        self.find_objects_matching_dict_inner(max_results, DictScanMode::Resolved, predicate)
+    }
+
+    /// Scan non-stream dictionaries in the live xref, including compressed
+    /// objects. Do not follow aliases or use repair candidates. Uses the same
+    /// cumulative work limits as [`Self::find_objects_matching_dict`].
+    pub fn find_live_objects_matching_dict(
+        &self,
+        max_results: usize,
+        predicate: impl FnMut(&PdfDict) -> bool,
+    ) -> Result<Vec<ObjectId>> {
+        self.find_objects_matching_dict_inner(max_results, DictScanMode::Live, predicate)
     }
 
     fn find_objects_matching_dict_inner(
         &self,
         max_results: usize,
-        repair_explicit_null: bool,
+        mode: DictScanMode,
         mut predicate: impl FnMut(&PdfDict) -> bool,
     ) -> Result<Vec<ObjectId>> {
         let mut out = Vec::new();
@@ -1471,19 +1494,21 @@ impl PdfFile {
             return Ok(out);
         }
         let mut ids: Vec<ObjectId> = self.xref.object_ids().collect();
-        if let Some(table) = self.repair_table_checked()? {
-            ids.extend(table.object_ids());
+        if mode != DictScanMode::Live {
+            if let Some(table) = self.repair_table_checked()? {
+                ids.extend(table.object_ids());
+            }
         }
         ids.sort_by_key(|id| (id.0, id.1));
         ids.dedup();
 
-        let mut state = DictScanState::new(self.data.len(), &self.limits);
+        let mut state = DictScanState::new(self.data.len(), &self.limits, mode);
         for id in ids {
             if out.len() >= cap {
                 break;
             }
             if let ScanDictLookup::Dict(dict) =
-                self.resolve_dict_for_scan_depth(id, 0, repair_explicit_null, &mut state)?
+                self.resolve_dict_for_scan_depth(id, 0, &mut state)?
             {
                 if predicate(&dict) {
                     out.push(id);
@@ -1501,7 +1526,6 @@ impl PdfFile {
         &self,
         id: ObjectId,
         depth: u32,
-        repair_explicit_null: bool,
         state: &mut DictScanState,
     ) -> Result<ScanDictLookup> {
         const MAX_REF_CHAIN: u32 = 32;
@@ -1509,10 +1533,16 @@ impl PdfFile {
             return Ok(ScanDictLookup::MissingOrNull);
         }
         let mut cached_null = false;
-        if let Some(cached) = self.object_cache.borrow().get(&id) {
+        // Cached results can come from repair or indirect references. For a
+        // live scan require the dictionary itself at its listed location.
+        if state.mode == DictScanMode::Live {
+            if depth != 0 {
+                return Ok(ScanDictLookup::NonDict);
+            }
+        } else if let Some(cached) = self.object_cache.borrow().get(&id) {
             match cached.as_ref() {
                 PdfObject::Dict(d) => return Ok(ScanDictLookup::Dict(d.clone())),
-                PdfObject::Null if repair_explicit_null => cached_null = true,
+                PdfObject::Null if state.mode == DictScanMode::Repair => cached_null = true,
                 _ => return Ok(ScanDictLookup::NonDict),
             }
         }
@@ -1540,24 +1570,18 @@ impl PdfFile {
             match self.xref.get(id) {
                 Some(XrefEntry::InUse { offset, .. }) => {
                     tried_offset = Some(*offset);
-                    let has_distinct_repair = self
-                        .repair_table
-                        .get()
-                        .and_then(RepairTableState::as_ready)
-                        .and_then(|t| t.get(id))
-                        .is_some_and(|entry| match entry {
-                            XrefEntry::InUse { offset: rep, .. } => *rep != *offset,
-                            XrefEntry::Compressed { .. } => true,
-                            XrefEntry::Free { .. } => false,
-                        });
-                    self.parse_direct_dict_for_scan(
-                        id,
-                        *offset,
-                        depth,
-                        repair_explicit_null,
-                        has_distinct_repair,
-                        state,
-                    )?
+                    let has_distinct_repair = state.mode != DictScanMode::Live
+                        && self
+                            .repair_table
+                            .get()
+                            .and_then(RepairTableState::as_ready)
+                            .and_then(|t| t.get(id))
+                            .is_some_and(|entry| match entry {
+                                XrefEntry::InUse { offset: rep, .. } => *rep != *offset,
+                                XrefEntry::Compressed { .. } => true,
+                                XrefEntry::Free { .. } => false,
+                            });
+                    self.parse_direct_dict_for_scan(id, *offset, depth, has_distinct_repair, state)?
                 }
                 Some(XrefEntry::Compressed {
                     stream_obj,
@@ -1569,7 +1593,6 @@ impl PdfFile {
                         *index_in_stream,
                         id,
                         depth,
-                        repair_explicit_null,
                         state,
                     )?
                 }
@@ -1577,32 +1600,25 @@ impl PdfFile {
                 Some(XrefEntry::Free { .. }) | None => ScanDictLookup::MissingOrNull,
             }
         };
-        match primary {
-            ScanDictLookup::Dict(_) | ScanDictLookup::NonDict => return Ok(primary),
-            ScanDictLookup::MissingOrNull => {}
+        if state.mode == DictScanMode::Live || !matches!(primary, ScanDictLookup::MissingOrNull) {
+            return Ok(primary);
         }
 
         // Fall back to the memoized repair table only when the live xref entry
-        // was absent, free, null (when `repair_explicit_null`), or unparseable
+        // was absent, free, null (in repair mode), or unparseable
         // (skipping duplicate offset).
         let Some(table) = self.repair_table_checked()? else {
             return Ok(ScanDictLookup::MissingOrNull);
         };
         match table.get(id) {
-            Some(XrefEntry::InUse { offset, .. }) if Some(*offset) != tried_offset => self
-                .parse_direct_dict_for_scan(id, *offset, depth, repair_explicit_null, false, state),
+            Some(XrefEntry::InUse { offset, .. }) if Some(*offset) != tried_offset => {
+                self.parse_direct_dict_for_scan(id, *offset, depth, false, state)
+            }
             Some(XrefEntry::Compressed {
                 stream_obj,
                 index_in_stream,
             }) if Some((*stream_obj, *index_in_stream)) != tried_compressed => self
-                .extract_compressed_dict_for_scan(
-                    *stream_obj,
-                    *index_in_stream,
-                    id,
-                    depth,
-                    repair_explicit_null,
-                    state,
-                ),
+                .extract_compressed_dict_for_scan(*stream_obj, *index_in_stream, id, depth, state),
             _ => Ok(ScanDictLookup::MissingOrNull),
         }
     }
@@ -1612,7 +1628,6 @@ impl PdfFile {
         id: ObjectId,
         offset: u64,
         depth: u32,
-        repair_explicit_null: bool,
         validate_stream_on_distinct_repair: bool,
         state: &mut DictScanState,
     ) -> Result<ScanDictLookup> {
@@ -1671,18 +1686,15 @@ impl PdfFile {
                 };
                 Ok(ScanDictLookup::Dict(d))
             }
-            PdfObject::Ref(next) => match self.resolve_dict_for_scan_depth(
-                next,
-                depth + 1,
-                repair_explicit_null,
-                state,
-            )? {
-                ScanDictLookup::MissingOrNull if !repair_explicit_null => {
-                    Ok(ScanDictLookup::NonDict)
+            PdfObject::Ref(next) => {
+                match self.resolve_dict_for_scan_depth(next, depth + 1, state)? {
+                    ScanDictLookup::MissingOrNull if state.mode != DictScanMode::Repair => {
+                        Ok(ScanDictLookup::NonDict)
+                    }
+                    other => Ok(other),
                 }
-                other => Ok(other),
-            },
-            PdfObject::Null => Ok(if repair_explicit_null {
+            }
+            PdfObject::Null => Ok(if state.mode == DictScanMode::Repair {
                 ScanDictLookup::MissingOrNull
             } else {
                 ScanDictLookup::NonDict
@@ -1697,7 +1709,6 @@ impl PdfFile {
         index_in_stream: u32,
         id: ObjectId,
         depth: u32,
-        repair_explicit_null: bool,
         state: &mut DictScanState,
     ) -> Result<ScanDictLookup> {
         let Some(objstm) = self.get_or_decode_objstm_budgeted(stream_obj_num, state)? else {
@@ -1706,6 +1717,7 @@ impl PdfFile {
         let listed = index_in_stream as usize;
         let Some(idx) = (match objstm.entries.get(listed) {
             Some(&(num, _)) if num == id.0 => Some(listed),
+            _ if state.mode == DictScanMode::Live => None,
             _ => objstm
                 .entry_index
                 .get(&id.0)
@@ -1750,18 +1762,15 @@ impl PdfFile {
 
         match tok_res {
             Ok(PdfObject::Dict(d)) => Ok(ScanDictLookup::Dict(d)),
-            Ok(PdfObject::Ref(next)) => match self.resolve_dict_for_scan_depth(
-                next,
-                depth + 1,
-                repair_explicit_null,
-                state,
-            )? {
-                ScanDictLookup::MissingOrNull if !repair_explicit_null => {
-                    Ok(ScanDictLookup::NonDict)
+            Ok(PdfObject::Ref(next)) => {
+                match self.resolve_dict_for_scan_depth(next, depth + 1, state)? {
+                    ScanDictLookup::MissingOrNull if state.mode != DictScanMode::Repair => {
+                        Ok(ScanDictLookup::NonDict)
+                    }
+                    other => Ok(other),
                 }
-                other => Ok(other),
-            },
-            Ok(PdfObject::Null) => Ok(if repair_explicit_null {
+            }
+            Ok(PdfObject::Null) => Ok(if state.mode == DictScanMode::Repair {
                 ScanDictLookup::MissingOrNull
             } else {
                 ScanDictLookup::NonDict
@@ -1781,7 +1790,19 @@ impl PdfFile {
         state: &mut DictScanState,
     ) -> Result<Option<Arc<DecodedObjStm>>> {
         if let Some(hit) = state.scan_objstms.get(&stream_obj_num) {
-            return Ok(Some(Arc::clone(hit)));
+            return Ok(hit.clone());
+        }
+        if state.mode == DictScanMode::Live {
+            // A shared cache entry may have come from a repaired container.
+            // Memoize even failed lookups locally, once per live container.
+            let decoded = match self.xref.get(ObjectId(stream_obj_num, 0)) {
+                Some(XrefEntry::InUse { offset, .. }) => self
+                    .decode_objstm_at_budgeted(stream_obj_num, *offset, state)?
+                    .map(Arc::new),
+                _ => None,
+            };
+            state.scan_objstms.insert(stream_obj_num, decoded.clone());
+            return Ok(decoded);
         }
         if let Some(hit) = self.objstm_cache.borrow().get(&stream_obj_num).cloned() {
             if state.charged_objstms.insert(stream_obj_num) {
@@ -1790,7 +1811,9 @@ impl PdfFile {
                     .borrow_mut()
                     .charge_decoded(hit.data.len() as u64)?;
             }
-            state.scan_objstms.insert(stream_obj_num, Arc::clone(&hit));
+            state
+                .scan_objstms
+                .insert(stream_obj_num, Some(Arc::clone(&hit)));
             return Ok(Some(hit));
         }
         if let Some(failure) = self.objstm_failed.borrow().get(&stream_obj_num).copied() {
@@ -1862,7 +1885,7 @@ impl PdfFile {
         let decoded_arc = Arc::new(decoded);
         state
             .scan_objstms
-            .insert(stream_obj_num, Arc::clone(&decoded_arc));
+            .insert(stream_obj_num, Some(Arc::clone(&decoded_arc)));
         let cost = estimate_objstm_bytes(&decoded_arc);
         let used = self.objstm_cache_bytes.get();
         if cost <= self.limits.max_objstm_cache_bytes.saturating_sub(used) {
@@ -1906,6 +1929,12 @@ impl PdfFile {
         let (PdfObject::Dict(dict), Some(kw_pos)) = (parsed.obj, parsed.stream_kw_pos) else {
             return Ok(None);
         };
+        if state.mode == DictScanMode::Live
+            && (parsed.id != ObjectId(stream_obj_num, 0)
+                || dict.get_name("Type").ok() != Some("ObjStm"))
+        {
+            return Ok(None);
+        }
         let remaining_raw = state.budget.borrow().remaining_raw();
         let (stream_res, charged) = parser.read_stream_bounded(dict, kw_pos, remaining_raw);
         state.take_budget_err()?;

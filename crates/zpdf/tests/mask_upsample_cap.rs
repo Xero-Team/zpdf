@@ -222,6 +222,32 @@ fn check_capped_copy_after_promotion(budget: u64, expected_draws: usize) {
 }
 
 #[test]
+fn capped_mask_coverage_matches_a_cached_full_size_draw() {
+    let mut options = PageInterpretOptions::default();
+    options.mask_upsample_scale = Some(1.0);
+    for downscale in [None, Some(1.0)] {
+        options.image_downscale = downscale;
+        for content in [
+            b"3 0 0 1 0 0 cm /Im1 Do".as_slice(),
+            b"q 8 0 0 1 4 0 cm /Im1 Do Q 3 0 0 1 0 0 cm /Im1 Do",
+        ] {
+            let page = stencil_page(content, &[0; 3], (8, 1), &[0xDB], options);
+            let rendered = CpuRenderer::new()
+                .with_images(&page.images)
+                .render_display_list(&page.display_list, 1.0)
+                .unwrap();
+            // Both painted samples straddle target boundaries. All three
+            // destination pixels cover 1/4 black ink on white.
+            let row = (rendered.height - 1) as usize * rendered.width as usize * 4;
+            assert_eq!(
+                &rendered.data[row..row + 12],
+                [191, 191, 191, 255].repeat(3)
+            );
+        }
+    }
+}
+
+#[test]
 fn native_color_floor_does_not_filter_a_mask_twice() {
     let mut options = PageInterpretOptions::default();
     options.mask_upsample_scale = Some(1.0);
@@ -237,8 +263,7 @@ fn native_color_floor_does_not_filter_a_mask_twice() {
     }
 }
 
-// Two of the eight bits paint. Refiltering [85, 128, 85] would give alpha 99
-// instead of 64, whether the CPU or the interpreter does the filtering.
+// Two of the eight bits paint, so the resulting alpha must be 64.
 fn assert_quarter_coverage(page: &InterpretedPage) {
     let rendered = CpuRenderer::new()
         .with_images(&page.images)
@@ -275,12 +300,15 @@ fn smaller_draw_filters_the_original_mask_once() {
 fn equivalent_clamped_mask_targets_share_one_copy() {
     let mut options = PageInterpretOptions::default();
     options.mask_upsample_scale = Some(1.0);
-    for (width, expected) in [(16, 8), (1, 2)] {
+    // `16` clamps above at the mask width (8); `1.5` rounds up to the native
+    // colour width (2) without triggering a second box-filter pass; `1` would
+    // be box-filtered again by the renderer below 1x so it keeps full (8, 8).
+    for (width, expected) in [(16.0, (8, 3)), (1.5, (2, 3)), (1.0, (8, 8))] {
         let content = format!("{width} 0 0 3 0 0 cm /Im1 Do /Im1 Do");
         let page = stencil_page(content.as_bytes(), &[0; 6], (8, 8), &[0xDB; 8], options);
         let draws = drawn_images(&page);
         assert_eq!(draws.len(), 2);
-        assert_eq!((draws[0].width, draws[0].height), (expected, 3));
+        assert_eq!((draws[0].width, draws[0].height), expected);
         assert_eq!(page.images.len(), 1);
     }
 }

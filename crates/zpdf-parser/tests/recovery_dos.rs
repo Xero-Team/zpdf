@@ -906,6 +906,12 @@ fn dict_scan_reuses_objstm_when_persistent_cache_is_zero() {
             ObjectId(13, 0),
         ]
     );
+    // A live-only scan must also fit all four real pages in one decode
+    // budget, even after another scan has populated the repair table.
+    let live = file
+        .find_live_objects_matching_dict(10, |dict| dict.get_name("Type").ok() == Some("Page"))
+        .unwrap();
+    assert_eq!(live, pages);
 }
 
 #[test]
