@@ -29,6 +29,7 @@ ttf-parser.workspace = true
 # OpenType shaping and Unicode BiDi reordering for shaped text authoring.
 rustybuzz.workspace = true
 unicode-bidi.workspace = true
+unicode-script.workspace = true
 # Pure-Rust signing (RustCrypto) for CMS/PKCS#7 signature creation:
 # RSA PKCS#1 v1.5 and ECDSA P-256, SHA-256 digests.
 # Use RSA 0.10-compatible digests with DigestInfo OIDs.

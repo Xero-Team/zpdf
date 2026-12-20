@@ -113,34 +113,6 @@ fn build_cmap_format4(entries: &[(u16, u16)]) -> Vec<u8> {
 /// Build an OpenType `GSUB` table with a `liga` feature replacing
 /// `(first_gid, second_gid)` -> `lig_gid` under `DFLT` and `latn`.
 fn build_gsub_ligature(first_gid: u16, second_gid: u16, lig_gid: u16) -> Vec<u8> {
-    // Layout:
-    // Header: 10 bytes (v1.0, scriptList=10, featureList=46, lookupList=60)
-    let mut script_list = Vec::new();
-    // ScriptList: 2 scripts ("DFLT", "latn") pointing to same ScriptTable at offset 14
-    script_list.extend_from_slice(&2u16.to_be_bytes());
-    script_list.extend_from_slice(b"DFLT");
-    script_list.extend_from_slice(&14u16.to_be_bytes());
-    script_list.extend_from_slice(b"latn");
-    script_list.extend_from_slice(&14u16.to_be_bytes());
-    // ScriptTable at +14: defaultLangSys=4, langSysCount=0
-    script_list.extend_from_slice(&4u16.to_be_bytes());
-    script_list.extend_from_slice(&0u16.to_be_bytes());
-    // LangSysTable at +18: lookupOrder=0, reqFeature=0xFFFF, featureCount=1, featureIndex[0]=0
-    script_list.extend_from_slice(&0u16.to_be_bytes());
-    script_list.extend_from_slice(&0xFFFFu16.to_be_bytes());
-    script_list.extend_from_slice(&1u16.to_be_bytes());
-    script_list.extend_from_slice(&0u16.to_be_bytes());
-
-    let mut feature_list = Vec::new();
-    // FeatureList: 1 feature ("liga") -> FeatureTable at +8
-    feature_list.extend_from_slice(&1u16.to_be_bytes());
-    feature_list.extend_from_slice(b"liga");
-    feature_list.extend_from_slice(&8u16.to_be_bytes());
-    // FeatureTable at +8: featureParams=0, lookupCount=1, lookupIndex[0]=0
-    feature_list.extend_from_slice(&0u16.to_be_bytes());
-    feature_list.extend_from_slice(&1u16.to_be_bytes());
-    feature_list.extend_from_slice(&0u16.to_be_bytes());
-
     // LookupType 4 (LigatureSubstFormat1) subtable:
     //   format=1, coverageOffset=8, ligSetCount=1, ligSetOffset[0]=14
     //   CoverageFormat1 at +8 (6 bytes): format=1, glyphCount=1, glyph[0]=first_gid
@@ -163,16 +135,48 @@ fn build_gsub_ligature(first_gid: u16, second_gid: u16, lig_gid: u16) -> Vec<u8>
     subtable.extend_from_slice(&2u16.to_be_bytes());
     subtable.extend_from_slice(&second_gid.to_be_bytes());
 
+    build_gsub(b"latn", b"liga", 4, &subtable)
+}
+
+fn build_gsub(script: &[u8; 4], feature: &[u8; 4], lookup: u16, subtable: &[u8]) -> Vec<u8> {
+    // Layout:
+    // Header: 10 bytes (v1.0, scriptList=10, featureList=46, lookupList=60)
+    let mut script_list = Vec::new();
+    // ScriptList: 2 scripts ("DFLT", requested script) pointing to same ScriptTable at offset 14
+    script_list.extend_from_slice(&2u16.to_be_bytes());
+    script_list.extend_from_slice(b"DFLT");
+    script_list.extend_from_slice(&14u16.to_be_bytes());
+    script_list.extend_from_slice(script);
+    script_list.extend_from_slice(&14u16.to_be_bytes());
+    // ScriptTable at +14: defaultLangSys=4, langSysCount=0
+    script_list.extend_from_slice(&4u16.to_be_bytes());
+    script_list.extend_from_slice(&0u16.to_be_bytes());
+    // LangSysTable at +18: lookupOrder=0, reqFeature=0xFFFF, featureCount=1, featureIndex[0]=0
+    script_list.extend_from_slice(&0u16.to_be_bytes());
+    script_list.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    script_list.extend_from_slice(&1u16.to_be_bytes());
+    script_list.extend_from_slice(&0u16.to_be_bytes());
+
+    let mut feature_list = Vec::new();
+    // FeatureList: 1 feature -> FeatureTable at +8
+    feature_list.extend_from_slice(&1u16.to_be_bytes());
+    feature_list.extend_from_slice(feature);
+    feature_list.extend_from_slice(&8u16.to_be_bytes());
+    // FeatureTable at +8: featureParams=0, lookupCount=1, lookupIndex[0]=0
+    feature_list.extend_from_slice(&0u16.to_be_bytes());
+    feature_list.extend_from_slice(&1u16.to_be_bytes());
+    feature_list.extend_from_slice(&0u16.to_be_bytes());
+
     let mut lookup_list = Vec::new();
     // LookupList: count=1, lookupOffset[0]=4
     lookup_list.extend_from_slice(&1u16.to_be_bytes());
     lookup_list.extend_from_slice(&4u16.to_be_bytes());
-    // Lookup (+4): type=4 (Ligature), flag=0, subTableCount=1, subtableOffset[0]=8
-    lookup_list.extend_from_slice(&4u16.to_be_bytes());
+    // Lookup (+4): flag=0, subTableCount=1, subtableOffset[0]=8
+    lookup_list.extend_from_slice(&lookup.to_be_bytes());
     lookup_list.extend_from_slice(&0u16.to_be_bytes());
     lookup_list.extend_from_slice(&1u16.to_be_bytes());
     lookup_list.extend_from_slice(&8u16.to_be_bytes());
-    lookup_list.extend_from_slice(&subtable);
+    lookup_list.extend_from_slice(subtable);
 
     let script_off = 10u16;
     let feature_off = script_off + script_list.len() as u16;
@@ -283,7 +287,47 @@ fn build_gpos_kern_and_offset(
 /// is true, maps `'A', 'V', 'f', 'i', ' '` plus GSUB `fi` ligature (gid 9) and
 /// GPOS kerning `AV` (-150) and vertical offset `V`+` ` (+200).
 fn build_shaping_ttf(ps_name: &str, include_latin: bool, include_hebrew: bool) -> Vec<u8> {
-    // GIDs:
+    let mut cmap_entries = Vec::new();
+    if include_latin {
+        cmap_entries.extend_from_slice(&[
+            (b'A' as u16, 1),
+            (b'V' as u16, 2),
+            (b'f' as u16, 3),
+            (b'i' as u16, 4),
+            (b' ' as u16, 5),
+        ]);
+    }
+    if include_hebrew {
+        cmap_entries.extend_from_slice(&[(0x05D0, 6), (0x05D1, 7), (0x05D2, 8)]);
+    }
+    let gsub = include_latin.then(|| build_gsub_ligature(3, 4, 9));
+    build_test_face(ps_name, &cmap_entries, 1000, 600, gsub)
+}
+
+fn build_test_face(
+    ps_name: &str,
+    entries: &[(u16, u16)],
+    upem: u16,
+    first_advance: u16,
+    gsub: Option<Vec<u8>>,
+) -> Vec<u8> {
+    build_test_face_with_cmap(
+        ps_name,
+        build_cmap_format4(entries),
+        upem,
+        first_advance,
+        gsub,
+    )
+}
+
+fn build_test_face_with_cmap(
+    ps_name: &str,
+    cmap: Vec<u8>,
+    upem: u16,
+    first_advance: u16,
+    gsub: Option<Vec<u8>>,
+) -> Vec<u8> {
+    // GIDs in the default fixture:
     // 0: .notdef
     // 1: 'A' (advance 600)
     // 2: 'V' (advance 600)
@@ -294,7 +338,7 @@ fn build_shaping_ttf(ps_name: &str, include_latin: bool, include_hebrew: bool) -
     // 7: 'ב' U+05D1 (advance 550)
     // 8: 'ג' U+05D2 (advance 500)
     // 9: 'fi' ligature (advance 650, NOT in cmap!)
-    let advances: [u16; 10] = [500, 600, 600, 400, 300, 300, 600, 550, 500, 650];
+    let advances: [u16; 10] = [500, first_advance, 600, 400, 300, 300, 600, 550, 500, 650];
     let num_glyphs = advances.len() as u16;
 
     let mut glyf = Vec::new();
@@ -309,25 +353,10 @@ fn build_shaping_ttf(ps_name: &str, include_latin: bool, include_hebrew: bool) -
     }
     loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
 
-    let mut cmap_entries = Vec::new();
-    if include_latin {
-        cmap_entries.extend_from_slice(&[
-            (b'A' as u16, 1),
-            (b'V' as u16, 2),
-            (b'f' as u16, 3),
-            (b'i' as u16, 4),
-            (b' ' as u16, 5),
-        ]);
-    }
-    if include_hebrew {
-        cmap_entries.extend_from_slice(&[(0x05D0, 6), (0x05D1, 7), (0x05D2, 8)]);
-    }
-    let cmap = build_cmap_format4(&cmap_entries);
-
     let mut head = vec![0u8; 54];
     head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
     head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
-    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm = 1000
+    head[18..20].copy_from_slice(&upem.to_be_bytes());
     head[40..42].copy_from_slice(&700i16.to_be_bytes());
     head[42..44].copy_from_slice(&700i16.to_be_bytes());
     head[50..52].copy_from_slice(&1u16.to_be_bytes()); // long loca
@@ -368,7 +397,6 @@ fn build_shaping_ttf(ps_name: &str, include_latin: bool, include_hebrew: bool) -
     let mut post = vec![0u8; 32];
     post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
 
-    let gsub = build_gsub_ligature(3, 4, 9); // 'f' + 'i' -> gid 9
     let gpos = build_gpos_kern_and_offset(1, 2, -150, 2, 1, 200); // AV kern -150; VA shifts A up +200
 
     let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
@@ -382,7 +410,7 @@ fn build_shaping_ttf(ps_name: &str, include_latin: bool, include_hebrew: bool) -
         (*b"name", name),
         (*b"post", post),
     ];
-    if include_latin {
+    if let Some(gsub) = gsub {
         tables.push((*b"GPOS", gpos));
         tables.push((*b"GSUB", gsub));
     }
@@ -424,10 +452,14 @@ fn build_shaping_ttf(ps_name: &str, include_latin: bool, include_hebrew: bool) -
 
 /// Inspect all emitted glyphs `(gid, x, y)` and extracted text from page 0.
 fn inspect_page0(pdf: &[u8]) -> (Vec<(u16, f64, f64)>, String) {
+    inspect_page(pdf, 0)
+}
+
+fn inspect_page(pdf: &[u8], index: usize) -> (Vec<(u16, f64, f64)>, String) {
     let doc = PdfDocument::open(pdf.to_vec())
         .expect("open PDF")
         .with_font_provider(Arc::new(FontProvider::memory_only()));
-    let page = doc.page(0).expect("page 0");
+    let page = doc.page(index).expect("page");
     let mut fonts = doc.load_page_fonts(&page);
     let content = doc.page_content_bytes(&page).expect("content bytes");
     let mut spans: Vec<TextSpan> = Vec::new();
@@ -460,6 +492,195 @@ fn inspect_page0(pdf: &[u8]) -> (Vec<(u16, f64, f64)>, String) {
     }
     let text: String = spans.into_iter().map(|s| s.text).collect();
     (glyphs, text)
+}
+
+fn shaped_pages(faces: Vec<Vec<u8>>, texts: &[&str]) -> Vec<u8> {
+    let provider = FontProvider::memory_only();
+    for face in faces {
+        provider.register(face, 0).unwrap();
+    }
+    let mut builder = DocumentBuilder::new();
+    for text in texts {
+        let page = builder.add_page(12000.0, 200.0);
+        builder
+            .add_shaped_text_with_fonts(
+                page,
+                text,
+                10.0,
+                100.0,
+                &provider,
+                SubstituteHints::default(),
+                20.0,
+                (0.0, 0.0, 0.0),
+                ShapedTextOptions::default(),
+            )
+            .unwrap();
+    }
+    builder.build().unwrap()
+}
+
+fn shared_ligature_face() -> Vec<u8> {
+    build_test_face(
+        "SharedLigature",
+        &[(0x66, 3), (0x69, 4), (0xfb01, 9)],
+        1000,
+        600,
+        Some(build_gsub_ligature(3, 4, 9)),
+    )
+}
+
+#[test]
+fn one_ligature_gid_preserves_each_source_on_every_page() {
+    let texts = ["fi", "ﬁ", "ﬁfifiﬁ"];
+    let pdf = shaped_pages(vec![shared_ligature_face()], &texts);
+    for (index, expected) in texts.iter().enumerate() {
+        let (glyphs, text) = inspect_page(&pdf, index);
+        assert!(glyphs.iter().all(|g| g.0 == 9));
+        assert_eq!(text, *expected);
+    }
+}
+
+#[test]
+fn scalar_and_shaped_text_can_share_a_ligature_gid() {
+    let provider = FontProvider::memory_only();
+    provider.register(shared_ligature_face(), 0).unwrap();
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(400.0, 200.0);
+    builder
+        .add_shaped_text_with_fonts(
+            page,
+            "fi",
+            10.0,
+            100.0,
+            &provider,
+            SubstituteHints::default(),
+            20.0,
+            (0.0, 0.0, 0.0),
+            ShapedTextOptions::default(),
+        )
+        .unwrap();
+    builder
+        .add_text_with_fonts(
+            page,
+            "ﬁ",
+            22.0,
+            100.0,
+            &provider,
+            SubstituteHints::default(),
+            20.0,
+            (0.0, 0.0, 0.0),
+        )
+        .unwrap();
+    let (glyphs, text) = inspect_page0(&builder.build().unwrap());
+    assert_eq!(glyphs.iter().map(|g| g.0).collect::<Vec<_>>(), [9, 9]);
+    assert_eq!(text, "fiﬁ");
+}
+
+// SingleSubst format 1 with one covered glyph. The script/feature tags
+// determine which contextual substitutions the shaper may apply.
+fn single_substitution(script: &[u8; 4], feature: &[u8; 4], from: u16, to: u16) -> Vec<u8> {
+    let data: Vec<_> = [1, 6, to.wrapping_sub(from), 1, 1, from]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    build_gsub(script, feature, 1, &data)
+}
+
+#[test]
+fn mixed_scripts_in_one_face_reorder_the_devanagari_vowel() {
+    // Advertise deva shaping with an unrelated lookup. The pre-base
+    // reordering itself is done by the Indic shaper.
+    let face = build_test_face(
+        "LatinAndDeva",
+        &[(0x41, 1), (0x0915, 3), (0x093f, 4), (0x20, 5)],
+        1000,
+        600,
+        Some(single_substitution(b"deva", b"ccmp", 7, 8)),
+    );
+    let pdf = shaped_pages(vec![face], &["Aकि", "A कि"]);
+    for (i, expected) in [vec![1, 4, 3], vec![1, 5, 4, 3]].iter().enumerate() {
+        let (glyphs, text) = inspect_page(&pdf, i);
+        assert_eq!(text, ["Aकि", "A कि"][i]);
+        assert_eq!(&glyphs.iter().map(|g| g.0).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn arabic_joining_uses_logical_neighbors_across_font_boundaries() {
+    let beh = build_test_face(
+        "BehOnly",
+        &[(0x0628, 1)],
+        1000,
+        600,
+        Some(single_substitution(b"arab", b"init", 1, 6)),
+    );
+    let teh = build_test_face(
+        "TehOnly",
+        &[(0x062a, 2)],
+        1000,
+        600,
+        Some(single_substitution(b"arab", b"fina", 2, 7)),
+    );
+    let pdf = shaped_pages(vec![beh, teh], &["بت", "ب\u{200c}ت"]);
+    // Visual order is teh, beh. A ZWNJ between them blocks joining.
+    for (index, expected) in [[7, 6], [2, 1]].iter().enumerate() {
+        let (glyphs, text) = inspect_page(&pdf, index);
+        assert_eq!(text.contains('\u{200c}'), index == 1);
+        assert_eq!(glyphs.iter().map(|g| g.0).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn cluster_text_keeps_joiners_without_requiring_font_coverage() {
+    let face = build_shaping_ttf("Joiners", true, false);
+    let texts = ["f\u{200d}i", "f\u{200c}i"];
+    let pdf = shaped_pages(vec![face], &texts);
+    for (index, expected) in texts.iter().enumerate() {
+        let (glyphs, text) = inspect_page(&pdf, index);
+        assert_eq!(text, *expected);
+        if index == 0 {
+            assert_eq!(glyphs.len(), 1);
+            assert_eq!(glyphs[0].0, 9);
+        }
+    }
+}
+
+#[test]
+fn emoji_ligature_keeps_the_joiner_in_to_unicode() {
+    // Format 12 cmap with two supplementary-plane scalars. The ligature
+    // lookup joins them across an unmapped, default-ignorable ZWJ.
+    let mut cmap = vec![0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12, 0, 12, 0, 0];
+    for field in [40u32, 0, 2, 0x1f469, 0x1f469, 3, 0x1f4bb, 0x1f4bb, 4] {
+        cmap.extend_from_slice(&field.to_be_bytes());
+    }
+    let face = build_test_face_with_cmap(
+        "EmojiJoiner",
+        cmap,
+        1000,
+        600,
+        Some(build_gsub_ligature(3, 4, 9)),
+    );
+    let pdf = shaped_pages(vec![face], &["👩‍💻"]);
+    let (glyphs, text) = inspect_page0(&pdf);
+    assert_eq!(glyphs.len(), 1);
+    assert_eq!(glyphs[0].0, 9);
+    assert_eq!(text, "👩‍💻");
+}
+
+#[test]
+fn fractional_advances_do_not_drift_along_a_long_line() {
+    for advance in [1028, 1025] {
+        let face = build_test_face("Fractional", &[(0x41, 1)], 2048, advance, None);
+        let pdf = shaped_pages(vec![face], &[&"A".repeat(1001)]);
+        let (glyphs, _) = inspect_page0(&pdf);
+        assert_eq!(glyphs.len(), 1001);
+        let expected = 10.0 + 1000.0 * 20.0 * f64::from(advance) / 2048.0;
+        assert!(
+            (glyphs[1000].1 - expected).abs() < 0.01,
+            "advance {advance}, expected {expected}, got {}",
+            glyphs[1000].1
+        );
+    }
 }
 
 #[test]

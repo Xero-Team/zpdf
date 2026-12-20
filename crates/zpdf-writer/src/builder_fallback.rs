@@ -1,6 +1,7 @@
 //! Multilingual scalar authoring through the same coverage provider as rendering.
 
 use super::{DocumentBuilder, EmbeddedFontHandle, PageHandle, ShapedGlyph};
+use unicode_script::{Script, UnicodeScript};
 use zpdf_core::{Error, Result};
 use zpdf_font::system::SubstituteHints;
 use zpdf_font::{FontCharacter, FontProvider};
@@ -30,11 +31,18 @@ fn is_variation_selector(ch: char) -> bool {
     matches!(ch as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
 }
 
-fn is_ignorable_shaping_control(ch: char) -> bool {
+fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch as u32,
-        0x061C | 0x200C | 0x200D | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
     )
+}
+
+fn strong_script(ch: char) -> Option<Script> {
+    match ch.script() {
+        Script::Common | Script::Inherited | Script::Unknown => None,
+        script => Some(script),
+    }
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -174,7 +182,8 @@ impl DocumentBuilder {
     /// (`unicode-bidi`), provider-based per-character font selection, OpenType
     /// shaping (`rustybuzz`: kerning, ligatures, mark positioning, and complex
     /// script shaping for Arabic, Hebrew, Indic, and Thai), and cluster-level
-    /// `/ToUnicode` mappings so ligatures extract back to all source scalars.
+    /// `/ToUnicode` mappings. Clusters that share a code with another source
+    /// use `/ActualText` to preserve the original text.
     ///
     /// Returns the total horizontal advance width in PDF points. Existing page
     /// content and embedded fonts are left unmodified if any character has no
@@ -211,10 +220,12 @@ impl DocumentBuilder {
         };
         let bidi = unicode_bidi::BidiInfo::new(text, base_level);
 
-        struct VisualFontRun {
+        struct VisualFontRun<'a> {
             font_data: std::sync::Arc<[u8]>,
             face_index: u32,
-            text: String,
+            directional_text: &'a str,
+            range: std::ops::Range<usize>,
+            script: Script,
             is_rtl: bool,
         }
 
@@ -228,19 +239,19 @@ impl DocumentBuilder {
                 let is_rtl = levels[run_range.start].is_rtl();
                 let run_slice = &text[run_range];
 
-                // Split this BiDi run into contiguous font sub-runs in logical
-                // order, keeping variation selectors and BiDi/joiner controls
-                // attached to their neighboring font run.
+                // Resolve scripts in logical order. Common and Inherited
+                // characters follow the previous strong script, or the next
+                // one at the start of the directional run.
+                let mut script = run_slice
+                    .chars()
+                    .find_map(strong_script)
+                    .unwrap_or(Script::Common);
                 let mut sub_runs: Vec<VisualFontRun> = Vec::new();
-                let mut pending_controls = String::new();
-                let mut chars = run_slice.chars().peekable();
-                while let Some(ch) = chars.next() {
-                    if is_ignorable_shaping_control(ch) {
-                        if let Some(last) = sub_runs.last_mut() {
-                            last.text.push(ch);
-                        } else {
-                            pending_controls.push(ch);
-                        }
+                let mut chars = run_slice.char_indices().peekable();
+                while let Some((offset, ch)) = chars.next() {
+                    // Joiners affect shaping and extraction but, like BiDi
+                    // controls, do not need their own covering font.
+                    if is_bidi_control(ch) || matches!(ch, '\u{200C}' | '\u{200D}') {
                         continue;
                     }
                     if is_variation_selector(ch) {
@@ -249,7 +260,11 @@ impl DocumentBuilder {
                             ch as u32
                         )));
                     }
-                    let vs = chars.peek().copied().filter(|&c| is_variation_selector(c));
+                    script = strong_script(ch).unwrap_or(script);
+                    let vs = chars
+                        .peek()
+                        .map(|&(_, c)| c)
+                        .filter(|&c| is_variation_selector(c));
                     if vs.is_some() {
                         chars.next();
                     }
@@ -277,38 +292,31 @@ impl DocumentBuilder {
                         })?;
 
                     let same_as_last = sub_runs.last().is_some_and(|last| {
-                        last.face_index == glyph.font.face_index
+                        last.script == script
+                            && last.face_index == glyph.font.face_index
                             && (std::sync::Arc::ptr_eq(&last.font_data, &glyph.font.data)
                                 || last.font_data.as_ref() == glyph.font.data.as_ref())
                     });
                     if same_as_last {
-                        let last = sub_runs.last_mut().expect("checked non-empty");
-                        last.text.push(ch);
-                        if let Some(vs) = vs {
-                            last.text.push(vs);
-                        }
+                        continue;
+                    }
+                    // Cutting the original slice keeps leading controls and
+                    // selectors, and preserves the neighbors across a font
+                    // change even when the visual run order is reversed.
+                    let start = if let Some(last) = sub_runs.last_mut() {
+                        last.range.end = offset;
+                        offset
                     } else {
-                        let mut sub_text = String::new();
-                        if !pending_controls.is_empty() {
-                            sub_text.push_str(&pending_controls);
-                            pending_controls.clear();
-                        }
-                        sub_text.push(ch);
-                        if let Some(vs) = vs {
-                            sub_text.push(vs);
-                        }
-                        sub_runs.push(VisualFontRun {
-                            font_data: std::sync::Arc::clone(&glyph.font.data),
-                            face_index: glyph.font.face_index,
-                            text: sub_text,
-                            is_rtl,
-                        });
-                    }
-                }
-                if !pending_controls.is_empty() {
-                    if let Some(last) = sub_runs.last_mut() {
-                        last.text.push_str(&pending_controls);
-                    }
+                        0
+                    };
+                    sub_runs.push(VisualFontRun {
+                        font_data: std::sync::Arc::clone(&glyph.font.data),
+                        face_index: glyph.font.face_index,
+                        directional_text: run_slice,
+                        range: start..run_slice.len(),
+                        script,
+                        is_rtl,
+                    });
                 }
                 // Within an RTL BiDi run, logical sub-runs [A, B] sit visually
                 // left-to-right as [B, A].
@@ -344,7 +352,16 @@ impl DocumentBuilder {
                 let to_milli = 1000.0 / upem;
 
                 let mut buffer = rustybuzz::UnicodeBuffer::new();
-                buffer.push_str(&run.text);
+                let run_text = &run.directional_text[run.range.clone()];
+                buffer.push_str(run_text);
+                buffer.set_pre_context(&run.directional_text[..run.range.start]);
+                buffer.set_post_context(&run.directional_text[run.range.end..]);
+                if let Some(script) = rustybuzz::Script::from_iso15924_tag(ttf_parser::Tag(
+                    run.script.as_iso15924_tag(),
+                )) {
+                    buffer.set_script(script);
+                }
+                buffer.set_flags(rustybuzz::BufferFlags::REMOVE_DEFAULT_IGNORABLES);
                 buffer.set_direction(if run.is_rtl {
                     rustybuzz::Direction::RightToLeft
                 } else {
@@ -353,7 +370,7 @@ impl DocumentBuilder {
                 let output = rustybuzz::shape(&rb_face, &[], buffer);
                 let infos = output.glyph_infos();
                 let positions = output.glyph_positions();
-                let cluster_texts = extract_cluster_texts(&run.text, infos, run.is_rtl);
+                let cluster_texts = extract_cluster_texts(run_text, infos, run.is_rtl);
 
                 let handle = if let Some((_, _, handle)) =
                     self.provider_faces.iter().find(|(bytes, index, _)| {
@@ -448,10 +465,7 @@ fn extract_cluster_texts(text: &str, infos: &[rustybuzz::GlyphInfo], is_rtl: boo
                 .find(|&c| c > start)
                 .unwrap_or(text.len());
             if let Some(slice) = text.get(start..end) {
-                out[i] = slice
-                    .chars()
-                    .filter(|&c| !is_ignorable_shaping_control(c))
-                    .collect();
+                out[i] = slice.chars().filter(|&c| !is_bidi_control(c)).collect();
             }
         }
     } else {
@@ -463,10 +477,7 @@ fn extract_cluster_texts(text: &str, infos: &[rustybuzz::GlyphInfo], is_rtl: boo
             }
             let end = prev_end.max(start).min(text.len());
             if let Some(slice) = text.get(start..end) {
-                out[i] = slice
-                    .chars()
-                    .filter(|&c| !is_ignorable_shaping_control(c))
-                    .collect();
+                out[i] = slice.chars().filter(|&c| !is_bidi_control(c)).collect();
             }
             prev_end = start;
         }
