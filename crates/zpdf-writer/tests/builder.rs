@@ -864,3 +864,80 @@ fn metadata_validates_pdf_date_format() {
         );
     }
 }
+
+#[test]
+fn empty_document_rejected_by_default_and_allowed_when_opted_in() {
+    let default_builder = DocumentBuilder::new();
+    assert!(!default_builder.allow_empty());
+    let err = default_builder
+        .build()
+        .expect_err("0-page build must fail by default");
+    match err {
+        zpdf_core::Error::Io(io_err) => {
+            assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        other => panic!("expected InvalidInput Io error, got {other:?}"),
+    }
+
+    let mut opted_in = DocumentBuilder::new().with_allow_empty(true);
+    assert!(opted_in.allow_empty());
+    let bytes = opted_in.build().expect("0-page build with allow_empty");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("/Type /Catalog"));
+    assert!(text.contains("/Type /Pages"));
+    assert!(text.contains("/Count 0"));
+    assert!(text.contains("/Kids []"));
+    assert!(text.contains("xref\n0 3\n"));
+    assert!(text.contains("%%EOF"));
+
+    let doc = PdfDocument::open(bytes).expect("zpdf-document opens 0-page PDF");
+    assert_eq!(doc.page_count(), 0);
+    assert!(doc.page(0).is_err());
+
+    // Toggling back to false restores the default rejection.
+    opted_in.set_allow_empty(false);
+    assert!(!opted_in.allow_empty());
+    assert!(opted_in.build().is_err());
+}
+
+#[test]
+fn empty_document_supports_metadata_lang_and_rejects_invalid_handles() {
+    // Obtain a PageHandle from another builder and ensure an empty allow_empty
+    // builder still rejects it.
+    let mut other = DocumentBuilder::new();
+    let foreign_page = other.add_page(200.0, 200.0);
+
+    let mut builder = DocumentBuilder::new();
+    builder.set_allow_empty(true);
+    builder.set_title("Empty Meeting Notes");
+    builder.set_author("Alcyo");
+    builder.set_creation_date("D:20261220143000+08'00'");
+    builder.set_lang("en-US");
+
+    assert!(builder
+        .add_text(
+            foreign_page,
+            "should fail",
+            10.0,
+            10.0,
+            "Helvetica",
+            12.0,
+            (0.0, 0.0, 0.0)
+        )
+        .is_err());
+
+    let bytes = builder.build().expect("0-page PDF with metadata");
+    let doc = PdfDocument::open(bytes).expect("open 0-page PDF with metadata");
+    assert_eq!(doc.page_count(), 0);
+    let info = doc.info().expect("info dict");
+    assert_eq!(info.title.as_deref(), Some("Empty Meeting Notes"));
+    assert_eq!(info.author.as_deref(), Some("Alcyo"));
+    assert_eq!(
+        info.creation_date.as_deref(),
+        Some("D:20261220143000+08'00'")
+    );
+
+    // Invalid metadata date is still rejected on 0-page builds.
+    builder.set_mod_date("not-a-date");
+    assert!(builder.build().is_err());
+}

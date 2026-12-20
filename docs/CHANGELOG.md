@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Writer and document (`zpdf-writer`, `zpdf-document`)
+
+- Add opt-in 0-page empty document support to `DocumentBuilder` via
+  `set_allow_empty(bool)`, `with_allow_empty(bool)`, and `allow_empty()`
+  (emits a valid `/Catalog`, `/Pages << /Type /Pages /Kids [] /Count 0 >>`,
+  optional `/Info`/`/Lang`, xref, and trailer per ISO 32000-1 §7.7.3.2, while
+  preserving `build()`'s default `InvalidInput` rejection when no pages were
+  added), and update `zpdf-document` to open well-formed explicit 0-page
+  `/Pages` trees with `page_count() == 0` while still rejecting broken or
+  dangling empty trees. (#203)
+
 ## 0.24.0 — Native gradients, full shading & transfer support, non-uniform strokes, and CPU/JBIG2/WASM speedups
 
 Released 2026-12-20.
