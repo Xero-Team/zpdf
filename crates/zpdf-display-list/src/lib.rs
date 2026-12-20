@@ -55,16 +55,26 @@ impl DisplayList {
     /// command prefix.
     pub fn truncate_commands(&mut self, len: usize) {
         self.commands.truncate(len);
-        self.text_clip_glyph_runs.retain(|&i| i < len);
-        self.expanded_glyph_runs.retain(|e| e.cmd_end <= len);
+        // All four vectors are append-only and ordered. A failed paint often
+        // only removes a temporary clip, leaving the entire prefix intact.
+        while self.text_clip_glyph_runs.last().is_some_and(|&i| i >= len) {
+            self.text_clip_glyph_runs.pop();
+        }
+        while self
+            .expanded_glyph_runs
+            .last()
+            .is_some_and(|e| e.cmd_end > len)
+        {
+            self.expanded_glyph_runs.pop();
+        }
         for ranges in [&mut self.pattern_ranges, &mut self.type3_glyph_ranges] {
-            ranges.retain_mut(|(start, end)| {
-                if *start >= len {
-                    return false;
-                }
+            while ranges.last().is_some_and(|&(start, _)| start >= len) {
+                ranges.pop();
+            }
+            // Non-overlapping ranges allow at most one partially retained tail.
+            if let Some((_, end)) = ranges.last_mut() {
                 *end = (*end).min(len);
-                *start < *end
-            });
+            }
         }
     }
 
@@ -2746,6 +2756,26 @@ mod tests {
         assert!(!dl.glyph_run_contributes_to_clip(1));
         dl.clear_command_ranges();
         assert!(!dl.glyph_run_contributes_to_clip(0));
+    }
+
+    #[test]
+    fn repeated_clip_rollbacks_keep_the_ordered_glyph_prefix() {
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 10.0, 10.0));
+        for i in 0..10_000 {
+            // A failed shading rolls back its raster and then its glyph clip.
+            dl.push(RenderCommand::PushClip {
+                path: Path::new(),
+                rule: FillRule::NonZero,
+            });
+            dl.truncate_commands(i + 1);
+            dl.truncate_commands(i);
+            dl.push_text_clip_glyph_run(sample_glyph_run(1));
+        }
+        assert_eq!(dl.text_clip_glyph_runs, (0..10_000).collect::<Vec<_>>());
+        dl.truncate_commands(5_000);
+        assert_eq!(dl.text_clip_glyph_runs.len(), 5_000);
+        assert!(dl.glyph_run_contributes_to_clip(4_999));
+        assert!(!dl.glyph_run_contributes_to_clip(5_000));
     }
 
     #[test]

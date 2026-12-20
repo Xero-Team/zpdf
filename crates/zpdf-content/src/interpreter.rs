@@ -945,7 +945,7 @@ enum ActiveColorSpace {
         range: [f64; 4],
     },
     Indexed {
-        base: Box<ActiveColorSpace>,
+        base: Arc<ActiveColorSpace>,
         hival: u8,
         lookup: std::sync::Arc<[u8]>,
     },
@@ -955,7 +955,7 @@ enum ActiveColorSpace {
     Tint {
         n: usize,
         transform: Option<std::sync::Arc<zpdf_color::PdfFunction>>,
-        alternate: Box<ActiveColorSpace>,
+        alternate: Arc<ActiveColorSpace>,
         /// Colorant names (Separation: one; DeviceN/NChannel: `n`). Drives the
         /// special names `None` (no marks, ISO 32000-1 §8.6.6.4/§8.6.6.5) and
         /// `All` (Separation → every colorant, i.e. overprint knockout).
@@ -971,7 +971,7 @@ enum ActiveColorSpace {
     Pattern {
         /// Underlying space of `[/Pattern base]` — the color operands that
         /// accompany an uncolored (PaintType 2) tiling pattern in `scn`.
-        base: Option<Box<ActiveColorSpace>>,
+        base: Option<Arc<ActiveColorSpace>>,
     },
 }
 
@@ -1039,7 +1039,7 @@ impl ActiveColorSpace {
 
     /// Keep only what the mesh RGB conversion uses and return the additional
     /// heap bytes and per-sample work it retains. The evaluator owns the root
-    /// space inline and each Indexed/Tint level owns its base in a Box.
+    /// space inline and each Indexed/Tint level retains its shared base.
     fn prepare_for_mesh(
         &mut self,
         output_intent: Option<&std::sync::Arc<zpdf_color::IccTransform>>,
@@ -1057,7 +1057,7 @@ impl ActiveColorSpace {
                 t.components() as u64,
             ),
             Self::Indexed { base, lookup, .. } => {
-                let (bytes, work) = base.prepare_for_mesh(output_intent);
+                let (bytes, work) = Arc::make_mut(base).prepare_for_mesh(output_intent);
                 (
                     bytes
                         .saturating_add(std::mem::size_of::<Self>())
@@ -1076,10 +1076,10 @@ impl ActiveColorSpace {
                 *names = Default::default();
                 *colorants = None;
                 let Some(f) = transform else {
-                    **alternate = Self::DeviceGray;
+                    *alternate = Self::DeviceGray.into();
                     return (std::mem::size_of::<Self>(), *n as u64);
                 };
-                let (bytes, work) = alternate.prepare_for_mesh(output_intent);
+                let (bytes, work) = Arc::make_mut(alternate).prepare_for_mesh(output_intent);
                 (
                     bytes
                         .saturating_add(std::mem::size_of::<Self>())
@@ -1103,7 +1103,7 @@ impl ActiveColorSpace {
         use zpdf_color::function::FunctionCost;
         let mut cost = match self {
             Self::Indexed { base, lookup, .. } => {
-                let mut cost = base.prepare_for_shading();
+                let mut cost = Arc::make_mut(base).prepare_for_shading();
                 cost.retained_bytes += lookup.len() + 2 * std::mem::size_of::<usize>();
                 cost
             }
@@ -1118,7 +1118,7 @@ impl ActiveColorSpace {
                 // RGB conversion uses only n, transform and alternate.
                 *names = Default::default();
                 *colorants = None;
-                let mut cost = alternate.prepare_for_shading();
+                let mut cost = Arc::make_mut(alternate).prepare_for_shading();
                 if let Some(f) = transform {
                     let tint = f.estimated_cost();
                     cost.retained_bytes += tint.retained_bytes + 2 * std::mem::size_of::<usize>();
@@ -1151,7 +1151,7 @@ enum ColorantMap {
     Process(usize),
     /// A spot colorant carrying its own Separation space (from `/Colorants`);
     /// the tint is projected through it to recover process colorants.
-    Spot(Box<ActiveColorSpace>),
+    Spot(Arc<ActiveColorSpace>),
     /// An unclassifiable spot (no `/Colorants` entry, not a process name) that
     /// must still be projected because a sibling `/None` has to be dropped: run
     /// the DeviceN's own tint transform with only this component's tint set (the
@@ -3528,21 +3528,36 @@ impl<'a> ContentInterpreter<'a> {
                 let Some(obj) = self.lookup_color_space_resource(name) else {
                     return ActiveColorSpace::DeviceGray.into();
                 };
-                if let PdfObject::Ref(id) = obj {
-                    let key = (id, self.color_context());
-                    if let Some(live) = self.live_color_spaces.get(&key).and_then(Weak::upgrade) {
-                        return live;
-                    }
-                    let space = Arc::new(self.resolve_color_space_obj(&obj, depth));
-                    // Only live selections and the next insertion occupy slots.
-                    self.live_color_spaces.retain(|_, w| w.strong_count() != 0);
-                    self.live_color_spaces.insert(key, Arc::downgrade(&space));
-                    return space;
-                }
-                self.resolve_color_space_obj(&obj, depth)
+                return self.resolve_shared_color_space(&obj, depth);
             }
         }
         .into()
+    }
+
+    /// Keep the same owner for an indirect space selected directly or through
+    /// an inline Pattern, Indexed, Separation or DeviceN parent.
+    fn resolve_shared_color_space(&mut self, obj: &PdfObject, depth: u8) -> Arc<ActiveColorSpace> {
+        if depth > 4 {
+            return ActiveColorSpace::DeviceGray.into();
+        }
+        let id = match obj {
+            PdfObject::Name(n) => return self.resolve_color_space_depth(&n.0, depth + 1),
+            PdfObject::Ref(id) => *id,
+            _ => return self.resolve_color_space_obj(obj, depth).into(),
+        };
+        let key = (id, self.color_context());
+        if let Some(live) = self.live_color_spaces.get(&key).and_then(Weak::upgrade) {
+            return live;
+        }
+        let space = Arc::new(self.resolve_color_space_obj(obj, depth));
+        // Sweep before growth, not on every insert into a large live set.
+        let live = &mut self.live_color_spaces;
+        if live.len() == live.capacity() {
+            live.retain(|_, w| w.strong_count() != 0);
+            live.reserve(live.len().max(1));
+        }
+        live.insert(key, Arc::downgrade(&space));
+        space
     }
 
     /// Resolve a colorspace object (name or array) into an evaluatable space.
@@ -3634,8 +3649,8 @@ impl<'a> ContentInterpreter<'a> {
                 let n = names.len();
                 let alternate = arr
                     .get(2)
-                    .map(|o| self.resolve_color_space_obj(o, depth + 1))
-                    .unwrap_or(ActiveColorSpace::DeviceGray);
+                    .map(|o| self.resolve_shared_color_space(o, depth + 1))
+                    .unwrap_or_else(|| ActiveColorSpace::DeviceGray.into());
                 let transform = arr.get(3).and_then(|o| self.parse_function(o));
                 // PDF 2.0 NChannel: an attributes dict at [4] may carry
                 // `/Colorants` (each spot colorant's own Separation space),
@@ -3649,7 +3664,7 @@ impl<'a> ContentInterpreter<'a> {
                 ActiveColorSpace::Tint {
                     n,
                     transform: transform.map(std::sync::Arc::new),
-                    alternate: Box::new(alternate),
+                    alternate,
                     names: std::sync::Arc::from(names),
                     colorants,
                 }
@@ -3657,8 +3672,8 @@ impl<'a> ContentInterpreter<'a> {
             "Indexed" | "I" => {
                 let base = arr
                     .get(1)
-                    .map(|o| self.resolve_color_space_obj(o, depth + 1))
-                    .unwrap_or(ActiveColorSpace::DeviceRGB);
+                    .map(|o| self.resolve_shared_color_space(o, depth + 1))
+                    .unwrap_or_else(|| ActiveColorSpace::DeviceRGB.into());
                 let hival = arr
                     .get(2)
                     .and_then(|o| o.as_i64().ok())
@@ -3675,14 +3690,15 @@ impl<'a> ContentInterpreter<'a> {
                     Some(lookup) if !lookup.is_empty() => {
                         // Bake an ICC base into the palette here (one buffer
                         // transform) so per-colour lookups stay device-RGB.
-                        let (base, lookup) = match base {
-                            ActiveColorSpace::Icc(t) => {
-                                (ActiveColorSpace::DeviceRGB, t.palette_to_rgb(&lookup))
-                            }
-                            other => (other, lookup),
+                        let (base, lookup) = match base.as_ref() {
+                            ActiveColorSpace::Icc(t) => (
+                                ActiveColorSpace::DeviceRGB.into(),
+                                t.palette_to_rgb(&lookup),
+                            ),
+                            _ => (base, lookup),
                         };
                         ActiveColorSpace::Indexed {
-                            base: Box::new(base),
+                            base,
                             hival,
                             lookup: std::sync::Arc::from(lookup),
                         }
@@ -3741,7 +3757,7 @@ impl<'a> ContentInterpreter<'a> {
             "Pattern" => ActiveColorSpace::Pattern {
                 base: arr
                     .get(1)
-                    .map(|o| Box::new(self.resolve_color_space_obj(o, depth + 1))),
+                    .map(|o| self.resolve_shared_color_space(o, depth + 1)),
             },
             _ => ActiveColorSpace::DeviceGray,
         };
@@ -3811,10 +3827,10 @@ impl<'a> ContentInterpreter<'a> {
                 let sep = colorants_dict
                     .as_ref()
                     .and_then(|d| d.get(name.as_str()))
-                    .map(|o| self.resolve_color_space_obj(o, depth + 1));
+                    .map(|o| self.resolve_shared_color_space(o, depth + 1));
                 match sep {
-                    Some(space @ ActiveColorSpace::Tint { .. }) => {
-                        maps.push(ColorantMap::Spot(Box::new(space)));
+                    Some(space) if matches!(*space, ActiveColorSpace::Tint { .. }) => {
+                        maps.push(ColorantMap::Spot(space));
                     }
                     // Unclassifiable spot. Only keep the per-colorant map when a
                     // `/None` must be excluded (then isolate this spot through the
@@ -16383,14 +16399,25 @@ mod tests {
         ]);
         let mut resources = ResourceDict::default();
         resources.color_spaces.insert("Spot".into(), ObjectId(1, 0));
+        resources.color_spaces_inline.insert(
+            "P".into(),
+            PdfObject::Array(vec![
+                PdfObject::Name(zpdf_core::PdfName::new("Pattern")),
+                PdfObject::Ref(ObjectId(1, 0)),
+            ]),
+        );
         let mut interp =
             ContentInterpreter::new(Rect::new(0.0, 0.0, 1.0, 1.0)).with_document(&file, &resources);
         interp.content_cache_bytes = MAX_CONTENT_CACHE_BYTES;
-        let select = |interp: &mut ContentInterpreter, op| {
-            interp.push_operand(PdfObject::Name(zpdf_core::PdfName::new("Spot")));
+        let select = |interp: &mut ContentInterpreter, name: &str, op| {
+            interp.push_operand(PdfObject::Name(zpdf_core::PdfName::new(name)));
             interp.execute_operator(op);
         };
         let tint = |cs: &ActiveColorSpace| {
+            let cs = match cs {
+                ActiveColorSpace::Pattern { base: Some(base) } => base.as_ref(),
+                other => other,
+            };
             let ActiveColorSpace::Tint {
                 transform: Some(f), ..
             } = cs
@@ -16400,21 +16427,33 @@ mod tests {
             Arc::downgrade(f)
         };
         interp.execute_operator("q");
-        select(&mut interp, "cs");
+        select(&mut interp, "Spot", "cs");
         let first = tint(&interp.current.fill_cs);
         interp.execute_operator("q");
         interp.current.rendering_intent = zpdf_color::RenderIntent::Perceptual;
-        select(&mut interp, "cs");
+        select(&mut interp, "Spot", "cs");
         assert!(!first.ptr_eq(&tint(&interp.current.fill_cs)));
         interp.current.rendering_intent = zpdf_color::RenderIntent::RelativeColorimetric;
-        select(&mut interp, "CS");
+        select(&mut interp, "Spot", "CS");
         assert!(first.ptr_eq(&tint(&interp.current.stroke_cs)));
-        select(&mut interp, "cs");
+        select(&mut interp, "Spot", "cs");
         assert!(first.ptr_eq(&tint(&interp.current.fill_cs)));
         assert!(interp.cs_cache.is_empty());
         interp.execute_operator("Q");
         interp.execute_operator("Q");
         assert!(first.upgrade().is_none());
+
+        interp.execute_operator("q");
+        select(&mut interp, "P", "cs");
+        let nested = tint(&interp.current.fill_cs);
+        interp.execute_operator("q");
+        select(&mut interp, "P", "cs");
+        assert!(nested.ptr_eq(&tint(&interp.current.fill_cs)));
+        select(&mut interp, "Spot", "CS");
+        assert!(nested.ptr_eq(&tint(&interp.current.stroke_cs)));
+        interp.execute_operator("Q");
+        interp.execute_operator("Q");
+        assert!(nested.upgrade().is_none());
     }
 
     #[test]
@@ -17234,12 +17273,12 @@ mod tests {
         let tint = |alternate| ActiveColorSpace::Tint {
             n: 1,
             transform: Some(Arc::new(ramp.clone())),
-            alternate: Box::new(alternate),
+            alternate: Arc::new(alternate),
             names: Arc::from(["Spot".into()]),
             colorants: None,
         };
         let cs = ActiveColorSpace::Indexed {
-            base: Box::new(tint(tint(ActiveColorSpace::DeviceCMYK))),
+            base: Arc::new(tint(tint(ActiveColorSpace::DeviceCMYK))),
             hival: 1,
             lookup: Arc::from([0, 255]),
         };
