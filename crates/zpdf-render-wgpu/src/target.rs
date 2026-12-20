@@ -62,6 +62,7 @@ impl PageTarget {
                     format: COLOR_FORMAT,
                     usage: color_usage,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -76,6 +77,7 @@ impl PageTarget {
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::COPY_SRC,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     });
                     let view = resolve.create_view(&wgpu::TextureViewDescriptor::default());
                     (Some(resolve), Some(view))
@@ -91,6 +93,7 @@ impl PageTarget {
                     format: STENCIL_FORMAT,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let stencil_view = stencil.create_view(&wgpu::TextureViewDescriptor::default());
                 (

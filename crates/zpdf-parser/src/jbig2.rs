@@ -7945,42 +7945,20 @@ mod tests {
     /// Cross-check a synthetic JBIG2 stream against `hayro-jbig2` (non-strict)
     /// and verify byte-identical packed PDF-polarity output with `zpdf`.
     fn assert_matches_hayro_oracle(stream: &[u8], zpdf_out: &[u8]) {
-        struct Collector {
-            width: usize,
-            rows: Vec<u8>,
-        }
-        impl hayro_jbig2::Decoder for Collector {
-            fn push_pixel(&mut self, black: bool) {
-                self.rows.push(u8::from(black));
-            }
-            fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
-                let count = (chunk_count as usize) * 8;
-                self.rows
-                    .extend(std::iter::repeat_n(u8::from(black), count));
-            }
-            fn next_line(&mut self) {
-                let rem = self.rows.len() % self.width;
-                if rem != 0 {
-                    self.rows.extend(std::iter::repeat_n(0u8, self.width - rem));
-                }
-            }
-        }
-        let settings = hayro_jbig2::DecodeSettings { strict: false };
+        let settings = hayro_jbig2::DecodeSettings::default();
         let page = hayro_jbig2::Page::new_embedded(stream, None, &settings)
             .expect("hayro-jbig2 should parse synthetic stream");
-        let width = page.width() as usize;
-        let height = page.height() as usize;
-        let mut collector = Collector {
-            width,
-            rows: Vec::with_capacity(width * height),
-        };
-        page.decode(&mut collector)
+        let bitmap = page
+            .decode()
             .expect("hayro-jbig2 should decode synthetic stream");
+        let width = bitmap.width() as usize;
+        let height = bitmap.height() as usize;
         let stride = width.div_ceil(8);
         let mut hayro_packed = vec![0xFFu8; stride * height];
-        for y in 0..height {
+        for (y, row) in bitmap.rows().enumerate() {
             for x in 0..width {
-                if collector.rows[y * width + x] != 0 {
+                let black = ((row[x / 32] >> (31 - (x % 32))) & 1) != 0;
+                if black {
                     // PDF 1-bpc polarity: black = 0 bit.
                     hayro_packed[y * stride + x / 8] &= !(1 << (7 - (x % 8)));
                 }

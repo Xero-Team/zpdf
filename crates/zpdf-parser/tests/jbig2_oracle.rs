@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use flate2::{write::ZlibEncoder, Compression};
-use hayro_jbig2::{DecodeSettings, Decoder as HayroDecoder, Globals, Page};
+use hayro_jbig2::{DecodeSettings, Globals, Page};
 use zpdf_core::{ObjectId, ParseLimits, PdfDict, PdfName, PdfObject, PdfString};
 use zpdf_parser::filters::decode_stream_with_limits;
 use zpdf_parser::PdfFile;
@@ -42,77 +42,6 @@ struct OracleImage {
     height: usize,
     pixels: Vec<u8>,
     packed_pdf: Vec<u8>,
-}
-
-/// Collector implementing `hayro_jbig2::Decoder` to capture exact dimensions
-/// and JBIG2-native pixel values (`black == true` -> `1`, `false` -> `0`).
-struct HayroCollector {
-    width: usize,
-    height: usize,
-    cur_x: usize,
-    cur_y: usize,
-    pixels: Vec<u8>,
-}
-
-impl HayroCollector {
-    fn new(width: u32, height: u32) -> Self {
-        let width = width as usize;
-        let height = height as usize;
-        Self {
-            width,
-            height,
-            cur_x: 0,
-            cur_y: 0,
-            pixels: Vec::with_capacity(width.saturating_mul(height)),
-        }
-    }
-
-    fn into_oracle_image(self) -> OracleImage {
-        assert_eq!(
-            self.cur_y, self.height,
-            "hayro-jbig2 emitted {} rows, expected {}",
-            self.cur_y, self.height
-        );
-        assert_eq!(self.cur_x, 0, "hayro-jbig2 left partial trailing row");
-        assert_eq!(self.pixels.len(), self.width * self.height);
-        let packed_pdf = pack_native_to_pdf(&self.pixels, self.width, self.height);
-        OracleImage {
-            width: self.width,
-            height: self.height,
-            pixels: self.pixels,
-            packed_pdf,
-        }
-    }
-}
-
-impl HayroDecoder for HayroCollector {
-    fn push_pixel(&mut self, black: bool) {
-        self.pixels.push(u8::from(black));
-        self.cur_x += 1;
-    }
-
-    fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
-        assert_eq!(
-            self.cur_x % 8,
-            0,
-            "hayro-jbig2 emitted unaligned chunk at x={}",
-            self.cur_x
-        );
-        let count = chunk_count as usize * 8;
-        self.pixels
-            .resize(self.pixels.len() + count, u8::from(black));
-        self.cur_x += count;
-    }
-
-    fn next_line(&mut self) {
-        assert_eq!(
-            self.cur_x, self.width,
-            "hayro-jbig2 row {} had {} pixels, expected {}",
-            self.cur_y, self.cur_x, self.width
-        );
-        self.cur_x = 0;
-        self.cur_y += 1;
-    }
 }
 
 /// Pack JBIG2 native pixels (`1` = black, `0` = white) into zpdf's PDF 1-bpc
@@ -185,9 +114,24 @@ fn decode_hayro(
         None => None,
     };
     let page = Page::new_embedded(data, parsed_globals.as_ref(), &settings)?;
-    let mut collector = HayroCollector::new(page.width(), page.height());
-    page.decode(&mut collector)?;
-    Ok(collector.into_oracle_image())
+    let bitmap = page.decode()?;
+    let width = bitmap.width() as usize;
+    let height = bitmap.height() as usize;
+    let mut pixels = Vec::with_capacity(width.saturating_mul(height));
+    for row in bitmap.rows() {
+        for x in 0..width {
+            let black = ((row[x / 32] >> (31 - (x % 32))) & 1) != 0;
+            pixels.push(u8::from(black));
+        }
+    }
+    assert_eq!(pixels.len(), width * height);
+    let packed_pdf = pack_native_to_pdf(&pixels, width, height);
+    Ok(OracleImage {
+        width,
+        height,
+        pixels,
+        packed_pdf,
+    })
 }
 
 fn jbig2_stream_dict(globals: Option<&[u8]>) -> PdfDict {
@@ -268,8 +212,15 @@ fn format_mismatch(label: &str, hayro: &OracleImage, zpdf_pixels: &[u8]) -> Stri
 /// `(data, globals)` cleanly and agree on dimensions, every pixel, and every
 /// packed byte.
 fn assert_oracle_match_strict(label: &str, data: &[u8], globals: Option<&[u8]>) -> OracleImage {
-    let hayro = decode_hayro(data, globals, DecodeSettings { strict: true })
-        .unwrap_or_else(|e| panic!("{label}: hayro-jbig2 (strict) failed: {e:?}"));
+    let hayro = decode_hayro(
+        data,
+        globals,
+        DecodeSettings {
+            strict: true,
+            ..DecodeSettings::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("{label}: hayro-jbig2 (strict) failed: {e:?}"));
     let zpdf_packed = decode_zpdf(data, globals, &ParseLimits::default())
         .unwrap_or_else(|e| panic!("{label}: zpdf failed: {e}"));
     let zpdf_pixels = unpack_pdf_to_native(&zpdf_packed, hayro.width, hayro.height, label)
@@ -287,8 +238,15 @@ fn assert_oracle_match_strict(label: &str, data: &[u8], globals: Option<&[u8]>) 
 /// Like [`assert_oracle_match_strict`], using hayro's default non-strict mode
 /// (e.g. for streams with trailing padding or non-strict T.6 EOF markers).
 fn assert_oracle_match(label: &str, data: &[u8], globals: Option<&[u8]>) -> OracleImage {
-    let hayro = decode_hayro(data, globals, DecodeSettings { strict: false })
-        .unwrap_or_else(|e| panic!("{label}: hayro-jbig2 failed: {e:?}"));
+    let hayro = decode_hayro(
+        data,
+        globals,
+        DecodeSettings {
+            strict: false,
+            ..DecodeSettings::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("{label}: hayro-jbig2 failed: {e:?}"));
     let zpdf_packed = decode_zpdf(data, globals, &ParseLimits::default())
         .unwrap_or_else(|e| panic!("{label}: zpdf failed: {e}"));
     let zpdf_pixels = unpack_pdf_to_native(&zpdf_packed, hayro.width, hayro.height, label)
@@ -2306,7 +2264,10 @@ fn oracle_pattern_dict_and_halftone_regions() {
         decode_hayro(
             &repeated_clipped,
             Some(&globals),
-            DecodeSettings { strict: false },
+            DecodeSettings {
+                strict: false,
+                ..DecodeSettings::default()
+            },
         )
         .is_ok(),
         "hayro-jbig2 decodes repeated clipped halftones unconditionally"
@@ -2400,8 +2361,15 @@ fn oracle_pdf_container_with_indirect_jbig2_globals() {
         let zpdf_packed = file
             .resolve_stream_data(ObjectId(2, 0))
             .expect("resolve JBIG2 stream with indirect globals");
-        let hayro = decode_hayro(&page, Some(&globals), DecodeSettings { strict: true })
-            .expect("hayro decode");
+        let hayro = decode_hayro(
+            &page,
+            Some(&globals),
+            DecodeSettings {
+                strict: true,
+                ..DecodeSettings::default()
+            },
+        )
+        .expect("hayro decode");
         let zpdf_pixels =
             unpack_pdf_to_native(&zpdf_packed, hayro.width, hayro.height, label).expect("unpack");
         assert_eq!(zpdf_pixels, hayro.pixels, "{label}: pixel mismatch");
@@ -2678,7 +2646,10 @@ fn oracle_checked_in_corpus_jbig2_pdfs() {
             let hayro = decode_hayro(
                 &raw_jbig2,
                 globals.as_deref(),
-                DecodeSettings { strict: false },
+                DecodeSettings {
+                    strict: false,
+                    ..DecodeSettings::default()
+                },
             );
             let zpdf = decode_zpdf(&raw_jbig2, globals.as_deref(), &ParseLimits::default());
             match (hayro, zpdf) {
@@ -2788,7 +2759,15 @@ fn zpdf_preserves_parse_limits_budgets_and_per_region_isolation() {
     ));
 
     assert!(
-        decode_hayro(&isolated, None, DecodeSettings { strict: false }).is_err(),
+        decode_hayro(
+            &isolated,
+            None,
+            DecodeSettings {
+                strict: false,
+                ..DecodeSettings::default()
+            }
+        )
+        .is_err(),
         "hayro-jbig2 fails the whole page on a bad symbol dictionary"
     );
     let zpdf_isolated = decode_zpdf(&isolated, None, &ParseLimits::default())
@@ -2799,7 +2778,15 @@ fn zpdf_preserves_parse_limits_budgets_and_per_region_isolation() {
     // (b) ParseLimits::max_image_pixels enforcement: hayro-jbig2 decodes a
     // 100x100 page unconditionally, while zpdf enforces max_image_pixels.
     let big_page = segment(0, 48, &[], 1, &page_info_payload(100, 100, 0));
-    assert!(decode_hayro(&big_page, None, DecodeSettings { strict: false }).is_ok());
+    assert!(decode_hayro(
+        &big_page,
+        None,
+        DecodeSettings {
+            strict: false,
+            ..DecodeSettings::default()
+        }
+    )
+    .is_ok());
     let tight_pixels = ParseLimits {
         max_image_pixels: 9_999,
         ..ParseLimits::default()
@@ -2829,7 +2816,15 @@ fn zpdf_preserves_parse_limits_budgets_and_per_region_isolation() {
     repeated.extend_from_slice(&segment(1, 38, &[], 1, &region));
     repeated.extend_from_slice(&segment(2, 38, &[], 1, &region));
     repeated.extend_from_slice(&segment(3, 38, &[], 1, &region));
-    assert!(decode_hayro(&repeated, None, DecodeSettings { strict: false }).is_ok());
+    assert!(decode_hayro(
+        &repeated,
+        None,
+        DecodeSettings {
+            strict: false,
+            ..DecodeSettings::default()
+        }
+    )
+    .is_ok());
     let work_limits = ParseLimits {
         max_image_pixels: 64,
         ..ParseLimits::default()
@@ -2864,7 +2859,15 @@ fn zpdf_preserves_parse_limits_budgets_and_per_region_isolation() {
         &generic_region_payload(&valid_bm, 0, 0, 0, 0, false),
     ));
     assert!(
-        decode_hayro(&oversized_bmsize, None, DecodeSettings { strict: false }).is_err(),
+        decode_hayro(
+            &oversized_bmsize,
+            None,
+            DecodeSettings {
+                strict: false,
+                ..DecodeSettings::default()
+            }
+        )
+        .is_err(),
         "hayro-jbig2 must reject truncated BMSIZE collective bitmap"
     );
     let zpdf_bmsize = decode_zpdf(&oversized_bmsize, None, &ParseLimits::default())
@@ -3030,7 +3033,14 @@ fn zpdf_preserves_parse_limits_budgets_and_per_region_isolation() {
         let tr_only = build_rsize_page(use_custom, &bad_tr, false);
         assert!(
             std::panic::catch_unwind(|| {
-                decode_hayro(&tr_only, None, DecodeSettings { strict: false })
+                decode_hayro(
+                    &tr_only,
+                    None,
+                    DecodeSettings {
+                        strict: false,
+                        ..DecodeSettings::default()
+                    },
+                )
             })
             .is_ok(),
             "{label}: hayro-jbig2 must not panic"
@@ -3084,7 +3094,14 @@ fn zpdf_preserves_parse_limits_budgets_and_per_region_isolation() {
             std::panic::catch_unwind(|| decode_zpdf(payload, None, &ParseLimits::default()));
         assert!(z_res.is_ok(), "zpdf panicked on malformed case {idx}");
         let h_res = std::panic::catch_unwind(|| {
-            decode_hayro(payload, None, DecodeSettings { strict: false })
+            decode_hayro(
+                payload,
+                None,
+                DecodeSettings {
+                    strict: false,
+                    ..DecodeSettings::default()
+                },
+            )
         });
         assert!(
             h_res.is_ok(),
