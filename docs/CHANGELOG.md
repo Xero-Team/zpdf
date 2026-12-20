@@ -58,6 +58,23 @@
     the writer reports a conversion failure if it cannot preserve the CID
     mapping. Fonts with both CFF tables use CFF1.
 
+- **OpenType text shaping and Unicode BiDi layout (`zpdf-writer`, #184):**
+  - Added pure-Rust `rustybuzz` (`0.20`), `unicode-bidi` (`0.3`) and `unicode-script` (`0.5`)
+    dependencies and the additive `DocumentBuilder::add_shaped_text_with_fonts`
+    API (with `ShapedTextOptions` and `TextDirection::{Auto, Ltr, Rtl}`),
+    preserving `DocumentBuilder::add_text_with_fonts` unchanged for scalar
+    layout compatibility.
+  - Performs Unicode BiDi (UAX #9) visual run reordering, provider-based
+    font and script selection with logical joining context across font
+    boundaries, and OpenType GSUB/GPOS shaping (kerning via `TJ`,
+    vertical mark offsets via `Tm`, ligatures, and Arabic/Hebrew/Indic/Thai
+    shaping).
+  - Emits cluster-level `/ToUnicode` mappings (mapping multi-character
+    ligatures like `fi` or Arabic lam-alef back to all source Unicode scalars)
+    and retains shaped GSUB glyph IDs during TrueType subsetting. Preserves
+    joiners and disambiguates clusters sharing a glyph with `/ActualText`.
+    Horizontal positioning carries rounding errors into the next adjustment.
+
 ### Fonts & WebAssembly
 
 - **Optional bundled Standard-14 font outlines for WASM and font-less hosts

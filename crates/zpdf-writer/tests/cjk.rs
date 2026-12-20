@@ -805,6 +805,56 @@ fn failed_cff2_conversion_cannot_back_a_predefined_cmap() {
 }
 
 #[test]
+fn cff2_scalar_and_shaped_text_share_the_remapped_truetype_subset() {
+    use zpdf_font::{system::SubstituteHints, FontProvider};
+    use zpdf_writer::ShapedTextOptions;
+
+    let provider = FontProvider::memory_only();
+    provider
+        .register(synthetic_cff2_variable_otf(None), 0)
+        .unwrap();
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let black = (0.0, 0.0, 0.0);
+    let advance = builder
+        .add_shaped_text_with_fonts(
+            page,
+            "HH",
+            10.0,
+            60.0,
+            &provider,
+            SubstituteHints::default(),
+            20.0,
+            black,
+            ShapedTextOptions::default(),
+        )
+        .unwrap();
+    builder
+        .add_text_with_fonts(
+            page,
+            "B",
+            10.0 + advance,
+            60.0,
+            &provider,
+            SubstituteHints::default(),
+            20.0,
+            black,
+        )
+        .unwrap();
+
+    let pdf = builder.build().unwrap();
+    let doc = PdfDocument::open(pdf.clone()).unwrap();
+    let (bytes, program) = first_embedded_type0_program(&doc).unwrap();
+    assert_eq!(program, FontProgram::TrueType);
+    let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    assert_eq!(face.number_of_glyphs(), 3);
+    // GIDs 2 (B) and 8 (H) become 1 and 2 in the same subset.
+    assert_eq!(face.glyph_hor_advance(ttf_parser::GlyphId(1)), Some(540));
+    assert_eq!(face.glyph_hor_advance(ttf_parser::GlyphId(2)), Some(660));
+    assert_eq!(page0_text(&pdf).trim(), "HHB");
+}
+
+#[test]
 fn cff2_variable_otf_is_subset_and_round_trips_deterministically() {
     let cff2_otf = synthetic_cff2_variable_otf(None);
     assert_eq!(

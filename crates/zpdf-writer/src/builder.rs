@@ -69,12 +69,31 @@ pub struct TagSpec {
     pub actual_text: Option<String>,
 }
 
+pub use fallback::{ShapedTextOptions, TextDirection};
+
+/// One shaped glyph positioned in page coordinates for `PageItem::ShapedText`.
+#[derive(Debug, Clone)]
+pub(super) struct ShapedGlyph {
+    pub(super) gid: u16,
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) hmtx_width_milli: u16,
+    pub(super) unicode: String,
+}
+
 /// Item to place on a page.
 enum PageItem {
     Text {
         text: String,
         x: f64,
         y: f64,
+        font_name: String,
+        size: f64,
+        color: (f64, f64, f64),
+        tag: Option<TagSpec>,
+    },
+    ShapedText {
+        glyphs: Vec<ShapedGlyph>,
         font_name: String,
         size: f64,
         color: (f64, f64, f64),
@@ -346,12 +365,20 @@ pub enum FontProgram {
     OpenTypeCff,
 }
 
-/// Precomputed composite-font glyph encoding and optional remapped CFF/CFF2
-/// subset built once before page content and font emission.
+/// One font program and one mapping per code across the entire document.
+/// All codes refer to the final subset, including glyphs produced by GSUB.
+#[derive(Default)]
 struct PreparedCompositeFont {
-    char_to_code: HashMap<char, u16>,
-    vertical: bool,
+    scalars: HashMap<char, u16>,
+    shaped: HashMap<u16, ShapedCode>,
+    unicode: HashMap<u16, String>,
     remapped_subset: Option<crate::cff::RemappedCffSubset>,
+}
+
+/// The same code and width drive /W, /ToUnicode and TJ positioning.
+struct ShapedCode {
+    code: u16,
+    width_milli: u16,
 }
 
 /// The 2-byte CID encoding a composite (Type0) font uses, selecting the Type0
@@ -1040,6 +1067,44 @@ impl DocumentBuilder {
         Ok(EmbeddedFontHandle((self.embedded_fonts.len() - 1) as u32))
     }
 
+    /// Internal helper used by [`Self::add_shaped_text_with_fonts`] to enqueue
+    /// a pre-shaped glyph run for an embedded composite font.
+    pub(super) fn push_shaped_text_run(
+        &mut self,
+        page: PageHandle,
+        font: EmbeddedFontHandle,
+        glyphs: Vec<ShapedGlyph>,
+        size: f64,
+        color: (f64, f64, f64),
+    ) -> Result<()> {
+        if (page.0 as usize) >= self.pages.len() {
+            return Err(zpdf_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid page handle {}", page.0),
+            )));
+        }
+        if (font.0 as usize) >= self.embedded_fonts.len() {
+            return Err(zpdf_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid embedded font handle {}", font.0),
+            )));
+        }
+        if glyphs.is_empty() {
+            return Ok(());
+        }
+        let marker = format!("\u{0}EMB{}", font.0);
+        if let Some(page_state) = self.pages.get_mut(page.0 as usize) {
+            page_state.items.push(PageItem::ShapedText {
+                glyphs,
+                font_name: marker,
+                size,
+                color,
+                tag: None,
+            });
+        }
+        Ok(())
+    }
+
     /// Add text using a previously embedded font.
     #[allow(clippy::too_many_arguments)]
     pub fn add_text_embedded(
@@ -1392,11 +1457,9 @@ impl DocumentBuilder {
         let mut image_objects: Vec<(u32, ImageData)> = Vec::new();
         let mut image_counter = 0usize;
 
-        // For composite (Type0/Identity-H) embedded fonts, build a char→GID
-        // map for every character used with that font, so build_page_content
-        // can emit 2-byte GID codes. Parsed once per font here, reused across
-        // pages (the content stream is emitted in the page loop below).
-        let composite_glyph_maps = self.build_composite_glyph_maps()?;
+        // Choose a single ToUnicode mapping per font code before writing
+        // any page so earlier occurrences can also emit ActualText.
+        let mut composite_glyph_maps = self.build_composite_glyph_maps()?;
 
         for (page_idx, page_state) in self.pages.iter().enumerate() {
             let (content_bytes, font_names, image_refs, ext_gstates, tagged) = self
@@ -1478,22 +1541,21 @@ impl DocumentBuilder {
             {
                 let font = &self.embedded_fonts[idx];
 
-                // Collect the characters shown with this font across all pages.
-                let used: HashSet<char> = self
-                    .pages
-                    .iter()
-                    .flat_map(|p| &p.items)
-                    .filter_map(|item| match item {
-                        PageItem::Text {
-                            text, font_name, ..
-                        } if font_name == name => Some(text.chars()),
-                        _ => None,
-                    })
-                    .flatten()
-                    .collect();
-
                 match &font.kind {
                     EmbeddedKind::WinAnsi { widths } => {
+                        // Collect the characters shown with this font across all pages.
+                        let used: HashSet<char> = self
+                            .pages
+                            .iter()
+                            .flat_map(|p| &p.items)
+                            .filter_map(|item| match item {
+                                PageItem::Text {
+                                    text, font_name, ..
+                                } if font_name == name => Some(text.chars()),
+                                _ => None,
+                            })
+                            .flatten()
+                            .collect();
                         // Sparse-glyf subset: unused outlines dropped, metrics
                         // preserved. Fall back to the full file when subsetting
                         // isn't possible.
@@ -1601,9 +1663,10 @@ impl DocumentBuilder {
                         })?;
                         let upem = face.units_per_em() as f64;
                         let to_milli = if upem > 0.0 { 1000.0 / upem } else { 1.0 };
-                        let remapped_subset = composite_glyph_maps
-                            .get(&(idx as u32))
-                            .and_then(|p| p.remapped_subset.as_ref());
+                        let glyph_map = composite_glyph_maps
+                            .remove(&(idx as u32))
+                            .expect("every parsed composite font has a glyph map");
+                        let remapped_subset = glyph_map.remapped_subset.as_ref();
                         let effective_program = remapped_subset
                             .map(|r| r.output_program)
                             .unwrap_or(*program);
@@ -1639,7 +1702,6 @@ impl DocumentBuilder {
                         keep_gids.insert(0); // .notdef
                                              // /W entries indexed by CID.
                         let mut cid_width_entries: Vec<(u16, u16)> = Vec::new();
-                        let mut tounicode_pairs: Vec<(u16, char)> = Vec::new();
                         // TrueType predefined CMaps require an explicit CID → GID map.
                         let mut cid_to_gid: Vec<(u16, u16)> = Vec::new();
                         let cmap = match encoding {
@@ -1652,33 +1714,13 @@ impl DocumentBuilder {
                         // vertical writing mode. w1y is the top-to-bottom advance;
                         // (vx, vy) is the glyph origin offset from the CID origin.
                         let mut w2_entries: Vec<(u16, i64, i64, i64)> = Vec::new();
-                        for ch in &used {
-                            let old_gid = face.glyph_index(*ch).map(|g| g.0).unwrap_or(0);
+                        for (&ch, &code) in &glyph_map.scalars {
+                            let old_gid = face.glyph_index(ch).map(|g| g.0).unwrap_or(0);
                             keep_gids.insert(old_gid);
-                            let emitted_gid = remapped_subset
-                                .map(|r| r.old_to_new.get(&old_gid).copied().unwrap_or(0))
-                                .unwrap_or(old_gid);
                             let w = face
                                 .glyph_hor_advance(ttf_parser::GlyphId(old_gid))
                                 .map(|a| (a as f64 * to_milli).round().max(0.0) as u16)
                                 .unwrap_or(1000);
-                            let code = match encoding {
-                                CidEncoding::Identity => {
-                                    if remapped_subset.is_some() {
-                                        emitted_gid
-                                    } else {
-                                        composite_cid(&face, old_gid)
-                                    }
-                                }
-                                CidEncoding::Predefined(_) => {
-                                    // BMP only (see build_composite_glyph_maps).
-                                    if *ch as u32 <= 0xFFFF {
-                                        *ch as u16
-                                    } else {
-                                        0
-                                    }
-                                }
-                            };
                             let cid = cmap
                                 .as_ref()
                                 .map_or(code, |map| map.code_to_cid(code as u32, 2) as u16);
@@ -1703,8 +1745,10 @@ impl DocumentBuilder {
                                 }
                             }
                             cid_width_entries.push((cid, w));
-                            tounicode_pairs.push((code, *ch));
                             if matches!(encoding, CidEncoding::Predefined(_)) {
+                                let emitted_gid = remapped_subset
+                                    .map(|r| r.old_to_new.get(&old_gid).copied().unwrap_or(0))
+                                    .unwrap_or(old_gid);
                                 cid_to_gid.push((cid, emitted_gid));
                             }
                             if vertical {
@@ -1718,6 +1762,11 @@ impl DocumentBuilder {
                                     w2_entries.push((cid, w1y, vx, vy));
                                 }
                             }
+                        }
+                        // Retain even GSUB glyphs with no direct cmap entry.
+                        for (&gid, entry) in &glyph_map.shaped {
+                            keep_gids.insert(gid);
+                            cid_width_entries.push((entry.code, entry.width_milli));
                         }
                         cid_width_entries.sort_unstable_by_key(|(c, _)| *c);
                         cid_width_entries.dedup_by_key(|(c, _)| *c);
@@ -1747,7 +1796,7 @@ impl DocumentBuilder {
                         } else {
                             match program {
                                 FontProgram::TrueType => {
-                                    crate::subset::subset_truetype(&font.data, &used)
+                                    crate::subset::subset_truetype_gids(&font.data, &keep_gids)
                                 }
                                 FontProgram::OpenTypeCff => {
                                     crate::cff::subset_cff(&font.data, &keep_gids)
@@ -1920,8 +1969,9 @@ impl DocumentBuilder {
                         // ToUnicode CMap stream.
                         let tounicode_num = obj_num;
                         obj_num += 1;
+                        let tounicode_pairs: Vec<_> = glyph_map.unicode.into_iter().collect();
                         let tounicode_bytes =
-                            crate::tounicode::build_tounicode_cmap(&tounicode_pairs);
+                            crate::tounicode::build_tounicode_cmap_strings(&tounicode_pairs);
                         let mut tu_dict = PdfDict::new();
                         tu_dict.insert(
                             PdfName::new("Filter"),
@@ -2348,121 +2398,112 @@ impl DocumentBuilder {
         Ok(out)
     }
 
-    /// For each composite (Type0/Identity-H) embedded font, parse the font
-    /// once and build a `char → GID` map covering every character used with
-    /// that font across all pages. Used by [`build_page_content`] to emit the
-    /// 2-byte GID codes that Identity-H addresses. Characters with no glyph
-    /// map to GID 0 (`.notdef`), which keeps text positioning stable.
-    /// For each composite (Type0) embedded font, parse the font once and build
-    /// a `char → 2-byte code` map covering every character used with that font
-    /// across all pages. The 2-byte code is what [`build_page_content`] emits:
-    /// the GID for `Identity` encodings, or the Unicode scalar (BMP only) for
-    /// `Predefined` CMaps. Characters with no glyph (or, for predefined CMaps,
-    /// outside the BMP) map to code 0 (`.notdef`), keeping text positioning
-    /// stable. Also drives subsetting (the kept GIDs) and `/W` / `/W2` width
-    /// arrays. Returns, per font index, the glyph map plus a flag for vertical
-    /// writing mode (so the content stream can apply the vertical `Tm` matrix).
+    /// Plan page codes and /ToUnicode across all pages of each composite
+    /// font. Scalar text gets priority because only shaped runs can emit
+    /// per-cluster /ActualText when two sources share a code.
     fn build_composite_glyph_maps(&self) -> Result<HashMap<u32, PreparedCompositeFont>> {
-        let mut out: HashMap<u32, PreparedCompositeFont> = HashMap::new();
+        let mut out = HashMap::new();
         for (idx, font) in self.embedded_fonts.iter().enumerate() {
             let EmbeddedKind::Composite {
-                program,
-                encoding,
-                vertical,
+                program, encoding, ..
             } = &font.kind
             else {
                 continue;
             };
-            let marker = format!("\u{0}EMB{}", idx);
-            // Collect the characters used with this font on every page.
-            let used: HashSet<char> = self
-                .pages
-                .iter()
-                .flat_map(|p| &p.items)
-                .filter_map(|item| match item {
-                    PageItem::Text {
-                        text, font_name, ..
-                    } if font_name == &marker => Some(text.chars()),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            if used.is_empty() {
-                out.insert(
-                    idx as u32,
-                    PreparedCompositeFont {
-                        char_to_code: HashMap::new(),
-                        vertical: *vertical,
-                        remapped_subset: None,
-                    },
-                );
-                continue;
-            }
             let Ok(face) = ttf_parser::Face::parse(&font.data, 0) else {
                 continue;
             };
-            // Truly subset CFF 1.0 (for Identity encodings, where remapping to
-            // Adobe-Identity-0 CIDs is valid) and CFF2 (for any encoding, since
-            // `subsetter` instantiates CFF2 into a TrueType CIDFontType2 font).
-            let allow_remapped_cff = *program == FontProgram::OpenTypeCff
+            let marker = format!("\u{0}EMB{idx}");
+            let items = self.pages.iter().flat_map(|p| &p.items);
+            let mut map = PreparedCompositeFont::default();
+
+            // CFF1 can use dense Identity codes. CFF2 becomes TrueType,
+            // which also supports a predefined CMap through CIDToGIDMap.
+            if *program == FontProgram::OpenTypeCff
                 && (matches!(encoding, CidEncoding::Identity)
-                    || crate::cff::cff_version(&font.data) == Some(crate::cff::CffVersion::Cff2));
-            let remapped_subset = if allow_remapped_cff {
-                let mut keep_gids: HashSet<u16> = HashSet::with_capacity(used.len() + 1);
-                keep_gids.insert(0);
-                for &ch in &used {
-                    if let Some(g) = face.glyph_index(ch) {
-                        keep_gids.insert(g.0);
+                    || crate::cff::cff_version(&font.data) == Some(crate::cff::CffVersion::Cff2))
+            {
+                // A ligature may have no cmap entry. Collect the actual shaped
+                // GIDs alongside scalar text before assigning any PDF codes.
+                let mut keep = HashSet::new();
+                for item in items.clone() {
+                    match item {
+                        PageItem::Text {
+                            text, font_name, ..
+                        } if font_name == &marker => {
+                            keep.extend(
+                                text.chars()
+                                    .map(|ch| face.glyph_index(ch).map_or(0, |g| g.0)),
+                            );
+                        }
+                        PageItem::ShapedText {
+                            glyphs, font_name, ..
+                        } if font_name == &marker => {
+                            keep.extend(glyphs.iter().map(|g| g.gid));
+                        }
+                        _ => {}
                     }
                 }
-                let subset = crate::cff::subset_cff_remapped(&font.data, &keep_gids);
-                // Only CFF2 can reach this branch with a predefined CMap.
-                // The original CFF2 lacks a CFF1 charset and cannot carry a
-                // CIDToGIDMap, so embedding it unchanged would lose glyphs.
-                if subset.is_none() && matches!(encoding, CidEncoding::Predefined(_)) {
-                    return Err(zpdf_core::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "cannot convert CFF2 to TrueType for a predefined CMap",
-                    )));
+                if !keep.is_empty() {
+                    keep.insert(0);
+                    map.remapped_subset = crate::cff::subset_cff_remapped(&font.data, &keep);
+                    // An unchanged CFF2 has neither a CID charset nor a
+                    // CIDToGIDMap to preserve a predefined CMap.
+                    if map.remapped_subset.is_none()
+                        && matches!(encoding, CidEncoding::Predefined(_))
+                    {
+                        return Err(zpdf_core::Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "cannot convert CFF2 to TrueType for a predefined CMap",
+                        )));
+                    }
                 }
-                subset
-            } else {
-                None
-            };
-            let mut map: HashMap<char, u16> = HashMap::with_capacity(used.len());
-            for ch in used {
-                let code = match encoding {
-                    CidEncoding::Identity => {
-                        let old_gid = face.glyph_index(ch).map(|g| g.0).unwrap_or(0);
-                        if let Some(ref remapped) = remapped_subset {
-                            remapped.old_to_new.get(&old_gid).copied().unwrap_or(0)
-                        } else {
-                            face.glyph_index(ch)
-                                .map(|g| composite_cid(&face, g.0))
-                                .unwrap_or(0)
-                        }
-                    }
-                    // Predefined Unicode CMaps address the BMP; supplementary
-                    // plane characters cannot be 2-byte-encoded and fall back
-                    // to .notdef. (Use Identity-H/V for full-plane coverage.)
-                    CidEncoding::Predefined(_) => {
-                        if (ch as u32) <= 0xFFFF {
-                            ch as u16
-                        } else {
-                            0
-                        }
-                    }
-                };
-                map.insert(ch, code);
             }
-            out.insert(
-                idx as u32,
-                PreparedCompositeFont {
-                    char_to_code: map,
-                    vertical: *vertical,
-                    remapped_subset,
-                },
-            );
+
+            let identity_code = |gid| match &map.remapped_subset {
+                Some(subset) => subset.old_to_new.get(&gid).copied().unwrap_or(0),
+                None => composite_cid(&face, gid),
+            };
+            for item in items {
+                match item {
+                    PageItem::Text {
+                        text, font_name, ..
+                    } if font_name == &marker => {
+                        for ch in text.chars() {
+                            if map.scalars.contains_key(&ch) {
+                                continue;
+                            }
+                            let code = match encoding {
+                                CidEncoding::Identity => face
+                                    .glyph_index(ch)
+                                    .map(|g| identity_code(g.0))
+                                    .unwrap_or(0),
+                                // Predefined Unicode CMaps address only the BMP.
+                                CidEncoding::Predefined(_) => u16::try_from(ch as u32).unwrap_or(0),
+                            };
+                            map.scalars.insert(ch, code);
+                            map.unicode.insert(code, ch.to_string());
+                        }
+                    }
+                    PageItem::ShapedText {
+                        glyphs, font_name, ..
+                    } if font_name == &marker => {
+                        for glyph in glyphs {
+                            let entry = map.shaped.entry(glyph.gid).or_insert_with(|| ShapedCode {
+                                code: identity_code(glyph.gid),
+                                width_milli: glyph.hmtx_width_milli,
+                            });
+                            if !glyph.unicode.is_empty() {
+                                map.unicode
+                                    .entry(entry.code)
+                                    .or_insert_with(|| glyph.unicode.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.insert(idx as u32, map);
         }
         Ok(out)
     }
@@ -2538,15 +2579,13 @@ impl DocumentBuilder {
                         .strip_prefix("\u{0}EMB")
                         .and_then(|s| s.parse::<u32>().ok())
                         .and_then(|idx| composite_glyph_maps.get(&idx));
-                    if let Some(prepared) = composite {
-                        let gmap = &prepared.char_to_code;
-                        let _vertical = prepared.vertical;
+                    if let Some(gmap) = composite {
                         // WMode already selects the advance axis. Keep glyphs
                         // upright in both horizontal and vertical writing.
                         ops.extend_from_slice(format!("1 0 0 1 {} {} Tm\n", x, y).as_bytes());
                         ops.extend_from_slice(b"<");
                         for ch in text.chars() {
-                            let code = gmap.get(&ch).copied().unwrap_or(0);
+                            let code = gmap.scalars.get(&ch).copied().unwrap_or(0);
                             ops.extend_from_slice(format!("{code:04X}").as_bytes());
                         }
                         ops.extend_from_slice(b"> Tj\n");
@@ -2556,6 +2595,49 @@ impl DocumentBuilder {
                         escape_text(text, &mut ops);
                         ops.extend_from_slice(b") Tj\n");
                     }
+
+                    if tag.is_some() {
+                        ops.extend_from_slice(b"EMC\n");
+                    }
+                }
+                PageItem::ShapedText {
+                    glyphs,
+                    font_name,
+                    size,
+                    color,
+                    tag,
+                } => {
+                    if glyphs.is_empty() {
+                        continue;
+                    }
+                    let font_idx = if let Some(&idx) = used_fonts.get(font_name) {
+                        idx
+                    } else {
+                        let idx = used_fonts.len() + 1;
+                        used_fonts.insert(font_name.clone(), idx);
+                        font_names.push(font_name.clone());
+                        idx
+                    };
+
+                    if let Some(spec) = tag {
+                        let mcid = next_mcid;
+                        next_mcid += 1;
+                        tagged.push((mcid, spec.clone()));
+                        write_bdc(&mut ops, spec.role.as_str(), mcid)?;
+                    }
+
+                    let r = color.0.clamp(0.0, 1.0);
+                    let g = color.1.clamp(0.0, 1.0);
+                    let b = color.2.clamp(0.0, 1.0);
+                    ops.extend_from_slice(format!("{} {} {} rg\n", r, g, b).as_bytes());
+                    ops.extend_from_slice(format!("/F{} {} Tf\n", font_idx, size).as_bytes());
+
+                    let glyph_map = font_name
+                        .strip_prefix("\u{0}EMB")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .and_then(|idx| composite_glyph_maps.get(&idx))
+                        .expect("shaped runs use an embedded composite font");
+                    write_shaped_text(&mut ops, glyphs, *size, glyph_map)?;
 
                     if tag.is_some() {
                         ops.extend_from_slice(b"EMC\n");
@@ -2709,6 +2791,74 @@ fn validate_tag_role(tag: &TagSpec) -> Result<()> {
             std::io::ErrorKind::InvalidInput,
             "structure tag role must be non-empty and contain no NUL bytes",
         )));
+    }
+    Ok(())
+}
+
+/// Write one compact TJ array per baseline. Only clusters whose source
+/// cannot be represented by the font's ToUnicode mapping need ActualText.
+fn write_shaped_text(
+    ops: &mut Vec<u8>,
+    glyphs: &[ShapedGlyph],
+    size: f64,
+    map: &PreparedCompositeFont,
+) -> Result<()> {
+    // A cursor is present while a TJ array is open. It tracks the position
+    // the reader will use, including the adjustment actually serialized.
+    let mut cursor: Option<(f64, f64)> = None;
+    for cluster in glyphs.chunk_by(|_, next| next.unicode.is_empty()) {
+        let first = &cluster[0];
+        let code = map.shaped[&first.gid].code;
+        let actual = cluster.len() > 1
+            || map
+                .unicode
+                .get(&code)
+                .is_some_and(|text| *text != first.unicode);
+        if actual {
+            if cursor.take().is_some() {
+                ops.extend_from_slice(b">] TJ\n");
+            }
+            ops.extend_from_slice(b"/Span << /ActualText ");
+            crate::serialize::serialize_object_body(
+                ops,
+                &PdfObject::String(encode_text_string(&first.unicode)),
+            )
+            .map_err(zpdf_core::Error::Io)?;
+            ops.extend_from_slice(b" >> BDC\n");
+        }
+        for glyph in cluster {
+            let (x, y) = match cursor {
+                Some((x, y)) if (glyph.y - y).abs() <= 1e-4 => {
+                    let adjustment = (x - glyph.x) / size * 1000.0;
+                    if adjustment.abs() < 0.05 {
+                        (x, y)
+                    } else {
+                        let written = (adjustment * 100.0).round() / 100.0;
+                        ops.extend_from_slice(format!("> {written} <").as_bytes());
+                        (x - written / 1000.0 * size, y)
+                    }
+                }
+                _ => {
+                    if cursor.is_some() {
+                        ops.extend_from_slice(b">] TJ\n");
+                    }
+                    ops.extend_from_slice(
+                        format!("1 0 0 1 {} {} Tm\n[<", glyph.x, glyph.y).as_bytes(),
+                    );
+                    (glyph.x, glyph.y)
+                }
+            };
+            let entry = &map.shaped[&glyph.gid];
+            ops.extend_from_slice(format!("{:04X}", entry.code).as_bytes());
+            cursor = Some((x + f64::from(entry.width_milli) / 1000.0 * size, y));
+        }
+        if actual {
+            ops.extend_from_slice(b">] TJ\nEMC\n");
+            cursor = None;
+        }
+    }
+    if cursor.is_some() {
+        ops.extend_from_slice(b">] TJ\n");
     }
     Ok(())
 }

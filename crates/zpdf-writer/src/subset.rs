@@ -16,7 +16,6 @@ use std::collections::HashSet;
 /// subset (CFF, malformed tables) — callers should embed the original then.
 pub fn subset_truetype(font: &[u8], chars: &HashSet<char>) -> Option<Vec<u8>> {
     let face = ttf_parser::Face::parse(font, 0).ok()?;
-    let num_glyphs = face.number_of_glyphs();
 
     // Resolve the kept glyph ids from the used characters.
     let mut keep: HashSet<u16> = HashSet::new();
@@ -26,6 +25,19 @@ pub fn subset_truetype(font: &[u8], chars: &HashSet<char>) -> Option<Vec<u8>> {
             keep.insert(gid.0);
         }
     }
+
+    subset_truetype_gids(font, &keep)
+}
+
+/// Subset `font` to the explicit glyph IDs in `keep_gids` (plus `.notdef` and
+/// transitive composite components). Used by shaped text runs whose GSUB
+/// ligatures or contextual forms have GIDs not directly reachable via `cmap`.
+pub(crate) fn subset_truetype_gids(font: &[u8], keep_gids: &HashSet<u16>) -> Option<Vec<u8>> {
+    let face = ttf_parser::Face::parse(font, 0).ok()?;
+    let num_glyphs = face.number_of_glyphs();
+
+    let mut keep: HashSet<u16> = keep_gids.clone();
+    keep.insert(0); // .notdef
 
     // Locate the raw tables.
     let glyf = raw_table(font, b"glyf")?;

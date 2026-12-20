@@ -64,7 +64,7 @@ pub use annotate::{AnnotationSpec, MarkupKind};
 pub use builder::{
     classify_font_program, BlendMode, CidEncoding, DocumentBuilder, DocumentMetadata,
     EmbeddedFontHandle, FontProgram, ImageData, PageHandle, PathPaintOptions, PathSegment,
-    PathStyle, PredefinedOrdering, TagSpec,
+    PathStyle, PredefinedOrdering, ShapedTextOptions, TagSpec, TextDirection,
 };
 pub use copier::{copy_object_graph, ObjectIdMap};
 pub use encrypt::{EncryptionAlgorithm, EncryptionConfig, Permissions};
