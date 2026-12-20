@@ -58,12 +58,23 @@ pub(crate) fn build_tounicode_cmap_strings(mappings: &[(u16, String)]) -> Vec<u8
         let (lo, text) = sorted[i];
         if let Some(ch) = single_char(text) {
             let start_cp = ch as u32;
+            // An incrementing bfrange advances the last UTF-16 unit.
+            // Split before a change in length or high surrogate.
+            let last_cp = if ch.len_utf16() == 1 {
+                0xFFFF
+            } else {
+                start_cp | 0x3FF
+            };
             let mut hi = lo;
             let mut j = i + 1;
             while j < sorted.len() {
                 let (cj, textj) = sorted[j];
                 if let Some(chj) = single_char(textj) {
-                    if cj == hi.saturating_add(1) && (chj as u32) == start_cp + (cj - lo) as u32 {
+                    let cp = chj as u32;
+                    if cj == hi.saturating_add(1)
+                        && cp <= last_cp
+                        && cp == start_cp + u32::from(cj - lo)
+                    {
                         hi = cj;
                         j += 1;
                         continue;
@@ -164,6 +175,26 @@ mod tests {
         assert!(body.contains("<D83DDE00>"), "body: {body}");
         let parsed = zpdf_font::cmap::ToUnicodeMap::parse(&cmap);
         assert_eq!(parsed.lookup(1), Some("\u{1F600}"));
+    }
+
+    #[test]
+    fn incrementing_ranges_stop_at_utf16_boundaries() {
+        for start in [0x1F3FE, 0xFFFE] {
+            // Two consecutive pairs straddling a low-surrogate wrap or
+            // the boundary between one and two UTF-16 code units.
+            let mappings: Vec<_> = (0..4u16)
+                .map(|i| (i + 1, char::from_u32(start + u32::from(i)).unwrap()))
+                .collect();
+            let cmap = build_tounicode_cmap(&mappings);
+            let parsed = zpdf_font::cmap::ToUnicodeMap::parse(&cmap);
+            for (code, ch) in mappings {
+                assert_eq!(
+                    parsed.lookup(u32::from(code)),
+                    Some(ch.to_string().as_str())
+                );
+            }
+            assert!(String::from_utf8_lossy(&cmap).contains("2 beginbfrange"));
+        }
     }
 
     #[test]

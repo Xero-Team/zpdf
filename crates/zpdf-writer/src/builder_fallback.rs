@@ -426,7 +426,12 @@ impl DocumentBuilder {
                 }
             }
 
-            Ok((embedded_runs, pen_x - x))
+            // Finite endpoints can still have an unrepresentable distance.
+            let advance = pen_x - x;
+            if !advance.is_finite() {
+                return Err(invalid("shaped text advance overflow"));
+            }
+            Ok((embedded_runs, advance))
         })();
 
         let (embedded_runs, total_advance) = match shaped_result {

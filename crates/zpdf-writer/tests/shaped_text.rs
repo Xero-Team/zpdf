@@ -668,6 +668,34 @@ fn emoji_ligature_keeps_the_joiner_in_to_unicode() {
 }
 
 #[test]
+fn overflowing_total_advance_does_not_enqueue_text_or_embed_the_font() {
+    let face = build_shaping_ttf("Overflow", true, false);
+    let provider = FontProvider::memory_only();
+    provider.register(face.clone(), 0).unwrap();
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(400.0, 200.0);
+    // Each 0.6 em step keeps the pen finite, but the sum exceeds f64::MAX.
+    let result = builder.add_shaped_text_with_fonts(
+        page,
+        "AA",
+        -1e308,
+        100.0,
+        &provider,
+        SubstituteHints::default(),
+        1.7e308,
+        (0.0, 0.0, 0.0),
+        ShapedTextOptions::default(),
+    );
+    assert!(result.is_err(), "unexpected advance {result:?}");
+    let first = DocumentBuilder::new()
+        .embed_composite_font(face.clone())
+        .unwrap();
+    assert_eq!(builder.embed_composite_font(face).unwrap(), first);
+    let (glyphs, text) = inspect_page0(&builder.build().unwrap());
+    assert!(glyphs.is_empty() && text.is_empty());
+}
+
+#[test]
 fn fractional_advances_do_not_drift_along_a_long_line() {
     for advance in [1028, 1025] {
         let face = build_test_face("Fractional", &[(0x41, 1)], 2048, advance, None);
