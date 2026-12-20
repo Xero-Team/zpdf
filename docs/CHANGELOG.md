@@ -10,12 +10,14 @@
   - Identity-encoded CFF 1.0 fonts are now truly subset and densely remapped
     into compact `Adobe-Identity-0` CID-keyed CFF subsets (dropping unused
     charstrings, subroutines, and index entries while keeping output
-    byte-deterministic); predefined-CMap CFF fonts retain their collection CID
-    charset via the sparse charstring fallback.
+    byte-deterministic). Predefined-CMap fonts and CFF1 subsets that exceed
+    the 1 MiB expansion budget retain their CID charset via sparse subsetting.
   - OpenType CFF2 variable fonts are now recognized as CFF-flavored,
     instantiated at default coordinates and densely subset via `subsetter` into
     compact `CIDFontType2` / `/FontFile2` streams, and round-trip cleanly
-    through rendering and `/ToUnicode` text extraction.
+    through rendering and `/ToUnicode` text extraction. For predefined CMaps,
+    the writer reports a conversion failure if it cannot preserve the CID
+    mapping. Fonts with both CFF tables use CFF1.
 
 ## 0.24.0 — Native gradients, full shading & transfer support, non-uniform strokes, and CPU/JBIG2/WASM speedups
 

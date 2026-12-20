@@ -404,7 +404,7 @@ const COVERAGE_CID_OTF: &[u8] = include_bytes!("../../zpdf-font/tests/fixtures/c
 /// Build a conforming multi-glyph OpenType CFF2 variable font (`OTTO` with
 /// `CFF2`, `fvar`, `cmap`, `head`, `hhea`, `hmtx`, `maxp`, `name`, `post`)
 /// containing `.notdef` plus 10 distinct rectangle glyphs mapped to `'A'..='J'`.
-fn synthetic_cff2_variable_otf() -> Vec<u8> {
+fn synthetic_cff2_variable_otf(extra_cff: Option<&[u8]>) -> Vec<u8> {
     fn encode_cff2_index(items: &[&[u8]]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&(items.len() as u32).to_be_bytes());
@@ -607,7 +607,7 @@ fn synthetic_cff2_variable_otf() -> Vec<u8> {
     let mut post = vec![0u8; 32];
     post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
 
-    let tables: [(&[u8; 4], &[u8]); 9] = [
+    let mut tables: Vec<(&[u8; 4], &[u8])> = vec![
         (b"CFF2", &cff2),
         (b"cmap", &cmap),
         (b"fvar", &fvar),
@@ -618,6 +618,9 @@ fn synthetic_cff2_variable_otf() -> Vec<u8> {
         (b"name", &name),
         (b"post", &post),
     ];
+    if let Some(cff) = extra_cff {
+        tables.insert(0, (b"CFF ", cff));
+    }
     let n = tables.len() as u16;
     let mut sfnt = Vec::new();
     sfnt.extend_from_slice(b"OTTO");
@@ -626,7 +629,7 @@ fn synthetic_cff2_variable_otf() -> Vec<u8> {
     sfnt.extend_from_slice(&3u16.to_be_bytes());
     sfnt.extend_from_slice(&(n * 16 - 128).to_be_bytes());
     let mut offset = 12 + tables.len() * 16;
-    for (tag, data) in tables {
+    for &(tag, data) in &tables {
         sfnt.extend_from_slice(tag);
         sfnt.extend_from_slice(&0u32.to_be_bytes());
         sfnt.extend_from_slice(&(offset as u32).to_be_bytes());
@@ -710,9 +713,71 @@ fn cff1_otf_is_truly_subset_remapped_and_round_trips_deterministically() {
     );
 }
 
+fn dual_cff_otf() -> Vec<u8> {
+    let face = ttf_parser::RawFace::parse(COVERAGE_CID_OTF, 0).unwrap();
+    let cff = face.table(ttf_parser::Tag::from_bytes(b"CFF ")).unwrap();
+    synthetic_cff2_variable_otf(Some(cff))
+}
+
+#[test]
+fn dual_cff_tables_embed_the_cff1_subset_as_opentype() {
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let font = builder.embed_composite_font(dual_cff_otf()).unwrap();
+    builder
+        .add_text_embedded(page, "B", 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    let pdf = builder.build().unwrap();
+    let doc = PdfDocument::open(pdf.clone()).unwrap();
+    let (bytes, program) = first_embedded_type0_program(&doc).unwrap();
+    let subset = ttf_parser::Face::parse(&bytes, 0).unwrap();
+    assert!(subset.tables().cff.is_some());
+    assert_eq!(subset.number_of_glyphs(), 2);
+    assert_eq!(program, FontProgram::OpenTypeCff);
+    assert!(String::from_utf8_lossy(&pdf).contains("/CIDFontType0"));
+}
+
+#[test]
+fn dual_cff_tables_preserve_predefined_cmap_validation() {
+    // The CFF1 fixture uses Adobe-Identity, which cannot back a GB1 CMap.
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let font = builder
+        .embed_composite_font_predefined(dual_cff_otf(), PredefinedOrdering::Gb, false)
+        .unwrap();
+    builder
+        .add_text_embedded(page, "B", 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    let err = builder.build().expect_err("incompatible CFF collection");
+    assert!(err.to_string().contains("CFF collection does not match"));
+}
+
+#[test]
+fn failed_cff2_conversion_cannot_back_a_predefined_cmap() {
+    // ttf-parser accepts the face, but subsetter needs the full post version.
+    let mut otf = synthetic_cff2_variable_otf(None);
+    let post = otf[12..]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .find(|record| &record[..4] == b"post")
+        .unwrap();
+    post[12..16].copy_from_slice(&2u32.to_be_bytes());
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let font = builder
+        .embed_composite_font_predefined(otf, PredefinedOrdering::Gb, false)
+        .unwrap();
+    builder
+        .add_text_embedded(page, "A", 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    let err = builder.build().expect_err("CFF2 requires a CID-to-GID map");
+    assert!(err.to_string().contains("CFF2"));
+}
+
 #[test]
 fn cff2_variable_otf_is_subset_and_round_trips_deterministically() {
-    let cff2_otf = synthetic_cff2_variable_otf();
+    let cff2_otf = synthetic_cff2_variable_otf(None);
     assert_eq!(
         classify_font_program(&cff2_otf),
         Some(FontProgram::OpenTypeCff)

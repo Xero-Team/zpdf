@@ -1373,7 +1373,7 @@ impl DocumentBuilder {
         // map for every character used with that font, so build_page_content
         // can emit 2-byte GID codes. Parsed once per font here, reused across
         // pages (the content stream is emitted in the page loop below).
-        let composite_glyph_maps = self.build_composite_glyph_maps();
+        let composite_glyph_maps = self.build_composite_glyph_maps()?;
 
         for (page_idx, page_state) in self.pages.iter().enumerate() {
             let (content_bytes, font_names, image_refs, ext_gstates, tagged) = self
@@ -2339,7 +2339,7 @@ impl DocumentBuilder {
     /// stable. Also drives subsetting (the kept GIDs) and `/W` / `/W2` width
     /// arrays. Returns, per font index, the glyph map plus a flag for vertical
     /// writing mode (so the content stream can apply the vertical `Tm` matrix).
-    fn build_composite_glyph_maps(&self) -> HashMap<u32, PreparedCompositeFont> {
+    fn build_composite_glyph_maps(&self) -> Result<HashMap<u32, PreparedCompositeFont>> {
         let mut out: HashMap<u32, PreparedCompositeFont> = HashMap::new();
         for (idx, font) in self.embedded_fonts.iter().enumerate() {
             let EmbeddedKind::Composite {
@@ -2383,7 +2383,7 @@ impl DocumentBuilder {
             // `subsetter` instantiates CFF2 into a TrueType CIDFontType2 font).
             let allow_remapped_cff = *program == FontProgram::OpenTypeCff
                 && (matches!(encoding, CidEncoding::Identity)
-                    || crate::cff::find_cff2_table(&font.data).is_some());
+                    || crate::cff::cff_version(&font.data) == Some(crate::cff::CffVersion::Cff2));
             let remapped_subset = if allow_remapped_cff {
                 let mut keep_gids: HashSet<u16> = HashSet::with_capacity(used.len() + 1);
                 keep_gids.insert(0);
@@ -2392,7 +2392,17 @@ impl DocumentBuilder {
                         keep_gids.insert(g.0);
                     }
                 }
-                crate::cff::subset_cff_remapped(&font.data, &keep_gids)
+                let subset = crate::cff::subset_cff_remapped(&font.data, &keep_gids);
+                // Only CFF2 can reach this branch with a predefined CMap.
+                // The original CFF2 lacks a CFF1 charset and cannot carry a
+                // CIDToGIDMap, so embedding it unchanged would lose glyphs.
+                if subset.is_none() && matches!(encoding, CidEncoding::Predefined(_)) {
+                    return Err(zpdf_core::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "cannot convert CFF2 to TrueType for a predefined CMap",
+                    )));
+                }
+                subset
             } else {
                 None
             };
@@ -2431,7 +2441,7 @@ impl DocumentBuilder {
                 },
             );
         }
-        out
+        Ok(out)
     }
 
     #[allow(clippy::type_complexity)] // flat build tuple; factoring a type alias would obscure it
