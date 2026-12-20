@@ -70,11 +70,30 @@ pub struct TagSpec {
 }
 
 /// Item to place on a page.
+pub use fallback::{ShapedTextOptions, TextDirection};
+
+/// One shaped glyph positioned in page coordinates for `PageItem::ShapedText`.
+#[derive(Debug, Clone)]
+pub(super) struct ShapedGlyph {
+    pub(super) gid: u16,
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) hmtx_width_milli: u16,
+    pub(super) unicode: String,
+}
+
 enum PageItem {
     Text {
         text: String,
         x: f64,
         y: f64,
+        font_name: String,
+        size: f64,
+        color: (f64, f64, f64),
+        tag: Option<TagSpec>,
+    },
+    ShapedText {
+        glyphs: Vec<ShapedGlyph>,
         font_name: String,
         size: f64,
         color: (f64, f64, f64),
@@ -1009,6 +1028,44 @@ impl DocumentBuilder {
         Ok(EmbeddedFontHandle((self.embedded_fonts.len() - 1) as u32))
     }
 
+    /// Internal helper used by [`Self::add_shaped_text_with_fonts`] to enqueue
+    /// a pre-shaped glyph run for an embedded composite font.
+    pub(super) fn push_shaped_text_run(
+        &mut self,
+        page: PageHandle,
+        font: EmbeddedFontHandle,
+        glyphs: Vec<ShapedGlyph>,
+        size: f64,
+        color: (f64, f64, f64),
+    ) -> Result<()> {
+        if (page.0 as usize) >= self.pages.len() {
+            return Err(zpdf_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid page handle {}", page.0),
+            )));
+        }
+        if (font.0 as usize) >= self.embedded_fonts.len() {
+            return Err(zpdf_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid embedded font handle {}", font.0),
+            )));
+        }
+        if glyphs.is_empty() {
+            return Ok(());
+        }
+        let marker = format!("\u{0}EMB{}", font.0);
+        if let Some(page_state) = self.pages.get_mut(page.0 as usize) {
+            page_state.items.push(PageItem::ShapedText {
+                glyphs,
+                font_name: marker,
+                size,
+                color,
+                tag: None,
+            });
+        }
+        Ok(())
+    }
+
     /// Add text using a previously embedded font.
     #[allow(clippy::too_many_arguments)]
     pub fn add_text_embedded(
@@ -1597,7 +1654,7 @@ impl DocumentBuilder {
                         keep_gids.insert(0); // .notdef
                                              // /W entries indexed by CID.
                         let mut cid_width_entries: Vec<(u16, u16)> = Vec::new();
-                        let mut tounicode_pairs: Vec<(u16, char)> = Vec::new();
+                        let mut tounicode_pairs: Vec<(u16, String)> = Vec::new();
                         // TrueType predefined CMaps require an explicit CID → GID map.
                         let mut cid_to_gid: Vec<(u16, u16)> = Vec::new();
                         let cmap = match encoding {
@@ -1650,7 +1707,7 @@ impl DocumentBuilder {
                                 }
                             }
                             cid_width_entries.push((cid, w));
-                            tounicode_pairs.push((code, *ch));
+                            tounicode_pairs.push((code, ch.to_string()));
                             if matches!(encoding, CidEncoding::Predefined(_)) {
                                 cid_to_gid.push((cid, gid));
                             }
@@ -1661,6 +1718,30 @@ impl DocumentBuilder {
                                     vertical_glyph_metric(&face, ttf_parser::GlyphId(gid), to_milli)
                                 {
                                     w2_entries.push((cid, w1y, vx, vy));
+                                }
+                            }
+                        }
+                        // Also include GIDs and cluster-level `/ToUnicode`
+                        // mappings from shaped runs (GSUB ligatures, Arabic
+                        // contextual forms, etc. that have no direct `cmap` entry).
+                        for page_state in &self.pages {
+                            for item in &page_state.items {
+                                let PageItem::ShapedText {
+                                    glyphs, font_name, ..
+                                } = item
+                                else {
+                                    continue;
+                                };
+                                if font_name != name {
+                                    continue;
+                                }
+                                for g in glyphs {
+                                    keep_gids.insert(g.gid);
+                                    let code = composite_cid(&face, g.gid);
+                                    cid_width_entries.push((code, g.hmtx_width_milli));
+                                    if !g.unicode.is_empty() {
+                                        tounicode_pairs.push((code, g.unicode.clone()));
+                                    }
                                 }
                             }
                         }
@@ -1687,7 +1768,7 @@ impl DocumentBuilder {
                         // for CFF); fall back to the full font.
                         let subset = match program {
                             FontProgram::TrueType => {
-                                crate::subset::subset_truetype(&font.data, &used)
+                                crate::subset::subset_truetype_gids(&font.data, &keep_gids)
                             }
                             FontProgram::OpenTypeCff => {
                                 crate::cff::subset_cff(&font.data, &keep_gids)
@@ -1857,7 +1938,7 @@ impl DocumentBuilder {
                         let tounicode_num = obj_num;
                         obj_num += 1;
                         let tounicode_bytes =
-                            crate::tounicode::build_tounicode_cmap(&tounicode_pairs);
+                            crate::tounicode::build_tounicode_cmap_strings(&tounicode_pairs);
                         let mut tu_dict = PdfDict::new();
                         tu_dict.insert(
                             PdfName::new("Filter"),
@@ -2298,8 +2379,11 @@ impl DocumentBuilder {
     /// stable. Also drives subsetting (the kept GIDs) and `/W` / `/W2` width
     /// arrays. Returns, per font index, the glyph map plus a flag for vertical
     /// writing mode (so the content stream can apply the vertical `Tm` matrix).
-    fn build_composite_glyph_maps(&self) -> HashMap<u32, (HashMap<char, u16>, bool)> {
-        let mut out: HashMap<u32, (HashMap<char, u16>, bool)> = HashMap::new();
+    #[allow(clippy::type_complexity)]
+    fn build_composite_glyph_maps(
+        &self,
+    ) -> HashMap<u32, (HashMap<char, u16>, HashMap<u16, u16>, bool)> {
+        let mut out: HashMap<u32, (HashMap<char, u16>, HashMap<u16, u16>, bool)> = HashMap::new();
         for (idx, font) in self.embedded_fonts.iter().enumerate() {
             let EmbeddedKind::Composite {
                 encoding, vertical, ..
@@ -2308,7 +2392,7 @@ impl DocumentBuilder {
                 continue;
             };
             let marker = format!("\u{0}EMB{}", idx);
-            // Collect the characters used with this font on every page.
+            // Collect the characters and shaped GIDs used with this font on every page.
             let used: HashSet<char> = self
                 .pages
                 .iter()
@@ -2321,8 +2405,20 @@ impl DocumentBuilder {
                 })
                 .flatten()
                 .collect();
-            if used.is_empty() {
-                out.insert(idx as u32, (HashMap::new(), *vertical));
+            let shaped_gids: HashSet<u16> = self
+                .pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .filter_map(|item| match item {
+                    PageItem::ShapedText {
+                        glyphs, font_name, ..
+                    } if font_name == &marker => Some(glyphs.iter().map(|g| g.gid)),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if used.is_empty() && shaped_gids.is_empty() {
+                out.insert(idx as u32, (HashMap::new(), HashMap::new(), *vertical));
                 continue;
             }
             let Ok(face) = ttf_parser::Face::parse(&font.data, 0) else {
@@ -2348,7 +2444,11 @@ impl DocumentBuilder {
                 };
                 map.insert(ch, code);
             }
-            out.insert(idx as u32, (map, *vertical));
+            let mut gid_map: HashMap<u16, u16> = HashMap::with_capacity(shaped_gids.len());
+            for gid in shaped_gids {
+                gid_map.insert(gid, composite_cid(&face, gid));
+            }
+            out.insert(idx as u32, (map, gid_map, *vertical));
         }
         out
     }
@@ -2359,7 +2459,7 @@ impl DocumentBuilder {
         page_state: &PageState,
         image_counter: &mut usize,
         next_obj: &mut u32,
-        composite_glyph_maps: &HashMap<u32, (HashMap<char, u16>, bool)>,
+        composite_glyph_maps: &HashMap<u32, (HashMap<char, u16>, HashMap<u16, u16>, bool)>,
     ) -> Result<(
         Vec<u8>,
         Vec<String>,
@@ -2424,7 +2524,7 @@ impl DocumentBuilder {
                         .strip_prefix("\u{0}EMB")
                         .and_then(|s| s.parse::<u32>().ok())
                         .and_then(|idx| composite_glyph_maps.get(&idx));
-                    if let Some((gmap, _vertical)) = composite {
+                    if let Some((gmap, _gid_map, _vertical)) = composite {
                         // WMode already selects the advance axis. Keep glyphs
                         // upright in both horizontal and vertical writing.
                         ops.extend_from_slice(format!("1 0 0 1 {} {} Tm\n", x, y).as_bytes());
@@ -2440,6 +2540,86 @@ impl DocumentBuilder {
                         escape_text(text, &mut ops);
                         ops.extend_from_slice(b") Tj\n");
                     }
+
+                    if tag.is_some() {
+                        ops.extend_from_slice(b"EMC\n");
+                    }
+                }
+                PageItem::ShapedText {
+                    glyphs,
+                    font_name,
+                    size,
+                    color,
+                    tag,
+                } => {
+                    if glyphs.is_empty() {
+                        continue;
+                    }
+                    let font_idx = if let Some(&idx) = used_fonts.get(font_name) {
+                        idx
+                    } else {
+                        let idx = used_fonts.len() + 1;
+                        used_fonts.insert(font_name.clone(), idx);
+                        font_names.push(font_name.clone());
+                        idx
+                    };
+
+                    if let Some(spec) = tag {
+                        let mcid = next_mcid;
+                        next_mcid += 1;
+                        tagged.push((mcid, spec.clone()));
+                        write_bdc(&mut ops, spec.role.as_str(), mcid)?;
+                    }
+
+                    let r = color.0.clamp(0.0, 1.0);
+                    let g = color.1.clamp(0.0, 1.0);
+                    let b = color.2.clamp(0.0, 1.0);
+                    ops.extend_from_slice(format!("{} {} {} rg\n", r, g, b).as_bytes());
+                    ops.extend_from_slice(format!("/F{} {} Tf\n", font_idx, size).as_bytes());
+
+                    let gid_map = font_name
+                        .strip_prefix("\u{0}EMB")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .and_then(|idx| composite_glyph_maps.get(&idx))
+                        .map(|(_, gid_map, _)| gid_map);
+
+                    let first = &glyphs[0];
+                    let first_code = gid_map
+                        .and_then(|m| m.get(&first.gid).copied())
+                        .unwrap_or(first.gid);
+                    ops.extend_from_slice(
+                        format!("1 0 0 1 {} {} Tm\n[<{first_code:04X}", first.x, first.y)
+                            .as_bytes(),
+                    );
+                    let mut cur_y = first.y;
+                    let mut cursor_x = first.x + first.hmtx_width_milli as f64 / 1000.0 * size;
+
+                    for glyph in &glyphs[1..] {
+                        let code = gid_map
+                            .and_then(|m| m.get(&glyph.gid).copied())
+                            .unwrap_or(glyph.gid);
+                        if (glyph.y - cur_y).abs() <= 1e-4 {
+                            let shift_pt = glyph.x - cursor_x;
+                            let tj_adj = -(shift_pt / size * 1000.0);
+                            if tj_adj.abs() < 0.05 {
+                                ops.extend_from_slice(format!("{code:04X}").as_bytes());
+                            } else {
+                                let rounded = (tj_adj * 100.0).round() / 100.0;
+                                ops.extend_from_slice(
+                                    format!("> {rounded} <{code:04X}").as_bytes(),
+                                );
+                            }
+                            cursor_x = glyph.x + glyph.hmtx_width_milli as f64 / 1000.0 * size;
+                        } else {
+                            ops.extend_from_slice(
+                                format!(">] TJ\n1 0 0 1 {} {} Tm\n[<{code:04X}", glyph.x, glyph.y)
+                                    .as_bytes(),
+                            );
+                            cur_y = glyph.y;
+                            cursor_x = glyph.x + glyph.hmtx_width_milli as f64 / 1000.0 * size;
+                        }
+                    }
+                    ops.extend_from_slice(b">] TJ\n");
 
                     if tag.is_some() {
                         ops.extend_from_slice(b"EMC\n");

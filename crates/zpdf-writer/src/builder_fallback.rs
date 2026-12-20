@@ -1,9 +1,41 @@
 //! Multilingual scalar authoring through the same coverage provider as rendering.
 
-use super::{DocumentBuilder, EmbeddedFontHandle, PageHandle};
+use super::{DocumentBuilder, EmbeddedFontHandle, PageHandle, ShapedGlyph};
 use zpdf_core::{Error, Result};
 use zpdf_font::system::SubstituteHints;
 use zpdf_font::{FontCharacter, FontProvider};
+
+/// Paragraph base direction for BiDi reordering in
+/// [`DocumentBuilder::add_shaped_text_with_fonts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextDirection {
+    /// Infer paragraph direction from the first strong BiDi character (UAX #9).
+    #[default]
+    Auto,
+    /// Force left-to-right base paragraph direction.
+    Ltr,
+    /// Force right-to-left base paragraph direction.
+    Rtl,
+}
+
+/// Options controlling OpenType shaping and BiDi layout in
+/// [`DocumentBuilder::add_shaped_text_with_fonts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShapedTextOptions {
+    /// Base paragraph direction for Unicode BiDi (UAX #9) reordering.
+    pub direction: TextDirection,
+}
+
+fn is_variation_selector(ch: char) -> bool {
+    matches!(ch as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
+}
+
+fn is_ignorable_shaping_control(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x061C | 0x200C | 0x200D | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+    )
+}
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Io(std::io::Error::new(
@@ -137,6 +169,309 @@ impl DocumentBuilder {
         }
         Ok(())
     }
+
+    /// Write horizontal multilingual text with Unicode BiDi reordering
+    /// (`unicode-bidi`), provider-based per-character font selection, OpenType
+    /// shaping (`rustybuzz`: kerning, ligatures, mark positioning, and complex
+    /// script shaping for Arabic, Hebrew, Indic, and Thai), and cluster-level
+    /// `/ToUnicode` mappings so ligatures extract back to all source scalars.
+    ///
+    /// Returns the total horizontal advance width in PDF points. Existing page
+    /// content and embedded fonts are left unmodified if any character has no
+    /// registered font or if layout overflows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_shaped_text_with_fonts(
+        &mut self,
+        page: PageHandle,
+        text: &str,
+        x: f64,
+        y: f64,
+        provider: &FontProvider,
+        hints: SubstituteHints,
+        size: f64,
+        color: (f64, f64, f64),
+        options: ShapedTextOptions,
+    ) -> Result<f64> {
+        if page.0 as usize >= self.pages.len()
+            || ![x, y, size, color.0, color.1, color.2]
+                .into_iter()
+                .all(f64::is_finite)
+            || size <= 0.0
+        {
+            return Err(invalid("invalid page, position, color or font size"));
+        }
+        if text.is_empty() {
+            return Ok(0.0);
+        }
+
+        let base_level = match options.direction {
+            TextDirection::Auto => None,
+            TextDirection::Ltr => Some(unicode_bidi::Level::ltr()),
+            TextDirection::Rtl => Some(unicode_bidi::Level::rtl()),
+        };
+        let bidi = unicode_bidi::BidiInfo::new(text, base_level);
+
+        struct VisualFontRun {
+            font_data: std::sync::Arc<[u8]>,
+            face_index: u32,
+            text: String,
+            is_rtl: bool,
+        }
+
+        let mut visual_font_runs: Vec<VisualFontRun> = Vec::new();
+        for para in &bidi.paragraphs {
+            let (levels, visual_runs) = bidi.visual_runs(para, para.range.clone());
+            for run_range in visual_runs {
+                if run_range.is_empty() {
+                    continue;
+                }
+                let is_rtl = levels[run_range.start].is_rtl();
+                let run_slice = &text[run_range];
+
+                // Split this BiDi run into contiguous font sub-runs in logical
+                // order, keeping variation selectors and BiDi/joiner controls
+                // attached to their neighboring font run.
+                let mut sub_runs: Vec<VisualFontRun> = Vec::new();
+                let mut pending_controls = String::new();
+                let mut chars = run_slice.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if is_ignorable_shaping_control(ch) {
+                        if let Some(last) = sub_runs.last_mut() {
+                            last.text.push(ch);
+                        } else {
+                            pending_controls.push(ch);
+                        }
+                        continue;
+                    }
+                    if is_variation_selector(ch) {
+                        return Err(invalid(format!(
+                            "unpaired variation selector U+{:04X}",
+                            ch as u32
+                        )));
+                    }
+                    let vs = chars.peek().copied().filter(|&c| is_variation_selector(c));
+                    if vs.is_some() {
+                        chars.next();
+                    }
+                    let glyph = provider
+                        .resolve_character(
+                            FontCharacter {
+                                character: ch,
+                                variation_selector: vs,
+                            },
+                            hints,
+                        )
+                        .or_else(|| {
+                            vs.and_then(|_| {
+                                provider.resolve_character(
+                                    FontCharacter {
+                                        character: ch,
+                                        variation_selector: None,
+                                    },
+                                    hints,
+                                )
+                            })
+                        })
+                        .ok_or_else(|| {
+                            invalid(format!("no registered font covers U+{:04X}", ch as u32))
+                        })?;
+
+                    let same_as_last = sub_runs.last().is_some_and(|last| {
+                        last.face_index == glyph.font.face_index
+                            && (std::sync::Arc::ptr_eq(&last.font_data, &glyph.font.data)
+                                || last.font_data.as_ref() == glyph.font.data.as_ref())
+                    });
+                    if same_as_last {
+                        let last = sub_runs.last_mut().expect("checked non-empty");
+                        last.text.push(ch);
+                        if let Some(vs) = vs {
+                            last.text.push(vs);
+                        }
+                    } else {
+                        let mut sub_text = String::new();
+                        if !pending_controls.is_empty() {
+                            sub_text.push_str(&pending_controls);
+                            pending_controls.clear();
+                        }
+                        sub_text.push(ch);
+                        if let Some(vs) = vs {
+                            sub_text.push(vs);
+                        }
+                        sub_runs.push(VisualFontRun {
+                            font_data: std::sync::Arc::clone(&glyph.font.data),
+                            face_index: glyph.font.face_index,
+                            text: sub_text,
+                            is_rtl,
+                        });
+                    }
+                }
+                if !pending_controls.is_empty() {
+                    if let Some(last) = sub_runs.last_mut() {
+                        last.text.push_str(&pending_controls);
+                    }
+                }
+                // Within an RTL BiDi run, logical sub-runs [A, B] sit visually
+                // left-to-right as [B, A].
+                if is_rtl {
+                    sub_runs.reverse();
+                }
+                visual_font_runs.extend(sub_runs);
+            }
+        }
+
+        if visual_font_runs.is_empty() {
+            return Ok(0.0);
+        }
+
+        type ShapedRuns = Vec<(EmbeddedFontHandle, Vec<ShapedGlyph>)>;
+        let start_fonts = self.embedded_fonts.len();
+        let start_faces = self.provider_faces.len();
+        let shaped_result = (|| -> Result<(ShapedRuns, f64)> {
+            let mut pen_x = x;
+            let mut pen_y = y;
+            let mut embedded_runs: Vec<(EmbeddedFontHandle, Vec<ShapedGlyph>)> = Vec::new();
+
+            for run in &visual_font_runs {
+                let ttf_face = ttf_parser::Face::parse(&run.font_data, run.face_index)
+                    .map_err(|error| invalid(format!("invalid selected font: {error}")))?;
+                let rb_face = rustybuzz::Face::from_slice(&run.font_data, run.face_index)
+                    .ok_or_else(|| invalid("cannot create rustybuzz face from font data"))?;
+                let upem = f64::from(ttf_face.units_per_em());
+                if !upem.is_finite() || upem <= 0.0 {
+                    return Err(invalid("selected font has invalid units_per_em"));
+                }
+                let scale = size / upem;
+                let to_milli = 1000.0 / upem;
+
+                let mut buffer = rustybuzz::UnicodeBuffer::new();
+                buffer.push_str(&run.text);
+                buffer.set_direction(if run.is_rtl {
+                    rustybuzz::Direction::RightToLeft
+                } else {
+                    rustybuzz::Direction::LeftToRight
+                });
+                let output = rustybuzz::shape(&rb_face, &[], buffer);
+                let infos = output.glyph_infos();
+                let positions = output.glyph_positions();
+                let cluster_texts = extract_cluster_texts(&run.text, infos, run.is_rtl);
+
+                let handle = if let Some((_, _, handle)) =
+                    self.provider_faces.iter().find(|(bytes, index, _)| {
+                        *index == run.face_index
+                            && (std::sync::Arc::ptr_eq(bytes, &run.font_data)
+                                || bytes.as_ref() == run.font_data.as_ref())
+                    }) {
+                    *handle
+                } else {
+                    let handle = self.embed_composite_font_face(&run.font_data, run.face_index)?;
+                    self.provider_faces.push((
+                        std::sync::Arc::clone(&run.font_data),
+                        run.face_index,
+                        handle,
+                    ));
+                    handle
+                };
+
+                let mut glyphs = Vec::with_capacity(infos.len());
+                for ((info, pos), unicode) in infos.iter().zip(positions.iter()).zip(cluster_texts)
+                {
+                    let gid = u16::try_from(info.glyph_id)
+                        .map_err(|_| invalid("shaped glyph ID exceeds 16-bit PDF CID range"))?;
+                    let gx = pen_x + f64::from(pos.x_offset) * scale;
+                    let gy = pen_y + f64::from(pos.y_offset) * scale;
+                    pen_x += f64::from(pos.x_advance) * scale;
+                    pen_y += f64::from(pos.y_advance) * scale;
+                    if !(gx.is_finite() && gy.is_finite() && pen_x.is_finite() && pen_y.is_finite())
+                    {
+                        return Err(invalid("shaped text position overflow"));
+                    }
+                    let hmtx_width_milli = ttf_face
+                        .glyph_hor_advance(ttf_parser::GlyphId(gid))
+                        .map(|w| (f64::from(w) * to_milli).round().max(0.0) as u16)
+                        .unwrap_or(1000);
+                    glyphs.push(ShapedGlyph {
+                        gid,
+                        x: gx,
+                        y: gy,
+                        hmtx_width_milli,
+                        unicode,
+                    });
+                }
+
+                if !glyphs.is_empty() {
+                    if let Some((_, existing)) =
+                        embedded_runs.last_mut().filter(|(h, _)| *h == handle)
+                    {
+                        existing.extend(glyphs);
+                    } else {
+                        embedded_runs.push((handle, glyphs));
+                    }
+                }
+            }
+
+            Ok((embedded_runs, pen_x - x))
+        })();
+
+        let (embedded_runs, total_advance) = match shaped_result {
+            Ok(result) => result,
+            Err(error) => {
+                self.embedded_fonts.truncate(start_fonts);
+                self.provider_faces.truncate(start_faces);
+                return Err(error);
+            }
+        };
+
+        for (font, glyphs) in embedded_runs {
+            self.push_shaped_text_run(page, font, glyphs, size, color)?;
+        }
+        Ok(total_advance)
+    }
+}
+
+/// Extract per-glyph source Unicode cluster strings from `rustybuzz` glyph
+/// infos. For multi-glyph clusters, only the first glyph receives the cluster's
+/// Unicode text so `/ToUnicode` does not duplicate characters.
+fn extract_cluster_texts(text: &str, infos: &[rustybuzz::GlyphInfo], is_rtl: bool) -> Vec<String> {
+    let mut out = vec![String::new(); infos.len()];
+    if infos.is_empty() {
+        return out;
+    }
+    if !is_rtl {
+        for i in 0..infos.len() {
+            let start = infos[i].cluster as usize;
+            if i > 0 && infos[i - 1].cluster as usize == start {
+                continue;
+            }
+            let end = infos[i + 1..]
+                .iter()
+                .map(|g| g.cluster as usize)
+                .find(|&c| c > start)
+                .unwrap_or(text.len());
+            if let Some(slice) = text.get(start..end) {
+                out[i] = slice
+                    .chars()
+                    .filter(|&c| !is_ignorable_shaping_control(c))
+                    .collect();
+            }
+        }
+    } else {
+        let mut prev_end = text.len();
+        for i in 0..infos.len() {
+            let start = infos[i].cluster as usize;
+            if i > 0 && infos[i - 1].cluster as usize == start {
+                continue;
+            }
+            let end = prev_end.max(start).min(text.len());
+            if let Some(slice) = text.get(start..end) {
+                out[i] = slice
+                    .chars()
+                    .filter(|&c| !is_ignorable_shaping_control(c))
+                    .collect();
+            }
+            prev_end = start;
+        }
+    }
+    out
 }
 
 fn standalone_face(bytes: &[u8], face_index: u32) -> Result<Vec<u8>> {

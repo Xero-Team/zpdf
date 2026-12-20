@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Writer
+
+- **OpenType text shaping and Unicode BiDi layout (`zpdf-writer`, #184):**
+  - Added pure-Rust `rustybuzz` (`0.20`) and `unicode-bidi` (`0.3`)
+    dependencies and the additive `DocumentBuilder::add_shaped_text_with_fonts`
+    API (with `ShapedTextOptions` and `TextDirection::{Auto, Ltr, Rtl}`),
+    preserving `DocumentBuilder::add_text_with_fonts` unchanged for scalar
+    layout compatibility.
+  - Performs Unicode BiDi (UAX #9) visual run reordering, provider-based
+    per-character font run splitting (including variation selectors and
+    joiner/BiDi controls), and OpenType GSUB/GPOS shaping (kerning via `TJ`,
+    vertical mark offsets via `Tm`, ligatures, and Arabic/Hebrew/Indic/Thai
+    shaping).
+  - Emits cluster-level `/ToUnicode` mappings (mapping multi-character
+    ligatures like `fi` or Arabic lam-alef back to all source Unicode scalars)
+    and retains shaped GSUB glyph IDs during TrueType subsetting.
+
 ## 0.24.0 — Native gradients, full shading & transfer support, non-uniform strokes, and CPU/JBIG2/WASM speedups
 
 Released 2026-12-20.
