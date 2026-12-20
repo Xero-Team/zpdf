@@ -2,33 +2,18 @@
 
 ## Unreleased
 
+## 0.24.0 — Native gradients, full shading & transfer support, non-uniform strokes, and CPU/JBIG2/WASM speedups
+
+Released 2026-12-20.
+
 ### Compatibility
 
-- **Additive:** `zpdf_image::decode_image_xobject_resolved_with_limits_and_target_resolution`
-  accepts an optional `(u32, u32)` device-pixel target resolution hint for
-  `JPXDecode` wavelet level skipping without changing existing decode signatures.
-  `decode_image_xobject_for_draw` also reports native dimensions and
-  `FootprintScan::is_reduced()` indicates whether decoding used fewer samples. (#169)
-- **Breaking:** exhaustive `zpdf_display_list::PositionedGlyph` struct literals
-  must add `x_scale: 1.0` or use `..PositionedGlyph::default()`. `Default`
-  initializes `x_scale` to `1.0`, and `PositionedGlyph::effective_x_scale()`
-  normalizes non-positive/non-finite values to `1.0`. Struct size changes from
-  20 to 24 bytes. (#159)
-- **Breaking:** constructors of `zpdf_pptx_export::SlideElement::TextBox`
-  must set `fit_to_ink: false` for ordinary auto-fitting text. Exhaustive
-  patterns must include the new field or use `..`. (#159)
-- Exhaustive matches on `zpdf_content::shading::ShadingKind` must handle
-  the new `Function` variant for Type 1 shadings. (#161)
-- **Breaking (`zpdf-content`, pre-1.0):** `shading::ShadingDef` adds
-  `gradient: Option<Arc<GradientPaint>>` for shared, prepared sRGB stops
-  and geometry. `zpdf_display_list::Paint` adds
-  `Paint::Gradient(Arc<GradientPaint>)`, and `zpdf_pptx_export::SlideElement`
-  adds the `GradientFill` wrapper variant. (#164)
-- **Breaking (`zpdf-content`, pre-1.0):** `shading::ShadingDef` adds
-  `background: Option<[f32; 3]>` and `shading::ShadingKind::Mesh` adds
-  `parametric: Option<MeshParametricEval>`. Replace `MeshVertex { rgb, .. }`
-  with `MeshVertex { color: MeshColor::Rgb(rgb), .. }` for Gouraud colours
-  or use `MeshColor::Parameter(t)` for a decoded `f64` input. (#162)
+- **Breaking (`zpdf-display-list`, pre-1.0):** exhaustive
+  `zpdf_display_list::PositionedGlyph` struct literals must add `x_scale: 1.0`
+  or use `..PositionedGlyph::default()`. `Default` initializes `x_scale` to
+  `1.0`, and `PositionedGlyph::effective_x_scale()` normalizes
+  non-positive/non-finite values to `1.0`. Struct size changes from 20 to 24
+  bytes. (#159)
 - **Breaking (`zpdf-display-list`, pre-1.0):** `StrokeStyle` adds a public
   `transform: Option<[f32; 4]>` field (defaulting to `None` in
   `StrokeStyle::default()`) to carry the normalized 2×2 linear part of a
@@ -36,9 +21,71 @@
   `StrokeStyle::linear_transform`, `StrokeStyle::page_space_width_bound`,
   `StrokeStyle::transformed`). Exhaustive struct literals must add
   `transform: None` or `..Default::default()`. (#165)
+- **Breaking (`zpdf-display-list`, `zpdf-content`, `zpdf-pptx-export`, pre-1.0):**
+  `zpdf_display_list::Paint` adds `Paint::Gradient(Arc<GradientPaint>)`,
+  `zpdf_content::shading::ShadingDef` adds
+  `gradient: Option<Arc<GradientPaint>>` for shared, prepared sRGB stops and
+  geometry, and `zpdf_pptx_export::SlideElement` adds the `GradientFill`
+  wrapper variant. (#164)
+- **Breaking (`zpdf-content`, pre-1.0):** exhaustive matches on
+  `zpdf_content::shading::ShadingKind` must handle the new `Function` variant
+  for Type 1 shadings. (#161)
+- **Breaking (`zpdf-content`, pre-1.0):** `shading::ShadingDef` adds
+  `background: Option<[f32; 3]>` and `shading::ShadingKind::Mesh` adds
+  `parametric: Option<MeshParametricEval>`. Replace `MeshVertex { rgb, .. }`
+  with `MeshVertex { color: MeshColor::Rgb(rgb), .. }` for Gouraud colours
+  or use `MeshColor::Parameter(t)` for a decoded `f64` input. (#162)
+- **Breaking (`zpdf-pptx-export`, pre-1.0):** constructors of
+  `zpdf_pptx_export::SlideElement::TextBox` must set `fit_to_ink: false` for
+  ordinary auto-fitting text. Exhaustive patterns must include the new field or
+  use `..`. (#159)
+- **Additive APIs (non-breaking):**
+  - `zpdf::PageInterpretOptions` (`#[non_exhaustive]`) adds
+    `shading_scale: Option<f32>` (#163) and `mask_upsample_scale: Option<f32>`
+    (#170), paired with `ContentInterpreter::with_shading_scale` and
+    `ContentInterpreter::with_mask_upsample_scale`.
+  - `zpdf_image::decode_image_xobject_resolved_with_limits_and_target_resolution`
+    accepts an optional `(u32, u32)` device-pixel target resolution hint for
+    `JPXDecode` wavelet level skipping without changing existing decode
+    signatures; `decode_image_xobject_for_draw` also reports native dimensions
+    and `FootprintScan::is_reduced()` indicates whether decoding used fewer
+    samples. (#169)
+  - `zpdf_image` adds `apply_smask_image_with_max_size`,
+    `apply_smask_image_with_matte_and_max_size`,
+    `apply_stencil_mask_with_limits_and_max_size`, and `MaskUpsampleCap` while
+    preserving existing mask helper signatures. (#170)
+  - `zpdf_render_cpu::CpuRenderer` adds `with_aliasing_threshold(Option<u8>)`
+    and `aliasing_threshold()`. (#182)
+  - `zpdf_writer` adds `DocumentMetadata` and `DocumentBuilder` `/Info`
+    metadata accessors/setters. (#202)
 
-### Content & Shading (`zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
+### Content, shading, and graphics state (`zpdf-content`, `zpdf-document`, `zpdf-color`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
 
+- Support function-based (Type 1) shadings per ISO 32000-1 §8.7.4.5.2 (both
+  via `sh` and `PatternType 2` shading patterns, as well as Type 3 glyph
+  streams). Samples 2-input PDF functions (single n-output function or array of
+  n 1-output functions) over `/Domain` mapped through `/Matrix` and the active
+  CTM/pattern matrix into the shading raster. Outside `/Domain`, shading
+  patterns use their optional `/Background` and direct `sh` leaves the page
+  unchanged. The foreground uses its own sample grid within the configured
+  image pixel and function evaluation limits. Pattern strokes use stroking
+  opacity. Type 3 glyphs retain stream-backed tint transforms, including
+  stitching functions, for standalone replay. Separation and
+  DeviceN spaces with only `/None` colorants produce no marks. (#161)
+  - Count cached tint tables against the page content budget, keep patterned
+    text visible with a solid fill when the raster cannot be stored, and resolve
+    indirect numeric arrays in sampled and calculator functions. (#217, #234)
+- Interpolate the scalar `/Function` parameter `t` across mesh shadings
+  (Types 4–7) and evaluate `/Function` per rasterized pixel (with a per-row
+  cache) instead of pre-resolving vertex RGBs, preserving intermediate colours
+  for stitching and non-linear functions per ISO 32000-1 §8.7.4.5.5–§8.7.4.5.8.
+  Scale expensive meshes to fit the evaluation budget. (#162)
+- Honour shading dictionary `/Background` when painted as a `PatternType 2`
+  shading pattern (while keeping `sh` unaffected per ISO 32000-1 Table 78 Note
+  1). For Types 2–7, apply `/BBox` as an antialiased vector clip to the
+  shading layer, leaving the background visible outside the box. Apply the
+  outer shape coverage and fill or stroke opacity once to the composed
+  pattern. (#162)
 - Size shading rasters (`sh` and `PatternType 2` shading patterns, ISO 32000-1
   §8.7.4) from the target render scale via `ContentInterpreter::with_shading_scale`
   and `PageInterpretOptions::shading_scale`, wired through `zpdf-cli`, `zpdf-wasm`,
@@ -62,87 +109,72 @@
     during rasterization and reduces mesh resolution when needed to fit
     the fixed scan budget. The separate overlap limit still applies on all
     targets including WebAssembly.
+- Apply ExtGState `/TR` and `/TR2` transfer functions (ISO 32000-1 §10.5,
+  Table 58) at paint time to solid fills/strokes, text, shadings, tiling
+  patterns, and images. (#167)
+  - Supports `/Identity`, `/Default` (on `/TR2`, which takes precedence over
+    `/TR` when both are present), single 1-in functions, and 4-element
+    per-channel function arrays. Indirect graphics states and inline entries
+    referencing a transfer function reuse 256-entry RGB lookup tables within
+    the page content cache budget. Page diagnostics identify function streams
+    that failed to decode or exceeded the configured limit.
+  - Preserves premultiplied alpha invariants on transparent pixels, keeps
+    overprint colorants and output intents unchanged, and reuses image sources
+    and Type 3 bitmaps only with matching transfers. Type 3 text replacement
+    checks the final painted color.
+  - Changing the page transfer reuses the same soft mask while colored tiling
+    patterns keep separate cells for different transfers.
+- Parse integers and reals directly from bytes in
+  `ContentTokenizer::read_number` without UTF-8 conversion or `str::parse`
+  (accumulating `i64` directly with `f64` overflow fallback, using an exact
+  0-ULP IEEE-754 `f64` fast path for up to 15 significant digits and 22
+  fractional digits, and preserving lenient mid-number minus handling). (#176)
+- Validate candidate `EI` terminators for filtered inline images in
+  `ContentTokenizer::scan_for_ei` with a bounded content-operator and
+  non-ASCII binary look-ahead so payloads containing ` EI ` no longer truncate
+  the inline image prematurely. When the outermost filter is ASCIIHex or
+  ASCII85, honor its end marker followed by `EI` even if the next operator
+  is unknown. Keep intervening `EI` tokens inside long literal strings
+  from hiding subsequent text and images. Limit token and binary probes to
+  4 KiB and 64 KiB, respectively. Preserve enclosing `BX`/`EX` sections and
+  avoid parsing another image while checking a candidate. (#178)
+- Move hot per-operator, per-image, per-font, and per-page indirect object
+  lookups from `PdfFile::resolve` to `PdfFile::resolve_shared` to avoid
+  deep-cloning cached dictionaries, arrays, and streams (including ICC profile
+  streams, soft-mask `/G` groups, annotation `/AP` streams, pattern streams,
+  marked-content `/Properties` and `/OC` dicts, page `/Contents` and
+  `/Resources` subdictionaries, and font/encoding descriptors). (#177)
 
-### Content and rendering (`zpdf-content`)
+### Rendering and export (`zpdf-display-list`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`, `zpdf-cli`)
 
-- Support function-based (Type 1) shadings per ISO 32000-1 §8.7.4.5.2 (both
-  via `sh` and `PatternType 2` shading patterns, as well as Type 3 glyph
-  streams). Samples 2-input PDF functions (single n-output function or array of
-  n 1-output functions) over `/Domain` mapped through `/Matrix` and the active
-  CTM/pattern matrix into the shading raster. Outside `/Domain`, shading
-  patterns use their optional `/Background` and direct `sh` leaves the page
-  unchanged. The foreground uses its own sample grid within the configured
-  image pixel and function evaluation limits. Pattern strokes use stroking
-  opacity. Type 3 glyphs retain stream-backed tint transforms, including
-  stitching functions, for standalone replay. Separation and
-  DeviceN spaces with only `/None` colorants produce no marks. (#161)
-  - Count cached tint tables against the page content budget, keep patterned
-    text visible with a solid fill when the raster cannot be stored, and resolve
-    indirect numeric arrays in sampled and calculator functions. (#217)
-- Interpolate the scalar `/Function` parameter `t` across mesh shadings
-  (Types 4–7) and evaluate `/Function` per rasterized pixel (with a per-row
-  cache) instead of pre-resolving vertex RGBs, preserving intermediate colours
-  for stitching and non-linear functions per ISO 32000-1 §8.7.4.5.5–§8.7.4.5.8.
-  Scale expensive meshes to fit the evaluation budget. (#162)
-- Honour shading dictionary `/Background` when painted as a `PatternType 2`
-  shading pattern (while keeping `sh` unaffected per ISO 32000-1 Table 78 Note
-  1). For Types 2–7, apply `/BBox` as an antialiased vector clip to the
-  shading layer, leaving the background visible outside the box. Apply the
-  outer shape coverage and fill or stroke opacity once to the composed
-  pattern. (#162)
-
-### Images (`zpdf-image`, `zpdf-content`)
-
-- Decode JPEG 2000 (`JPXDecode`, ISO 32000-1 §7.4.9) images at reduced
-  resolution for small draws by passing the draw's device-pixel footprint into
-  `hayro-jpeg2000`'s `DecodeSettings::target_resolution` when
-  `ContentInterpreter::with_image_downscale` is active. (#169)
-  - Checks the native codestream against `max_image_pixels` before choosing
-    a wavelet level. Strict decoding continues to reject truncated streams.
-  - Keeps full resolution for JP2 `pclr` palettes, PDF `/Indexed` images,
-    Separation and DeviceN tints, external masks and embedded alpha
-    (`/SMaskInData 1` or `2`). Retries strict native decoding if a tile
-    offers fewer wavelet levels than the main header specifies.
-  - Caches a reduced image by its requested footprint, charges the actual
-    buffer size and preserves the first copy when a larger draw requires
-    a second, full-resolution decode. The copy can still serve nearby
-    sizes if the full source does not fit in the cache.
-
-### Fonts and rendering (`zpdf-display-list`, `zpdf-font`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
-
-- Stretch substituted non-embedded glyphs horizontally to match declared PDF
-  `/Widths` (and `/W` / `/DW` / Standard-14 metrics) instead of leaving each
-  glyph at its substitute face's native outline width. (#159)
-  - Add `PositionedGlyph::x_scale` (`f32`) and `effective_x_scale()`,
-    `LoadedFont::substitute_advance_lookup()`,
-    `LoadedFont::native_glyph_advance_em()`, and
-    `zpdf_font::substitute_width_scale()`.
-  - Compute `x_scale = pdf_advance_em / native_advance_em` in
-    `ContentInterpreter` for substituted primary fonts and draw-time
-    `FontProvider` fallback faces (horizontal writing mode only; embedded and
-    Type 3 fonts remain unstretched at `1.0`), and apply it to text clipping
-    and stroked text (`build_glyph_clip_path`).
-  - Resolve synthesized Standard 14 metrics by glyph name after applying
-    `/Encoding` and `/Differences`. Reuse one advance lookup per drawing
-    font within a show, including alternating fallback faces.
-  - Honour `PositionedGlyph::effective_x_scale()` consistently across CPU
-    rendering, wgpu GPU rendering (including independent x/y glyph atlas keys),
-    SVG export, and PPTX export. PPTX keeps uniformly scaled text editable
-    with a rectangular text warp where possible and rasterizes mixed scales
-    and clipped artwork using the scaled outlines.
-
-### Fonts and WASM (`zpdf-font`, `zpdf-wasm`)
-
-- Shrink CJK CMap data linked into `zpdf-wasm` and native binaries. (#181)
-  - Compress Adobe mapping pages and multi-character text separately at
-    build time with `flate2` and inflate each on first use.
-  - Preserve all six codecs' double-byte results for manually configured
-    `CidCMap::legacy` with compact exceptions to the shared Adobe data.
-    Named CMaps keep Adobe mappings. The original public codec tables remain
-    available to direct callers without adding their full size to WASM.
-
-### Performance (`zpdf-render-cpu`)
-
+- Represent eligible axial (Type 2) and nested/concentric radial (Type 3)
+  shadings as native `Paint::Gradient(Arc<GradientPaint>)` commands instead of
+  per-pixel CPU-evaluated shading rasters when `/Extend` covers the painted
+  region (honoring stitching breakpoints, discontinuities, and 0.01 per-channel
+  sRGB stop tolerance modeled after `hayro-interpret`'s `gradient.rs`, while
+  falling back to DPI-aware rasterization for exposed non-extended regions,
+  non-nested radial cones, Type 1, mesh shadings and active transfer
+  functions that must be applied after interpolation). (#164)
+  - `zpdf-color`: add `PdfFunction::stitching_bounds()`.
+  - `zpdf-render-cpu`: render via `tiny_skia::LinearGradient` and two-circle
+    `tiny_skia::RadialGradient`.
+  - `zpdf-render-wgpu`: support `Paint::Gradient` fills and strokes without
+    parser dependencies.
+  - `zpdf-svg-export`: emit deduplicated native `<linearGradient>` /
+    `<radialGradient>` elements in `<defs>` (matching CPU via `resvg`).
+  - `zpdf-pptx-export`: emit native editable DrawingML `<a:gradFill>` for
+    linear gradients on shapes (preserving arbitrary affine transforms) and
+    flatten radial/stroke/clipped gradients cleanly.
+- Preserve directional stroke widths, caps, joins, and dash lengths under
+  non-uniform (anisotropic or sheared) CTMs per ISO 32000-1 §8.4.3.2 /
+  §8.4.3.6 / §8.5.3.2 instead of collapsing the CTM to an averaged scalar.
+  `ContentInterpreter::stroke_style` attaches the normalized 2×2 linear CTM on
+  `StrokeStyle::transform` for non-uniform transforms (leaving uniform
+  similarity CTMs as `None`), and CPU, wgpu, SVG (matrix-transformed stroke
+  with `vector-effect` off and page-space clips/tiling masks preserved), and
+  PPTX (editable freeform geometry for standalone solid strokes, raster
+  fallback for clipped or composited artwork) backends expand strokes and dashes in
+  pre-transform user space before mapping to device space. (#165)
 - Elide associative `Normal` transparency groups and bound retained offscreen
   blend surfaces to their device-space content extent in `CpuRenderer`
   (`render_display_list`, soft-mask rasterization, and tiling cell rendering).
@@ -166,52 +198,65 @@
     pool. Retain at most one band of incompatible mask sizes.
   - Evict incompatible idle surfaces in FIFO order before a new blend-group
     allocation so slightly different near-page-sized crops cannot accumulate.
-
-### Rendering and content (`zpdf-display-list`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
-
-- Preserve directional stroke widths, caps, joins, and dash lengths under
-  non-uniform (anisotropic or sheared) CTMs per ISO 32000-1 §8.4.3.2 /
-  §8.4.3.6 / §8.5.3.2 instead of collapsing the CTM to an averaged scalar.
-  `ContentInterpreter::stroke_style` attaches the normalized 2×2 linear CTM on
-  `StrokeStyle::transform` for non-uniform transforms (leaving uniform
-  similarity CTMs as `None`), and CPU, wgpu, SVG (matrix-transformed stroke
-  with `vector-effect` off and page-space clips/tiling masks preserved), and
-  PPTX (editable freeform geometry for standalone solid strokes, raster
-  fallback for clipped or composited artwork) backends expand strokes and dashes in
-  pre-transform user space before mapping to device space. (#165)
-
-### Native gradient paints (`zpdf-color`, `zpdf-display-list`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
-
-- Represent eligible axial (Type 2) and nested/concentric radial (Type 3)
-  shadings as native `Paint::Gradient(Arc<GradientPaint>)` commands instead of
-  per-pixel CPU-evaluated shading rasters when `/Extend` covers the painted
-  region (honoring stitching breakpoints, discontinuities, and 0.01 per-channel
-  sRGB stop tolerance modeled after `hayro-interpret`'s `gradient.rs`, while
-  falling back to DPI-aware rasterization for exposed non-extended regions,
-  non-nested radial cones, Type 1, mesh shadings and active transfer
-  functions that must be applied after interpolation). (#164)
-  - `zpdf-color`: add `PdfFunction::stitching_bounds()`.
-  - `zpdf-render-cpu`: render via `tiny_skia::LinearGradient` and two-circle
-    `tiny_skia::RadialGradient`.
-  - `zpdf-render-wgpu`: support `Paint::Gradient` fills and strokes without
-    parser dependencies.
-  - `zpdf-svg-export`: emit deduplicated native `<linearGradient>` /
-    `<radialGradient>` elements in `<defs>` (matching CPU via `resvg`).
-  - `zpdf-pptx-export`: emit native editable DrawingML `<a:gradFill>` for
-    linear gradients on shapes (preserving arbitrary affine transforms) and
-    flatten radial/stroke/clipped gradients cleanly.
-
-### CPU rendering and CLI (`zpdf-render-cpu`, `zpdf-cli`)
-
 - Add opt-in `CpuRenderer::with_aliasing_threshold(Option<u8>)` (and
   `aliasing_threshold()` getter) modeled after `hayro`'s `aliasing_threshold`,
   plus `--aliasing-threshold <0..=255>` on `zpdf render`. `None` (default)
   preserves analytical anti-aliasing; `Some(t)` paints pixels whose geometry
   coverage exceeds `t` across fills, strokes, outline/Type 3 glyphs, clip and
   soft masks, and pattern tiles (using nearest-neighbor tile sampling). (#182)
+- Deduplicate outline glyph geometry in `<defs>` as `<path id="g…"/>` in font
+  units and place repeated glyph instances with `<use href="#g…"/>` (hoisting
+  the shared run transform onto `<g>` when in-range so per-glyph placements
+  emit compact `x`/`y` attributes or per-glyph `scale(kx 1)` for stretched
+  substitute glyphs), while keeping active clips/masks in page space outside
+  transformed elements. (#179)
 
-### Images & Masks (`zpdf-image`, `zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
+### Fonts and WASM (`zpdf-font`, `zpdf-display-list`, `zpdf-content`, `zpdf-wasm`)
 
+- Stretch substituted non-embedded glyphs horizontally to match declared PDF
+  `/Widths` (and `/W` / `/DW` / Standard-14 metrics) instead of leaving each
+  glyph at its substitute face's native outline width. (#159)
+  - Add `PositionedGlyph::x_scale` (`f32`) and `effective_x_scale()`,
+    `LoadedFont::substitute_advance_lookup()`,
+    `LoadedFont::native_glyph_advance_em()`, and
+    `zpdf_font::substitute_width_scale()`.
+  - Compute `x_scale = pdf_advance_em / native_advance_em` in
+    `ContentInterpreter` for substituted primary fonts and draw-time
+    `FontProvider` fallback faces (horizontal writing mode only; embedded and
+    Type 3 fonts remain unstretched at `1.0`), and apply it to text clipping
+    and stroked text (`build_glyph_clip_path`).
+  - Resolve synthesized Standard 14 metrics by glyph name after applying
+    `/Encoding` and `/Differences`. Reuse one advance lookup per drawing
+    font within a show, including alternating fallback faces.
+  - Honour `PositionedGlyph::effective_x_scale()` consistently across CPU
+    rendering, wgpu GPU rendering (including independent x/y glyph atlas keys),
+    SVG export, and PPTX export. PPTX keeps uniformly scaled text editable
+    with a rectangular text warp where possible and rasterizes mixed scales
+    and clipped artwork using the scaled outlines.
+- Shrink CJK CMap data linked into `zpdf-wasm` and native binaries. (#181)
+  - Compress Adobe mapping pages and multi-character text separately at
+    build time with `flate2` and inflate each on first use.
+  - Preserve all six codecs' double-byte results for manually configured
+    `CidCMap::legacy` with compact exceptions to the shared Adobe data.
+    Named CMaps keep Adobe mappings. The original public codec tables remain
+    available to direct callers without adding their full size to WASM.
+
+### Images and masks (`zpdf-image`, `zpdf-content`, `zpdf`, `zpdf-cli`, `zpdf-wasm`)
+
+- Decode JPEG 2000 (`JPXDecode`, ISO 32000-1 §7.4.9) images at reduced
+  resolution for small draws by passing the draw's device-pixel footprint into
+  `hayro-jpeg2000`'s `DecodeSettings::target_resolution` when
+  `ContentInterpreter::with_image_downscale` is active. (#169)
+  - Checks the native codestream against `max_image_pixels` before choosing
+    a wavelet level. Strict decoding continues to reject truncated streams.
+  - Keeps full resolution for JP2 `pclr` palettes, PDF `/Indexed` images,
+    Separation and DeviceN tints, external masks and embedded alpha
+    (`/SMaskInData 1` or `2`). Retries strict native decoding if a tile
+    offers fewer wavelet levels than the main header specifies.
+  - Caches a reduced image by its requested footprint, charges the actual
+    buffer size and preserves the first copy when a larger draw requires
+    a second, full-resolution decode. The copy can still serve nearby
+    sizes if the full source does not fit in the cache.
 - Cap finer `/SMask` and `/Mask` colour-layer upsampling at the draw's
   device-pixel size (`min(mask_size, device_size)`, never below the colour
   layer's native dimensions) via new additive APIs
@@ -232,15 +277,6 @@
   - Wired through `zpdf-cli`, `zpdf-wasm`, and `zpdf-benches::pipeline`; output
     at high DPI (device size >= mask size) is unchanged.
 
-### Tooling (`tools/diff-hayro`)
-
-- Check in the detached `zpdf`-vs-`hayro` differential render harness under
-  `tools/diff-hayro/` (excluded from the Cargo workspace so `hayro` never
-  enters normal dependencies): `render <engine> <pdf> <out.png> <dpi>`,
-  `diff <a.png> <b.png>` (composite-on-white largest-channel delta > 48 with
-  optional `[zpdf | hayro | diff]` montage), and `run_corpus.py` with per-file
-  timeouts, memory caps, TSV reports, and triage montages. (#186)
-
 ### Parser and filters (`zpdf-parser`, `zpdf-benches`)
 
 - Accelerate JBIG2 generic-region decoding with bit-packed MSB-first `u64`
@@ -251,9 +287,6 @@
   budgets and byte-identical output (3.25× faster on dense 512×512 regions and
   204× faster on sparse 2550×3300 pages in the new `jbig2_generic` Criterion
   benchmark in `zpdf-benches`). (#172)
-
-### Parser (`zpdf-parser`)
-
 - Close four JBIG2 conformance gaps in the pure-Rust `JBIG2Decode` decoder
   (ITU-T T.88 / ISO/IEC 14492): (#171)
   - Support unknown-length (`0xFFFFFFFF`) immediate generic region segments
@@ -271,7 +304,6 @@
   - Skip only the offending instance when a text region decodes an out-of-range
     symbol ID (keeping arithmetic `IARI` / Huffman refinement bits synchronized)
     and report the skipped count once per region.
-
 - Improve `CCITTFaxDecode` Group 3 and Group 4 conformance (ITU-T T.4/T.6,
   ISO 32000-1 §7.4.6 Table 11): (#174)
   - Parse and honour `/EndOfLine`, `/EndOfBlock` (default `true`), and
@@ -283,60 +315,6 @@
     an optional EOL. Check for a complete row and a complete RTC before
     discarding data. Count empty tagged lines as damaged and keep completed
     black runs when a horizontal pair is truncated.
-
-### Content (`zpdf-content`)
-
-- Parse integers and reals directly from bytes in
-  `ContentTokenizer::read_number` without UTF-8 conversion or `str::parse`
-  (accumulating `i64` directly with `f64` overflow fallback, using an exact
-  0-ULP IEEE-754 `f64` fast path for up to 15 significant digits and 22
-  fractional digits, and preserving lenient mid-number minus handling). (#176)
-
-- Validate candidate `EI` terminators for filtered inline images in
-  `ContentTokenizer::scan_for_ei` with a bounded content-operator and
-  non-ASCII binary look-ahead so payloads containing ` EI ` no longer truncate
-  the inline image prematurely. When the outermost filter is ASCIIHex or
-  ASCII85, honor its end marker followed by `EI` even if the next operator
-  is unknown. Keep intervening `EI` tokens inside long literal strings
-  from hiding subsequent text and images. Limit token and binary probes to
-  4 KiB and 64 KiB, respectively. Preserve enclosing `BX`/`EX` sections and
-  avoid parsing another image while checking a candidate. (#178)
-
-### Document and content (`zpdf-document`, `zpdf-content`)
-
-- Move hot per-operator, per-image, per-font, and per-page indirect object
-  lookups from `PdfFile::resolve` to `PdfFile::resolve_shared` to avoid
-  deep-cloning cached dictionaries, arrays, and streams (including ICC profile
-  streams, soft-mask `/G` groups, annotation `/AP` streams, pattern streams,
-  marked-content `/Properties` and `/OC` dicts, page `/Contents` and
-  `/Resources` subdictionaries, and font/encoding descriptors). (#177)
-
-### SVG export (`zpdf-svg-export`)
-
-- Deduplicate outline glyph geometry in `<defs>` as `<path id="g…"/>` in font
-  units and place repeated glyph instances with `<use href="#g…"/>` (hoisting
-  the shared run transform onto `<g>` when in-range so per-glyph placements
-  emit compact `x`/`y` attributes or per-glyph `scale(kx 1)` for stretched
-  substitute glyphs), while keeping active clips/masks in page space outside
-  transformed elements. (#179)
-
-### Content & Graphics State (`zpdf-content`)
-
-- Apply ExtGState `/TR` and `/TR2` transfer functions (ISO 32000-1 §10.5,
-  Table 58) at paint time to solid fills/strokes, text, shadings, tiling
-  patterns, and images. (#167)
-  - Supports `/Identity`, `/Default` (on `/TR2`, which takes precedence over
-    `/TR` when both are present), single 1-in functions, and 4-element
-    per-channel function arrays. Indirect graphics states and inline entries
-    referencing a transfer function reuse 256-entry RGB lookup tables within
-    the page content cache budget. Page diagnostics identify function streams
-    that failed to decode or exceeded the configured limit.
-  - Preserves premultiplied alpha invariants on transparent pixels, keeps
-    overprint colorants and output intents unchanged, and reuses image sources
-    and Type 3 bitmaps only with matching transfers. Type 3 text replacement
-    checks the final painted color.
-  - Changing the page transfer reuses the same soft mask while colored tiling
-    patterns keep separate cells for different transfers.
 
 ### Writer (`zpdf-writer`)
 
@@ -354,6 +332,17 @@
     stays deterministic.
   - When no metadata fields are set, no `/Info` object or trailer entry is
     written, keeping existing builder output byte-for-byte unchanged.
+
+### Tooling and distribution (`tools/diff-hayro`, `zpdf-wasm`)
+
+- Check in the detached `zpdf`-vs-`hayro` differential render harness under
+  `tools/diff-hayro/` (excluded from the Cargo workspace so `hayro` never
+  enters normal dependencies): `render <engine> <pdf> <out.png> <dpi>`,
+  `diff <a.png> <b.png>` (composite-on-white largest-channel delta > 48 with
+  optional `[zpdf | hayro | diff]` montage), and `run_corpus.py` with per-file
+  timeouts, memory caps, TSV reports, and triage montages. (#186)
+- Rebuild the shipped browser WASM/JS package and source/artifact fingerprint
+  for version 0.24.0.
 
 ## 0.23.1 — Bounded O(n) damaged-file recovery (DoS fix)
 
