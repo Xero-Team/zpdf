@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
+
+Released 2026-12-20.
+
 ### Compatibility
 
 - **Breaking (`zpdf-display-list`, pre-1.0):** `ImageDraw` and
