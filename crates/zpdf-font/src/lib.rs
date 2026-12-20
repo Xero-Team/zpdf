@@ -935,6 +935,21 @@ impl LoadedFont {
         })
     }
 
+    /// Build a Standard-14 font carrying both Adobe Core-14 metrics and the
+    /// bundled Foxit/PDFium substitute CFF outlines (compiled when the
+    /// `embed-standard-14-fonts` feature is enabled).
+    #[cfg(feature = "embed-standard-14-fonts")]
+    pub fn new_standard_bundled(base_font: String) -> Option<Self> {
+        let mut font = Self::new_standard(base_font)?;
+        if let Some(otf) = standard_fonts::bundled_otf(&font.base_font) {
+            font.font_data = Some(Arc::clone(&otf.font_data));
+            font.builtin_encoding_gids = otf.builtin_encoding_gids.clone();
+            font.units_per_em = otf.units_per_em;
+            font.is_substitute = true;
+        }
+        Some(font)
+    }
+
     pub fn new_placeholder(base_font: String) -> Self {
         Self {
             font_type: PdfFontType::Type1,

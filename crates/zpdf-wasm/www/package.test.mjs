@@ -413,3 +413,60 @@ test("packaged redaction saves a fresh document and preserves later edits", () =
     }
   } finally { editor.free(); }
 });
+
+test("packaged reader renders bundled Standard-14 outlines without registering external fonts", () => {
+  const content = [
+    "0 0 0 rg",
+    "BT /F1 18 Tf 10 130 Td (Helvetica) Tj ET",
+    "BT /F2 18 Tf 10 95 Td (Times) Tj ET",
+    "BT /F3 18 Tf 10 60 Td (Courier) Tj ET",
+    "BT /F4 18 Tf 10 35 Td (ABp) Tj ET",
+    "BT /F5 18 Tf 10 10 Td (!\"#) Tj ET",
+  ].join("\n");
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 180 160] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R >> >> >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+  ];
+  let out = "%PDF-1.7\n";
+  const offsets = [];
+  for (let i = 0; i < objs.length; i++) {
+    offsets.push(Buffer.byteLength(out));
+    out += `${i + 1} 0 obj\n${objs[i]}\nendobj\n`;
+  }
+  const xref = Buffer.byteLength(out);
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) out += `${String(off).padStart(10, "0")} 00000 n \n`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+
+  const pdf = bindings.Pdf.open(Buffer.from(out));
+  try {
+    const bitmap = pdf.render_page(0, 1);
+    try {
+      const pixels = bitmap.rgba();
+      const darkInBand = (yTop, yBot) => {
+        let dark = 0;
+        for (let y = yTop; y < yBot; y++) {
+          for (let x = 0; x < bitmap.width; x++) {
+            const idx = (y * bitmap.width + x) * 4;
+            if (pixels[idx] < 128 && pixels[idx + 1] < 128 && pixels[idx + 2] < 128) dark++;
+          }
+        }
+        return dark;
+      };
+      assert.ok(darkInBand(10, 45) > 20, "Helvetica must paint dark ink without register_font");
+      assert.ok(darkInBand(45, 80) > 20, "Times-Roman must paint dark ink without register_font");
+      assert.ok(darkInBand(80, 115) > 20, "Courier must paint dark ink without register_font");
+      assert.ok(darkInBand(110, 135) > 10, "Symbol must paint dark ink without register_font");
+      assert.ok(darkInBand(130, 160) > 10, "ZapfDingbats must paint dark ink without register_font");
+    } finally { bitmap.free(); }
+    const svg = pdf.page_svg(0);
+    assert.match(svg, /<path\b/, "SVG export must contain vector glyph outlines");
+  } finally { pdf.free(); }
+});

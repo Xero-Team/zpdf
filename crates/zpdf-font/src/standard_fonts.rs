@@ -152,21 +152,103 @@ static EXTRA_LATIN_WIDTHS: &[(&[&str], [u16; 7])] = &[
 
 fn normalize_name(name: &str) -> &str {
     match name {
-        "Arial" => "Helvetica",
-        "Arial,Bold" | "Arial-Bold" => "Helvetica-Bold",
-        "Arial,Italic" | "Arial-Italic" => "Helvetica-Oblique",
-        "Arial,BoldItalic" | "Arial-BoldItalic" => "Helvetica-BoldOblique",
-        "TimesNewRoman" | "TimesNewRomanPS" => "Times-Roman",
-        "TimesNewRoman,Bold" | "TimesNewRomanPS-Bold" => "Times-Bold",
-        "TimesNewRoman,Italic" | "TimesNewRomanPS-Italic" => "Times-Italic",
-        "TimesNewRoman,BoldItalic" | "TimesNewRomanPS-BoldItalic" => "Times-BoldItalic",
-        "CourierNew" => "Courier",
-        "CourierNew,Bold" | "CourierNew-Bold" => "Courier-Bold",
-        "CourierNew,Italic" | "CourierNew-Italic" => "Courier-Oblique",
-        "CourierNew,BoldItalic" | "CourierNew-BoldItalic" => "Courier-BoldOblique",
+        "Arial" | "ArialMT" => "Helvetica",
+        "Arial,Bold" | "Arial-Bold" | "Arial-BoldMT" => "Helvetica-Bold",
+        "Arial,Italic" | "Arial-Italic" | "Arial-ItalicMT" => "Helvetica-Oblique",
+        "Arial,BoldItalic" | "Arial-BoldItalic" | "Arial-BoldItalicMT" => "Helvetica-BoldOblique",
+        "TimesNewRoman" | "TimesNewRomanPS" | "TimesNewRomanPSMT" => "Times-Roman",
+        "TimesNewRoman,Bold" | "TimesNewRomanPS-Bold" | "TimesNewRomanPS-BoldMT" => "Times-Bold",
+        "TimesNewRoman,Italic" | "TimesNewRomanPS-Italic" | "TimesNewRomanPS-ItalicMT" => {
+            "Times-Italic"
+        }
+        "TimesNewRoman,BoldItalic"
+        | "TimesNewRomanPS-BoldItalic"
+        | "TimesNewRomanPS-BoldItalicMT" => "Times-BoldItalic",
+        "CourierNew" | "CourierNewPSMT" => "Courier",
+        "CourierNew,Bold" | "CourierNew-Bold" | "CourierNewPS-BoldMT" => "Courier-Bold",
+        "CourierNew,Italic" | "CourierNew-Italic" | "CourierNewPS-ItalicMT" => "Courier-Oblique",
+        "CourierNew,BoldItalic" | "CourierNew-BoldItalic" | "CourierNewPS-BoldItalicMT" => {
+            "Courier-BoldOblique"
+        }
         other => other,
     }
 }
+
+/// Bundled Foxit/PDFium Standard-14 raw CFF bytes when the
+/// `embed-standard-14-fonts` feature is enabled.
+#[cfg(feature = "embed-standard-14-fonts")]
+pub fn bundled_cff(name: &str) -> Option<&'static [u8]> {
+    bundled_slot(name).map(|slot| BUNDLED_CFFS[slot])
+}
+
+#[cfg(feature = "embed-standard-14-fonts")]
+pub(crate) struct BundledOtf {
+    pub font_data: std::sync::Arc<[u8]>,
+    pub builtin_encoding_gids: Option<std::collections::HashMap<u16, u16>>,
+    pub units_per_em: f64,
+}
+
+/// Lazily wrapped OpenType/CFF program for a bundled Standard-14 face, shared
+/// across pages and documents via `Arc<[u8]>`.
+#[cfg(feature = "embed-standard-14-fonts")]
+pub(crate) fn bundled_otf(name: &str) -> Option<&'static BundledOtf> {
+    use std::sync::{Arc, OnceLock};
+    static WRAPPED: [OnceLock<Option<BundledOtf>>; 14] = [const { OnceLock::new() }; 14];
+
+    let slot = bundled_slot(name)?;
+    WRAPPED[slot]
+        .get_or_init(|| {
+            let otf = crate::wrap_cff_in_otf(BUNDLED_CFFS[slot]);
+            let face = ttf_parser::Face::parse(&otf, 0).ok()?;
+            let units_per_em = f64::from(face.units_per_em());
+            let builtin_encoding_gids = crate::build_cff_encoding_map(&otf);
+            Some(BundledOtf {
+                font_data: Arc::from(otf),
+                builtin_encoding_gids,
+                units_per_em,
+            })
+        })
+        .as_ref()
+}
+
+#[cfg(feature = "embed-standard-14-fonts")]
+fn bundled_slot(name: &str) -> Option<usize> {
+    match normalize_name(name) {
+        "Helvetica" => Some(0),
+        "Helvetica-Bold" => Some(1),
+        "Helvetica-Oblique" => Some(2),
+        "Helvetica-BoldOblique" => Some(3),
+        "Times-Roman" => Some(4),
+        "Times-Bold" => Some(5),
+        "Times-Italic" => Some(6),
+        "Times-BoldItalic" => Some(7),
+        "Courier" => Some(8),
+        "Courier-Bold" => Some(9),
+        "Courier-Oblique" => Some(10),
+        "Courier-BoldOblique" => Some(11),
+        "Symbol" => Some(12),
+        "ZapfDingbats" => Some(13),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "embed-standard-14-fonts")]
+static BUNDLED_CFFS: [&[u8]; 14] = [
+    include_bytes!("../data/standard14/FoxitSans.pfb"),
+    include_bytes!("../data/standard14/FoxitSansBold.pfb"),
+    include_bytes!("../data/standard14/FoxitSansItalic.pfb"),
+    include_bytes!("../data/standard14/FoxitSansBoldItalic.pfb"),
+    include_bytes!("../data/standard14/FoxitSerif.pfb"),
+    include_bytes!("../data/standard14/FoxitSerifBold.pfb"),
+    include_bytes!("../data/standard14/FoxitSerifItalic.pfb"),
+    include_bytes!("../data/standard14/FoxitSerifBoldItalic.pfb"),
+    include_bytes!("../data/standard14/FoxitFixed.pfb"),
+    include_bytes!("../data/standard14/FoxitFixedBold.pfb"),
+    include_bytes!("../data/standard14/FoxitFixedItalic.pfb"),
+    include_bytes!("../data/standard14/FoxitFixedBoldItalic.pfb"),
+    include_bytes!("../data/standard14/FoxitSymbol.pfb"),
+    include_bytes!("../data/standard14/FoxitDingbats.pfb"),
+];
 
 static STANDARD_FONTS: &[(&str, StandardFontMetrics)] = &[
     (
@@ -652,6 +734,57 @@ mod tests {
                     assert_eq!(widths.get_opt(u16::from(code)), None, "{name} {code}");
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "embed-standard-14-fonts")]
+    #[test]
+    fn bundled_standard_14_outlines_parse_and_render_visible_glyphs() {
+        for &(name, _) in STANDARD_FONTS {
+            let metrics_only =
+                crate::LoadedFont::new_standard(name.to_string()).expect("new_standard");
+            assert!(
+                !metrics_only.has_font_data(),
+                "new_standard stays metrics-only"
+            );
+            let mut loaded = crate::LoadedFont::new_standard_bundled(name.to_string())
+                .expect("new_standard_bundled");
+            assert!(loaded.has_font_data(), "{name} must report has_font_data()");
+            assert!(loaded.is_substitute, "{name} bundled face is a substitute");
+            let (enc, sample_codes): (Encoding, &[u8]) = match name {
+                "Symbol" => (
+                    Encoding::from_base(&SYMBOL_ENCODING),
+                    &[65, 66, 112, 165, 229], // Alpha, Beta, pi, infinity, summation
+                ),
+                "ZapfDingbats" => (
+                    Encoding::from_base(&ZAPF_DINGBATS_ENCODING),
+                    &[33, 34, 51, 52, 65], // a1, a2, a19, a20, a35
+                ),
+                _ => (
+                    Encoding::from_base(&crate::encoding::WIN_ANSI_ENCODING),
+                    &[b'A', b'g', b'0', b'$', 0x80], // A, g, 0, $, Euro
+                ),
+            };
+            loaded.encoding = Some(enc);
+            for &code in sample_codes {
+                let gid = loaded
+                    .code_to_gid(u16::from(code))
+                    .unwrap_or_else(|| panic!("{name}: code {code} did not resolve to a GID"));
+                assert_ne!(gid, 0, "{name}: code {code} mapped to .notdef");
+                let outline = loaded.glyph_outline(gid).unwrap_or_else(|| {
+                    panic!("{name}: missing outline for code {code} (gid {gid})")
+                });
+                assert!(
+                    !outline.commands.is_empty(),
+                    "{name}: empty outline for code {code} (gid {gid})"
+                );
+            }
+        }
+        // Common PostScript aliases resolve to the same bundled faces.
+        for alias in ["ArialMT", "TimesNewRomanPSMT", "CourierNewPSMT"] {
+            assert!(bundled_cff(alias).is_some(), "alias {alias} must resolve");
+            let loaded = crate::LoadedFont::new_standard_bundled(alias.to_string()).expect("alias");
+            assert!(loaded.has_font_data(), "{alias} must have bundled outlines");
         }
     }
 }
