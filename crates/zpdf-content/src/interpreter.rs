@@ -129,6 +129,8 @@ pub struct ContentInterpreter<'a> {
     /// Built shadings by object and colour resource context. Reuse overwrites
     /// `to_page` with the current CTM.
     shading_cache: HashMap<ShadingCacheKey, crate::shading::ShadingDef>,
+    /// Additional CTMs of direct shadings. Patterns already cache by base CTM.
+    placed_gradients: HashMap<ShadingPatternKey, std::sync::Arc<GradientPaint>>,
     /// Decoded form XObject content by object id (see
     /// [`MAX_CONTENT_CACHE_BYTES`]).
     form_content_cache: HashMap<ObjectId, std::sync::Arc<[u8]>>,
@@ -1807,6 +1809,7 @@ impl<'a> ContentInterpreter<'a> {
             mask_upsample_scale: 0.0,
             rejected_image_objects: HashSet::new(),
             shading_cache: HashMap::new(),
+            placed_gradients: HashMap::new(),
             form_content_cache: HashMap::new(),
             tiling_pattern_cache: HashMap::new(),
             tiling_cell_cache: HashMap::new(),
@@ -4467,6 +4470,7 @@ impl<'a> ContentInterpreter<'a> {
                     heap_bytes: 0,
                 },
                 lut: Vec::new(),
+                gradient: None,
                 extend_start: false,
                 extend_end: false,
                 to_page,
@@ -4551,6 +4555,7 @@ impl<'a> ContentInterpreter<'a> {
                 heap_bytes,
             },
             lut,
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page,
@@ -4646,9 +4651,7 @@ impl<'a> ContentInterpreter<'a> {
             })
             .unwrap_or([0.0, 1.0]);
 
-        let mut lut = Vec::with_capacity(256);
-        for i in 0..256 {
-            let t = domain[0] + (i as f64 / 255.0) * (domain[1] - domain[0]);
+        let eval_rgb = |t: f64| -> [f32; 3] {
             let mut comps: Vec<f64> = Vec::new();
             if funcs.len() == 1 {
                 comps = funcs[0].eval(&[t]).unwrap_or_default();
@@ -4658,8 +4661,27 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
             let c = self.components_to_rgb(&cs, &comps);
-            lut.push([c.r, c.g, c.b]);
+            [c.r, c.g, c.b]
+        };
+
+        let mut lut = Vec::with_capacity(256);
+        for i in 0..256 {
+            let t = domain[0] + (i as f64 / 255.0) * (domain[1] - domain[0]);
+            lut.push(eval_rgb(t));
         }
+
+        let mut stitching_bounds = Vec::new();
+        for f in &funcs {
+            stitching_bounds.extend(f.stitching_bounds());
+        }
+        let stops = crate::shading::approximate_gradient_stops(
+            eval_rgb,
+            domain,
+            &stitching_bounds,
+            crate::shading::GRADIENT_STOP_TOLERANCE,
+        )
+        .filter(|stops| crate::shading::gradient_matches_lut(stops, &lut))
+        .unwrap_or_default();
 
         let (extend_start, extend_end) = dict
             .get_array("Extend")
@@ -4676,15 +4698,18 @@ impl<'a> ContentInterpreter<'a> {
             .and_then(|o| o.as_array().ok().and_then(Self::parse_shading_bbox_array));
         let background = self.parse_shading_background(&dict, &cs);
 
-        Some(ShadingDef {
+        let mut def = ShadingDef {
             kind,
             lut,
+            gradient: None,
             extend_start,
             extend_end,
             to_page,
             bbox,
             background,
-        })
+        };
+        def.prepare_gradient(stops);
+        Some(def)
     }
 
     fn parse_shading_background(
@@ -4827,6 +4852,7 @@ impl<'a> ContentInterpreter<'a> {
         Some(ShadingDef {
             kind,
             lut,
+            gradient: None,
             extend_start,
             extend_end,
             to_page,
@@ -5011,6 +5037,7 @@ impl<'a> ContentInterpreter<'a> {
                 parametric,
             },
             lut: vec![mean],
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page,
@@ -5315,11 +5342,18 @@ impl<'a> ContentInterpreter<'a> {
             self.type3_oc_suppressed_mark = true;
             return;
         }
-        // Shadings are represented by decoded images in the display list. Text
-        // and table extraction intentionally omit an image cache, so avoid all
-        // function parsing, mesh construction, and raster work when there is no
-        // store in which the resulting pixels could be retained.
+        // Text and table extraction omit the image cache and do not paint
+        // either native gradients or rasterized shadings.
         if self.skip_images || (self.image_cache.is_none() && self.active_type3_glyphs.is_empty()) {
+            return;
+        }
+        // A native gradient never reaches the rasterizer's deadline check.
+        // Check even for a single sh at EOF, after dispatch charged its op.
+        if self
+            .deadline
+            .is_some_and(|end| zpdf_core::time::Instant::now() >= end)
+        {
+            self.timed_out = true;
             return;
         }
         if self.file.is_none() {
@@ -5431,7 +5465,27 @@ impl<'a> ContentInterpreter<'a> {
             .and_then(|key| self.shading_cache.get(key).cloned())
         {
             Some(mut d) => {
-                d.to_page = self.current.ctm;
+                let ctm = self.current.ctm;
+                if let Some((id, context)) = cache_key.filter(|_| {
+                    self.can_use_native_gradient() && d.to_page != ctm && d.gradient.is_some()
+                }) {
+                    let key = (id, matrix_bits(&ctm), context);
+                    d.gradient = if let Some(paint) = self.placed_gradients.get(&key) {
+                        Some(paint.clone())
+                    } else {
+                        let paint = d.gradient_at(ctm);
+                        if let Some(paint) = &paint {
+                            let bytes = std::mem::size_of::<ShadingPatternKey>()
+                                + std::mem::size_of_val(self.form_resource_scopes.as_slice())
+                                + paint.heap_bytes() as usize;
+                            if self.reserve_content_cache(bytes) {
+                                self.placed_gradients.insert(key, paint.clone());
+                            }
+                        }
+                        paint
+                    };
+                }
+                d.to_page = ctm;
                 d
             }
             None => {
@@ -5459,7 +5513,94 @@ impl<'a> ContentInterpreter<'a> {
                 d
             }
         };
-        self.emit_shading_image(&def, region);
+        if !self.emit_shading_gradient_in_region(&def, region, self.current.fill_alpha) {
+            self.emit_shading_image(&def, region);
+        }
+    }
+
+    /// PDF transfer functions apply to final samples. A nonlinear /TR or
+    /// /TR2 cannot be reproduced by mapping the stops before interpolation.
+    /// Check at paint time since a cached shading can outlive the graphics state.
+    fn can_use_native_gradient(&self) -> bool {
+        !self.type3_glyph && self.current.transfer_fn.is_none()
+    }
+
+    /// As for raster shadings, check the entire paint before opening its
+    /// /BBox clip or blend group. The dispatch loop already charged the op.
+    fn emit_gradient(&mut self, cmd: RenderCommand, bbox_clip: Option<Path>) {
+        if self.timed_out || self.resource_limit_hit {
+            return;
+        }
+        let clipped = bbox_clip.is_some();
+        let needed = 1 + 2 * usize::from(clipped) + 2 * usize::from(self.needs_paint_group());
+        if self.remaining_commands() < needed {
+            self.stats.diagnostics.resource_limit_reached = true;
+            return;
+        }
+        if let Some(path) = bbox_clip {
+            self.display_list.push(RenderCommand::PushClip {
+                path,
+                rule: FillRule::NonZero,
+            });
+        }
+        self.emit_painted(cmd);
+        if clipped {
+            self.display_list.push(RenderCommand::PopClip);
+        }
+    }
+
+    /// Try to emit a native [`Paint::Gradient`] fill over `region` (used by
+    /// `sh` and pattern-clipped text/regions). Returns `false` only when the
+    /// paint needs the raster fallback, never for an empty clip or a limit.
+    fn emit_shading_gradient_in_region(
+        &mut self,
+        def: &crate::shading::ShadingDef,
+        region: Rect,
+        alpha: f32,
+    ) -> bool {
+        if !self.can_use_native_gradient()
+            || self.skip_images
+            || region.width() <= 0.0
+            || region.height() <= 0.0
+        {
+            return false;
+        }
+        let mut target = region;
+        let mut bbox_clip_path: Option<Path> = None;
+        if let Some(sb) = def.bbox {
+            if sb.width() <= 0.0 || sb.height() <= 0.0 {
+                return true;
+            }
+            let mut p = Path::new();
+            p.rect(sb);
+            let mapped = p.map_points(|pt| pt.transform(&def.to_page));
+            let Some(bb) = Self::path_bounds(&mapped) else {
+                return true;
+            };
+            let x0 = target.x0.max(bb.x0);
+            let y0 = target.y0.max(bb.y0);
+            let x1 = target.x1.min(bb.x1);
+            let y1 = target.y1.min(bb.y1);
+            if x1 <= x0 || y1 <= y0 {
+                return true;
+            }
+            target = Rect::new(x0, y0, x1, y1);
+            bbox_clip_path = Some(mapped);
+        }
+        let Some(grad) = def.as_gradient_paint(target) else {
+            return false;
+        };
+        let mut rect_path = Path::new();
+        rect_path.rect(target);
+        let cmd = RenderCommand::FillPath {
+            path: rect_path,
+            rule: FillRule::NonZero,
+            paint: Paint::Gradient(grad),
+            alpha,
+            overprint: None,
+        };
+        self.emit_gradient(cmd, bbox_clip_path);
+        true
     }
 
     /// Rasterize `def` over `region` (in the current display list's coordinate
@@ -5863,10 +6004,8 @@ impl<'a> ContentInterpreter<'a> {
                 h = h.div_ceil(2);
             }
         }
-        // Gradient/mesh evaluation is CPU work here, and the result reaches a
-        // render backend as an ordinary image — so this is the only place a
-        // shading's cost can be attributed. (Both backends paint only
-        // `Paint::Solid`; a `Paint::Shading` never reaches them.)
+        // Attribute raster fallback work here, before the backend receives
+        // it as an ordinary image. Native gradients do not use this budget.
         let shading_started = zpdf_core::time::Instant::now();
         let result = crate::shading::rasterize_for_page(def, region, w, h, || {
             self.deadline
@@ -10499,6 +10638,19 @@ impl<'a> ContentInterpreter<'a> {
                         && (self.image_cache.is_some() || !self.active_type3_glyphs.is_empty())
                     {
                         if let Some(bounds) = Self::path_bounds(&outline) {
+                            if self.can_use_native_gradient() && def.bbox.is_none() {
+                                if let Some(grad) = def.as_gradient_paint(bounds) {
+                                    let cmd = RenderCommand::FillPath {
+                                        path: outline,
+                                        rule: FillRule::NonZero,
+                                        paint: Paint::Gradient(grad),
+                                        alpha: self.current.stroke_alpha,
+                                        overprint: None,
+                                    };
+                                    self.emit_gradient(cmd, None);
+                                    return;
+                                }
+                            }
                             let clip_idx = self.display_list.commands.len();
                             self.display_list.push(RenderCommand::PushClip {
                                 path: outline.clone(),
@@ -10587,6 +10739,19 @@ impl<'a> ContentInterpreter<'a> {
                         && (self.image_cache.is_some() || !self.active_type3_glyphs.is_empty())
                     {
                         if let Some(bounds) = Self::stroke_region_bounds(&page_path, &style) {
+                            if self.can_use_native_gradient() && def.bbox.is_none() {
+                                if let Some(grad) = def.as_gradient_paint(bounds) {
+                                    let cmd = RenderCommand::StrokePath {
+                                        path: page_path,
+                                        style,
+                                        paint: Paint::Gradient(grad),
+                                        alpha: self.current.stroke_alpha,
+                                        overprint: None,
+                                    };
+                                    self.emit_gradient(cmd, None);
+                                    return;
+                                }
+                            }
                             let clip_idx = self.display_list.commands.len();
                             self.display_list.push(RenderCommand::PushClipStroke {
                                 path: page_path.clone(),
@@ -10700,6 +10865,52 @@ impl<'a> ContentInterpreter<'a> {
                         && (self.image_cache.is_some() || !self.active_type3_glyphs.is_empty())
                     {
                         if let Some(bounds) = Self::path_bounds(&page_path) {
+                            // Native gradient fill when no /Background needs to
+                            // show outside /BBox and /Extend covers the shape.
+                            if self.can_use_native_gradient()
+                                && (def.bbox.is_none() || def.background.is_none())
+                            {
+                                let mut target_bounds = bounds;
+                                let mut bbox_clip: Option<Path> = None;
+                                let mut bbox_empty = false;
+                                if let Some(sb) = def.bbox {
+                                    if sb.width() <= 0.0 || sb.height() <= 0.0 {
+                                        bbox_empty = true;
+                                    } else {
+                                        let mut p = Path::new();
+                                        p.rect(sb);
+                                        let mapped = p.map_points(|pt| pt.transform(&def.to_page));
+                                        if let Some(bb) = Self::path_bounds(&mapped) {
+                                            let x0 = target_bounds.x0.max(bb.x0);
+                                            let y0 = target_bounds.y0.max(bb.y0);
+                                            let x1 = target_bounds.x1.min(bb.x1);
+                                            let y1 = target_bounds.y1.min(bb.y1);
+                                            if x1 <= x0 || y1 <= y0 {
+                                                bbox_empty = true;
+                                            } else {
+                                                target_bounds = Rect::new(x0, y0, x1, y1);
+                                                bbox_clip = Some(mapped);
+                                            }
+                                        } else {
+                                            bbox_empty = true;
+                                        }
+                                    }
+                                }
+                                if bbox_empty {
+                                    return;
+                                }
+                                if let Some(grad) = def.as_gradient_paint(target_bounds) {
+                                    let cmd = RenderCommand::FillPath {
+                                        path: page_path,
+                                        rule,
+                                        paint: Paint::Gradient(grad),
+                                        alpha: self.current.fill_alpha,
+                                        overprint: None,
+                                    };
+                                    self.emit_gradient(cmd, bbox_clip);
+                                    return;
+                                }
+                            }
                             let push_clip = !self.clip_path_covers_current_bounds(&page_path);
                             let saved_elision_bounds = self.current.clip_elision_bounds;
                             let clip_idx = self.display_list.commands.len();
@@ -10764,6 +10975,17 @@ impl<'a> ContentInterpreter<'a> {
                     || (self.image_cache.is_none() && self.active_type3_glyphs.is_empty())
                 {
                     return false;
+                }
+                if def.bbox.is_none() || def.background.is_none() {
+                    let padded = Rect::new(
+                        bounds.x0.floor() - 1.0,
+                        bounds.y0.floor() - 1.0,
+                        bounds.x1.ceil() + 1.0,
+                        bounds.y1.ceil() + 1.0,
+                    );
+                    if self.emit_shading_gradient_in_region(def, padded, self.current.fill_alpha) {
+                        return true;
+                    }
                 }
                 self.emit_shading_image_for_pattern(def, bounds, self.current.fill_alpha)
             }
@@ -12962,7 +13184,25 @@ impl<'a> ContentInterpreter<'a> {
                             path: clip_path,
                             rule: FillRule::NonZero,
                         });
-                        self.emit_shading_image_for_pattern(&def, bounds, self.current.fill_alpha);
+                        let padded = Rect::new(
+                            bounds.x0.floor() - 1.0,
+                            bounds.y0.floor() - 1.0,
+                            bounds.x1.ceil() + 1.0,
+                            bounds.y1.ceil() + 1.0,
+                        );
+                        let emitted = (def.bbox.is_none() || def.background.is_none())
+                            && self.emit_shading_gradient_in_region(
+                                &def,
+                                padded,
+                                self.current.fill_alpha,
+                            );
+                        if !emitted {
+                            self.emit_shading_image_for_pattern(
+                                &def,
+                                bounds,
+                                self.current.fill_alpha,
+                            );
+                        }
                         self.display_list.push(RenderCommand::PopClip);
                         true
                     }
@@ -16264,6 +16504,38 @@ mod tests {
     }
 
     #[test]
+    fn direct_shading_reuses_gradients_per_transform() {
+        let file = single_object_file(
+            "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+             /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] \
+             /C0 [0] /C1 [1] /N 1 >> >>",
+        );
+        let mut resources = ResourceDict::default();
+        resources.shadings.insert("Sh".into(), ObjectId(1, 0));
+        let mut images = ImageCache::new();
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_document(&file, &resources)
+            .with_images(&mut images)
+            .interpret(b"/Sh sh q 1 0 0 1 10 0 cm /Sh sh Q /Sh sh q 1 0 0 1 10 0 cm /Sh sh Q");
+        let paints: Vec<_> = dl
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::FillPath {
+                    paint: Paint::Gradient(g),
+                    ..
+                } => Some(g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paints.len(), 4);
+        assert!(std::sync::Arc::ptr_eq(paints[0], paints[2]));
+        assert!(std::sync::Arc::ptr_eq(paints[1], paints[3]));
+        assert_eq!(paints[0].transform.e, 0.0);
+        assert_eq!(paints[1].transform.e, 10.0);
+    }
+
+    #[test]
     fn a_reselected_shading_pattern_is_built_once_per_base_ctm() {
         let file = single_object_file(
             "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB \
@@ -17304,6 +17576,8 @@ mod tests {
 
     #[test]
     fn shading_checks_room_for_the_entire_clipped_blend_group() {
+        use zpdf_display_list::GradientStop;
+
         let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
         let def = crate::shading::ShadingDef {
             kind: crate::shading::ShadingKind::Axial {
@@ -17313,6 +17587,7 @@ mod tests {
                 y1: 0.0,
             },
             lut: vec![[1.0, 0.0, 0.0]],
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
@@ -17331,6 +17606,26 @@ mod tests {
             assert_eq!(interp.command_count(), if fits { 5 } else { 0 });
             assert_eq!(interp.stats.diagnostics.resource_limit_reached, !fits);
             assert_eq!(interp.stats.shading_rasters, u64::from(fits));
+        }
+        let mut native = def.clone();
+        native.prepare_gradient(vec![
+            GradientStop {
+                offset: 0.0,
+                color: Color::black(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: Color::white(),
+            },
+        ]);
+        for (limit, fits) in [(5, false), (6, true)] {
+            let mut interp = ContentInterpreter::new(rect).with_command_limit(limit);
+            interp.retained_detached_commands = 1;
+            interp.current.blend_mode = BlendMode::Multiply;
+            // A capacity failure must not retry the paint as a raster.
+            assert!(interp.emit_shading_gradient_in_region(&native, rect, 1.0));
+            assert_eq!(interp.command_count(), if fits { 5 } else { 0 });
+            assert_eq!(interp.stats.diagnostics.resource_limit_reached, !fits);
         }
         // A pattern background adds an isolated group around the fill and
         // clipped image. The cache fits the image but not its optional border.
@@ -17385,6 +17680,7 @@ mod tests {
                 parametric: None,
             },
             lut: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),

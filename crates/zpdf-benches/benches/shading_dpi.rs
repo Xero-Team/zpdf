@@ -54,8 +54,9 @@ fn build_shading_page_pdf() -> Vec<u8> {
         mesh.extend_from_slice(&enc_y(y));
         mesh.extend_from_slice(&rgb);
     }
+    // Keep the corner outside the ramp so both scales exercise rasterization.
     let axial =
-        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 612 792] /Extend [true true] \
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [1 1 612 792] /Extend [false true] \
         /Function << /FunctionType 2 /Domain [0 1] /C0 [0.9 0.2 0.1] /C1 [0.1 0.3 0.9] /N 1 >> >>"
             .to_vec();
     let mesh_dict = "/ShadingType 4 /ColorSpace /DeviceRGB \

@@ -135,6 +135,48 @@ fn inverting_tr_turns_black_to_white_for_fills_images_and_shadings() {
 }
 
 #[test]
+fn nonlinear_tr2_maps_gradient_samples_and_restore_reuses_the_native_paint() {
+    // Squaring the black and white stops would leave both unchanged.
+    // The interpolated midpoint must instead fall from about 128 to 64.
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 30] /Contents 4 0 R \
+           /Resources << /ExtGState << /Square << /TR2 5 0 R >> >> /Pattern << /P 6 0 R >> >> >>"
+            .to_vec(),
+        stream_obj(
+            "",
+            b"/Pattern cs /P scn /Pattern CS /P SCN q /Square gs \
+                         0 0 100 10 re f 6 w 0 15 m 100 15 l S Q 0 20 100 10 re f",
+        ),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 2 >>".to_vec(),
+        b"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceGray \
+           /Coords [0 0 100 0] /Extend [true true] /Function << /FunctionType 2 \
+           /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >>"
+            .to_vec(),
+    ]);
+    let doc = PdfDocument::open(pdf).unwrap();
+    let page = zpdf::interpret_page(&doc, 0, PageInterpretOptions::default()).unwrap();
+    page.ensure_complete().unwrap();
+    assert_eq!(page.stats.shading_rasters, 2);
+    assert!(matches!(
+        page.display_list.commands.last(),
+        Some(RenderCommand::FillPath {
+            paint: Paint::Gradient(_),
+            ..
+        })
+    ));
+    let rendered = CpuRenderer::new()
+        .with_images(&page.images)
+        .render_display_list(&page.display_list, 1.0)
+        .unwrap();
+    let gray = |y: usize| rendered.data[((29 - y) * 100 + 50) * 4];
+    assert!(gray(5).abs_diff(65) <= 2, "fill {}", gray(5));
+    assert!(gray(15).abs_diff(65) <= 2, "stroke {}", gray(15));
+    assert!(gray(25).abs_diff(129) <= 2, "restored {}", gray(25));
+}
+
+#[test]
 fn transferred_shading_patterns_map_both_background_and_foreground_once() {
     // Type 1 paints the background outside its domain. Axial patterns
     // paint it under the clipped foreground in a separate blend group.

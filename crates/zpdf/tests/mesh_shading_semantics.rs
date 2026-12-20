@@ -85,6 +85,30 @@ fn pattern_page_with_matrix(shading: &[u8], content: &str, matrix: &str) -> Vec<
     ])
 }
 
+#[cfg(feature = "cpu-render")]
+#[test]
+fn sampled_axial_preserves_peaks_between_subdivision_probes() {
+    let pdf = assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+           /Resources << /Shading << /Sh 5 0 R >> >> >>"
+            .to_vec(),
+        b"<< /Length 6 >>\nstream\n/Sh sh\nendstream".to_vec(),
+        b"<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+           /Function 6 0 R /Extend [true true] >>"
+            .to_vec(),
+        b"<< /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [9] /BitsPerSample 8 \
+           /Length 9 >>\nstream\n\x00\xff\x00\xff\x00\xff\x00\xff\x00\nendstream"
+            .to_vec(),
+    ]);
+    let page = render_pdf(&pdf);
+    for x in [12, 37, 62, 87] {
+        assert!(pixel(&page, x, 50)[0] > 235, "missing white peak at {x}");
+        assert!(pixel(&page, x - 12, 50)[0] < 25, "missing black trough");
+    }
+}
+
 fn red_axial(background: &str, bbox: &str) -> Vec<u8> {
     let background = if background.is_empty() {
         String::new()

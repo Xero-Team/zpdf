@@ -12,6 +12,14 @@
 use std::sync::Arc;
 
 use zpdf_core::{Matrix, Rect};
+use zpdf_display_list::{Color, GradientKind, GradientPaint, GradientStop};
+
+/// Default per-channel sRGB tolerance when approximating a 1-D shading
+/// function with piecewise-linear colour stops (matches `hayro-interpret`).
+pub const GRADIENT_STOP_TOLERANCE: f32 = 0.01;
+const MAX_GRADIENT_SUBDIVISION_DEPTH: u8 = 10;
+const MAX_GRADIENT_STOPS: usize = 512;
+const RADIAL_EPSILON: f64 = 1.0e-6;
 
 /// Evaluates a 1-input mesh shading `/Function` + color space at an
 /// interpolated parametric value `t` into display RGB `[r, g, b]` in `0.0..=1.0`.
@@ -187,6 +195,8 @@ pub struct ShadingDef {
     /// shadings have 256 samples. Type 1 keeps up to 16 successful samples
     /// from a 4×4 grid (black if none succeed). Meshes store one mean colour.
     pub lut: Vec<[f32; 3]>,
+    /// Prepared once per shading placement, shared by all eligible marks.
+    pub gradient: Option<Arc<GradientPaint>>,
     pub extend_start: bool,
     pub extend_end: bool,
     /// Maps shading space to page space (CTM for `sh`, pattern /Matrix for
@@ -313,7 +323,161 @@ impl ShadingDef {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<[f32; 3]>()),
             )
+            .saturating_add(
+                self.gradient
+                    .as_ref()
+                    .map_or(0, |paint| paint.heap_bytes() as usize),
+            )
             .saturating_add(extra)
+    }
+
+    /// Normalize the geometry once. Reversed concentric ramps also reverse
+    /// their stops here, before the paint is shared by display-list commands.
+    pub(crate) fn prepare_gradient(&mut self, mut stops: Vec<GradientStop>) {
+        if stops.len() < 2 {
+            return;
+        }
+        let kind = match self.kind {
+            ShadingKind::Axial { .. } => GradientKind::Linear {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 0.0,
+            },
+            ShadingKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            } => {
+                if ![x0, y0, r0, x1, y1, r1].iter().all(|v| v.is_finite()) || r0 < 0.0 || r1 < 0.0 {
+                    return;
+                }
+                let dist = (x1 - x0).hypot(y1 - y0);
+                if !dist.is_finite()
+                    || (dist <= RADIAL_EPSILON && (r1 - r0).abs() <= RADIAL_EPSILON)
+                {
+                    return;
+                }
+                if dist == 0.0 && r0 > r1 + RADIAL_EPSILON {
+                    stops.reverse();
+                    for stop in &mut stops {
+                        stop.offset = (1.0 - stop.offset).clamp(0.0, 1.0);
+                    }
+                    GradientKind::Radial {
+                        x0,
+                        y0,
+                        r0: r1,
+                        x1,
+                        y1,
+                        r1: r0,
+                    }
+                } else if dist + r0 <= r1 - RADIAL_EPSILON && r1 > RADIAL_EPSILON {
+                    GradientKind::Radial {
+                        x0,
+                        y0,
+                        r0,
+                        x1,
+                        y1,
+                        r1,
+                    }
+                } else {
+                    return;
+                }
+            }
+            ShadingKind::Function { .. } | ShadingKind::Mesh { .. } => return,
+        };
+        self.gradient = Some(Arc::new(GradientPaint {
+            kind,
+            transform: self.gradient_transform(self.to_page),
+            stops,
+        }));
+    }
+
+    fn gradient_transform(&self, to_page: Matrix) -> Matrix {
+        let ShadingKind::Axial { x0, y0, x1, y1 } = self.kind else {
+            return to_page;
+        };
+        // Compose in f64 before SVG formatting or f32 conversion can
+        // collapse the endpoints. The second column follows a line of
+        // constant colour, so its scale is arbitrary even under shear.
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let mut transform = to_page.concat(&Matrix::new(dx, dy, -dy, dx, x0, y0));
+        let cross = transform.c.hypot(transform.d);
+        if cross > 0.0 {
+            transform.c /= cross;
+            transform.d /= cross;
+        }
+        transform
+    }
+
+    /// Reposition a cached direct shading without reparsing its function.
+    pub(crate) fn gradient_at(&self, to_page: Matrix) -> Option<Arc<GradientPaint>> {
+        let paint = self.gradient.as_ref()?;
+        let transform = self.gradient_transform(to_page);
+        if !transform.is_finite() {
+            return None;
+        }
+        if paint.transform == transform {
+            return Some(Arc::clone(paint));
+        }
+        Some(Arc::new(GradientPaint {
+            transform,
+            ..(**paint).clone()
+        }))
+    }
+
+    /// Only use native pad spread when /Extend covers this particular
+    /// region (ISO 32000-1 §8.7.4.5.3–§8.7.4.5.4). The same paint may be
+    /// eligible for one path while another needs the raster fallback.
+    pub fn as_gradient_paint(&self, region: Rect) -> Option<Arc<GradientPaint>> {
+        let paint = self.gradient_at(self.to_page)?;
+        let inv = paint.transform.inverse()?;
+        let r = region.normalize();
+        if !r.x0.is_finite()
+            || !r.y0.is_finite()
+            || !r.x1.is_finite()
+            || !r.y1.is_finite()
+            || r.width() <= 0.0
+            || r.height() <= 0.0
+        {
+            return None;
+        }
+        let quad = [
+            zpdf_core::Point::new(r.x0, r.y0).transform(&inv),
+            zpdf_core::Point::new(r.x1, r.y0).transform(&inv),
+            zpdf_core::Point::new(r.x1, r.y1).transform(&inv),
+            zpdf_core::Point::new(r.x0, r.y1).transform(&inv),
+        ];
+        if quad.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+            return None;
+        }
+        let covered = match paint.kind {
+            // The normalized linear axis runs from (0,0) to (1,0).
+            GradientKind::Linear { .. } => quad
+                .iter()
+                .all(|p| (self.extend_start || p.x >= 0.0) && (self.extend_end || p.x <= 1.0)),
+            GradientKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            } => {
+                let reversed = matches!(self.kind, ShadingKind::Radial { r0, r1, .. } if r0 > r1);
+                let (inner, outer) = if reversed {
+                    (self.extend_end, self.extend_start)
+                } else {
+                    (self.extend_start, self.extend_end)
+                };
+                (inner || circle_outside_aabb(x0, y0, r0, quad_bounds(&quad)))
+                    && (outer || circle_covers_quad(x1, y1, r1, &quad))
+            }
+        };
+        covered.then_some(paint)
     }
 
     /// Reduce both axes together so an expensive shading still paints the
@@ -1085,6 +1249,228 @@ fn edge(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
     (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
 }
 
+fn quad_bounds(quad: &[zpdf_core::Point; 4]) -> Rect {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for p in quad {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    Rect::new(x0, y0, x1, y1)
+}
+
+fn circle_covers_quad(cx: f64, cy: f64, r: f64, quad: &[zpdf_core::Point; 4]) -> bool {
+    if r < 0.0 {
+        return false;
+    }
+    let r_sq = r * r;
+    quad.iter().all(|p| {
+        let dx = p.x - cx;
+        let dy = p.y - cy;
+        dx * dx + dy * dy <= r_sq
+    })
+}
+
+fn circle_outside_aabb(cx: f64, cy: f64, r: f64, aabb: Rect) -> bool {
+    if r <= 0.0 {
+        return true;
+    }
+    let qx = cx.clamp(aabb.x0, aabb.x1);
+    let qy = cy.clamp(aabb.y0, aabb.y1);
+    let dx = qx - cx;
+    let dy = qy - cy;
+    dx * dx + dy * dy >= r * r
+}
+
+#[inline]
+fn rgb_error(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0])
+        .abs()
+        .max((a[1] - b[1]).abs())
+        .max((a[2] - b[2]).abs())
+}
+
+#[inline]
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn rgb_to_stop(offset: f64, rgb: [f32; 3]) -> GradientStop {
+    GradientStop {
+        offset: (offset as f32).clamp(0.0, 1.0),
+        color: Color::rgb(
+            rgb[0].clamp(0.0, 1.0),
+            rgb[1].clamp(0.0, 1.0),
+            rgb[2].clamp(0.0, 1.0),
+        ),
+    }
+}
+
+/// Approximate a 1-D shading colour function over `domain` with sRGB colour
+/// stops within per-channel `tolerance`, honoring Type 3 stitching breakpoints
+/// (including discontinuities across pieces). Modeled after `hayro-interpret`'s
+/// `gradient.rs`.
+///
+/// Returns `None` if the stop count exceeds [`MAX_GRADIENT_STOPS`] before
+/// converging, letting the caller fall back to exact per-pixel rasterization.
+pub fn approximate_gradient_stops(
+    mut sample: impl FnMut(f64) -> [f32; 3],
+    domain: [f64; 2],
+    stitching_bounds: &[f64],
+    tolerance: f32,
+) -> Option<Vec<GradientStop>> {
+    let tolerance = tolerance.max(0.0);
+    let [d0, d1] = domain;
+    if !d0.is_finite() || !d1.is_finite() {
+        return None;
+    }
+    let dt = d1 - d0;
+    if dt.abs() < 1e-12 {
+        let c = sample(d0);
+        return Some(vec![rgb_to_stop(0.0, c), rgb_to_stop(1.0, c)]);
+    }
+
+    let mut normalized: Vec<f64> = stitching_bounds
+        .iter()
+        .filter_map(|&b| {
+            let u = (b - d0) / dt;
+            (u.is_finite() && u > 1e-9 && u < 1.0 - 1e-9).then_some(u)
+        })
+        .collect();
+    normalized.sort_by(f64::total_cmp);
+    normalized.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+
+    let mut bounds = Vec::with_capacity(normalized.len() + 2);
+    bounds.push(0.0);
+    bounds.extend(normalized);
+    bounds.push(1.0);
+
+    let mut stops: Vec<GradientStop> = Vec::with_capacity(bounds.len() * 2);
+    let num_pieces = bounds.len() - 1;
+    for (piece_idx, piece) in bounds.windows(2).enumerate() {
+        let u0 = piece[0];
+        let u1 = piece[1];
+        let start_rgb = sample(d0 + u0 * dt);
+        let end_u_sample = if piece_idx + 1 < num_pieces {
+            // Sample just inside the left piece so discontinuous stitching
+            // functions emit a hard step pair at `u1`.
+            u1 - (u1 - u0) * 1e-6
+        } else {
+            u1
+        };
+        let end_rgb = sample(d0 + end_u_sample * dt);
+
+        let push_start = match stops.last() {
+            None => true,
+            Some(prev) => rgb_error([prev.color.r, prev.color.g, prev.color.b], start_rgb) > 1e-4,
+        };
+        if push_start {
+            if stops.len() >= MAX_GRADIENT_STOPS {
+                return None;
+            }
+            stops.push(rgb_to_stop(u0, start_rgb));
+        }
+
+        if !subdivide_gradient_interval(
+            &mut sample,
+            &mut stops,
+            d0,
+            dt,
+            (u0, start_rgb),
+            (u1, end_rgb),
+            tolerance,
+            0,
+        ) {
+            return None;
+        }
+    }
+
+    if stops.len() < 2 {
+        let c = sample(d1);
+        stops.push(rgb_to_stop(1.0, c));
+    }
+    Some(stops)
+}
+
+/// A periodic sampled function can agree at every subdivision probe while
+/// hiding peaks between probes. Check the existing raster samples in one
+/// pass, using the last stop at a discontinuity.
+pub(crate) fn gradient_matches_lut(stops: &[GradientStop], lut: &[[f32; 3]]) -> bool {
+    if stops.len() < 2 || lut.len() < 2 {
+        return false;
+    }
+    let rgb = |s: &GradientStop| [s.color.r, s.color.g, s.color.b];
+    let mut left = 0;
+    lut.iter().enumerate().all(|(i, &expected)| {
+        let t = i as f32 / (lut.len() - 1) as f32;
+        while left + 1 < stops.len() && stops[left + 1].offset <= t {
+            left += 1;
+        }
+        let a = &stops[left];
+        let actual = if let Some(b) = stops.get(left + 1) {
+            lerp_rgb(rgb(a), rgb(b), (t - a.offset) / (b.offset - a.offset))
+        } else {
+            rgb(a)
+        };
+        rgb_error(actual, expected) <= GRADIENT_STOP_TOLERANCE
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subdivide_gradient_interval(
+    sample: &mut impl FnMut(f64) -> [f32; 3],
+    stops: &mut Vec<GradientStop>,
+    d0: f64,
+    dt: f64,
+    start: (f64, [f32; 3]),
+    end: (f64, [f32; 3]),
+    tolerance: f32,
+    depth: u8,
+) -> bool {
+    let du = end.0 - start.0;
+    let u25 = start.0 + du * 0.25;
+    let u50 = start.0 + du * 0.5;
+    let u75 = start.0 + du * 0.75;
+
+    let c25 = sample(d0 + u25 * dt);
+    let c50 = sample(d0 + u50 * dt);
+    let c75 = sample(d0 + u75 * dt);
+
+    let within_tol = rgb_error(c25, lerp_rgb(start.1, end.1, 0.25)) <= tolerance
+        && rgb_error(c50, lerp_rgb(start.1, end.1, 0.5)) <= tolerance
+        && rgb_error(c75, lerp_rgb(start.1, end.1, 0.75)) <= tolerance;
+
+    if within_tol {
+        if stops.len() >= MAX_GRADIENT_STOPS {
+            return false;
+        }
+        stops.push(rgb_to_stop(end.0, end.1));
+        return true;
+    }
+
+    if depth >= MAX_GRADIENT_SUBDIVISION_DEPTH {
+        return false;
+    }
+    subdivide_gradient_interval(
+        sample,
+        stops,
+        d0,
+        dt,
+        start,
+        (u50, c50),
+        tolerance,
+        depth + 1,
+    ) && subdivide_gradient_interval(sample, stops, d0, dt, (u50, c50), end, tolerance, depth + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,15 +1483,27 @@ mod tests {
                 [v, v, v]
             })
             .collect();
-        ShadingDef {
+        let mut def = ShadingDef {
             kind,
             lut,
+            gradient: None,
             extend_start: extend.0,
             extend_end: extend.1,
             to_page: Matrix::identity(),
             bbox: None,
             background: None,
-        }
+        };
+        def.prepare_gradient(vec![
+            GradientStop {
+                offset: 0.0,
+                color: Color::black(),
+            },
+            GradientStop {
+                offset: 1.0,
+                color: Color::white(),
+            },
+        ]);
+        def
     }
 
     #[test]
@@ -1416,6 +1814,7 @@ mod tests {
                 parametric: None,
             },
             lut: vec![[0.33, 0.33, 0.33]],
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
@@ -1534,6 +1933,7 @@ mod tests {
                 parametric: None,
             },
             lut: vec![[0.0, 0.0, 0.0]],
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
@@ -1657,6 +2057,7 @@ mod tests {
                 heap_bytes: 64,
             },
             lut: vec![[0.5, 0.5, 0.5]],
+            gradient: None,
             extend_start: false,
             extend_end: false,
             to_page: Matrix::identity(),
@@ -1678,5 +2079,203 @@ mod tests {
         let top_right = px(74, 25);
         assert_eq!(top_right[3], 255);
         assert!(top_right[0] > 240 && top_right[1] > 240);
+    }
+
+    #[test]
+    fn approximate_gradient_stops_honors_stitching_discontinuity_and_tolerance() {
+        // Non-linear ramp on [0, 0.5) (t^2 red) with a hard step at 0.5 to pure blue on [0.5, 1.0].
+        let sample = |t: f64| -> [f32; 3] {
+            if t < 0.5 {
+                let u = (t * 2.0) as f32;
+                [u * u, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        };
+        let stops = approximate_gradient_stops(sample, [0.0, 1.0], &[0.5], GRADIENT_STOP_TOLERANCE)
+            .expect("stops");
+        assert!(
+            stops.len() >= 4,
+            "expected subdivided curve + step stops, got {}",
+            stops.len()
+        );
+        // Verify hard step at 0.5: red on left, blue on right.
+        let at_half: Vec<_> = stops
+            .iter()
+            .filter(|s| (s.offset - 0.5).abs() < 1e-4)
+            .collect();
+        assert_eq!(
+            at_half.len(),
+            2,
+            "discontinuous stitching bound must emit a step pair"
+        );
+        assert!(at_half[0].color.r > 0.99 && at_half[0].color.b < 0.01);
+        assert!(at_half[1].color.r < 0.01 && at_half[1].color.b > 0.99);
+        // Check approximation error <= tolerance on the curved half [0, 0.49].
+        for i in 0..50 {
+            let t = i as f64 * 0.01;
+            let expected = sample(t);
+            let pair = stops
+                .windows(2)
+                .find(|w| t as f32 >= w[0].offset - 1e-6 && t as f32 <= w[1].offset + 1e-6)
+                .expect("interval");
+            let span = (pair[1].offset - pair[0].offset).max(1e-6);
+            let f = ((t as f32 - pair[0].offset) / span).clamp(0.0, 1.0);
+            let approx_r = pair[0].color.r + (pair[1].color.r - pair[0].color.r) * f;
+            assert!(
+                (approx_r - expected[0]).abs() <= GRADIENT_STOP_TOLERANCE + 1e-3,
+                "t={t}: approx={approx_r} expected={}",
+                expected[0]
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_declines_unresolved_discontinuity_at_depth_limit() {
+        let sample = |t: f64| if t < 1.0 / 3.0 { [0.0; 3] } else { [1.0; 3] };
+        assert!(
+            approximate_gradient_stops(sample, [0.0, 1.0], &[], GRADIENT_STOP_TOLERANCE).is_none()
+        );
+    }
+
+    #[test]
+    fn linear_gradient_composes_extreme_endpoints_before_backend_conversion() {
+        for (x0, x1, scale) in [
+            (0.0, 0.0004, 250_000.0),
+            (16_777_216.0, 16_777_217.0, 100.0),
+        ] {
+            let mut def = ramp_def(
+                ShadingKind::Axial {
+                    x0,
+                    y0: 0.0,
+                    x1,
+                    y1: 0.0,
+                },
+                (true, true),
+            );
+            def.to_page = Matrix::new(scale, 0.0, 0.0, 1.0, -scale * x0, 0.0);
+            let grad = def
+                .as_gradient_paint(Rect::new(0.0, 0.0, 100.0, 100.0))
+                .unwrap();
+            assert_eq!(
+                grad.kind,
+                GradientKind::Linear {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 1.0,
+                    y1: 0.0
+                }
+            );
+            assert_eq!(grad.transform, Matrix::new(100.0, 0.0, 0.0, 1.0, 0.0, 0.0));
+        }
+
+        let mut def = ramp_def(
+            ShadingKind::Axial {
+                x0: 1.0,
+                y0: 2.0,
+                x1: 4.0,
+                y1: 6.0,
+            },
+            (true, true),
+        );
+        def.to_page = Matrix::new(2.0, 0.25, -1.0, 1.0, 7.0, 8.0);
+        let grad = def
+            .as_gradient_paint(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .unwrap();
+        // A displacement perpendicular to the ramp keeps the same parameter.
+        let p = zpdf_core::Point::new(2.5 - 4.0, 4.0 + 3.0).transform(&def.to_page);
+        assert!((p.transform(&grad.transform.inverse().unwrap()).x - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn radial_gradient_preserves_magnified_unextended_inner_hole() {
+        for (r0, r1, extend) in [(1e-6, 1e-4, (false, true)), (1e-4, 1e-6, (true, false))] {
+            let mut def = ramp_def(
+                ShadingKind::Radial {
+                    x0: 0.0,
+                    y0: 0.0,
+                    r0,
+                    x1: 0.0,
+                    y1: 0.0,
+                    r1,
+                },
+                extend,
+            );
+            def.to_page = Matrix::new(1e7, 0.0, 0.0, 1e7, 0.0, 0.0);
+            assert!(def
+                .as_gradient_paint(Rect::new(-20.0, -20.0, 20.0, 20.0))
+                .is_none());
+            assert!(def
+                .as_gradient_paint(Rect::new(11.0, 0.0, 20.0, 20.0))
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn as_gradient_paint_enforces_extend_and_normalizes_concentric_radial() {
+        let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+
+        // Axial with Extend [false false] exposed outside [20, 80] must decline.
+        let unextended = ramp_def(
+            ShadingKind::Axial {
+                x0: 20.0,
+                y0: 0.0,
+                x1: 80.0,
+                y1: 0.0,
+            },
+            (false, false),
+        );
+        assert!(unextended.as_gradient_paint(region).is_none());
+        // Inside [20, 80], the same unextended shading is covered and accepted.
+        let first = unextended
+            .as_gradient_paint(Rect::new(25.0, 0.0, 75.0, 100.0))
+            .unwrap();
+        let second = unextended
+            .as_gradient_paint(Rect::new(30.0, 0.0, 70.0, 100.0))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(unextended.as_gradient_paint(region).is_none());
+
+        // Concentric reversed radial (r0 = 60 -> r1 = 0) swaps radii and reverses stops.
+        let rev_radial = ramp_def(
+            ShadingKind::Radial {
+                x0: 50.0,
+                y0: 50.0,
+                r0: 60.0,
+                x1: 50.0,
+                y1: 50.0,
+                r1: 0.0,
+            },
+            (true, true),
+        );
+        let grad = rev_radial
+            .as_gradient_paint(region)
+            .expect("concentric reversed");
+        assert!(Arc::ptr_eq(
+            &grad,
+            &rev_radial.as_gradient_paint(region).unwrap()
+        ));
+        match grad.kind {
+            GradientKind::Radial { r0, r1, .. } => {
+                assert_eq!(r0, 0.0);
+                assert_eq!(r1, 60.0);
+            }
+            other => panic!("expected radial, got {other:?}"),
+        }
+        assert!(grad.stops[0].color.r > 0.99 && grad.stops.last().unwrap().color.r < 0.01);
+
+        // Non-nested radial cone (start outside end) declines for exact rasterizer.
+        let cone = ramp_def(
+            ShadingKind::Radial {
+                x0: 10.0,
+                y0: 50.0,
+                r0: 20.0,
+                x1: 80.0,
+                y1: 50.0,
+                r1: 20.0,
+            },
+            (true, true),
+        );
+        assert!(cone.as_gradient_paint(region).is_none());
     }
 }

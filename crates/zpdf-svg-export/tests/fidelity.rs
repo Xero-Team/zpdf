@@ -169,8 +169,12 @@ fn repeated_soft_mask_pdf() -> Vec<u8> {
 
 /// Real outline glyph ('A' → GID 1 in `TEST_TTF`) repeated across a grid.
 fn outline_text_pdf(font_size: f32) -> Vec<u8> {
+    outline_text_with_backdrop(font_size, "")
+}
+
+fn outline_text_with_backdrop(font_size: f32, backdrop: &str) -> Vec<u8> {
     let content = format!(
-        "BT /F1 {font_size} Tf 0 0 0 rg\n\
+        "{backdrop}\nBT /F1 {font_size} Tf 0 0 0 rg\n\
         20 150 Td (A) Tj 40 0 Td (A) Tj 40 0 Td (A) Tj 40 0 Td (A) Tj\n\
         -120 -50 Td (A) Tj 40 0 Td (A) Tj 40 0 Td (A) Tj 40 0 Td (A) Tj\n\
         -120 -50 Td (A) Tj 40 0 Td (A) Tj 40 0 Td (A) Tj 40 0 Td (A) Tj\nET"
@@ -179,7 +183,7 @@ fn outline_text_pdf(font_size: f32) -> Vec<u8> {
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
-          /Resources << /Font << /F1 5 0 R >> >> >>"
+          /Resources << /Font << /F1 5 0 R >> /Shading << /Ramp 8 0 R >> >> >>"
             .to_vec(),
         stream_obj("", content.as_bytes()),
         b"<< /Type /Font /Subtype /TrueType /BaseFont /ZpdfSans /FirstChar 65 \
@@ -189,6 +193,9 @@ fn outline_text_pdf(font_size: f32) -> Vec<u8> {
           /FontBBox [0 -200 700 800] /FontFile2 7 0 R >>"
             .to_vec(),
         stream_obj(&format!("/Length1 {}", TEST_TTF.len()), TEST_TTF),
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 200 0] /Extend [true true] \
+          /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>"
+            .to_vec(),
     ])
 }
 
@@ -361,6 +368,78 @@ fn export_svg(pdf: Vec<u8>) -> String {
         .with_images(&mut images)
         .interpret(&content);
     display_list_to_svg(&dl, &fonts, &images, &SvgOptions::default())
+}
+
+#[test]
+fn svg_reuses_gradient_and_glyph_definitions_on_the_same_page() {
+    let pdf = outline_text_with_backdrop(24.0, "/Ramp sh /Ramp sh");
+    let svg = export_svg(pdf.clone());
+    assert_eq!(svg.matches("<linearGradient ").count(), 1);
+    assert_eq!(svg.matches("fill=\"url(#gr").count(), 2);
+    assert_eq!(svg.matches("<path id=\"g").count(), 1);
+    assert_eq!(svg.matches("<use href=\"#g").count(), 12);
+    assert!(compare_svg_vs_cpu("gradient_with_glyph_uses", pdf) <= MAX_DIFF_PCT);
+}
+
+#[test]
+fn repeated_shading_fills_share_one_svg_gradient_definition() {
+    use std::fmt::Write;
+    use zpdf::display_list::{Paint, RenderCommand};
+
+    let mut content = String::from("/Pattern cs /P scn\n");
+    for y in 0..100 {
+        for x in 0..100 {
+            writeln!(content, "{x} {y} 1 1 re f").unwrap();
+        }
+    }
+    let mut bounds = String::new();
+    for i in 1..256 {
+        write!(bounds, "{} ", i as f64 / 256.0).unwrap();
+    }
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+           /Resources << /Pattern << /P 5 0 R >> >> >>"
+            .to_vec(),
+        stream_obj("", content.as_bytes()),
+        format!(
+            "<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceGray \
+            /Coords [0 0 100 0] /Extend [true true] /Function << /FunctionType 3 /Domain [0 1] \
+            /Functions [{}] /Bounds [{bounds}] /Encode [{}] >> >> >>",
+            "6 0 R 7 0 R ".repeat(128),
+            "0 1 ".repeat(256)
+        )
+        .into_bytes(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >>".to_vec(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>".to_vec(),
+    ]);
+    let doc = PdfDocument::open(pdf).unwrap();
+    let page = doc.page(0).unwrap();
+    let mut images = ImageCache::new();
+    let dl = ContentInterpreter::new(page.media_box)
+        .with_document(doc.file(), &page.resources)
+        .with_images(&mut images)
+        .interpret(&doc.page_content_bytes(&page).unwrap());
+    let mut paints = dl.commands.iter().filter_map(|cmd| match cmd {
+        RenderCommand::FillPath {
+            paint: Paint::Gradient(gradient),
+            ..
+        } => Some(gradient),
+        _ => None,
+    });
+    let first = paints.next().expect("native shading");
+    assert_eq!(first.stops.len(), 512);
+    assert_eq!(paints.clone().count(), 9_999);
+    assert!(paints.all(|p| std::sync::Arc::ptr_eq(first, p)));
+    let svg = display_list_to_svg(
+        &dl,
+        &zpdf::FontCache::new(),
+        &images,
+        &SvgOptions::default(),
+    );
+    assert_eq!(svg.matches("<linearGradient ").count(), 1);
+    assert_eq!(svg.matches("<stop ").count(), 512);
 }
 
 #[test]

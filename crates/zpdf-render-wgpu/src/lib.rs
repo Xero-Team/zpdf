@@ -436,6 +436,7 @@ impl<'a> RenderBackend for WgpuRenderer<'a> {
             uniform,
             recorder: PageRecorder::default()
                 .with_limits(&self.parse_limits)
+                .with_page_target(estimated, ctx.sample_count)
                 .with_page_rect(info.page_rect)
                 .with_opaque_canvas(clear.a >= 1.0),
         });
@@ -476,6 +477,25 @@ impl<'a> RenderBackend for WgpuRenderer<'a> {
             RenderCommand::FillPath {
                 path,
                 rule,
+                paint: Paint::Gradient(grad),
+                alpha,
+                overprint,
+            } => {
+                let id = zpdf_core::Matrix::identity();
+                record_gradient_fill(
+                    &mut page.recorder,
+                    path,
+                    *rule,
+                    grad,
+                    &id,
+                    *alpha,
+                    *overprint,
+                    &page.map,
+                );
+            }
+            RenderCommand::FillPath {
+                path,
+                rule,
                 paint: Paint::Tiling(tiling),
                 alpha,
                 overprint,
@@ -512,6 +532,25 @@ impl<'a> RenderBackend for WgpuRenderer<'a> {
                     Some(_) => {}
                     None => page.recorder.add_stroke(path, style, color, &page.map),
                 }
+            }
+            RenderCommand::StrokePath {
+                path,
+                style,
+                paint: Paint::Gradient(grad),
+                alpha,
+                overprint,
+            } => {
+                let id = zpdf_core::Matrix::identity();
+                record_gradient_stroke(
+                    &mut page.recorder,
+                    path,
+                    style,
+                    grad,
+                    &id,
+                    *alpha,
+                    *overprint,
+                    &page.map,
+                );
             }
             RenderCommand::StrokePath {
                 path,
@@ -594,7 +633,7 @@ impl<'a> RenderBackend for WgpuRenderer<'a> {
                             draw.alpha,
                         );
                         if image::is_safe_quad(&quad) {
-                            page.recorder.add_image(quad, draw.image_id);
+                            page.recorder.add_page_image(quad, draw.image_id, img);
                         } else {
                             tracing::warn!(
                                 image_id = draw.image_id,
@@ -1460,7 +1499,7 @@ fn record_dl_commands_at(
                         if let Some(key) = type3_key {
                             rec.add_type3_image_cached(key, quad, || img.clone());
                         } else {
-                            rec.add_image(quad, draw.image_id);
+                            rec.add_page_image(quad, draw.image_id, img);
                         }
                     }
                 }
@@ -1492,6 +1531,24 @@ fn record_dl_commands_at(
                 rec.push_clip_stroke_transformed(path, style, ctm, map);
             }
             RenderCommand::PopClip => rec.pop_clip(),
+            RenderCommand::FillPath {
+                path,
+                rule,
+                paint: Paint::Gradient(grad),
+                alpha,
+                overprint,
+            } => {
+                record_gradient_fill(rec, path, *rule, grad, ctm, *alpha, *overprint, map);
+            }
+            RenderCommand::StrokePath {
+                path,
+                style,
+                paint: Paint::Gradient(grad),
+                alpha,
+                overprint,
+            } => {
+                record_gradient_stroke(rec, path, style, grad, ctm, *alpha, *overprint, map);
+            }
             RenderCommand::FillPath {
                 path,
                 rule,
@@ -2546,6 +2603,209 @@ fn transform_mask_offset(offset: (f32, f32), ctm: &zpdf_core::Matrix) -> (f32, f
         (ctm.a * ox + ctm.c * oy) as f32,
         (ctm.b * ox + ctm.d * oy) as f32,
     )
+}
+
+fn gradient_image_quad(
+    rec: &mut PageRecorder,
+    gradient: &zpdf_display_list::GradientPaint,
+    outer_ctm: &zpdf_core::Matrix,
+    bounds: zpdf_core::Rect,
+    map: &PageMap,
+    opacity: f32,
+) -> Option<([transform::TexturedVertex; 4], record::ImageKey)> {
+    const MAX_GRAD_DIM: u32 = 2048;
+    const MAX_GRAD_PIXELS: u64 = 4_000_000;
+
+    if gradient.stops.is_empty() {
+        return None;
+    }
+    let page = map.page_rect.normalize();
+    let b = bounds.normalize();
+    let x0 = (b.x0 - 1.0).max(page.x0 - 1.0);
+    let y0 = (b.y0 - 1.0).max(page.y0 - 1.0);
+    let x1 = (b.x1 + 1.0).min(page.x1 + 1.0);
+    let y1 = (b.y1 + 1.0).min(page.y1 + 1.0);
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
+        || x1 <= x0
+        || y1 <= y0
+    {
+        return None;
+    }
+    let rect = zpdf_core::Rect::new(x0, y0, x1, y1);
+    let mut w = (rect.width() * map.scale as f64).ceil().max(1.0);
+    let mut h = (rect.height() * map.scale as f64).ceil().max(1.0);
+    let max_d = w.max(h);
+    if max_d > MAX_GRAD_DIM as f64 {
+        let s = MAX_GRAD_DIM as f64 / max_d;
+        w = (w * s).floor().max(1.0);
+        h = (h * s).floor().max(1.0);
+    }
+    if w * h > MAX_GRAD_PIXELS as f64 {
+        let s = (MAX_GRAD_PIXELS as f64 / (w * h)).sqrt();
+        w = (w * s).floor().max(1.0);
+        h = (h * s).floor().max(1.0);
+    }
+    let (rw, rh) = (w as u32, h as u32);
+    let sx = rw as f64 / rect.width();
+    let sy = rh as f64 / rect.height();
+    let page_to_pix = zpdf_core::Matrix::new(sx, 0.0, 0.0, -sy, -rect.x0 * sx, rect.y1 * sy);
+    let m = page_to_pix.concat(outer_ctm).concat(&gradient.transform);
+    let transform = tiny_skia::Transform::from_row(
+        m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32,
+    );
+    if !transform.is_finite() || transform.invert().is_none() {
+        return None;
+    }
+    let img_xform = zpdf_core::Matrix::new(rect.width(), 0.0, 0.0, rect.height(), rect.x0, rect.y0);
+    let quad = image::image_quad(rw as f32, rh as f32, &img_xform, map, opacity);
+    if !image::is_safe_quad(&quad) {
+        return None;
+    }
+    let key = record::GradientRasterKey::new(gradient, transform, rw, rh);
+    let image = rec.gradient_image(key, || {
+        rasterize_gradient_inline_image(gradient, transform, rw, rh)
+    })?;
+    Some((quad, image))
+}
+
+fn rasterize_gradient_inline_image(
+    gradient: &zpdf_display_list::GradientPaint,
+    transform: tiny_skia::Transform,
+    rw: u32,
+    rh: u32,
+) -> Option<zpdf_display_list::InlineImage> {
+    let stops: Vec<tiny_skia::GradientStop> = gradient
+        .stops
+        .iter()
+        .filter_map(|s| {
+            let pos = if s.offset.is_finite() {
+                s.offset.clamp(0.0, 1.0)
+            } else {
+                return None;
+            };
+            let c = tiny_skia::Color::from_rgba(
+                unit(s.color.r),
+                unit(s.color.g),
+                unit(s.color.b),
+                unit(s.color.a),
+            )?;
+            Some(tiny_skia::GradientStop::new(pos, c))
+        })
+        .collect();
+    if stops.is_empty() {
+        return None;
+    }
+    let shader = match gradient.kind {
+        zpdf_display_list::GradientKind::Linear { x0, y0, x1, y1 } => {
+            tiny_skia::LinearGradient::new(
+                tiny_skia::Point::from_xy(x0 as f32, y0 as f32),
+                tiny_skia::Point::from_xy(x1 as f32, y1 as f32),
+                stops,
+                tiny_skia::SpreadMode::Pad,
+                transform,
+            )?
+        }
+        zpdf_display_list::GradientKind::Radial {
+            x0,
+            y0,
+            r0,
+            x1,
+            y1,
+            r1,
+        } => tiny_skia::RadialGradient::new(
+            tiny_skia::Point::from_xy(x0 as f32, y0 as f32),
+            r0 as f32,
+            tiny_skia::Point::from_xy(x1 as f32, y1 as f32),
+            r1 as f32,
+            stops,
+            tiny_skia::SpreadMode::Pad,
+            transform,
+        )?,
+    };
+    let mut pixmap = tiny_skia::Pixmap::new(rw, rh)?;
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: false,
+        ..Default::default()
+    };
+    let fill_rect = tiny_skia::Rect::from_xywh(0.0, 0.0, rw as f32, rh as f32)?;
+    pixmap.fill_rect(fill_rect, &paint, tiny_skia::Transform::identity(), None);
+    Some(zpdf_display_list::InlineImage {
+        width: rw,
+        height: rh,
+        data: pixmap.take(),
+        has_alpha: true,
+        is_image_mask: false,
+        premultiplied: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_gradient_fill(
+    rec: &mut PageRecorder,
+    path: &zpdf_display_list::Path,
+    rule: zpdf_display_list::FillRule,
+    gradient: &zpdf_display_list::GradientPaint,
+    outer_ctm: &zpdf_core::Matrix,
+    alpha: f32,
+    overprint: Option<zpdf_display_list::Overprint>,
+    map: &PageMap,
+) {
+    let opacity = unit(alpha);
+    if opacity <= 0.0 || overprint.is_some_and(|op| op.active == 0) {
+        return;
+    }
+    let Some(bounds) = transformed_path_bounds(path, outer_ctm) else {
+        return;
+    };
+    let Some((quad, image)) = gradient_image_quad(rec, gradient, outer_ctm, bounds, map, opacity)
+    else {
+        return;
+    };
+    let has_op = overprint.is_some_and(|op| op.active != 0);
+    if let Some(op) = overprint.filter(|op| op.active != 0) {
+        rec.push_overprint(op);
+    }
+    rec.push_clip_transformed(path, rule, outer_ctm, map);
+    rec.add_image_with_key(quad, image);
+    rec.pop_clip();
+    if has_op {
+        rec.pop_blend();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_gradient_stroke(
+    rec: &mut PageRecorder,
+    path: &zpdf_display_list::Path,
+    style: &zpdf_display_list::StrokeStyle,
+    gradient: &zpdf_display_list::GradientPaint,
+    outer_ctm: &zpdf_core::Matrix,
+    alpha: f32,
+    overprint: Option<zpdf_display_list::Overprint>,
+    map: &PageMap,
+) {
+    let opacity = unit(alpha);
+    if opacity <= 0.0 || overprint.is_some_and(|op| op.active == 0) {
+        return;
+    }
+    let Some(bounds) = transformed_stroke_bounds(path, style, outer_ctm) else {
+        return;
+    };
+    let Some((quad, image)) = gradient_image_quad(rec, gradient, outer_ctm, bounds, map, opacity)
+    else {
+        return;
+    };
+    let has_op = overprint.is_some_and(|op| op.active != 0);
+    if let Some(op) = overprint.filter(|op| op.active != 0) {
+        rec.push_overprint(op);
+    }
+    rec.push_clip_stroke_transformed(path, style, outer_ctm, map);
+    rec.add_image_with_key(quad, image);
+    rec.pop_clip();
+    if has_op {
+        rec.pop_blend();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3936,6 +4196,144 @@ mod resource_tests {
     use super::*;
     use zpdf_core::Rect;
     use zpdf_display_list::Color;
+
+    fn test_linear_gradient() -> zpdf_display_list::GradientPaint {
+        use zpdf_display_list::{GradientKind, GradientPaint, GradientStop};
+        GradientPaint {
+            kind: GradientKind::Linear {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 100.0,
+                y1: 0.0,
+            },
+            transform: zpdf_core::Matrix::identity(),
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Color::black(),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Color::white(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn repeated_gradient_draws_share_one_page_texture() {
+        let page = Rect::new(0.0, 0.0, 500.0, 500.0);
+        let map = PageMap::new(page, 4.0);
+        let mut path = zpdf_display_list::Path::new();
+        path.rect(page);
+        let limits = ParseLimits {
+            max_gpu_texture_bytes: 16_000_000,
+            ..Default::default()
+        };
+        let mut rec = PageRecorder::default().with_limits(&limits);
+        for i in 0..68 {
+            record_gradient_fill(
+                &mut rec,
+                &path,
+                zpdf_display_list::FillRule::NonZero,
+                &test_linear_gradient(),
+                &zpdf_core::Matrix::identity(),
+                if i % 2 == 0 { 1.0 } else { 0.5 },
+                None,
+                &map,
+            );
+        }
+        rec.ensure_within_budget().unwrap();
+        assert_eq!(rec.inline_images.len(), 1);
+        assert_eq!(rec.inline_images[0].data.len(), 16_000_000);
+        assert_eq!(rec.tex_vertices.len(), 68 * 4);
+        assert_eq!(rec.tex_vertices[4].color[3], 0.5);
+        assert_eq!(
+            referenced_image_ids(&rec.ops, &[]),
+            vec![record::ImageKey::Inline(0)]
+        );
+    }
+
+    #[test]
+    fn gradient_cache_checks_remaining_bytes_before_rasterization() {
+        let map = PageMap::new(Rect::new(0.0, 0.0, 100.0, 100.0), 1.0);
+        let quad = image::image_quad(1.0, 1.0, &zpdf_core::Matrix::identity(), &map, 1.0);
+        let target = estimate_page_target_bytes(100, 100, 1);
+        let limits = ParseLimits {
+            max_gpu_texture_bytes: target + 4 + 2 * 16,
+            ..Default::default()
+        };
+        let mut rec = PageRecorder::default()
+            .with_limits(&limits)
+            .with_page_target(target, 1);
+        let mut gradient = test_linear_gradient();
+        let identity = tiny_skia::Transform::identity();
+        let image = std::sync::Arc::new(
+            rasterize_gradient_inline_image(&gradient, identity, 1, 1).unwrap(),
+        );
+        rec.add_inline_image(quad, image.clone());
+        rec.add_inline_image(quad, image);
+        for (idx, transform) in [identity, tiny_skia::Transform::from_translate(1.0, 0.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let key = record::GradientRasterKey::new(&gradient, transform, 2, 2);
+            let id = rec.gradient_image(key, || {
+                rasterize_gradient_inline_image(&gradient, transform, 2, 2)
+            });
+            assert_eq!(id, Some(record::ImageKey::Inline(idx as u32 + 1)));
+        }
+        let hit = record::GradientRasterKey::new(&gradient, identity, 2, 2);
+        assert_eq!(
+            rec.gradient_image(hit, || panic!("cache hit rendered twice")),
+            Some(record::ImageKey::Inline(1))
+        );
+        gradient.stops[0].color = Color::white();
+        let miss = record::GradientRasterKey::new(&gradient, identity, 2, 2);
+        assert!(rec
+            .gradient_image(miss, || panic!("over-budget raster allocated"))
+            .is_none());
+        assert_eq!(rec.inline_images.len(), 3);
+        assert!(rec
+            .ensure_within_budget()
+            .unwrap_err()
+            .to_string()
+            .contains("max_gpu_texture_bytes"));
+    }
+
+    #[test]
+    fn gradient_stroke_quad_covers_diagonal_square_caps() {
+        use zpdf_display_list::{LineCap, LineJoin, StrokeStyle};
+        let mut path = zpdf_display_list::Path::new();
+        path.move_to(zpdf_core::Point::new(30.0, 30.0));
+        path.line_to(zpdf_core::Point::new(70.0, 70.0));
+        let style = StrokeStyle {
+            width: 20.0,
+            cap: LineCap::Square,
+            join: LineJoin::Round,
+            miter_limit: 1.0,
+            ..Default::default()
+        };
+        for scale in [1.0, 2.0] {
+            let map = PageMap::new(Rect::new(0.0, 0.0, 100.0 * scale, 100.0 * scale), 1.0);
+            let mut rec = PageRecorder::default();
+            record_gradient_stroke(
+                &mut rec,
+                &path,
+                &style,
+                &test_linear_gradient(),
+                &zpdf_core::Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0),
+                1.0,
+                None,
+                &map,
+            );
+            let reach = 10.0 * std::f64::consts::SQRT_2;
+            for axis in 0..2 {
+                assert!((rec.tex_vertices[0].pos[axis] as f64) <= (30.0 - reach) * scale);
+                assert!((rec.tex_vertices[2].pos[axis] as f64) >= (70.0 + reach) * scale);
+            }
+        }
+    }
 
     #[test]
     fn default_gpu_budget_rejects_multi_gigabyte_targets() {

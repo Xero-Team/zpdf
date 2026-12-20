@@ -257,6 +257,7 @@ impl DisplayList {
 pub struct RetainedMaskAccounting {
     display_list_ptrs: std::collections::HashSet<usize>,
     tiling_ptrs: std::collections::HashSet<usize>,
+    gradient_ptrs: std::collections::HashSet<usize>,
     inline_image_ptrs: std::collections::HashSet<usize>,
     transfer_ptrs: std::collections::HashSet<usize>,
 }
@@ -269,6 +270,7 @@ pub struct RetainedMaskDelta {
     pub added_bytes: u64,
     new_display_lists: Vec<usize>,
     new_tilings: Vec<usize>,
+    new_gradients: Vec<usize>,
     new_inline_images: Vec<usize>,
     new_transfers: Vec<usize>,
 }
@@ -277,6 +279,7 @@ impl RetainedMaskAccounting {
     pub fn clear(&mut self) {
         self.display_list_ptrs.clear();
         self.tiling_ptrs.clear();
+        self.gradient_ptrs.clear();
         self.inline_image_ptrs.clear();
         self.transfer_ptrs.clear();
     }
@@ -284,6 +287,7 @@ impl RetainedMaskAccounting {
     pub fn commit(&mut self, delta: RetainedMaskDelta) {
         self.display_list_ptrs.extend(delta.new_display_lists);
         self.tiling_ptrs.extend(delta.new_tilings);
+        self.gradient_ptrs.extend(delta.new_gradients);
         self.inline_image_ptrs.extend(delta.new_inline_images);
         self.transfer_ptrs.extend(delta.new_transfers);
     }
@@ -313,6 +317,7 @@ impl RetainedMaskAccounting {
         let mut delta = RetainedMaskDelta::default();
         let mut seen_dls = std::collections::HashSet::new();
         let mut seen_tilings = std::collections::HashSet::new();
+        let mut seen_gradients = std::collections::HashSet::new();
         let mut seen_inlines = std::collections::HashSet::new();
         let mut seen_transfers = std::collections::HashSet::new();
         if let Some(tr) = root_transfer {
@@ -379,6 +384,24 @@ impl RetainedMaskAccounting {
                         }
                         stack.push(tiling.commands.as_ref());
                     }
+                    RenderCommand::FillPath {
+                        paint: Paint::Gradient(grad),
+                        ..
+                    }
+                    | RenderCommand::StrokePath {
+                        paint: Paint::Gradient(grad),
+                        ..
+                    }
+                    | RenderCommand::DrawGlyphRun(GlyphRun {
+                        paint: Paint::Gradient(grad),
+                        ..
+                    }) => {
+                        let g_ptr = std::sync::Arc::as_ptr(grad) as usize;
+                        if seen_gradients.insert(g_ptr) && !self.gradient_ptrs.contains(&g_ptr) {
+                            delta.added_bytes = delta.added_bytes.saturating_add(grad.heap_bytes());
+                            delta.new_gradients.push(g_ptr);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -393,6 +416,12 @@ impl RetainedMaskAccounting {
                         delta.new_tilings.push(t_ptr);
                     }
                     stack.push(tiling.commands.as_ref());
+                } else if let Paint::Gradient(grad) = &expanded.run.paint {
+                    let g_ptr = std::sync::Arc::as_ptr(grad) as usize;
+                    if seen_gradients.insert(g_ptr) && !self.gradient_ptrs.contains(&g_ptr) {
+                        delta.added_bytes = delta.added_bytes.saturating_add(grad.heap_bytes());
+                        delta.new_gradients.push(g_ptr);
+                    }
                 }
             }
         }
@@ -635,6 +664,11 @@ impl SoftMask {
                     y_step: t.y_step,
                     matrix: m.concat(&t.matrix),
                     tiling_type: t.tiling_type,
+                })),
+                Paint::Gradient(g) => Paint::Gradient(std::sync::Arc::new(GradientPaint {
+                    kind: g.kind,
+                    transform: m.concat(&g.transform),
+                    stops: g.stops.clone(),
                 })),
                 other => other.clone(),
             }
@@ -2461,6 +2495,55 @@ fn slice_is_backdrop_dependent_memo(
     false
 }
 
+/// One colour stop in a native axial or radial [`GradientPaint`].
+#[derive(Debug, Clone, Copy)]
+pub struct GradientStop {
+    /// Normalized stop offset in `0.0..=1.0`, monotonically non-decreasing.
+    pub offset: f32,
+    /// Stop colour in sRGB (`a` typically `1.0`; command `alpha` applies on top).
+    pub color: Color,
+}
+
+/// Geometry of a native vector gradient in shading space (mapped to page space
+/// by [`GradientPaint::transform`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientKind {
+    /// Axial (linear) gradient from `(x0, y0)` (`t = 0`) to `(x1, y1)` (`t = 1`).
+    Linear { x0: f64, y0: f64, x1: f64, y1: f64 },
+    /// Two-circle radial gradient from `(x0, y0, r0)` (`t = 0`) to
+    /// `(x1, y1, r1)` (`t = 1`), normalized with `r1 > 0` and the start circle
+    /// contained inside the end circle so CPU, SVG, and PDF semantics match.
+    Radial {
+        x0: f64,
+        y0: f64,
+        r0: f64,
+        x1: f64,
+        y1: f64,
+        r1: f64,
+    },
+}
+
+/// Native axial (Type 2) or radial (Type 3) shading gradient with pad spread
+/// (`SpreadMode::Pad` / `spreadMethod="pad"`).
+#[derive(Debug, Clone)]
+pub struct GradientPaint {
+    pub kind: GradientKind,
+    /// Maps shading space to the display list's coordinate space (page or cell).
+    pub transform: Matrix,
+    /// Colour stops in sRGB, sorted by non-decreasing `offset` in `0.0..=1.0`.
+    pub stops: Vec<GradientStop>,
+}
+
+impl GradientPaint {
+    /// Approximate heap bytes owned by this gradient paint.
+    pub fn heap_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64).saturating_add(
+            (self.stops.capacity() as u64)
+                .saturating_mul(std::mem::size_of::<GradientStop>() as u64),
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Paint {
     Solid(Color),
@@ -2471,6 +2554,7 @@ pub enum Paint {
     Pattern(u32),
     Shading(u32),
     Tiling(std::sync::Arc<TilingPattern>),
+    Gradient(std::sync::Arc<GradientPaint>),
 }
 
 /// Overprint descriptor (PDF 8.6.7) for a painted primitive whose source colour

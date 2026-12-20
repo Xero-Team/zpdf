@@ -44,9 +44,11 @@ fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
 
 /// Page-size (612×792 pt) axial shading with a hard colour stop at `stop` in
 /// `(0, 1)`: pure red for `t < stop`, pure blue for `t >= stop`.
-fn hard_stop_axial_pdf(stop: f64) -> Vec<u8> {
+fn hard_stop_axial_pdf(stop: f64, extend_start: bool) -> Vec<u8> {
+    // Leave 0.01 pt uncovered for raster tests. This requires the fallback
+    // without moving the first pixel center outside the ramp at 300 DPI.
     let shading_dict = format!(
-        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 612 0] /Extend [true true] \
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0.01 0 612 0] /Extend [{extend_start} true] \
          /Function << /FunctionType 3 /Domain [0 1] /Bounds [{stop}] /Encode [0 1 0 1] \
          /Functions [ \
            << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> \
@@ -113,7 +115,7 @@ fn red_lattice(rows: impl IntoIterator<Item = [(u16, u16); 2]>, decode: &str) ->
 }
 
 fn axial_with_limits(limits: ParseLimits, scale: f32) -> zpdf::InterpretedPage {
-    let doc = PdfDocument::open_with_limits(hard_stop_axial_pdf(0.5), limits).unwrap();
+    let doc = PdfDocument::open_with_limits(hard_stop_axial_pdf(0.5, false), limits).unwrap();
     let mut opts = PageInterpretOptions::default();
     opts.shading_scale = Some(scale);
     zpdf::interpret_page(&doc, 0, opts).unwrap()
@@ -137,6 +139,41 @@ fn shading_can_use_the_last_allowed_operator() {
 }
 
 #[test]
+fn extended_axial_stays_native_under_dpi_limits_and_cpu_coverage_thresholds() {
+    let limits = ParseLimits {
+        max_page_operators: 1,
+        max_image_cache_bytes: 0,
+        ..Default::default()
+    };
+    let doc = PdfDocument::open_with_limits(hard_stop_axial_pdf(0.5, true), limits).unwrap();
+    let mut opts = PageInterpretOptions::default();
+    opts.shading_scale = Some(300.0 / 72.0);
+    let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
+    page.ensure_complete().unwrap();
+    assert_eq!(page.stats.shading_rasters, 0);
+    assert!(page.images.is_empty());
+    assert!(matches!(
+        page.display_list.commands.as_slice(),
+        [RenderCommand::FillPath {
+            paint: zpdf::display_list::Paint::Gradient(_),
+            ..
+        }]
+    ));
+    let render = |threshold| {
+        CpuRenderer::new()
+            .with_aliasing_threshold(Some(threshold))
+            .render_display_list(&page.display_list, 1.0)
+            .unwrap()
+    };
+    let painted = render(127);
+    let row = painted.data.as_chunks::<4>().0;
+    assert_eq!(row[305], [255, 0, 0, 255]);
+    assert_eq!(row[306], [0, 0, 255, 255]);
+    // Coverage must exceed the threshold, even for a native shader.
+    assert!(render(255).data.iter().all(|&v| v == 255));
+}
+
+#[test]
 fn over_budget_mesh_stops_repeated_scans_without_a_clock() {
     let doc = PdfDocument::open(small_mesh_pdf(100)).unwrap();
     let page = doc.page(0).unwrap();
@@ -154,19 +191,21 @@ fn over_budget_mesh_stops_repeated_scans_without_a_clock() {
 
 #[test]
 fn expired_shading_deadline_is_reported_at_eof() {
-    let doc = PdfDocument::open(hard_stop_axial_pdf(0.5)).unwrap();
-    let page = doc.page(0).unwrap();
-    let mut images = ImageCache::new();
-    let (dl, stats) = ContentInterpreter::new(page.effective_box())
-        .with_document(doc.file(), &page.resources)
-        .with_images(&mut images)
-        .with_shading_scale(8.0)
-        .with_deadline(zpdf::time::Instant::now())
-        .interpret_with_stats(b"/Sh1 sh");
-    assert!(stats.diagnostics.time_limit_reached);
-    assert!(!stats.diagnostics.resource_limit_reached);
-    assert_eq!(stats.shading_rasters, 0);
-    assert!(dl.commands.is_empty() && images.is_empty());
+    for extend in [false, true] {
+        let doc = PdfDocument::open(hard_stop_axial_pdf(0.5, extend)).unwrap();
+        let page = doc.page(0).unwrap();
+        let mut images = ImageCache::new();
+        let (dl, stats) = ContentInterpreter::new(page.effective_box())
+            .with_document(doc.file(), &page.resources)
+            .with_images(&mut images)
+            .with_shading_scale(8.0)
+            .with_deadline(zpdf::time::Instant::now())
+            .interpret_with_stats(b"/Sh1 sh");
+        assert!(stats.diagnostics.time_limit_reached);
+        assert!(!stats.diagnostics.resource_limit_reached);
+        assert_eq!(stats.shading_rasters, 0);
+        assert!(dl.commands.is_empty() && images.is_empty());
+    }
 }
 
 #[test]
@@ -583,7 +622,7 @@ fn hard_stop_at_300_dpi_is_at_most_one_device_pixel_wide() {
     let scale = 300.0_f32 / 72.0;
 
     for stop in [0.5_f64, 0.37_f64] {
-        let doc = PdfDocument::open(hard_stop_axial_pdf(stop)).expect("open pdf");
+        let doc = PdfDocument::open(hard_stop_axial_pdf(stop, false)).expect("open pdf");
         let mut opts = PageInterpretOptions::default();
         opts.shading_scale = Some(scale);
         let page = zpdf::interpret_page(&doc, 0, opts).expect("interpret");
@@ -688,7 +727,7 @@ fn small_mesh_intersects_with_geometry_bounds_instead_of_full_page() {
 
 #[test]
 fn thumbnail_scale_shrinks_shading_raster_to_device_footprint() {
-    let doc = PdfDocument::open(hard_stop_axial_pdf(0.5)).expect("open pdf");
+    let doc = PdfDocument::open(hard_stop_axial_pdf(0.5, false)).expect("open pdf");
     let mut legacy_opts = PageInterpretOptions::default();
     legacy_opts.shading_scale = None;
     let legacy = zpdf::interpret_page(&doc, 0, legacy_opts).expect("legacy interpret");
@@ -726,7 +765,7 @@ fn shading_raster_respects_pixel_budget_for_extreme_aspect_ratios() {
           /Resources << /Shading << /Sh1 5 0 R >> >> >>"
             .to_vec(),
         stream_obj("", b"/Sh1 sh"),
-        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 600 0] /Extend [true true] \
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [1 0 600 0] /Extend [false true] \
           /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>"
             .to_vec(),
     ]);

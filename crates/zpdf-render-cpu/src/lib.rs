@@ -1561,6 +1561,83 @@ impl<'a> CpuRenderer<'a> {
         self.finish_within_limits(pb)
     }
 
+    fn prepare_gradient_paint(
+        &self,
+        gradient: &GradientPaint,
+        alpha: f32,
+    ) -> Option<tiny_skia::Paint<'static>> {
+        let opacity = unit(alpha);
+        if opacity <= 0.0 || gradient.stops.is_empty() {
+            return None;
+        }
+        let page_to_dev = zpdf_core::Matrix::new(
+            self.scale as f64,
+            0.0,
+            0.0,
+            -(self.scale_y as f64),
+            -(self.rect_x0 as f64) * self.scale as f64 - self.dev_origin_x as f64,
+            (self.rect_y1 as f64) * self.scale_y as f64 - self.dev_origin_y as f64,
+        );
+        let m = page_to_dev.concat(&gradient.transform);
+        let transform = tiny_skia::Transform::from_row(
+            m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32,
+        );
+        if !transform.is_finite() || transform.invert().is_none() {
+            return None;
+        }
+        let stops: Vec<tiny_skia::GradientStop> = gradient
+            .stops
+            .iter()
+            .filter_map(|s| {
+                let pos = if s.offset.is_finite() {
+                    s.offset.clamp(0.0, 1.0)
+                } else {
+                    return None;
+                };
+                let c = tiny_skia::Color::from_rgba(
+                    unit(s.color.r),
+                    unit(s.color.g),
+                    unit(s.color.b),
+                    unit(s.color.a) * opacity,
+                )?;
+                Some(tiny_skia::GradientStop::new(pos, c))
+            })
+            .collect();
+        if stops.is_empty() {
+            return None;
+        }
+        let shader = match gradient.kind {
+            GradientKind::Linear { x0, y0, x1, y1 } => tiny_skia::LinearGradient::new(
+                tiny_skia::Point::from_xy(x0 as f32, y0 as f32),
+                tiny_skia::Point::from_xy(x1 as f32, y1 as f32),
+                stops,
+                tiny_skia::SpreadMode::Pad,
+                transform,
+            )?,
+            GradientKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            } => tiny_skia::RadialGradient::new(
+                tiny_skia::Point::from_xy(x0 as f32, y0 as f32),
+                r0 as f32,
+                tiny_skia::Point::from_xy(x1 as f32, y1 as f32),
+                r1 as f32,
+                stops,
+                tiny_skia::SpreadMode::Pad,
+                transform,
+            )?,
+        };
+        Some(tiny_skia::Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        })
+    }
+
     #[inline]
     fn threshold_coverage(cov: u8, threshold: u8) -> u8 {
         if cov > threshold {
@@ -3996,6 +4073,12 @@ impl<'a> CpuRenderer<'a> {
         let tile_guard: Arc<tiny_skia::Pixmap>;
         let paint = match paint_spec {
             Paint::Solid(c) => Self::color_to_paint(c, alpha),
+            Paint::Gradient(grad) => {
+                let Some(paint) = self.prepare_gradient_paint(grad, alpha) else {
+                    return self.tock(t, |s| &mut s.fill_ns);
+                };
+                paint
+            }
             Paint::Tiling(tiling) => {
                 let Some((pixmap, transform, quality, opacity)) =
                     self.prepare_tiling_paint(tiling, alpha)
@@ -4015,8 +4098,7 @@ impl<'a> CpuRenderer<'a> {
                     ..Default::default()
                 }
             }
-            // Shadings are rasterized by the interpreter into images before
-            // reaching a backend.
+            // The interpreter resolves other shadings to images.
             _ => return self.tock(t, |s| &mut s.fill_ns),
         };
         let fill_rule = Self::fill_rule_to_skia(rule);
@@ -4090,6 +4172,12 @@ impl<'a> CpuRenderer<'a> {
         let tile_guard: Arc<tiny_skia::Pixmap>;
         let paint = match paint_spec {
             Paint::Solid(c) => Self::color_to_paint(c, alpha),
+            Paint::Gradient(grad) => {
+                let Some(paint) = self.prepare_gradient_paint(grad, alpha) else {
+                    return self.tock(t, |s| &mut s.stroke_ns);
+                };
+                paint
+            }
             Paint::Tiling(tiling) => {
                 let Some((pixmap, transform, quality, opacity)) =
                     self.prepare_tiling_paint(tiling, alpha)
@@ -4531,6 +4619,12 @@ impl<'a> CpuRenderer<'a> {
         let tile_guard: Arc<tiny_skia::Pixmap>;
         let paint = match &run.paint {
             Paint::Solid(c) => Self::color_to_paint(c, alpha_override),
+            Paint::Gradient(grad) => {
+                let Some(paint) = self.prepare_gradient_paint(grad, alpha_override) else {
+                    return;
+                };
+                paint
+            }
             Paint::Tiling(tiling) => {
                 let Some((pixmap, transform, quality, opacity)) =
                     self.prepare_tiling_paint(tiling, alpha_override)
@@ -10666,6 +10760,22 @@ fn transform_display_list_for_cpu(
     let ref_sq = col_x_sq.max(col_y_sq).max(1.0);
     let anisotropic = (col_x_sq - col_y_sq).abs() > 1e-4 * ref_sq || dot.abs() > 1e-4 * ref_sq;
 
+    // Both the geometry and any paint defined in cell coordinates move
+    // with each placement, including strokes expanded into filled outlines.
+    let map_paint = |paint: &Paint| match paint {
+        Paint::Tiling(inner) => {
+            let mut nested = (**inner).clone();
+            nested.matrix = ctm.concat(&nested.matrix);
+            Paint::Tiling(Arc::new(nested))
+        }
+        Paint::Gradient(gradient) => {
+            let mut mapped = (**gradient).clone();
+            mapped.transform = ctm.concat(&mapped.transform);
+            Paint::Gradient(Arc::new(mapped))
+        }
+        other => other.clone(),
+    };
+
     let mut out = DisplayList::new(dl.page_rect);
     out.commands.reserve(dl.commands.len());
     for cmd in &dl.commands {
@@ -10679,14 +10789,7 @@ fn transform_display_list_for_cpu(
             } => RenderCommand::FillPath {
                 path: path.map_points(|p| p.transform(ctm)),
                 rule: *rule,
-                paint: match paint {
-                    Paint::Tiling(inner) => {
-                        let mut nested = (**inner).clone();
-                        nested.matrix = ctm.concat(&nested.matrix);
-                        Paint::Tiling(Arc::new(nested))
-                    }
-                    other => other.clone(),
-                },
+                paint: map_paint(paint),
                 alpha: *alpha,
                 overprint: *overprint,
             },
@@ -10697,14 +10800,7 @@ fn transform_display_list_for_cpu(
                 alpha,
                 overprint,
             } => {
-                let mapped_paint = match paint {
-                    Paint::Tiling(inner) => {
-                        let mut nested = (**inner).clone();
-                        nested.matrix = ctm.concat(&nested.matrix);
-                        Paint::Tiling(Arc::new(nested))
-                    }
-                    other => other.clone(),
-                };
+                let mapped_paint = map_paint(paint);
                 if anisotropic && style.width.is_finite() && style.width > 0.0 {
                     if let Some(expanded) =
                         expand_anisotropic_stroke_to_page_path(path, style, ctm, device_scale)
@@ -10732,11 +10828,7 @@ fn transform_display_list_for_cpu(
             RenderCommand::DrawGlyphRun(run) => {
                 let mut cloned = run.clone();
                 cloned.transform = ctm.concat(&cloned.transform);
-                if let Paint::Tiling(inner) = &cloned.paint {
-                    let mut nested = (**inner).clone();
-                    nested.matrix = ctm.concat(&nested.matrix);
-                    cloned.paint = Paint::Tiling(Arc::new(nested));
-                }
+                cloned.paint = map_paint(&run.paint);
                 RenderCommand::DrawGlyphRun(cloned)
             }
             RenderCommand::DrawImage(draw) => {
@@ -10942,42 +11034,21 @@ fn composite_knockout_group(
     }
 }
 
-/// Knockout merge: `group = lerp(group, elem OVER b0, shape)`, in place,
-/// premultiplied RGBA8. `shape` carries the element's geometric coverage in its
-/// alpha channel (a full-opacity render of the same element), while `elem`
-/// carries its real premultiplied colour/opacity. `b0` is the group's initial
-/// backdrop (`None` == transparent, where `elem OVER transparent == elem`).
-/// Where shape is full, the element fully knocks out preceding elements.
+/// Merge a single paint into a knockout group (ISO 32000-1 §11.4.6).
+/// The scratch render already includes geometric coverage in both colour
+/// and alpha. Keep the previous group outside the shape and reveal the
+/// initial backdrop only through the translucent part of the covered area.
 fn knockout_merge(group: &mut [u8], elem: &[u8], shape: &[u8], b0: Option<&[u8]>) {
-    let n = group.len() / 4;
-    for i in 0..n {
-        let o = i * 4;
-        let f = shape[o + 3]; // geometric coverage of this element
-        if f == 0 {
+    for o in (0..group.len()).step_by(4) {
+        let coverage = u32::from(shape[o + 3]);
+        if coverage == 0 {
             continue;
         }
-        let ea = elem[o + 3];
-        let inv_e = (255 - ea) as u32; // 1 − elem.alpha
-                                       // X = elem OVER b0 (premultiplied), using the element's real opacity.
-        let x = match b0 {
-            Some(b) => [
-                elem[o] as u32 + (inv_e * b[o] as u32 + 127) / 255,
-                elem[o + 1] as u32 + (inv_e * b[o + 1] as u32 + 127) / 255,
-                elem[o + 2] as u32 + (inv_e * b[o + 2] as u32 + 127) / 255,
-                ea as u32 + (inv_e * b[o + 3] as u32 + 127) / 255,
-            ],
-            None => [
-                elem[o] as u32,
-                elem[o + 1] as u32,
-                elem[o + 2] as u32,
-                ea as u32,
-            ],
-        };
-        // group = group·(1 − shape) + X·shape.
-        let inv_f = (255 - f) as u32;
-        for c in 0..4 {
-            let v = (group[o + c] as u32 * inv_f + x[c] * f as u32 + 127) / 255;
-            group[o + c] = v.min(255) as u8;
+        let reveal = coverage.saturating_sub(u32::from(elem[o + 3]));
+        for k in o..o + 4 {
+            let previous = u32::from(group[k]) * (255 - coverage);
+            let initial = b0.map_or(0, |b| u32::from(b[k]) * reveal);
+            group[k] = elem[k].saturating_add(((previous + initial + 127) / 255) as u8);
         }
     }
 }
@@ -12996,6 +13067,56 @@ mod tests {
     }
 
     #[test]
+    fn direct_tile_replay_transforms_gradient_fills_strokes_and_glyphs() {
+        let mut cell = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let local = Matrix::new(80.0, 0.0, 0.0, 1.0, 10.0, 0.0);
+        let gradient = Paint::Gradient(Arc::new(GradientPaint {
+            kind: GradientKind::Linear {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 0.0,
+            },
+            transform: local,
+            stops: vec![],
+        }));
+        for mut cmd in [
+            fill_cmd(0.0, 0.0, 100.0, 100.0),
+            stroke_cmd(line_path(0.0, 0.0, 100.0, 100.0), StrokeStyle::default()),
+            glyph_run_cmd(0),
+        ] {
+            let paint = match &mut cmd {
+                RenderCommand::FillPath { paint, .. } | RenderCommand::StrokePath { paint, .. } => {
+                    paint
+                }
+                RenderCommand::DrawGlyphRun(run) => &mut run.paint,
+                _ => unreachable!(),
+            };
+            *paint = gradient.clone();
+            cell.push(cmd);
+        }
+        for tile in [
+            Matrix::translate(100.0, 90.0),
+            Matrix::new(2.0, 0.0, 0.5, 1.0, 10.0, 20.0),
+        ] {
+            let mapped = transform_display_list_for_cpu(&cell, &tile, 1.0, &mut HashMap::new());
+            assert_eq!(mapped.commands.len(), 3);
+            for cmd in &mapped.commands {
+                let paint = match cmd {
+                    RenderCommand::FillPath { paint, .. }
+                    | RenderCommand::StrokePath { paint, .. } => paint,
+                    RenderCommand::DrawGlyphRun(run) => &run.paint,
+                    _ => panic!("unexpected tile command"),
+                };
+                let Paint::Gradient(g) = paint else {
+                    panic!("lost gradient")
+                };
+                assert_eq!(g.transform, tile.concat(&local));
+            }
+        }
+    }
+
+    #[test]
     fn type3_glyph_images_use_document_pixel_limits() {
         let glyph_stream = b"BI /W 8 /H 8 /BPC 1 /IM true ID \0\0\0\0\0\0\0\0 EI";
         let (fonts, font_id) = type3_image_fonts(glyph_stream);
@@ -14845,6 +14966,19 @@ mod tests {
             px.iter().all(|&c| (186..=197).contains(&c)),
             "Screen(0.5, 0.5) with rect extending to x=1,100,000 on 20000x16 raster must paint ~191 (not be dropped as empty), got {px:?}"
         );
+    }
+
+    #[test]
+    fn knockout_paint_applies_partial_coverage_once() {
+        // Half-covered, half-opaque red over a previous blue sibling.
+        let elem = [64, 0, 0, 64];
+        let shape = [0, 0, 0, 128];
+        let mut isolated = [0, 0, 255, 255];
+        knockout_merge(&mut isolated, &elem, &shape, None);
+        assert_eq!(isolated, [64, 0, 127, 191]);
+        let mut non_isolated = [0, 0, 255, 255];
+        knockout_merge(&mut non_isolated, &elem, &shape, Some(&[0, 255, 0, 255]));
+        assert_eq!(non_isolated, [64, 64, 127, 255]);
     }
 
     #[test]

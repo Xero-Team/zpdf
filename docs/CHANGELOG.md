@@ -20,6 +20,11 @@
 - Exhaustive matches on `zpdf_content::shading::ShadingKind` must handle
   the new `Function` variant for Type 1 shadings. (#161)
 - **Breaking (`zpdf-content`, pre-1.0):** `shading::ShadingDef` adds
+  `gradient: Option<Arc<GradientPaint>>` for shared, prepared sRGB stops
+  and geometry. `zpdf_display_list::Paint` adds
+  `Paint::Gradient(Arc<GradientPaint>)`, and `zpdf_pptx_export::SlideElement`
+  adds the `GradientFill` wrapper variant. (#164)
+- **Breaking (`zpdf-content`, pre-1.0):** `shading::ShadingDef` adds
   `background: Option<[f32; 3]>` and `shading::ShadingKind::Mesh` adds
   `parametric: Option<MeshParametricEval>`. Replace `MeshVertex { rgb, .. }`
   with `MeshVertex { color: MeshColor::Rgb(rgb), .. }` for Gouraud colours
@@ -171,6 +176,27 @@
   PPTX (editable freeform geometry for standalone solid strokes, raster
   fallback for clipped or composited artwork) backends expand strokes and dashes in
   pre-transform user space before mapping to device space. (#165)
+
+### Native gradient paints (`zpdf-color`, `zpdf-display-list`, `zpdf-content`, `zpdf-render-cpu`, `zpdf-render-wgpu`, `zpdf-svg-export`, `zpdf-pptx-export`)
+
+- Represent eligible axial (Type 2) and nested/concentric radial (Type 3)
+  shadings as native `Paint::Gradient(Arc<GradientPaint>)` commands instead of
+  per-pixel CPU-evaluated shading rasters when `/Extend` covers the painted
+  region (honoring stitching breakpoints, discontinuities, and 0.01 per-channel
+  sRGB stop tolerance modeled after `hayro-interpret`'s `gradient.rs`, while
+  falling back to DPI-aware rasterization for exposed non-extended regions,
+  non-nested radial cones, Type 1, mesh shadings and active transfer
+  functions that must be applied after interpolation). (#164)
+  - `zpdf-color`: add `PdfFunction::stitching_bounds()`.
+  - `zpdf-render-cpu`: render via `tiny_skia::LinearGradient` and two-circle
+    `tiny_skia::RadialGradient`.
+  - `zpdf-render-wgpu`: support `Paint::Gradient` fills and strokes without
+    parser dependencies.
+  - `zpdf-svg-export`: emit deduplicated native `<linearGradient>` /
+    `<radialGradient>` elements in `<defs>` (matching CPU via `resvg`).
+  - `zpdf-pptx-export`: emit native editable DrawingML `<a:gradFill>` for
+    linear gradients on shapes (preserving arbitrary affine transforms) and
+    flatten radial/stroke/clipped gradients cleanly.
 
 ### CPU rendering and CLI (`zpdf-render-cpu`, `zpdf-cli`)
 

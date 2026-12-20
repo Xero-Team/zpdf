@@ -116,7 +116,9 @@ fn page_pdf(attributes: &str, content: &[u8]) -> Vec<u8> {
              /Group << /S /Transparency /CS /DeviceRGB >> /Resources << /XObject << /Im 5 0 R >> >>",
             group,
         ),
-        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 200 0] /Extend [true true] \
+        // Keep an unpainted strip inside the clip so shading_raster still
+        // exercises image downscaling when native gradient paints are enabled.
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [20 0 200 0] /Extend [false true] \
           /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>"
             .to_vec(),
     ])
