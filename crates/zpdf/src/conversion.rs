@@ -993,6 +993,7 @@ mod tiling_image_scan_tests {
             transform: Matrix::scale(1.0, 1.0),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         let tiling = Arc::new(TilingPattern {
             commands: Arc::new(cell_dl),
@@ -1020,6 +1021,7 @@ mod tiling_image_scan_tests {
             transform: Matrix::new(10.0, 0.0, 0.0, 10.0, 50.0, 50.0),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
 
         let mut diagnostics = zpdf_core::ProcessingDiagnostics::default();

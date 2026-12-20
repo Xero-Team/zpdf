@@ -7978,6 +7978,7 @@ impl<'a> CpuRenderer<'a> {
                 &draw.transform,
                 alpha_override,
                 draw.image.is_image_mask,
+                draw.interpolate,
                 None,
                 None,
             );
@@ -7990,6 +7991,7 @@ impl<'a> CpuRenderer<'a> {
             &draw.transform,
             alpha_override,
             draw.image.is_image_mask,
+            draw.interpolate,
             None,
             None,
         );
@@ -8030,6 +8032,7 @@ impl<'a> CpuRenderer<'a> {
             // A Type 3 d0 glyph can disable retinting on the draw while
             // retaining the stencil's explicit ink and coverage in the cache.
             draw.is_image_mask || image.is_image_mask,
+            draw.interpolate,
             stencil_ink,
             cache_downscaled.then_some(draw.image_id),
         );
@@ -8044,6 +8047,7 @@ impl<'a> CpuRenderer<'a> {
         draw_transform: &zpdf_core::Matrix,
         alpha_override: f32,
         is_image_mask: bool,
+        interpolate: bool,
         stencil_ink: Option<[u8; 3]>,
         downscale_cache_id: Option<ImageId>,
     ) {
@@ -8123,9 +8127,9 @@ impl<'a> CpuRenderer<'a> {
         let sx = self.scale;
         let sy = self.scale_y;
 
-        // Below ~0.5x per axis, bilinear sampling starts skipping source pixels
-        // entirely (thin strokes in downscaled scans break up). Pre-downscale
-        // with a box filter (plain average) to the target device scale first.
+        // Below 1x per axis, point/bilinear sampling skips source pixels (thin
+        // strokes in downscaled scans break up). Pre-downscale with an exact
+        // fractional area-averaging box filter to the target device scale first.
         // An interpreter given `with_image_downscale` at this scale has already
         // applied the same rule, so its images arrive at their target size.
         let mut downscaled: Option<(Arc<[u8]>, u32, u32)> = None;
@@ -8170,15 +8174,25 @@ impl<'a> CpuRenderer<'a> {
 
         let transform = self.image_device_transform(tm, iw, ih);
 
+        let dev_w = (tm.a as f32 * sx).hypot(tm.b as f32 * sy);
+        let dev_h = (tm.c as f32 * sx).hypot(tm.d as f32 * sy);
+        let magnified = dev_w > iw + 1e-3 || dev_h > ih + 1e-3;
         let paint = tiny_skia::PixmapPaint {
             opacity: if alpha_override.is_finite() {
                 alpha_override.clamp(0.0, 1.0)
             } else {
                 0.0
             },
-            // Bilinear sampling (matches pdfium); nearest leaves blocky upscales
-            // and aliased downscales.
-            quality: tiny_skia::FilterQuality::Bilinear,
+            // Honour PDF `/Interpolate` (ISO 32000-1 Table 89): minified axes
+            // below 1x were already area-averaged by the fractional box filter
+            // above, so magnified non-interpolated images sample with
+            // nearest-neighbour (keeping QR codes, barcodes, and pixel art crisp),
+            // while `/Interpolate true` (and non-magnified draws) stay bilinear.
+            quality: if !interpolate && magnified {
+                tiny_skia::FilterQuality::Nearest
+            } else {
+                tiny_skia::FilterQuality::Bilinear
+            },
             ..Default::default()
         };
 
@@ -8872,6 +8886,7 @@ impl<'a> CpuRenderer<'a> {
                         transform: img_to_page,
                         alpha: draw.alpha,
                         is_image_mask: draw.is_image_mask,
+                        interpolate: draw.interpolate,
                     };
                     self.render_type3_image(glyph_images, &draw, paint, alpha_override);
                 }
@@ -9084,6 +9099,7 @@ impl<'a> CpuRenderer<'a> {
                     transform: draw.transform,
                     alpha: draw.alpha,
                     is_image_mask: true,
+                    interpolate: draw.interpolate,
                 };
                 self.render_image_from_cache(&tinted_cache, &draw, eff_alpha, false);
             }
@@ -9161,6 +9177,14 @@ impl<'a> CpuRenderer<'a> {
                     }
                     return;
                 }
+                let dev_w = (a * sx).hypot(b * sy);
+                let dev_h = (c * sx).hypot(d * sy);
+                let stencil_quality =
+                    if !draw.interpolate && (dev_w > iw + 1e-3 || dev_h > ih + 1e-3) {
+                        tiny_skia::FilterQuality::Nearest
+                    } else {
+                        tiny_skia::FilterQuality::Bilinear
+                    };
                 self.render_type3_pattern_stencil_budgeted(
                     src_ref,
                     transform,
@@ -9170,6 +9194,7 @@ impl<'a> CpuRenderer<'a> {
                     rx1,
                     ry1,
                     stencil_alpha,
+                    stencil_quality,
                     paint,
                     MAX_COVERAGE_BAND_BYTES,
                 );
@@ -9194,6 +9219,7 @@ impl<'a> CpuRenderer<'a> {
         rx1: u32,
         ry1: u32,
         stencil_alpha: f32,
+        stencil_quality: tiny_skia::FilterQuality,
         paint: &tiny_skia::Paint<'_>,
         max_band_bytes: u64,
     ) {
@@ -9288,7 +9314,7 @@ impl<'a> CpuRenderer<'a> {
                     src_ref,
                     &tiny_skia::PixmapPaint {
                         opacity: stencil_alpha,
-                        quality: tiny_skia::FilterQuality::Bilinear,
+                        quality: stencil_quality,
                         ..Default::default()
                     },
                     transform.post_concat(shift),
@@ -11642,6 +11668,7 @@ mod tests {
             transform: Matrix::identity(),
             alpha: 1.0,
             is_image_mask: true,
+            interpolate: false,
         };
         let mut paint = tiny_skia::Paint::default();
         paint.set_color_rgba8(1, 127, 254, 255);
@@ -12015,6 +12042,7 @@ mod tests {
                 transform: Matrix::identity(),
                 alpha: 1.0,
                 is_image_mask: false,
+                interpolate: false,
             }))
             .unwrap();
         let page = renderer.end_page().unwrap();
@@ -12045,6 +12073,7 @@ mod tests {
             transform: Matrix::identity(),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         });
         renderer.execute(&draw).unwrap();
         renderer.execute(&draw).unwrap();
@@ -12752,9 +12781,12 @@ mod tests {
     }
 
     #[test]
-    fn image_upscale_is_bilinear() {
-        // 2x2 black/white checker scaled to 20x20: bilinear leaves the center
-        // mid-gray; nearest would snap to pure black/white.
+    fn image_upscale_respects_interpolate_flag() {
+        // 2x2 black/white checker scaled to 20x20:
+        // - `/Interpolate false` (default) uses nearest-neighbour so every
+        //   pixel stays crisp pure black or pure white.
+        // - `/Interpolate true` uses bilinear so the center interpolates to
+        //   mid-gray.
         let mut images = ImageCache::new();
         #[rustfmt::skip]
         let data = vec![
@@ -12769,22 +12801,94 @@ mod tests {
             is_image_mask: false,
             premultiplied: true,
         });
-        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 20.0, 20.0));
-        dl.push(RenderCommand::DrawImage(ImageDraw {
+
+        let mut nearest_dl = DisplayList::new(Rect::new(0.0, 0.0, 20.0, 20.0));
+        nearest_dl.push(RenderCommand::DrawImage(ImageDraw {
             image_id: id,
             transform: Matrix::new(20.0, 0.0, 0.0, 20.0, 0.0, 0.0),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
+        }));
+        let nearest_page = CpuRenderer::new()
+            .with_images(&images)
+            .render_display_list(&nearest_dl, 1.0)
+            .expect("render nearest");
+        for y in 0..20 {
+            for x in 0..20 {
+                let p = px(&nearest_page, x, y);
+                assert!(
+                    p[0] == 0 || p[0] == 255,
+                    "nearest magnification must stay crisp at ({x},{y}), got {p:?}"
+                );
+            }
+        }
+        assert_eq!(px(&nearest_page, 2, 2), [0, 0, 0, 255]);
+        assert_eq!(px(&nearest_page, 17, 2), [255, 255, 255, 255]);
+
+        let mut bilinear_dl = DisplayList::new(Rect::new(0.0, 0.0, 20.0, 20.0));
+        bilinear_dl.push(RenderCommand::DrawImage(ImageDraw {
+            image_id: id,
+            transform: Matrix::new(20.0, 0.0, 0.0, 20.0, 0.0, 0.0),
+            alpha: 1.0,
+            is_image_mask: false,
+            interpolate: true,
+        }));
+        let bilinear_page = CpuRenderer::new()
+            .with_images(&images)
+            .render_display_list(&bilinear_dl, 1.0)
+            .expect("render bilinear");
+        let center = px(&bilinear_page, 10, 10);
+        assert!(
+            center[0] > 60 && center[0] < 200,
+            "interpolated center should blend to gray, got {center:?}"
+        );
+    }
+
+    #[test]
+    fn fractional_minification_below_unit_scale_box_filters() {
+        // 8x8 image of alternating 1px black/white columns drawn into 6x6
+        // device pixels (0.75x — between 0.5x and 1.0x): the fractional box
+        // filter averages overlapping source columns so interior pixels blend
+        // smoothly instead of skipping columns.
+        let mut images = ImageCache::new();
+        let mut data = Vec::with_capacity(8 * 8 * 4);
+        for _y in 0..8 {
+            for x in 0..8u32 {
+                let v = if x % 2 == 0 { 0u8 } else { 255u8 };
+                data.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let id = images.insert(DecodedImage {
+            width: 8,
+            height: 8,
+            data,
+            has_alpha: false,
+            is_image_mask: false,
+            premultiplied: true,
+        });
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 8.0, 8.0));
+        dl.push(RenderCommand::DrawImage(ImageDraw {
+            image_id: id,
+            transform: Matrix::new(6.0, 0.0, 0.0, 6.0, 1.0, 1.0),
+            alpha: 1.0,
+            is_image_mask: false,
+            interpolate: false,
         }));
         let page = CpuRenderer::new()
             .with_images(&images)
             .render_display_list(&dl, 1.0)
             .expect("render");
-        let center = px(&page, 10, 10);
-        assert!(
-            center[0] > 60 && center[0] < 200,
-            "center should interpolate to gray, got {center:?}"
-        );
+        // Each destination pixel covers 4/3 source columns (1 full column + 1/3
+        // of the adjacent opposite-color column), so no pixel can be pure black
+        // or pure white.
+        for x in 1..7 {
+            let p = px(&page, x, 4);
+            assert!(
+                p[0] > 40 && p[0] < 215,
+                "0.75x box-filtered column {x} should average to gray, got {p:?}"
+            );
+        }
     }
 
     #[test]
@@ -12814,6 +12918,7 @@ mod tests {
             transform: Matrix::new(4.0, 0.0, 0.0, 4.0, 2.0, 2.0),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         let page = CpuRenderer::new()
             .with_images(&images)
@@ -13275,6 +13380,7 @@ mod tests {
             transform: Matrix::identity(),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         };
         let paint = CpuRenderer::color_to_paint(&Color::rgb(1.0, 0.0, 0.0), 1.0);
         let mut renderer = CpuRenderer::new().with_images(&images);
@@ -13309,6 +13415,7 @@ mod tests {
             transform: Matrix::identity(),
             alpha: 0.5,
             is_image_mask: true,
+            interpolate: false,
         };
         let paint = CpuRenderer::color_to_paint(&Color::rgb(1.0, 0.0, 0.0), 1.0);
         let mut renderer = CpuRenderer::new().with_images(&images);
@@ -13360,6 +13467,7 @@ mod tests {
             transform: Matrix::new(10.0, 0.0, 0.0, 10.0, 2.0, 30.0),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         dl.push(RenderCommand::PopClip);
 
@@ -14043,6 +14151,7 @@ mod tests {
                 transform: Matrix::new(30.0, 0.0, 0.0, 30.0, 10.0, 10.0),
                 alpha: 1.0,
                 is_image_mask: false,
+                interpolate: false,
             }));
             if filler {
                 dl.push(invisible_page_fill(&dl));
@@ -15137,6 +15246,7 @@ mod tests {
                 28,
                 28,
                 0.75,
+                tiny_skia::FilterQuality::Bilinear,
                 &paint,
                 max_band_bytes,
             );
@@ -15492,6 +15602,7 @@ mod tests {
                     }),
                     transform: zpdf_core::Matrix::new(8.0, 0.0, 0.0, 8.0, 0.0, 0.0),
                     alpha: 1.0,
+                    interpolate: false,
                 },
             ));
             let page = CpuRenderer::new()
@@ -15876,6 +15987,7 @@ mod tests {
             transform: zpdf_core::Matrix::identity(),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         let mut level = Arc::new(leaf);
         for _ in 0..6 {
@@ -16476,6 +16588,7 @@ mod tests {
                 image: leaf_img,
                 transform: zpdf_core::Matrix::new(20.0, 0.0, 0.0, 20.0, 0.0, 0.0),
                 alpha: 1.0,
+                interpolate: false,
             },
         ));
         let mut current = Arc::new(current);
@@ -17115,6 +17228,7 @@ mod tests {
             }),
             transform: Matrix::new(1.0, 0.0, 0.0, 1.0, 0.25, 0.0),
             alpha: 1.0,
+            interpolate: false,
         }));
         // The translated texel covers 75% of the first pixel and 25% of the next.
         for (t, expected) in [(0, [0, 0]), (127, [0, 255]), (254, [255, 255])] {
@@ -17140,6 +17254,7 @@ mod tests {
             }),
             transform: Matrix::new(16.0, 0.0, 0.0, 4.0, 0.0, 0.0),
             alpha: 0.5,
+            interpolate: true,
         };
         let mask =
             SoftMask::from_stencil(info.page_rect, RenderCommand::DrawInlineImage(image(true)));
@@ -17192,6 +17307,7 @@ mod tests {
             transform: Matrix::new(16.0, 0.0, 0.0, 4.0, 0.0, 0.0),
             alpha: 0.5,
             is_image_mask: true,
+            interpolate: false,
         };
         let mut tile = tiny_skia::Pixmap::new(1, 1).unwrap();
         tile.fill(tiny_skia::Color::BLACK);
@@ -17956,6 +18072,7 @@ mod tests {
             transform: Matrix::new(40.0, 0.0, 0.0, 40.0, 10.0, 70.0),
             alpha: 0.8,
             is_image_mask: false,
+            interpolate: false,
         }));
         dl.push(RenderCommand::PopBlendGroup);
 
@@ -17965,6 +18082,7 @@ mod tests {
             image: inline,
             transform: Matrix::new(40.0, 0.0, 0.0, 40.0, 70.0, 70.0),
             alpha: 0.9,
+            interpolate: false,
         }));
         dl.push(RenderCommand::PopBlendGroup);
 
@@ -18031,6 +18149,7 @@ mod tests {
                     image: image.clone(),
                     transform: Matrix::translate(30.0, 15.0),
                     alpha: 1.0,
+                    interpolate: false,
                 }),
             ] {
                 dl.push(group_cmd(BlendMode::Normal, true, alpha, None));
@@ -18971,6 +19090,7 @@ mod tests {
             transform: Matrix::new(16.0, 0.0, 0.0, 16.0, x0 + 128.0, 40.0),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         dl.push(RenderCommand::PopBlendGroup);
 

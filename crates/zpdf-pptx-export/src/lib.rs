@@ -10845,6 +10845,7 @@ mod export_tests {
                     }),
                     transform: Matrix::new(20.0, 0.0, 0.0, 20.0, 10.0, 10.0),
                     alpha,
+                    interpolate: false,
                 },
             ));
             let slide = display_list_to_slide(
@@ -14149,6 +14150,7 @@ mod export_tests {
                         }),
                         transform,
                         alpha: 1.0,
+                        interpolate: false,
                     },
                 ));
                 let res = display_list_to_slide(
@@ -21185,6 +21187,7 @@ mod export_tests {
             transform: Matrix::scale(100.0, 100.0),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         let mut box_path = Path::new();
         box_path.rect(Rect::new(20.0, 20.0, 80.0, 80.0));
@@ -22139,6 +22142,7 @@ mod export_tests {
             transform: Matrix::scale(40.0, 40.0),
             alpha: 0.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         let mut box_path = Path::new();
         box_path.rect(Rect::new(10.0, 10.0, 30.0, 30.0));
@@ -22442,6 +22446,7 @@ mod export_tests {
             transform: Matrix::new(40.0, 0.0, 20.0, 40.0, 10.0, 20.0),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         let mut corner = Path::new();
         corner.rect(Rect::new(15.0, 45.0, 35.0, 65.0));

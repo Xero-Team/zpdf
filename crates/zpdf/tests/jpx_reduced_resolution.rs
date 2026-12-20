@@ -151,7 +151,7 @@ fn jpx_with_a_finer_mask_reuses_the_capped_copy_after_promotion() {
     );
     let pdf = jpx_pdf(
         "0 0 128 96",
-        b"q 16 0 0 12 0 0 cm /Im0 Do Q q 128 0 0 96 0 0 cm /Im0 Do Q q 16 0 0 12 0 0 cm /Im0 Do Q",
+        b"q 32 0 0 24 0 0 cm /Im0 Do Q q 128 0 0 96 0 0 cm /Im0 Do Q q 32 0 0 24 0 0 cm /Im0 Do Q",
         include_bytes!("../../zpdf-image/tests/fixtures/rgb.jp2"),
         "/Width 32 /Height 24 /SMask 6 0 R",
         Some(mask),
@@ -162,7 +162,8 @@ fn jpx_with_a_finer_mask_reuses_the_capped_copy_after_promotion() {
     opts.mask_upsample_scale = Some(1.0);
     let page = zpdf::interpret_page(&doc, 0, opts).unwrap();
     page.ensure_complete().unwrap();
-    // At half scale preserve the native JPX colours while limiting the mask.
+    // At native JPX scale preserve the native JPX colours while limiting the
+    // finer mask to the draw size.
     assert_eq!(dimensions(&page), [(32, 24), (128, 96), (32, 24)]);
     let images: Vec<_> = drawn_images(&page).collect();
     assert!(std::ptr::eq(images[0], images[2]));
@@ -194,7 +195,7 @@ fn jpx_promotion_reuses_the_first_footprint_under_the_byte_limit() {
     };
     assert_eq!(
         draw_sizes(pdf, limits),
-        [(256, 256), (300, 300), (256, 256)]
+        [(200, 200), (300, 300), (200, 200)]
     );
 }
 
@@ -202,7 +203,7 @@ fn jpx_promotion_reuses_the_first_footprint_under_the_byte_limit() {
 fn jpx_promotion_keeps_covered_draws_when_the_source_does_not_fit() {
     let pdf = jpx_page_pdf(
         "0 0 300 300",
-        b"q 200 0 0 200 0 0 cm /Im0 Do Q q 256 0 0 256 0 0 cm /Im0 Do Q \
+        b"q 256 0 0 256 0 0 cm /Im0 Do Q q 256 0 0 256 0 0 cm /Im0 Do Q \
           q 300 0 0 300 0 0 cm /Im0 Do Q q 256 0 0 256 0 0 cm /Im0 Do Q",
     );
     let limits = ParseLimits {

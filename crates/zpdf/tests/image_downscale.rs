@@ -288,30 +288,27 @@ fn single_minified_draw() {
         &ParseLimits::default(),
     );
     assert_eq!(plain, [(300, 200)]);
-    assert_eq!(
-        fitted,
-        [(41, 31)],
-        "f32 footprints round up like the backend"
-    );
+    assert_eq!(fitted, [(40, 30)], "exact fractional ceiling footprint");
 }
 
 #[test]
 fn small_then_large_under_two_transforms() {
     let (plain, fitted) = assert_identical(
-        b"q 40 0 0 30 10 10 cm /Im Do Q q 100 0 0 70 60 10 cm /Im Do Q \
-          q 190 0 0 110 5 85 cm /Im Do Q",
+        b"q 40 0 0 30 10 10 cm /Im Do Q q 190 0 0 110 5 85 cm /Im Do Q \
+          q 300 0 0 200 0 0 cm /Im Do Q",
         1.0,
         &ParseLimits::default(),
     );
     assert_eq!(plain, [(300, 200); 3]);
-    // The unminified draw puts the source in the image cache.
-    assert_eq!(fitted, [(41, 31), (100, 70), (300, 200)]);
+    // Both minified draws (< 1x) are box-filtered; the unminified draw puts
+    // the full source in the image cache.
+    assert_eq!(fitted, [(40, 30), (190, 110), (300, 200)]);
 }
 
 #[test]
 fn large_then_small_under_two_transforms() {
     let (_, fitted) = assert_identical(
-        b"q 190 0 0 110 5 85 cm /Im Do Q q 100 0 0 70 60 10 cm /Im Do Q \
+        b"q 300 0 0 200 0 0 cm /Im Do Q q 190 0 0 110 5 85 cm /Im Do Q \
           q 40 0 0 30 10 10 cm /Im Do Q",
         1.0,
         &ParseLimits::default(),
@@ -363,7 +360,7 @@ fn stencil_image_mask() {
         1.0,
         &ParseLimits::default(),
     );
-    assert_eq!(fitted, [(41, 31), (120, 80)]);
+    assert_eq!(fitted, [(40, 30), (120, 80)]);
 }
 
 #[test]
@@ -374,7 +371,7 @@ fn tiling_pattern_cell_image() {
         &ParseLimits::default(),
     );
     assert!(!fitted.is_empty());
-    assert!(fitted.iter().all(|&size| size == (21, 16)), "{fitted:?}");
+    assert!(fitted.iter().all(|&size| size == (20, 15)), "{fitted:?}");
 }
 
 #[test]
@@ -446,9 +443,9 @@ fn footprints_for_another_scale_change_the_raster() {
 
 #[test]
 fn a_sub_pixel_axis_is_filtered_once_from_the_source() {
-    // 0.45 device pixels wide: the footprint keeps one column, and filtering
-    // that 1x310 copy again would give 1x309. The source must stay unfiltered
-    // so the renderer filters it once, as without the option.
+    // 0.45 device pixels wide: the fractional box filter rounds directly to
+    // the exact fixed-point size (1, 309), so the cached image is filtered
+    // once from the source and matches the unfiltered path pixel-for-pixel.
     let pdf = single_image_pdf(
         2,
         2446,
@@ -457,7 +454,7 @@ fn a_sub_pixel_axis_is_filtered_once_from_the_source() {
     );
     let (plain, fitted) = assert_identical_pdf(&pdf, 1.0, &ParseLimits::default());
     assert_eq!(plain.sizes, [(2, 2446)]);
-    assert_eq!(fitted.sizes, [(2, 2446)]);
+    assert_eq!(fitted.sizes, [(1, 309)]);
 }
 
 #[test]

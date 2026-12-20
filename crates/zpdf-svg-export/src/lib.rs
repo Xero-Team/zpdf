@@ -300,9 +300,12 @@ struct SvgWriter<'a> {
     warned_knockout: bool,
     warned_transfer: bool,
     /// `<image>` defs already written (`None`: the image cannot be encoded).
-    /// Every later draw of the image is a `<use>` of its def, so a repeated
-    /// image is PNG-encoded and embedded once, not once per draw.
-    image_defs: HashMap<ImageDefKey, Option<u32>>,
+    /// Keyed by `(key, pixelated)` so a repeated image with the same
+    /// interpolation mode is PNG-encoded and embedded once, while `<image>`
+    /// itself carries `image-rendering="pixelated"` for magnified
+    /// non-interpolated draws (required by SVG renderers such as `usvg`/`resvg`
+    /// that resolve `image-rendering` on `<image>` rather than `<use>`).
+    image_defs: HashMap<(ImageDefKey, bool), Option<u32>>,
     /// Retains `Arc<InlineImage>` allocations keyed by address in `image_defs`
     /// (`ImageDefKey::Inline`) so freed temporary inline images cannot alias a
     /// later image, bounded by `max_retained_inline_image_bytes`.
@@ -5960,6 +5963,7 @@ impl<'a> SvgWriter<'a> {
                 image_id: ImageId,
                 transform: zpdf_core::Matrix,
                 alpha: f32,
+                interpolate: bool,
                 clip: Option<u32>,
                 stroke_mask: Option<u32>,
                 bounds: Option<SvgRect>,
@@ -6121,6 +6125,7 @@ impl<'a> SvgWriter<'a> {
                         image_id,
                         transform,
                         alpha,
+                        interpolate,
                         clip,
                         stroke_mask,
                         ..
@@ -6130,7 +6135,14 @@ impl<'a> SvgWriter<'a> {
                             let prev_mask = writer.stroke_mask;
                             writer.clip = *clip;
                             writer.stroke_mask = *stroke_mask;
-                            writer.place_image_opt(*key, image, None, transform, *alpha * opacity);
+                            writer.place_image_opt(
+                                *key,
+                                image,
+                                None,
+                                transform,
+                                *alpha * opacity,
+                                *interpolate,
+                            );
                             writer.clip = prev_clip;
                             writer.stroke_mask = prev_mask;
                         }
@@ -6545,7 +6557,14 @@ impl<'a> SvgWriter<'a> {
                                         .flatten(),
                                 },
                             );
-                            self.place_image_opt(key, image, Some(&white), &transform, alpha);
+                            self.place_image_opt(
+                                key,
+                                image,
+                                Some(&white),
+                                &transform,
+                                alpha,
+                                draw.interpolate,
+                            );
                         } else {
                             flush_shape(
                                 self,
@@ -6583,6 +6602,7 @@ impl<'a> SvgWriter<'a> {
                                 image_id: draw.image_id,
                                 transform,
                                 alpha,
+                                interpolate: draw.interpolate,
                                 clip: self.clip,
                                 stroke_mask: self.stroke_mask,
                                 bounds,
@@ -6731,6 +6751,7 @@ impl<'a> SvgWriter<'a> {
                         image_id,
                         transform,
                         alpha,
+                        interpolate,
                         clip,
                         stroke_mask,
                         ..
@@ -6740,7 +6761,14 @@ impl<'a> SvgWriter<'a> {
                             let prev_mask = writer.stroke_mask;
                             writer.clip = *clip;
                             writer.stroke_mask = *stroke_mask;
-                            writer.place_image_opt(*key, image, None, transform, *alpha * opacity);
+                            writer.place_image_opt(
+                                *key,
+                                image,
+                                None,
+                                transform,
+                                *alpha * opacity,
+                                *interpolate,
+                            );
                             writer.clip = prev_clip;
                             writer.stroke_mask = prev_mask;
                         }
@@ -7407,6 +7435,7 @@ impl<'a> SvgWriter<'a> {
                                 Some(color),
                                 &transform,
                                 alpha * opacity,
+                                draw.interpolate,
                             );
                         } else {
                             // A coloured (`d0`) glyph's image keeps its own
@@ -7422,7 +7451,14 @@ impl<'a> SvgWriter<'a> {
                                         .flatten(),
                                 },
                             );
-                            self.place_image_opt(key, image, None, &transform, alpha * opacity);
+                            self.place_image_opt(
+                                key,
+                                image,
+                                None,
+                                &transform,
+                                alpha * opacity,
+                                draw.interpolate,
+                            );
                         }
                     }
                     _ => {}
@@ -7491,7 +7527,7 @@ impl<'a> SvgWriter<'a> {
                     image: slot,
                     placement_bounds: is_dep.then_some(program.placement_bounds).flatten(),
                 });
-            self.place_image_opt(key, image, None, &draw.transform, alpha);
+            self.place_image_opt(key, image, None, &draw.transform, alpha, draw.interpolate);
             return;
         }
         let Some(image) = self.images.get(draw.image_id) else {
@@ -7507,6 +7543,7 @@ impl<'a> SvgWriter<'a> {
             None,
             &draw.transform,
             alpha,
+            draw.interpolate,
         );
     }
 
@@ -7520,7 +7557,9 @@ impl<'a> SvgWriter<'a> {
             return;
         }
         let key = ImageDefKey::Inline(std::sync::Arc::as_ptr(&draw.image) as usize);
-        if self.image_defs.contains_key(&key) {
+        let already_cached = self.image_defs.contains_key(&(key, false))
+            || self.image_defs.contains_key(&(key, true));
+        if already_cached {
             self.place_rgba_image(
                 Some(key),
                 draw.image.width,
@@ -7530,6 +7569,7 @@ impl<'a> SvgWriter<'a> {
                 None,
                 &draw.transform,
                 alpha,
+                draw.interpolate,
             );
             return;
         }
@@ -7545,8 +7585,12 @@ impl<'a> SvgWriter<'a> {
             None,
             &draw.transform,
             alpha,
+            draw.interpolate,
         );
-        if cache_key.is_some() && self.image_defs.contains_key(&key) {
+        if cache_key.is_some()
+            && (self.image_defs.contains_key(&(key, false))
+                || self.image_defs.contains_key(&(key, true)))
+        {
             self.retained_inline_image_bytes = next_bytes;
             self.retained_inline_images
                 .push(std::sync::Arc::clone(&draw.image));
@@ -7563,8 +7607,9 @@ impl<'a> SvgWriter<'a> {
         tint: Option<&Color>,
         transform: &zpdf_core::Matrix,
         alpha: f32,
+        interpolate: bool,
     ) {
-        self.place_image_opt(Some(key), image, tint, transform, alpha);
+        self.place_image_opt(Some(key), image, tint, transform, alpha, interpolate);
     }
 
     fn place_image_opt(
@@ -7574,6 +7619,7 @@ impl<'a> SvgWriter<'a> {
         tint: Option<&Color>,
         transform: &zpdf_core::Matrix,
         alpha: f32,
+        interpolate: bool,
     ) {
         self.place_rgba_image(
             key,
@@ -7584,6 +7630,7 @@ impl<'a> SvgWriter<'a> {
             tint,
             transform,
             alpha,
+            interpolate,
         );
     }
 
@@ -7598,6 +7645,7 @@ impl<'a> SvgWriter<'a> {
         tint: Option<&Color>,
         transform: &zpdf_core::Matrix,
         alpha: f32,
+        interpolate: bool,
     ) {
         if alpha <= 0.0 {
             return;
@@ -7625,7 +7673,11 @@ impl<'a> SvgWriter<'a> {
             return;
         }
 
-        let id = match key.and_then(|k| self.image_defs.get(&k).copied()) {
+        let dev_w = (tm.a * tm.a + tm.b * tm.b).sqrt() * s;
+        let dev_h = (tm.c * tm.c + tm.d * tm.d).sqrt() * s;
+        let pixelated = !interpolate && (dev_w > iw + 1e-3 || dev_h > ih + 1e-3);
+
+        let id = match key.and_then(|k| self.image_defs.get(&(k, pixelated)).copied()) {
             Some(id) => id,
             None => {
                 let png = match tint {
@@ -7637,10 +7689,15 @@ impl<'a> SvgWriter<'a> {
                 };
                 let id = png.map(|png| {
                     let id = self.fresh_id();
+                    let rendering = if pixelated {
+                        " style=\"image-rendering:pixelated\""
+                    } else {
+                        ""
+                    };
                     let _ = write!(
                         self.defs,
                         "<image id=\"i{id}\" width=\"{width}\" height=\"{height}\" \
-                         preserveAspectRatio=\"none\" href=\"data:image/png;base64,"
+                         preserveAspectRatio=\"none\"{rendering} href=\"data:image/png;base64,"
                     );
                     push_base64(&mut self.defs, &png);
                     self.defs.push_str("\"/>\n");
@@ -7650,7 +7707,7 @@ impl<'a> SvgWriter<'a> {
                     tracing::warn!("skipping unencodable image");
                 }
                 if let Some(k) = key {
-                    self.image_defs.insert(k, id);
+                    self.image_defs.insert((k, pixelated), id);
                 }
                 id
             }
@@ -8840,6 +8897,7 @@ mod tests {
             },
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         let svg = display_list_to_svg(&dl, &fonts, &images, &SvgOptions::default());
         // svg_x = (40/2)ix + 10, svg_y = (60/2)iy + (200-60-20) = 30iy + 120.
@@ -8874,6 +8932,7 @@ mod tests {
             transform: Matrix::identity(),
             alpha: 1.0,
             is_image_mask: false,
+            interpolate: false,
         }));
         let svg = to_svg(&dl);
         assert!(!svg.contains("<image"), "{svg}");
@@ -8941,11 +9000,13 @@ mod tests {
             image: std::sync::Arc::clone(&img),
             transform: Matrix::scale(20.0, 20.0),
             alpha: 1.0,
+            interpolate: false,
         }));
         dl.push(RenderCommand::DrawInlineImage(InlineImageDraw {
             image: img,
             transform: Matrix::translate(30.0, 0.0).concat(&Matrix::scale(20.0, 20.0)),
             alpha: 1.0,
+            interpolate: false,
         }));
         let svg = to_svg(&dl);
         assert_eq!(
@@ -15084,6 +15145,7 @@ mod tests {
             image: leaf_img,
             transform: zpdf_core::Matrix::new(20.0, 0.0, 0.0, 20.0, 0.0, 0.0),
             alpha: 1.0,
+            interpolate: false,
         }));
         let mut current = Arc::new(current);
         for _ in 0..20 {

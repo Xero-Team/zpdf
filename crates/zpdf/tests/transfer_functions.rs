@@ -300,7 +300,7 @@ fn reduced_jpx_and_capped_mask_copies_are_specific_to_the_transfer() {
     assert_eq!(images.len(), 6);
     assert!(std::ptr::eq(images[0], images[4]));
     assert!(std::ptr::eq(images[1], images[5]));
-    assert_eq!((images[0].width, images[2].width), (256, 256));
+    assert_eq!((images[0].width, images[2].width), (200, 200));
     for channel in 0..3 {
         assert_eq!(images[2].data[channel], 255 - images[0].data[channel]);
     }

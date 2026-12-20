@@ -89,13 +89,6 @@ pub fn is_safe_quad(quad: &[TexturedVertex; 4]) -> bool {
     })
 }
 
-/// Upload a decoded image to an `Rgba8Unorm` texture and build its bind group
-/// (group 1: texture + the shared bilinear sampler). Bytes are uploaded verbatim —
-/// no host premultiply (the shader/blend reproduce the CPU's compositing).
-pub fn upload_image_bind_group(ctx: &GpuContext, img: &DecodedImage) -> wgpu::BindGroup {
-    upload_rgba_bind_group(ctx, img.width, img.height, &img.data)
-}
-
 /// Premultiply straight-alpha RGBA8 bytes so they match the premultiplied-alpha
 /// textured pipeline; already-premultiplied or fully opaque inputs borrow the
 /// slice verbatim without copying.
@@ -119,13 +112,15 @@ pub fn premultiply_rgba_if_needed(data: &[u8], premultiplied: bool) -> std::borr
     std::borrow::Cow::Owned(out)
 }
 
-/// Upload raw RGBA8 pixels to an `Rgba8Unorm` texture and build its bind group.
-pub fn upload_rgba_bind_group(
+/// Upload raw RGBA8 pixels to an `Rgba8Unorm` texture and return its view so
+/// multiple samplers (e.g., bilinear and nearest-magnification) can share one
+/// GPU texture without duplicating VRAM.
+pub fn upload_rgba_texture_view(
     ctx: &GpuContext,
     width: u32,
     height: u32,
     data: &[u8],
-) -> wgpu::BindGroup {
+) -> wgpu::TextureView {
     let size = wgpu::Extent3d {
         width,
         height,
@@ -157,18 +152,32 @@ pub fn upload_rgba_bind_group(
         },
         size,
     );
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// Build an image bind group for `view` using the bilinear (`interpolate == true`)
+/// or nearest-magnification (`interpolate == false`) sampler.
+pub fn image_bind_group(
+    ctx: &GpuContext,
+    view: &wgpu::TextureView,
+    interpolate: bool,
+) -> wgpu::BindGroup {
+    let sampler = if interpolate {
+        &ctx.pipelines.sampler
+    } else {
+        &ctx.pipelines.nearest_mag_sampler
+    };
     ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("zpdf-image-bg"),
         layout: &ctx.pipelines.tex_bgl,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
+                resource: wgpu::BindingResource::TextureView(view),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(&ctx.pipelines.sampler),
+                resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
     })

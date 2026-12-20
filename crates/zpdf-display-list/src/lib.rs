@@ -794,6 +794,7 @@ impl SoftMask {
                                 image,
                                 transform: matrix.concat(&draw.transform),
                                 alpha: draw.alpha,
+                                interpolate: draw.interpolate,
                             }));
                         } else {
                             dl.push(RenderCommand::DrawImage(ImageDraw {
@@ -801,6 +802,7 @@ impl SoftMask {
                                 transform: matrix.concat(&draw.transform),
                                 alpha: draw.alpha,
                                 is_image_mask: draw.is_image_mask,
+                                interpolate: draw.interpolate,
                             }));
                         }
                     }
@@ -809,6 +811,7 @@ impl SoftMask {
                             image: std::sync::Arc::clone(&draw.image),
                             transform: matrix.concat(&draw.transform),
                             alpha: draw.alpha,
+                            interpolate: draw.interpolate,
                         }))
                     }
                     RenderCommand::DrawGlyphRun(run) => {
@@ -2966,6 +2969,10 @@ pub struct ImageDraw {
     pub alpha: f32,
     /// True only when the source image is a PDF `/ImageMask` stencil.
     pub is_image_mask: bool,
+    /// PDF `/Interpolate` flag (ISO 32000-1 Table 89; defaults to `false`).
+    /// When `false`, magnified draws use nearest-neighbour sampling so pixel
+    /// art, QR codes, and barcodes stay crisp.
+    pub interpolate: bool,
 }
 
 /// Self-contained decoded RGBA8 bitmap carried directly on a
@@ -2986,6 +2993,8 @@ pub struct InlineImageDraw {
     pub image: std::sync::Arc<InlineImage>,
     pub transform: Matrix,
     pub alpha: f32,
+    /// PDF `/Interpolate` flag (ISO 32000-1 Table 89; defaults to `false`).
+    pub interpolate: bool,
 }
 
 // -- Blend --
@@ -3809,6 +3818,7 @@ mod tiling_backdrop_tests {
             image: Arc::clone(&leaf_img),
             transform: Matrix::new(20.0, 0.0, 0.0, 20.0, 0.0, 0.0),
             alpha: 1.0,
+            interpolate: false,
         }));
         let mut current = Arc::new(current);
         for _ in 0..20 {

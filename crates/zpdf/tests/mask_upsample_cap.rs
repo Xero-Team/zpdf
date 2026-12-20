@@ -275,12 +275,15 @@ fn smaller_draw_filters_the_original_mask_once() {
 fn equivalent_clamped_mask_targets_share_one_copy() {
     let mut options = PageInterpretOptions::default();
     options.mask_upsample_scale = Some(1.0);
-    for (width, expected) in [(16, 8), (1, 2)] {
+    // `16` clamps above at the mask width (8); `1.5` rounds up to the native
+    // colour width (2) without triggering a second box-filter pass; `1` would
+    // be box-filtered again by the renderer below 1x so it keeps full (8, 8).
+    for (width, expected) in [(16.0, (8, 3)), (1.5, (2, 3)), (1.0, (8, 8))] {
         let content = format!("{width} 0 0 3 0 0 cm /Im1 Do /Im1 Do");
         let page = stencil_page(content.as_bytes(), &[0; 6], (8, 8), &[0xDB; 8], options);
         let draws = drawn_images(&page);
         assert_eq!(draws.len(), 2);
-        assert_eq!((draws[0].width, draws[0].height), (expected, 3));
+        assert_eq!((draws[0].width, draws[0].height), expected);
         assert_eq!(page.images.len(), 1);
     }
 }
