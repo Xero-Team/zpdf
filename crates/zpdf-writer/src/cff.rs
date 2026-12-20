@@ -88,6 +88,10 @@ pub(crate) fn subset_cff_remapped(font: &[u8], keep: &HashSet<u16>) -> Option<Re
         ),
     };
 
+    // Subsetter can succeed without writing hhea when the input lacks hmtx.
+    // Keep the original codes and sparse program together if the result is unreadable.
+    ttf_parser::Face::parse(&data, 0).ok()?;
+
     let mut old_to_new = HashMap::with_capacity(sorted_gids.len() + 1);
     old_to_new.insert(0, 0);
     for &gid in &sorted_gids {

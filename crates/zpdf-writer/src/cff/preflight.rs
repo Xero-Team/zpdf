@@ -20,7 +20,7 @@ pub(super) fn subset_cff1(
     let top_index = skip_cff_index(cff, usize::from(*cff.get(2)?))?;
     let strings = skip_cff_index(cff, top_index)?;
     let global_index = skip_cff_index(cff, strings)?;
-    // Also bound metadata scans when multiple FDs point to the same data.
+    // Bound repeated metadata scans, including shared FD data and FDSelect lookups.
     let mut metadata = MAX_EXPANDED_BYTES;
     let top = Dict::parse(cff_index_entry(cff, top_index, 0)?, &mut metadata)?;
     let global = subrs(cff, global_index, &mut metadata)?;
@@ -39,7 +39,13 @@ pub(super) fn subset_cff1(
             let dict = Dict::parse(cff_index_entry(cff, array, fd)?, &mut metadata)?;
             locals.push(dict.local_subrs(cff, &mut metadata)?);
         }
-        (fd_select(cff.get(top.fd_select?..)?, glyph_count)?, locals)
+        let fds = fd_select(
+            cff.get(top.fd_select?..)?,
+            glyph_count,
+            remapper,
+            &mut metadata,
+        )?;
+        (fds, locals)
     } else {
         (
             vec![0; glyph_count],
@@ -137,20 +143,33 @@ fn subrs<'a>(cff: &'a [u8], start: usize, work: &mut usize) -> Option<&'a [u8]> 
 }
 
 // Materialize at most one byte per glyph for CFF1 FDSelect formats 0 and 3.
-fn fd_select(mut data: &[u8], glyph_count: usize) -> Option<Vec<u8>> {
+fn fd_select(
+    mut data: &[u8],
+    glyph_count: usize,
+    remapper: &GlyphRemapper,
+    work: &mut usize,
+) -> Option<Vec<u8>> {
     match read_bytes::<1>(&mut data)?[0] {
         0 => Some(data.get(..glyph_count)?.to_vec()),
         3 => {
             let ranges = u16::from_be_bytes(read_bytes(&mut data)?);
             let mut fds = Vec::with_capacity(glyph_count);
-            let mut start = usize::from(u16::from_be_bytes(read_bytes(&mut data)?));
-            for _ in 0..ranges {
+            let mut start = u16::from_be_bytes(read_bytes(&mut data)?);
+            for ordinal in 1..=ranges {
                 let fd = read_bytes::<1>(&mut data)?[0];
-                let end = usize::from(u16::from_be_bytes(read_bytes(&mut data)?));
-                if start != fds.len() || end <= start || end > glyph_count {
+                let end = u16::from_be_bytes(read_bytes(&mut data)?);
+                if usize::from(start) != fds.len() || end <= start || usize::from(end) > glyph_count
+                {
                     return None;
                 }
-                fds.resize(end, fd);
+                // For each kept glyph, subsetter scans from the first range
+                // in both subset_charstrings and rewrite_fd_index.
+                for gid in start..end {
+                    if remapper.get(gid).is_some() {
+                        *work = work.checked_sub(2 * usize::from(ordinal))?;
+                    }
+                }
+                fds.resize(usize::from(end), fd);
                 start = end;
             }
             (fds.len() == glyph_count).then_some(fds)
@@ -320,6 +339,25 @@ mod tests {
         remapper.remap(2);
         assert!(subset_cff1(&font, &remapper, 20).is_some());
         assert!(subset_cff1(&font, &remapper, 19).is_none());
+    }
+
+    #[test]
+    fn fd_select_charges_both_range_scans_for_selected_glyphs() {
+        // Ranges 0..2, 2..5 and 5..6. Only .notdef, 1 and 5 are kept.
+        let format3 = [3, 0, 3, 0, 0, 0, 0, 2, 1, 0, 5, 0, 0, 6];
+        let mut kept = GlyphRemapper::new();
+        kept.remap(1);
+        kept.remap(5);
+        let mut work = 2 * (1 + 1 + 3);
+        assert_eq!(
+            fd_select(&format3, 6, &kept, &mut work).unwrap(),
+            [0, 0, 1, 1, 1, 0]
+        );
+        assert_eq!(work, 0);
+        let mut short = 9;
+        assert!(fd_select(&format3, 6, &kept, &mut short).is_none());
+        // Format 0 uses direct indexing with no range scans.
+        assert!(fd_select(&[0, 0, 0, 1, 1, 1, 0], 6, &kept, &mut work).is_some());
     }
 
     #[test]

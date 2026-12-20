@@ -713,6 +713,35 @@ fn cff1_otf_is_truly_subset_remapped_and_round_trips_deterministically() {
     );
 }
 
+#[test]
+fn missing_hmtx_keeps_the_sparse_cff_program_and_codes_together() {
+    // Remove hmtx from the directory while keeping the other records sorted.
+    let mut otf = COVERAGE_CID_OTF.to_vec();
+    let hmtx = otf[12..]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .find(|record| &record[..4] == b"hmtx")
+        .unwrap();
+    hmtx[..4].copy_from_slice(b"hmty");
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+    let font = builder.embed_composite_font(otf).unwrap();
+    builder
+        .add_text_embedded(page, "A", 20.0, 60.0, font, 24.0, (0.0, 0.0, 0.0))
+        .unwrap();
+    let pdf = builder.build().unwrap();
+    let doc = PdfDocument::open(pdf.clone()).unwrap();
+    let (bytes, program) = first_embedded_type0_program(&doc).unwrap();
+    let face = ttf_parser::Face::parse(&bytes, 0).expect("embedded font must reopen");
+    assert_eq!(program, FontProgram::OpenTypeCff);
+    let gid = face.glyph_index('A').unwrap();
+    assert_eq!(face.tables().cff.unwrap().glyph_cid(gid), Some(7));
+    assert!(face.glyph_bounding_box(gid).is_some());
+    assert!(String::from_utf8_lossy(&pdf).contains("<0007> Tj"));
+    assert_eq!(page0_text(&pdf), "A");
+}
+
 fn dual_cff_otf() -> Vec<u8> {
     let face = ttf_parser::RawFace::parse(COVERAGE_CID_OTF, 0).unwrap();
     let cff = face.table(ttf_parser::Tag::from_bytes(b"CFF ")).unwrap();
