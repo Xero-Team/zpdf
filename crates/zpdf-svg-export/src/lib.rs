@@ -9278,8 +9278,12 @@ mod tests {
             "backdrop-dependent Multiply tiling must apply mix-blend-mode on the painted path: {svg}"
         );
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(80, 40).expect("pixmap");
         let sx = 80.0 / tree.size().width();
         let sy = 40.0 / tree.size().height();
@@ -9393,8 +9397,12 @@ mod tests {
             &ImageCache::new(),
             &SvgOptions::default(),
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(120, 60).expect("pixmap");
         let sx = 120.0 / tree.size().width();
         let sy = 60.0 / tree.size().height();
@@ -9493,8 +9501,12 @@ mod tests {
             &ImageCache::new(),
             &SvgOptions::default(),
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 60).expect("pixmap");
         let sx = 100.0 / tree.size().width();
         let sy = 60.0 / tree.size().height();
@@ -9596,8 +9608,12 @@ mod tests {
             &ImageCache::new(),
             &SvgOptions::default(),
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(64, 32).expect("pixmap");
         let sx = 64.0 / tree.size().width();
         let sy = 32.0 / tree.size().height();
@@ -9700,8 +9716,12 @@ mod tests {
             &ImageCache::new(),
             &SvgOptions::default(),
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(200, 120).expect("pixmap");
         let sx = 200.0 / tree.size().width();
         let sy = 120.0 / tree.size().height();
@@ -9826,8 +9846,12 @@ mod tests {
                 ..SvgOptions::default()
             },
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(120, 60).expect("pixmap");
         let sx = 120.0 / tree.size().width();
         let sy = 60.0 / tree.size().height();
@@ -9977,8 +10001,12 @@ mod tests {
             &ImageCache::new(),
             &SvgOptions::default(),
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(120, 120).expect("pixmap");
         let sx = 120.0 / tree.size().width();
         let sy = 120.0 / tree.size().height();
@@ -10095,8 +10123,12 @@ mod tests {
             &ImageCache::new(),
             &SvgOptions::default(),
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         // Rasterize at exact 4 px/pt (80×80: `80 / (20 * 96/72) == 3.0` exact) so
         // the 2pt×2pt cell maps to an exact 8×8 pixel tile with zero resvg
         // `ceil(2.0000001) = 3` pattern-resampling blur across the 1pt stripe edge.
@@ -10241,8 +10273,12 @@ mod tests {
             &ImageCache::new(),
             &SvgOptions::default(),
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(120, 120).expect("pixmap");
         let sx = 120.0 / tree.size().width();
         let sy = 120.0 / tree.size().height();
@@ -10387,9 +10423,12 @@ mod tests {
 
         let render_svg = |list: &DisplayList| {
             let svg = display_list_to_svg(list, &fonts, &images, &SvgOptions::default());
-            let tree =
-                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-                    .expect("valid SVG");
+            let tree = resvg::usvg::Tree::from_data(
+                svg.as_bytes(),
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .expect("valid SVG");
             let mut pixmap = resvg::tiny_skia::Pixmap::new(120, 120).expect("pixmap");
             let sx = 120.0 / tree.size().width();
             let sy = 120.0 / tree.size().height();
@@ -10438,8 +10477,12 @@ mod tests {
         h_px: u32,
     ) -> resvg::tiny_skia::Pixmap {
         let svg = display_list_to_svg(dl, &FontCache::new(), &ImageCache::new(), options);
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(w_px, h_px).expect("pixmap");
         let sx = w_px as f32 / tree.size().width();
         let sy = h_px as f32 / tree.size().height();
@@ -11228,8 +11271,12 @@ mod tests {
             "flat dense non-affine pattern on opaque Letter page must evaluate in-place with 0 <feImage> filter buffers"
         );
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid Letter SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid Letter SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(612, 792).expect("pixmap");
         let sx = 612.0 / tree.size().width();
         let sy = 792.0 / tree.size().height();
@@ -11298,9 +11345,12 @@ mod tests {
             svg_trans.contains("width=\"12\" height=\"12\" color-interpolation-filters"),
             "translucent Letter-page 8×8 box filter must be scoped to 12×12"
         );
-        let tree_t =
-            resvg::usvg::Tree::from_data(svg_trans.as_bytes(), &resvg::usvg::Options::default())
-                .expect("valid translucent Letter SVG");
+        let tree_t = resvg::usvg::Tree::from_data(
+            svg_trans.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid translucent Letter SVG");
         let mut pixmap_t = resvg::tiny_skia::Pixmap::new(612, 792).expect("pixmap");
         let sx_t = 612.0 / tree_t.size().width();
         let sy_t = 792.0 / tree_t.size().height();
@@ -11405,8 +11455,12 @@ mod tests {
             "must not emit a full-page 612×792 <filter> for a 20×20 patterned box"
         );
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid scoped Letter SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid scoped Letter SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(612, 792).expect("pixmap");
         let sx = 612.0 / tree.size().width();
         let sy = 792.0 / tree.size().height();
@@ -11472,9 +11526,12 @@ mod tests {
                 "full-page 612×792 <filter> exceeded intermediate-pixel primitive budget (34): got {prims}"
             );
         }
-        let tree_f =
-            resvg::usvg::Tree::from_data(svg_full.as_bytes(), &resvg::usvg::Options::default())
-                .expect("valid full-page chunked Letter SVG");
+        let tree_f = resvg::usvg::Tree::from_data(
+            svg_full.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid full-page chunked Letter SVG");
         // Render at 1/4 scale (153×198) so debug-mode resvg completes in <1s while
         // still exercising the full multi-chunk `<filter>` chain end-to-end.
         let mut pixmap_f = resvg::tiny_skia::Pixmap::new(153, 198).expect("pixmap");
@@ -11622,8 +11679,12 @@ mod tests {
             "expected space-separated multi-filter chunks on 612×120 bands"
         );
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid repeated chunked SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid repeated chunked SVG");
         // Render at 1/4 scale (153×198) to exercise all 5 chunked bands quickly.
         let mut pixmap = resvg::tiny_skia::Pixmap::new(153, 198).expect("pixmap");
         let sx = 153.0 / tree.size().width();
@@ -11885,8 +11946,12 @@ mod tests {
         );
 
         // Render downscaled (61×79) with resvg to verify live-backdrop result (~0.4 = 102).
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(61, 79).expect("pixmap");
         let sx = 61.0 / tree.size().width();
         let sy = 79.0 / tree.size().height();
@@ -12063,8 +12128,12 @@ mod tests {
             "fallback must not isolate against transparent"
         );
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(61, 79).expect("pixmap");
         let sx = 61.0 / tree.size().width();
         let sy = 79.0 / tree.size().height();
@@ -12189,8 +12258,12 @@ mod tests {
             svg.contains("href=\"data:image/png;base64,"),
             "expected raster fallback PNG on translucent canvas"
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 100).expect("pixmap");
         let s = 100.0 / tree.size().width();
         resvg::render(
@@ -12471,8 +12544,12 @@ mod tests {
             svg.contains("href=\"data:image/png;base64,"),
             "4th dense fill inside isolated child must exercise raster fallback"
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 100).expect("pixmap");
         let s = 100.0 / tree.size().width();
         resvg::render(
@@ -12569,8 +12646,12 @@ mod tests {
             &ImageCache::new(),
             &SvgOptions::default(),
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(60, 60).expect("pixmap");
         let s = 60.0 / tree.size().width();
         resvg::render(
@@ -12625,8 +12706,12 @@ mod tests {
             !svg.contains("<filter "),
             "2048x2048 non-isolated Normal group requiring 6 primitives must not emit a filter exceeding the 4-primitive budget"
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(32, 32).expect("pixmap");
         let s = 32.0 / tree.size().width();
         resvg::render(
@@ -12750,8 +12835,12 @@ mod tests {
         }));
 
         let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(80, 40).expect("pixmap");
         let sx = 80.0 / tree.size().width();
         let sy = 40.0 / tree.size().height();
@@ -12853,9 +12942,12 @@ mod tests {
                 h_scale: 1.0,
             }));
             let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-            let tree =
-                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-                    .expect("valid SVG");
+            let tree = resvg::usvg::Tree::from_data(
+                svg.as_bytes(),
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .expect("valid SVG");
             let mut pixmap = resvg::tiny_skia::Pixmap::new(60, 40).expect("pixmap");
             let sx = 60.0 / tree.size().width();
             let sy = 40.0 / tree.size().height();
@@ -13000,8 +13092,12 @@ mod tests {
         }));
 
         let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(60, 60).expect("pixmap");
         let s = 60.0 / tree.size().width();
         resvg::render(
@@ -13130,8 +13226,12 @@ mod tests {
         }));
 
         let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(60, 40).expect("pixmap");
         let sx = 60.0 / tree.size().width();
         let sy = 40.0 / tree.size().height();
@@ -13221,9 +13321,12 @@ mod tests {
             }));
 
             let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-            let tree =
-                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-                    .expect("valid SVG");
+            let tree = resvg::usvg::Tree::from_data(
+                svg.as_bytes(),
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .expect("valid SVG");
             let mut pixmap = resvg::tiny_skia::Pixmap::new(110, 56).expect("pixmap");
             let sx = 110.0 / tree.size().width();
             let sy = 56.0 / tree.size().height();
@@ -13339,8 +13442,12 @@ mod tests {
             svg.contains("stroke-linejoin=\"round\""),
             "SVG Type 3 stroke must serialize line join"
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(40, 40).expect("pixmap");
         let sx = 40.0 / tree.size().width();
         let sy = 40.0 / tree.size().height();
@@ -13558,8 +13665,12 @@ mod tests {
             "soft mask inside 9th-level nested tiling pattern must not be dropped at MAX_MASK_DEPTH: {svg}"
         );
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(40, 40).expect("pixmap");
         let sx = 40.0 / tree.size().width();
         let sy = 40.0 / tree.size().height();
@@ -13654,8 +13765,12 @@ mod tests {
             svg.contains("<mask id=\"m"),
             "SVG standalone Type 3 replay must emit <mask> for /ExtGState /SMask: {svg}"
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(40, 40).expect("pixmap");
         let sx = 40.0 / tree.size().width();
         let sy = 40.0 / tree.size().height();
@@ -13767,8 +13882,12 @@ mod tests {
             3,
             "3 separated placements + 1 identical repeat must emit exactly 3 <mask> defs: {svg}"
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(180, 40).expect("pixmap");
         let sx = 180.0 / tree.size().width();
         let sy = 40.0 / tree.size().height();
@@ -13828,9 +13947,12 @@ mod tests {
             &ImageCache::new(),
             &SvgOptions::default(),
         );
-        let tiling_tree =
-            resvg::usvg::Tree::from_data(tiling_svg.as_bytes(), &resvg::usvg::Options::default())
-                .expect("valid tiling SVG");
+        let tiling_tree = resvg::usvg::Tree::from_data(
+            tiling_svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid tiling SVG");
         let mut tiling_px = resvg::tiny_skia::Pixmap::new(120, 40).expect("tiling pixmap");
         resvg::render(
             &tiling_tree,
@@ -13980,9 +14102,12 @@ mod tests {
                 .render_display_list(&dl, 1.0)
                 .expect("cpu render");
             let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-            let tree =
-                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-                    .expect("valid SVG");
+            let tree = resvg::usvg::Tree::from_data(
+                svg.as_bytes(),
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .expect("valid SVG");
             let mut pixmap = resvg::tiny_skia::Pixmap::new(30, 20).expect("pixmap");
             resvg::render(
                 &tree,
@@ -14081,8 +14206,12 @@ mod tests {
         }));
 
         let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(60, 80).expect("pixmap");
         resvg::render(
             &tree,
@@ -14258,8 +14387,12 @@ mod tests {
             1,
             "all 10 uncached placements must share one <image> def: {svg}"
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(200, 20).expect("pixmap");
         resvg::render(
             &tree,
@@ -14360,9 +14493,12 @@ mod tests {
                 h_scale: 0.5,
             }));
             let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-            let tree =
-                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-                    .expect("valid SVG");
+            let tree = resvg::usvg::Tree::from_data(
+                svg.as_bytes(),
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .expect("valid SVG");
             let mut pixmap = resvg::tiny_skia::Pixmap::new(40, 20).expect("pixmap");
             resvg::render(
                 &tree,
@@ -14537,9 +14673,12 @@ mod tests {
                 ..SvgOptions::default()
             };
             let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &options);
-            let tree =
-                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-                    .expect("valid SVG");
+            let tree = resvg::usvg::Tree::from_data(
+                svg.as_bytes(),
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .expect("valid SVG");
             let mut pixmap = resvg::tiny_skia::Pixmap::new(20, 20).expect("pixmap");
             resvg::render(
                 &tree,
@@ -14651,8 +14790,12 @@ mod tests {
              <defs>\n{}</defs>\n{}</svg>\n",
             writer.defs, writer.out
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(20, 20).expect("pixmap");
         resvg::render(
             &tree,
@@ -14778,8 +14921,12 @@ mod tests {
         }));
 
         let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 20).expect("pixmap");
         resvg::render(
             &tree,
@@ -15088,9 +15235,12 @@ mod tests {
             }));
 
             let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-            let tree =
-                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-                    .expect("valid SVG");
+            let tree = resvg::usvg::Tree::from_data(
+                svg.as_bytes(),
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .expect("valid SVG");
             let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 20).expect("pixmap");
             resvg::render(
                 &tree,
@@ -15427,9 +15577,12 @@ mod tests {
 
         let raster_svg = |dl: &DisplayList| -> resvg::tiny_skia::Pixmap {
             let svg = display_list_to_svg(dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-            let tree =
-                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-                    .expect("valid SVG");
+            let tree = resvg::usvg::Tree::from_data(
+                svg.as_bytes(),
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .expect("valid SVG");
             let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 20).expect("pixmap");
             resvg::render(
                 &tree,
@@ -15746,8 +15899,12 @@ mod tests {
             image_def_count, 3,
             "SVG must share 1 fixed bitmap <image> def while keeping 2 distinct gradient defs, got {image_def_count}"
         );
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 20).expect("pixmap");
         resvg::render(
             &tree,
@@ -16007,8 +16164,12 @@ mod tests {
             writer.defs, writer.out
         );
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 60).expect("pixmap");
         resvg::render(
             &tree,
@@ -16090,8 +16251,12 @@ mod tests {
         }));
 
         let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut svg_pix = resvg::tiny_skia::Pixmap::new(240, 200).expect("pixmap");
         svg_pix.fill(resvg::tiny_skia::Color::WHITE);
         resvg::render(
@@ -16255,8 +16420,12 @@ mod tests {
         let svg = display_list_to_svg(&dl, &fonts, &images, &opts);
         assert_eq!(svg.matches("<path id=\"g").count(), 1);
         assert_eq!(svg.matches("<use href=\"#g").count(), 800);
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid deduplicated SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid deduplicated SVG");
         let mut svg_pix = resvg::tiny_skia::Pixmap::new(420, 320).expect("pixmap");
         svg_pix.fill(resvg::tiny_skia::Color::WHITE);
         resvg::render(
@@ -16368,8 +16537,12 @@ mod tests {
         assert_eq!(svg.matches("<path id=\"g").count(), 1);
         assert_eq!(svg.matches("<use href=\"#g").count(), 2);
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid clipped blended SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid clipped blended SVG");
         let mut svg_pix = resvg::tiny_skia::Pixmap::new(200, 120).expect("pixmap");
         svg_pix.fill(resvg::tiny_skia::Color::WHITE);
         resvg::render(
@@ -16584,9 +16757,12 @@ mod tests {
             run.paint = paint;
             dl.push(RenderCommand::DrawGlyphRun(run));
             let svg = display_list_to_svg(&dl, &fonts, &ImageCache::new(), &SvgOptions::default());
-            let tree =
-                resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-                    .unwrap();
+            let tree = resvg::usvg::Tree::from_data(
+                svg.as_bytes(),
+                &resvg::usvg::Options::default(),
+                &resvg::usvg::Resolvers::default(),
+            )
+            .unwrap();
             let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 50).unwrap();
             resvg::render(
                 &tree,
@@ -16779,8 +16955,12 @@ mod tests {
             "SVG non-uniform stroke must emit matrix transform: {svg}"
         );
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(400, 120).expect("pixmap");
         pixmap.fill(resvg::tiny_skia::Color::WHITE);
         resvg::render(
@@ -16987,8 +17167,12 @@ mod tests {
             "native gradients must not embed PNGs: {svg}"
         );
 
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid gradient SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid gradient SVG");
         let mut svg_pix = resvg::tiny_skia::Pixmap::new(200, 100).expect("pixmap");
         svg_pix.fill(resvg::tiny_skia::Color::WHITE);
         resvg::render(

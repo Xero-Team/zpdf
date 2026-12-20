@@ -135,6 +135,7 @@ pub fn upload_rgba_texture_view(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     // queue.write_texture accepts an arbitrary row pitch (no 256-byte alignment).
     ctx.queue.write_texture(

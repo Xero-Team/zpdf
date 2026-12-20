@@ -111,6 +111,32 @@ fn render_aliasing_threshold_accepts_both_forms_and_rejects_invalid_arguments() 
 }
 
 #[test]
+fn export_pptx_all_rejects_an_empty_document_without_panicking() {
+    let dir = std::env::temp_dir().join(format!("zpdf-empty-pptx-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let input = dir.join("empty.pdf");
+    let output = dir.join("out.pptx");
+    let bytes = zpdf_writer::DocumentBuilder::new()
+        .with_allow_empty(true)
+        .build()
+        .unwrap();
+    fs::write(&input, bytes).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_zpdf"))
+        .arg("export-pptx")
+        .arg(&input)
+        .args(["--all", "-o"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let wrote_output = output.exists();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("no pages"), "{stderr}");
+    assert!(!wrote_output);
+}
+
+#[test]
 fn cli_exports_keep_annotations_and_hide_disabled_layers() {
     let dir = std::env::temp_dir().join(format!(
         "zpdf-page-exports-{}-{}",

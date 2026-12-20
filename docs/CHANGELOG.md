@@ -27,6 +27,29 @@
     fractional area-averaging and lowered its activation threshold from `< 0.5×`
     to `< 1.0×` so thin strokes in sub-unit downscales remain continuous.
 
+### Writer and document (`zpdf-writer`, `zpdf-document`)
+
+- Add opt-in 0-page empty document support to `DocumentBuilder` via
+  `set_allow_empty(bool)`, `with_allow_empty(bool)`, and `allow_empty()`
+  (emits a valid `/Catalog`, `/Pages << /Type /Pages /Kids [] /Count 0 >>`,
+  optional `/Info`/`/Lang`, xref, and trailer per ISO 32000-1 §7.7.3.2, while
+  preserving `build()`'s default `InvalidInput` rejection when no pages were
+  added), and update `zpdf-document` to open well-formed explicit 0-page
+  `/Pages` trees with `page_count() == 0` while still rejecting broken or
+  dangling empty trees. (#203)
+  - Only page dictionaries in the live cross-reference table count as
+    orphan pages for an explicit empty tree. Object-like text in metadata
+    leaves the page count unchanged.
+  - The WASM demo clears the previous page on opening an empty PDF, and
+    `export-pptx --all` reports an empty selection without writing a file.
+
+### Dependencies
+
+- Upgrade `hayro-jpeg2000` (`0.5.0` → `0.6.0`), `wgpu` (`30` → `31`),
+  `hayro-jbig2` (`0.4` → `0.5`, test-only), and `resvg` (`0.50` → `0.51`,
+  test-only), migrating call sites and rebuilding the browser WASM package.
+  (#206, #207, #208, #209)
+
 ## 0.24.0 — Native gradients, full shading & transfer support, non-uniform strokes, and CPU/JBIG2/WASM speedups
 
 Released 2026-12-20.

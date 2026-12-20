@@ -316,8 +316,12 @@ fn compare_svg_vs_cpu(name: &str, pdf: Vec<u8>) -> f64 {
 
     let svg = display_list_to_svg(&dl, &fonts, &images, &SvgOptions::default());
 
-    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-        .unwrap_or_else(|e| panic!("{name}: resvg failed to parse exported SVG: {e}"));
+    let tree = resvg::usvg::Tree::from_data(
+        svg.as_bytes(),
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )
+    .unwrap_or_else(|e| panic!("{name}: resvg failed to parse exported SVG: {e}"));
     let mut pixmap = resvg::tiny_skia::Pixmap::new(cpu.width, cpu.height).expect("pixmap alloc");
     let sx = cpu.width as f32 / tree.size().width();
     let sy = cpu.height as f32 / tree.size().height();
@@ -464,8 +468,12 @@ fn shading_background_and_image_share_one_svg_stroke_mask() {
                 b"0.5 g 0 0 200 200 re f",
             ),
         ]));
-        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default())
-            .expect("valid SVG");
+        let tree = resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG");
         let mut pixmap = resvg::tiny_skia::Pixmap::new(200, 200).unwrap();
         let transform = resvg::tiny_skia::Transform::from_scale(
             200.0 / tree.size().width(),

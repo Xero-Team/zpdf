@@ -229,6 +229,7 @@ impl GpuContext {
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 trace: wgpu::Trace::Off,
+                default_queue: Default::default(),
             })
             .await
             .map_err(|e| WgpuRenderError::Wgpu(format!("request_device: {e}")))?;
