@@ -222,6 +222,32 @@ fn check_capped_copy_after_promotion(budget: u64, expected_draws: usize) {
 }
 
 #[test]
+fn capped_mask_coverage_matches_a_cached_full_size_draw() {
+    let mut options = PageInterpretOptions::default();
+    options.mask_upsample_scale = Some(1.0);
+    for downscale in [None, Some(1.0)] {
+        options.image_downscale = downscale;
+        for content in [
+            b"3 0 0 1 0 0 cm /Im1 Do".as_slice(),
+            b"q 8 0 0 1 4 0 cm /Im1 Do Q 3 0 0 1 0 0 cm /Im1 Do",
+        ] {
+            let page = stencil_page(content, &[0; 3], (8, 1), &[0xDB], options);
+            let rendered = CpuRenderer::new()
+                .with_images(&page.images)
+                .render_display_list(&page.display_list, 1.0)
+                .unwrap();
+            // Both painted samples straddle target boundaries. All three
+            // destination pixels cover 1/4 black ink on white.
+            let row = (rendered.height - 1) as usize * rendered.width as usize * 4;
+            assert_eq!(
+                &rendered.data[row..row + 12],
+                [191, 191, 191, 255].repeat(3)
+            );
+        }
+    }
+}
+
+#[test]
 fn native_color_floor_does_not_filter_a_mask_twice() {
     let mut options = PageInterpretOptions::default();
     options.mask_upsample_scale = Some(1.0);
@@ -237,8 +263,7 @@ fn native_color_floor_does_not_filter_a_mask_twice() {
     }
 }
 
-// Two of the eight bits paint. Refiltering [85, 128, 85] would give alpha 99
-// instead of 64, whether the CPU or the interpreter does the filtering.
+// Two of the eight bits paint, so the resulting alpha must be 64.
 fn assert_quarter_coverage(page: &InterpretedPage) {
     let rendered = CpuRenderer::new()
         .with_images(&page.images)

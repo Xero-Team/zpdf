@@ -81,33 +81,18 @@ pub fn box_downscale(image: &DecodedImage, width: u32, height: u32) -> DecodedIm
 pub fn box_downscale_rgba(data: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> {
     debug_assert!(tw >= 1 && th >= 1 && tw <= sw && th <= sh);
     let mut out = vec![0u8; tw as usize * th as usize * 4];
-    let (sw64, sh64, tw64, th64) = (sw as u64, sh as u64, tw as u64, th as u64);
-    let total_w = (sw64 as u128) * (sh64 as u128);
-    let half_w = total_w / 2;
-
-    for ty in 0..th64 {
-        let y_lo = ty * sh64;
-        let y_hi = y_lo + sh64;
-        let y0 = (y_lo / th64) as u32;
-        let y1 = (y_hi.div_ceil(th64) as u32).clamp(y0 + 1, sh);
-
-        for tx in 0..tw64 {
-            let x_lo = tx * sw64;
-            let x_hi = x_lo + sw64;
-            let x0 = (x_lo / tw64) as u32;
-            let x1 = (x_hi.div_ceil(tw64) as u32).clamp(x0 + 1, sw);
-
+    let total_w = u128::from(sw) * u128::from(sh);
+    for ty in 0..th {
+        let ys = BoxSpan::new(ty, sh, th);
+        for tx in 0..tw {
+            let xs = BoxSpan::new(tx, sw, tw);
             let mut acc = [0u128; 4];
-            for sy in y0..y1 {
-                let sy_lo = (sy as u64) * th64;
-                let sy_hi = sy_lo + th64;
-                let wy = (y_hi.min(sy_hi) - y_lo.max(sy_lo)) as u128;
+            for sy in ys.samples() {
+                let wy = u128::from(ys.weight(sy));
                 let row = sy as usize * sw as usize;
                 let mut row_acc = [0u64; 4];
-                for sx in x0..x1 {
-                    let sx_lo = (sx as u64) * tw64;
-                    let sx_hi = sx_lo + tw64;
-                    let wx = x_hi.min(sx_hi) - x_lo.max(sx_lo);
+                for sx in xs.samples() {
+                    let wx = xs.weight(sx);
                     let px = (row + sx as usize) * 4;
                     row_acc[0] += data[px] as u64 * wx;
                     row_acc[1] += data[px + 1] as u64 * wx;
@@ -121,8 +106,71 @@ pub fn box_downscale_rgba(data: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Ve
             }
             let o = (ty as usize * tw as usize + tx as usize) * 4;
             for ch in 0..4 {
-                out[o + ch] = ((acc[ch] + half_w) / total_w) as u8;
+                out[o + ch] = ((acc[ch] + total_w / 2) / total_w) as u8;
             }
+        }
+    }
+    out
+}
+
+/// One destination sample in integer coordinates. A source pixel spans
+/// `step` units and the total weight along this axis is the source size.
+#[derive(Clone, Copy)]
+struct BoxSpan {
+    lo: u64,
+    hi: u64,
+    step: u64,
+}
+
+impl BoxSpan {
+    fn new(index: u32, source: u32, target: u32) -> Self {
+        let lo = u64::from(index) * u64::from(source);
+        Self {
+            lo,
+            hi: lo + u64::from(source),
+            step: target.into(),
+        }
+    }
+
+    fn samples(self) -> std::ops::Range<u32> {
+        (self.lo / self.step) as u32..self.hi.div_ceil(self.step) as u32
+    }
+
+    #[inline(always)]
+    fn weight(self, index: u32) -> u64 {
+        let start = u64::from(index) * self.step;
+        self.hi.min(start + self.step) - self.lo.max(start)
+    }
+}
+
+/// Use the same fractional coverage and final rounding as RGBA. Reading
+/// samples on demand avoids expanding the whole packed stencil.
+pub(super) fn box_downscale_alpha(
+    sw: u32,
+    sh: u32,
+    tw: u32,
+    th: u32,
+    sample: impl Fn(usize, usize) -> u8,
+) -> Vec<u8> {
+    debug_assert!(tw >= 1 && th >= 1 && tw <= sw && th <= sh);
+    let Some(len) = (tw as usize).checked_mul(th as usize) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(len);
+    let total_w = u128::from(sw) * u128::from(sh);
+    for ty in 0..th {
+        let ys = BoxSpan::new(ty, sh, th);
+        for tx in 0..tw {
+            let xs = BoxSpan::new(tx, sw, tw);
+            let mut sum = 0u128;
+            for y in ys.samples() {
+                let mut row = 0u64;
+                for x in xs.samples() {
+                    row += u64::from(sample(x as usize, y as usize)) * xs.weight(x);
+                }
+                sum += u128::from(row) * u128::from(ys.weight(y));
+            }
+            out.push(((sum + total_w / 2) / total_w) as u8);
         }
     }
     out

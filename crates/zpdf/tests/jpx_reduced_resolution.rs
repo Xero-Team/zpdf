@@ -218,8 +218,8 @@ fn jpx_promotion_keeps_covered_draws_when_the_source_does_not_fit() {
 
 #[test]
 fn half_scale_jpx_copy_survives_promotion_without_becoming_the_full_source() {
-    // At half scale the box filter would use the full source. A JPX wavelet
-    // level can still serve this request, including after the full draw.
+    // A half-scale JPX wavelet level can serve this request, including
+    // after the full draw.
     let pdf = jpx_page_pdf(
         "0 0 1024 1024",
         b"q 512 0 0 512 0 0 cm /Im0 Do Q q 1024 0 0 1024 0 0 cm /Im0 Do Q q 512 0 0 512 0 0 cm /Im0 Do Q",

@@ -115,7 +115,7 @@ pub struct ContentInterpreter<'a> {
     retained_image_bytes: u64,
     /// CPU render scale for [`Self::with_image_downscale`]; `0.0` stores
     /// decoded images at their source size.
-    image_downscale_scale: f32,
+    image_downscale_scale: [f32; 2],
     /// Destination raster scale for [`Self::with_clip_elision_scale`]; `0.0`
     /// keeps all clip commands (scale-independent display list).
     clip_elision_scale: f32,
@@ -125,7 +125,7 @@ pub struct ContentInterpreter<'a> {
     shading_render_scale: f32,
     /// Destination render scale (device pixels per page-space point) for
     /// [`Self::with_mask_upsample_scale`]. Zero disables the cap.
-    mask_upsample_scale: f32,
+    mask_upsample_scale: [f32; 2],
     rejected_image_objects: HashSet<ImageSourceKey>,
     /// Built shadings by object and colour resource context. Reuse overwrites
     /// `to_page` with the current CTM.
@@ -844,8 +844,8 @@ const MAX_CACHED_SOFT_MASKS: usize = 256;
 struct TilingCellKey {
     pat_id: ObjectId,
     uncolored_color: Option<[u32; 4]>,
-    image_downscale: u32,
-    mask_upsample_scale: u32,
+    image_downscale: [u32; 2],
+    mask_upsample_scale: [u32; 2],
     /// Page-space axis scales of the cell's transform, so enlarged and shrunk
     /// instances of the same pattern never alias each other's shading rasters.
     shading_scale: [u32; 2],
@@ -1860,10 +1860,10 @@ impl<'a> ContentInterpreter<'a> {
             image_mask_sizes: HashMap::new(),
             image_sources: HashMap::new(),
             retained_image_bytes: 0,
-            image_downscale_scale: 0.0,
+            image_downscale_scale: [0.0; 2],
             clip_elision_scale: 0.0,
             shading_render_scale: 0.0,
-            mask_upsample_scale: 0.0,
+            mask_upsample_scale: [0.0; 2],
             rejected_image_objects: HashSet::new(),
             shading_cache: HashMap::new(),
             placed_gradients: HashMap::new(),
@@ -2492,7 +2492,7 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     /// Prepare images for the CPU backend rendering at `render_scale`: an image
-    /// that backend would box-filter on draw (an axis below 0.5x of its
+    /// that backend would box-filter on draw (an axis below 1x of its
     /// samples) is stored already filtered to that draw's footprint, so the
     /// image cache does not retain a scan far larger than the area it fills.
     ///
@@ -2520,9 +2520,9 @@ impl<'a> ContentInterpreter<'a> {
     /// disables the option.
     pub fn with_image_downscale(mut self, render_scale: f32) -> Self {
         self.image_downscale_scale = if render_scale.is_finite() {
-            render_scale.max(0.0)
+            [render_scale.max(0.0); 2]
         } else {
-            0.0
+            [0.0; 2]
         };
         self
     }
@@ -2595,9 +2595,9 @@ impl<'a> ContentInterpreter<'a> {
     /// The default `0.0` disables the cap even with [`Self::with_image_downscale`].
     pub fn with_mask_upsample_scale(mut self, render_scale: f32) -> Self {
         self.mask_upsample_scale = if render_scale.is_finite() && render_scale > 0.0 {
-            render_scale
+            [render_scale; 2]
         } else {
-            0.0
+            [0.0; 2]
         };
         self
     }
@@ -7471,15 +7471,17 @@ impl<'a> ContentInterpreter<'a> {
         // sizes retain the existing two-decode/source-retention policy.
         if !embed_type3_inline
             && source_key.1.is_none()
-            && self.image_downscale_scale > 0.0
+            && self.image_downscale_scale[0] > 0.0
             && !self.image_sources.contains_key(&source_key)
         {
+            let (placement, scale) =
+                Self::image_filter_placement(&transform, self.image_downscale_scale);
             match zpdf_image::decode_scan_at_footprint(
                 &decoded_data,
                 &image_dict,
                 colorspace.as_ref(),
-                &transform,
-                self.image_downscale_scale,
+                &placement,
+                scale,
                 &self.parse_limits,
             ) {
                 Ok(Some(scan)) => {
@@ -7673,21 +7675,29 @@ impl<'a> ContentInterpreter<'a> {
         }
     }
 
+    /// Keep page-scale arithmetic identical to the CPU renderer. A tile
+    /// with unequal pixel scales needs both axes folded into the transform
+    /// before measuring the footprint, including for streamed decodes.
+    fn image_filter_placement(transform: &Matrix, [sx, sy]: [f32; 2]) -> (Matrix, f32) {
+        if sx == sy {
+            (*transform, sx)
+        } else {
+            (Matrix::scale(sx.into(), sy.into()).concat(transform), 1.0)
+        }
+    }
+
     /// The size an image of `width`×`height` samples is stored at for a draw
     /// under `transform`: with [`Self::with_image_downscale`], the size the CPU
     /// backend would box-filter the source to; otherwise the decoded size.
     ///
-    /// A filtered copy is used only if the backend samples it directly. When
-    /// an axis spans under half a device pixel the footprint keeps one sample,
-    /// the backend would apply its rule to that copy again, and the other
-    /// axis can round one sample lower. Such a draw keeps the source size so
-    /// that the backend filters once, from the source.
+    /// A filtered copy is used only if the backend samples it directly.
     fn image_footprint(&self, transform: &Matrix, width: u32, height: u32) -> (u32, u32) {
-        let scale = self.image_downscale_scale;
+        let (placement, scale) =
+            Self::image_filter_placement(transform, self.image_downscale_scale);
         if scale > 0.0 {
-            let fixed = zpdf_image::box_filter_size(transform, scale, width, height).filter(
+            let fixed = zpdf_image::box_filter_size(&placement, scale, width, height).filter(
                 |&(width, height)| {
-                    zpdf_image::box_filter_size(transform, scale, width, height).is_none()
+                    zpdf_image::box_filter_size(&placement, scale, width, height).is_none()
                 },
             );
             if let Some(size) = fixed {
@@ -7713,7 +7723,8 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Device-pixel extent of a unit-square image at the caller's scale.
     /// Image downscaling and mask upsampling can be enabled independently.
-    fn image_device_size(transform: &Matrix, scale: f32) -> Option<(u32, u32)> {
+    fn image_device_size(transform: &Matrix, scales: [f32; 2]) -> Option<(u32, u32)> {
+        let (transform, scale) = Self::image_filter_placement(transform, scales);
         if !(scale.is_finite() && scale > 0.0) {
             return None;
         }
@@ -7732,10 +7743,12 @@ impl<'a> ContentInterpreter<'a> {
     /// Never box-filter a mask twice, whether the filter would run in the
     /// interpreter or in the CPU backend at the requested render scale.
     fn samples_mask_directly(&self, transform: &Matrix, size: (u32, u32)) -> bool {
-        let direct =
-            |scale| zpdf_image::box_filter_size(transform, scale, size.0, size.1).is_none();
+        let direct = |scales| {
+            let (placement, scale) = Self::image_filter_placement(transform, scales);
+            zpdf_image::box_filter_size(&placement, scale, size.0, size.1).is_none()
+        };
         direct(self.mask_upsample_scale)
-            && (self.image_downscale_scale <= 0.0
+            && (self.image_downscale_scale[0] <= 0.0
                 || self.image_downscale_scale == self.mask_upsample_scale
                 || direct(self.image_downscale_scale))
     }
@@ -7748,8 +7761,8 @@ impl<'a> ContentInterpreter<'a> {
         transform: &Matrix,
     ) -> Option<zpdf_image::ImageId> {
         let source = self.image_sources.get(key)?;
-        // At exactly half scale the CPU's box filter uses the full source,
-        // but JPX can decode one level down. Look up its request separately.
+        // The JPX cache key uses the originally requested device extent,
+        // which can differ from the size of the selected wavelet level.
         if let Some(InitialImageCopy::Jpx { requested: (w, h) }) = source.initial_copy {
             if let Some(needed) = Self::image_device_size(transform, self.image_downscale_scale) {
                 let &id = self.image_obj_cache.get(&(key.clone(), w, h))?;
@@ -11277,15 +11290,15 @@ impl<'a> ContentInterpreter<'a> {
         // rasterizing this cell so image downscaling and mask-upsample caps
         // match `CpuRenderer` even when `to_page` scales/rotates/shears
         // pattern space.
-        let cell_scale_for = |outer_scale: f32| -> f32 {
-            if outer_scale <= 0.0 {
-                return 0.0;
+        let cell_scale_for = |[sx, sy]: [f32; 2]| -> [f32; 2] {
+            if sx <= 0.0 || sy <= 0.0 {
+                return [0.0; 2];
             }
-            let s = outer_scale as f64;
+            let (sx, sy) = (f64::from(sx), f64::from(sy));
             let abs_x = def.x_step.abs();
             let abs_y = def.y_step.abs();
-            let len_x = (s * to_page.a * abs_x).hypot(s * to_page.b * abs_x);
-            let len_y = (s * to_page.c * abs_y).hypot(s * to_page.d * abs_y);
+            let len_x = (sx * to_page.a * abs_x).hypot(sy * to_page.b * abs_x);
+            let len_y = (sx * to_page.c * abs_y).hypot(sy * to_page.d * abs_y);
             if len_x.is_finite() && len_y.is_finite() && len_x > 0.0 && len_y > 0.0 {
                 let mut tw = len_x.round().max(1.0);
                 let mut th = len_y.round().max(1.0);
@@ -11302,14 +11315,14 @@ impl<'a> ContentInterpreter<'a> {
                     tw = (tw * k).floor().max(1.0);
                     th = (th * k).floor().max(1.0);
                 }
-                let eff = ((tw / abs_x) as f32).max((th / abs_y) as f32);
-                if eff.is_finite() && eff > 0.0 {
+                let eff = [(tw / abs_x) as f32, (th / abs_y) as f32];
+                if eff.iter().all(|s| s.is_finite() && *s > 0.0) {
                     eff
                 } else {
-                    0.0
+                    [0.0; 2]
                 }
             } else {
-                0.0
+                [0.0; 2]
             }
         };
         let cell_downscale_scale = cell_scale_for(self.image_downscale_scale);
@@ -11394,8 +11407,8 @@ impl<'a> ContentInterpreter<'a> {
                         ]
                         .map(f32::to_bits)
                     }),
-                    image_downscale: cell_downscale_scale.to_bits(),
-                    mask_upsample_scale: cell_mask_upsample_scale.to_bits(),
+                    image_downscale: cell_downscale_scale.map(f32::to_bits),
+                    mask_upsample_scale: cell_mask_upsample_scale.map(f32::to_bits),
                     shading_scale,
                     inherited,
                     transfer_fn: cell_state.transfer_fn.clone(),
