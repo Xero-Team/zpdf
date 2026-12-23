@@ -760,3 +760,987 @@ fn deep_cyclic_and_broken_field_trees_still_reparent_widgets() {
         )))
     );
 }
+
+/// Count indirect objects in `doc` that resolve to a dictionary with `/Type /Page`.
+fn count_page_objects(doc: &PdfDocument) -> usize {
+    doc.file()
+        .all_object_ids()
+        .into_iter()
+        .filter(|&id| {
+            doc.file()
+                .resolve(id)
+                .ok()
+                .and_then(|obj| {
+                    obj.as_dict()
+                        .ok()
+                        .and_then(|d| d.get_name("Type").ok())
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                == Some("Page")
+        })
+        .count()
+}
+
+fn stream_object(body: &str) -> String {
+    format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len())
+}
+
+#[test]
+fn indirect_next_array_removes_its_back_edge_in_full_and_selective_copies() {
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [5 0 R 6 0 R] >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".into(),
+        ),
+        (
+            5,
+            "<< /Subtype /Link /A << /S /Named /N /FirstPage /Next 7 0 R >> >>".into(),
+        ),
+        (
+            6,
+            "<< /Subtype /Link /A << /S /Named /N /LastPage /Next 7 0 R >> >>".into(),
+        ),
+        (
+            7,
+            "[<< /S /URI /URI (https://example.com/) /Next 7 0 R >> \
+              << /S /GoTo /D [4 0 R /Fit] >>]"
+                .into(),
+        ),
+    ]);
+    let src = PdfFile::parse(source.clone()).unwrap();
+    let full = merge(pdf_with_pages(1, 600), &[source]);
+    let selected = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    for (pdf, page_index, action_count) in [(full, 1, 2), (selected, 0, 1)] {
+        let doc = PdfDocument::open(pdf).unwrap();
+        let page = doc.page(page_index).unwrap();
+        let next = |i: usize| {
+            let link = doc.file().resolve(page.annots[i]).unwrap();
+            link.as_dict()
+                .unwrap()
+                .get_dict("A")
+                .unwrap()
+                .get_ref("Next")
+                .unwrap()
+        };
+        assert_eq!(next(0), next(1));
+        let array = doc.file().resolve(next(0)).unwrap();
+        let actions = array.as_array().unwrap();
+        assert_eq!(actions.len(), action_count);
+        let uri = actions[0].as_dict().unwrap();
+        assert_eq!(uri.get_name("S").unwrap(), "URI");
+        assert!(uri.get("Next").is_none());
+    }
+}
+
+fn aliased_link_source(kid: u32, dest: u32, page_type: &str) -> PdfFile {
+    PdfFile::parse(pdf_from_objects(&[
+        (
+            1,
+            format!("<< /Type /Catalog /Pages 2 0 R /Dests << /chapter [{dest} 0 R /Fit] >> >>"),
+        ),
+        (
+            2,
+            format!("<< /Type /Pages /Kids [3 0 R {kid} 0 R] /Count 2 >>"),
+        ),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [5 0 R] >>".into(),
+        ),
+        (
+            4,
+            format!("<< {page_type} /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R >>"),
+        ),
+        (
+            5,
+            "<< /Subtype /Link /Rect [0 0 20 20] /Dest 7 0 R >>".into(),
+        ),
+        (6, stream_object("% SECOND_PAGE_CONTENT")),
+        (7, "/chapter".into()),
+        (8, "4 0 R".into()),
+    ]))
+    .unwrap()
+}
+
+#[test]
+fn extract_pages_checks_aliases_on_both_sides_of_named_destinations() {
+    // Either the page-tree kid or the named destination can be the alias.
+    for (kid, dest, ty) in [(4, 8, "/Type null"), (8, 4, ""), (8, 4, "/Type /Other")] {
+        let src = aliased_link_source(kid, dest, ty);
+        let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("SECOND_PAGE_CONTENT"),
+            "{kid} {ty}"
+        );
+        let doc = PdfDocument::open(bytes).unwrap();
+        assert!(doc.page(0).unwrap().annots.is_empty());
+    }
+}
+
+#[test]
+fn extract_pages_maps_resolved_kid_to_reserved_selected_page() {
+    for (kid, dest, ty) in [(8, 4, ""), (4, 8, "/Type null"), (8, 4, "/Type /Page")] {
+        let src = aliased_link_source(kid, dest, ty);
+        let bytes = zpdf_writer::extract_pages(&src, &[1, 0]).unwrap();
+        let doc = PdfDocument::open(bytes).unwrap();
+        let page = doc.page(1).unwrap();
+        let annot = doc.file().resolve(page.annots[0]).unwrap();
+        let target = &annot.as_dict().unwrap().get_array("Dest").unwrap()[0];
+        assert_eq!(target, &zpdf_core::PdfObject::Ref(doc.page(0).unwrap().id));
+    }
+}
+
+#[test]
+fn extract_pages_preserves_dest_as_a_color_space_resource_name() {
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+              /Resources << /ColorSpace << /Dest 5 0 R /Title 5 0 R /Parent 5 0 R >> >> >>"
+                .into(),
+        ),
+        (4, stream_object("/Dest cs 1 0 0 sc 0 0 20 20 re f")),
+        (5, "/DeviceRGB".into()),
+    ]))
+    .unwrap();
+    let doc = PdfDocument::open(zpdf_writer::extract_pages(&src, &[0]).unwrap()).unwrap();
+    let page = doc.file().resolve(doc.page(0).unwrap().id).unwrap();
+    let resources = page.as_dict().unwrap().get_dict("Resources").unwrap();
+    let id = resources
+        .get_dict("ColorSpace")
+        .unwrap()
+        .get_ref("Dest")
+        .unwrap();
+    assert_eq!(
+        doc.file().resolve(id).unwrap().as_name().unwrap(),
+        "DeviceRGB"
+    );
+}
+
+#[test]
+fn append_pages_discards_every_reservation_after_a_pruning_error() {
+    // A wide list trips the promotion budget without requiring deep nesting.
+    let next = "9 0 R ".repeat(257);
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (
+            2,
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
+        ),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [7 0 R] >>".into(),
+        ),
+        (
+            5,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 8 0 R >>".into(),
+        ),
+        (6, stream_object("% FAILED_APPEND_CONTENT")),
+        (
+            7,
+            format!("<< /Subtype /Link /A << /S /GoTo /D [5 0 R /Fit] /Next [{next}] >> >>"),
+        ),
+        (8, stream_object("% RETRIED_PAGE")),
+        (
+            9,
+            "<< /S /GoTo /D [5 0 R /Fit] /Next << /S /Named /N /NextPage >> >>".into(),
+        ),
+    ]))
+    .unwrap();
+    let build = |fail_first| {
+        let mut writer = IncrementalWriter::new(pdf_with_pages(1, 600)).unwrap();
+        writer.append_pages(&src, &[2]).unwrap();
+        if fail_first {
+            let err = writer.append_pages(&src, &[0, 1]).unwrap_err();
+            assert!(err.to_string().contains("expansion limit"));
+            assert_eq!(writer.page_count(), 2);
+        }
+        writer.append_pages(&src, &[2]).unwrap();
+        let mut out = Cursor::new(Vec::new());
+        writer.write(&mut out).unwrap();
+        out.into_inner()
+    };
+    let bytes = build(true);
+    assert!(!String::from_utf8_lossy(&bytes).contains("FAILED_APPEND_CONTENT"));
+    assert_eq!(bytes, build(false));
+}
+
+#[test]
+fn promoted_action_keeps_repeated_sibling_invocations() {
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [5 0 R] >>".into()),
+        (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".into()),
+        (5, "<< /Subtype /Link /Rect [0 0 10 10] /A << /S /GoTo /D [4 0 R /Fit] /Next [6 0 R 6 0 R] >> >>".into()),
+        (6, "<< /S /Named /N /NextPage >>".into()),
+    ])).unwrap();
+    let doc = PdfDocument::open(zpdf_writer::extract_pages(&src, &[0]).unwrap()).unwrap();
+    let annot = doc.file().resolve(doc.page(0).unwrap().annots[0]).unwrap();
+    let head = annot.as_dict().unwrap().get_dict("A").unwrap();
+    assert_eq!(head.get_name("N").unwrap(), "NextPage");
+    let tail = doc.file().resolve(head.get_ref("Next").unwrap()).unwrap();
+    assert_eq!(tail.as_dict().unwrap().get_name("N").unwrap(), "NextPage");
+}
+
+#[test]
+fn extract_pages_preserves_sharing_of_indirect_next_arrays() {
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R 5 0 R] >>".into()),
+        (4, "<< /Subtype /Link /A << /S /Named /N /FirstPage /Next 6 0 R >> >>".into()),
+        (5, "<< /Subtype /Link /A << /S /Named /N /LastPage /Next 6 0 R >> >>".into()),
+        (6, "[<< /S /URI /URI (https://example.com/a) >> << /S /URI /URI (https://example.com/b) >>]".into()),
+    ])).unwrap();
+    let doc = PdfDocument::open(zpdf_writer::extract_pages(&src, &[0]).unwrap()).unwrap();
+    let page = doc.page(0).unwrap();
+    let next = |i: usize| {
+        let link = doc.file().resolve(page.annots[i]).unwrap();
+        link.as_dict()
+            .unwrap()
+            .get_dict("A")
+            .unwrap()
+            .get_ref("Next")
+            .unwrap()
+    };
+    assert_eq!(next(0), next(1));
+    assert_eq!(
+        doc.file()
+            .resolve(next(0))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn extract_pages_does_not_copy_unselected_pages_or_content_via_links() {
+    use zpdf_core::PdfObject;
+
+    // 4-page source: page 0 links to excluded page 1 in five different ways
+    // (explicit /Dest, indirect /Dest, named /Dest, /GoTo explicit, /GoTo named),
+    // to page 3 in three ways, plus external /URI and /GoToR links.
+    // Excluded page 1 also links to excluded page 2 to verify transitive
+    // propagation is completely blocked.
+    let source = pdf_from_objects(&[
+        (
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /Names << /Dests 20 0 R >> >>".into(),
+        ),
+        (
+            2,
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".into(),
+        ),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 7 0 R \
+               /Annots [11 0 R 12 0 R 13 0 R 14 0 R 15 0 R 16 0 R 17 0 R 18 0 R 19 0 R 21 0 R] >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 8 0 R \
+               /Annots [22 0 R] >>"
+                .into(),
+        ),
+        (
+            5,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 602 792] /Contents 9 0 R >>".into(),
+        ),
+        (
+            6,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 603 792] /Contents 10 0 R >>".into(),
+        ),
+        (7, stream_object("% PAGE_0_MARKER")),
+        (8, stream_object("% SECRET_PAGE_1_MARKER")),
+        (9, stream_object("% SECRET_PAGE_2_MARKER")),
+        (10, stream_object("% PAGE_3_MARKER")),
+        // Links to excluded page 1 (obj 4):
+        (
+            11,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [4 0 R /Fit] >>".into(),
+        ),
+        (
+            12,
+            "<< /Type /Annot /Subtype /Link /Rect [0 10 10 20] /Dest 23 0 R >>".into(),
+        ),
+        (
+            13,
+            "<< /Type /Annot /Subtype /Link /Rect [0 20 10 30] /Dest (secret_chap) >>".into(),
+        ),
+        (
+            14,
+            "<< /Type /Annot /Subtype /Link /Rect [0 30 10 40] /A << /S /GoTo /D [4 0 R /Fit] >> >>"
+                .into(),
+        ),
+        (
+            15,
+            "<< /Type /Annot /Subtype /Link /Rect [0 40 10 50] /A 24 0 R >>".into(),
+        ),
+        // Links to page 3 (obj 6):
+        (
+            16,
+            "<< /Type /Annot /Subtype /Link /Rect [0 50 10 60] /Dest [6 0 R /Fit] >>".into(),
+        ),
+        (
+            17,
+            "<< /Type /Annot /Subtype /Link /Rect [0 60 10 70] /Dest (selected_chap) >>".into(),
+        ),
+        (
+            18,
+            "<< /Type /Annot /Subtype /Link /Rect [0 70 10 80] /A << /S /GoTo /D [6 0 R /Fit] >> >>"
+                .into(),
+        ),
+        // External links:
+        (
+            19,
+            "<< /Type /Annot /Subtype /Link /Rect [0 80 10 90] /A << /S /URI /URI (https://example.com) >> >>"
+                .into(),
+        ),
+        (
+            20,
+            "<< /Names [(secret_chap) << /D [4 0 R /Fit] >> (selected_chap) [6 0 R /Fit]] >>"
+                .into(),
+        ),
+        (
+            21,
+            "<< /Type /Annot /Subtype /Link /Rect [0 90 10 100] /A << /S /GoToR /F (other.pdf) /D (secret_chap) >> >>"
+                .into(),
+        ),
+        // Transitive link on excluded page 1 -> excluded page 2:
+        (
+            22,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [5 0 R /Fit] >>".into(),
+        ),
+        (23, "[4 0 R /XYZ 0 700 0]".into()),
+        (24, "<< /S /GoTo /D (secret_chap) >>".into()),
+    ]);
+    let source = PdfFile::parse(source).unwrap();
+
+    // 1. Single-page extraction: only page 0 selected.
+    let single_bytes = zpdf_writer::extract_pages(&source, &[0]).unwrap();
+    let single_text = String::from_utf8_lossy(&single_bytes);
+    assert!(single_text.contains("PAGE_0_MARKER"));
+    assert!(!single_text.contains("SECRET_PAGE_1_MARKER"));
+    assert!(!single_text.contains("SECRET_PAGE_2_MARKER"));
+    assert!(!single_text.contains("PAGE_3_MARKER"));
+
+    let single_doc = PdfDocument::open(single_bytes).unwrap();
+    assert_eq!(single_doc.page_count(), 1);
+    assert_eq!(count_page_objects(&single_doc), 1);
+    let annots = single_doc.page_annotations(&single_doc.page(0).unwrap());
+    assert_eq!(
+        annots.len(),
+        2,
+        "only /URI and /GoToR links survive when all internal targets are excluded"
+    );
+    assert_eq!(annots[0].uri.as_deref(), Some("https://example.com"));
+    assert_eq!(annots[1].uri.as_deref(), Some("other.pdf"));
+    let remote = single_doc
+        .file()
+        .resolve(single_doc.page(0).unwrap().annots[1])
+        .unwrap();
+    let remote_action = remote
+        .as_dict()
+        .unwrap()
+        .get("A")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    assert!(
+        matches!(remote_action.get("D"), Some(PdfObject::String(s)) if s.as_bytes() == b"secret_chap")
+    );
+
+    // 2. Multi-page extraction in reversed order &[3, 0]: page 3 is output 0,
+    //    page 0 is output 1; links to page 3 must resolve to output page 0.
+    let multi_bytes = zpdf_writer::extract_pages(&source, &[3, 0]).unwrap();
+    let multi_text = String::from_utf8_lossy(&multi_bytes);
+    assert!(multi_text.contains("PAGE_0_MARKER"));
+    assert!(multi_text.contains("PAGE_3_MARKER"));
+    assert!(!multi_text.contains("SECRET_PAGE_1_MARKER"));
+    assert!(!multi_text.contains("SECRET_PAGE_2_MARKER"));
+
+    let multi_doc = PdfDocument::open(multi_bytes).unwrap();
+    assert_eq!(multi_doc.page_count(), 2);
+    assert_eq!(count_page_objects(&multi_doc), 2);
+    let p1_annots = multi_doc.page_annotations(&multi_doc.page(1).unwrap());
+    assert_eq!(
+        p1_annots.len(),
+        5,
+        "3 links to selected page 3 + 2 external links survive"
+    );
+    for link in &p1_annots[0..3] {
+        assert_eq!(
+            link.dest.as_ref().and_then(|d| d.page),
+            Some(0),
+            "internal link to selected page must resolve to its new page index"
+        );
+    }
+    assert_eq!(p1_annots[3].uri.as_deref(), Some("https://example.com"));
+    assert_eq!(p1_annots[4].uri.as_deref(), Some("other.pdf"));
+}
+
+#[test]
+fn append_pages_prunes_unselected_page_links_and_actions() {
+    let base = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 792] /Contents 4 0 R >>".into(),
+        ),
+        (4, stream_object("% BASE_PAGE_MARKER")),
+    ]);
+    let source = pdf_from_objects(&[
+        (
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /Dests << /excl [4 0 R /Fit] /kept [5 0 R /Fit] >> >>"
+                .into(),
+        ),
+        (
+            2,
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
+        ),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 6 0 R \
+               /Annots [9 0 R 10 0 R 11 0 R 12 0 R 13 0 R] >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 7 0 R >>".into(),
+        ),
+        (
+            5,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 602 792] /Contents 8 0 R >>".into(),
+        ),
+        (6, stream_object("% SRC_PAGE_0")),
+        (7, stream_object("% SRC_EXCLUDED_PAGE_1")),
+        (8, stream_object("% SRC_PAGE_2")),
+        (
+            9,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [4 0 R /Fit] >>".into(),
+        ),
+        (
+            10,
+            "<< /Type /Annot /Subtype /Link /Rect [0 10 10 20] /A << /S /GoTo /D /excl >> >>"
+                .into(),
+        ),
+        (
+            11,
+            "<< /Type /Annot /Subtype /Link /Rect [0 20 10 30] /Dest /kept >>".into(),
+        ),
+        (
+            12,
+            "<< /Type /Annot /Subtype /Link /Rect [0 30 10 40] /A << /S /GoTo /D [5 0 R /Fit] >> >>"
+                .into(),
+        ),
+        (
+            13,
+            "<< /Type /Annot /Subtype /Link /Rect [0 40 10 50] /A << /S /URI /URI (https://keep.example) >> >>"
+                .into(),
+        ),
+    ]);
+
+    let mut writer = IncrementalWriter::new(base).unwrap();
+    let src = PdfFile::parse(source).unwrap();
+    writer.append_pages(&src, &[0, 2]).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    writer.write(&mut out).unwrap();
+    let bytes = out.into_inner();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("BASE_PAGE_MARKER"));
+    assert!(text.contains("SRC_PAGE_0"));
+    assert!(text.contains("SRC_PAGE_2"));
+    assert!(!text.contains("SRC_EXCLUDED_PAGE_1"));
+
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 3);
+    assert_eq!(count_page_objects(&doc), 3);
+
+    let annots = doc.page_annotations(&doc.page(1).unwrap());
+    assert_eq!(annots.len(), 3);
+    assert_eq!(annots[0].dest.as_ref().and_then(|d| d.page), Some(2));
+    assert_eq!(annots[1].dest.as_ref().and_then(|d| d.page), Some(2));
+    assert_eq!(annots[2].uri.as_deref(), Some("https://keep.example"));
+}
+
+#[test]
+fn extract_pages_cleans_action_chains_aa_widgets_and_direct_page_refs() {
+    use zpdf_core::PdfObject;
+
+    let source = pdf_from_objects(&[
+        (
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [18 0 R] >> >>".into(),
+        ),
+        (
+            2,
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        ),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R \
+               /AA 19 0 R /CustomPageRef 4 0 R /CustomRefs [4 0 R 42] \
+               /Annots [10 0 R 11 0 R 12 0 R 13 0 R 16 0 R 18 0 R 25 0 R] >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+        ),
+        (5, stream_object("% KEPT_PAGE_CONTENT")),
+        (6, stream_object("% EXCLUDED_PAGE_CONTENT")),
+        // Orphaned /Type /Page not in /Pages /Kids, with its own content stream:
+        (
+            7,
+            "<< /Type /Page /MediaBox [0 0 602 792] /Contents 8 0 R >>".into(),
+        ),
+        (8, stream_object("% ORPHAN_PAGE_CONTENT")),
+        // 10: /GoTo excluded with /Next URI -> promote URI to /A.
+        (
+            10,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] \
+               /A << /S /GoTo /D [4 0 R /Fit] /Next << /S /URI /URI (https://promoted.example) >> >> >>"
+                .into(),
+        ),
+        // 11: /URI with /Next /GoTo excluded -> keep URI, drop /Next.
+        (
+            11,
+            "<< /Type /Annot /Subtype /Link /Rect [0 10 10 20] \
+               /A << /S /URI /URI (https://head.example) /Next << /S /GoTo /D [4 0 R /Fit] >> >> >>"
+                .into(),
+        ),
+        // 12: /GoTo excluded with /Next array of two surviving URIs -> promote first, keep second in /Next.
+        (
+            12,
+            "<< /Type /Annot /Subtype /Link /Rect [0 20 10 30] \
+               /A << /S /GoTo /D [4 0 R /Fit] /Next [20 0 R 21 0 R] >> >>"
+                .into(),
+        ),
+        // 13: Cyclic /Next chain of excluded /GoTo actions (14 <-> 15) -> link dropped cleanly.
+        (
+            13,
+            "<< /Type /Annot /Subtype /Link /Rect [0 30 10 40] /A 14 0 R >>".into(),
+        ),
+        (14, "<< /S /GoTo /D [4 0 R /Fit] /Next 15 0 R >>".into()),
+        (15, "<< /S /GoTo /D [4 0 R /Fit] /Next 14 0 R >>".into()),
+        // 16: Cyclic /Next through surviving URI (17 -> 22 -> 17) -> promote 22, strip 22's /Next.
+        (
+            16,
+            "<< /Type /Annot /Subtype /Link /Rect [0 40 10 50] /A 17 0 R >>".into(),
+        ),
+        (17, "<< /S /GoTo /D [4 0 R /Fit] /Next 22 0 R >>".into()),
+        // 18: Widget button with excluded /A and mixed /AA -> keep widget, drop /A & /AA /D, keep /AA /U.
+        (
+            18,
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (go_btn) /Rect [0 50 40 70] /P 3 0 R \
+               /A << /S /GoTo /D [4 0 R /Fit] >> \
+               /AA << /D << /S /GoTo /D [4 0 R /Fit] >> /U << /S /JavaScript /JS (ok()) >> >> >>"
+                .into(),
+        ),
+        // 19: Indirect page /AA with excluded /O and surviving /C.
+        (
+            19,
+            "<< /O << /S /GoTo /D [4 0 R /Fit] >> /C << /S /JavaScript /JS (close()) >> >>".into(),
+        ),
+        (20, "<< /S /URI /URI (https://first.example) >>".into()),
+        (21, "<< /S /URI /URI (https://second.example) >>".into()),
+        (
+            22,
+            "<< /S /URI /URI (https://cycle-break.example) /Next 17 0 R >>".into(),
+        ),
+        // 25: Link pointing to orphaned /Type /Page 7 0 R -> dropped cleanly.
+        (
+            25,
+            "<< /Type /Annot /Subtype /Link /Rect [0 60 10 70] /Dest [7 0 R /Fit] >>".into(),
+        ),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("KEPT_PAGE_CONTENT"));
+    assert!(!text.contains("EXCLUDED_PAGE_CONTENT"));
+    assert!(!text.contains("ORPHAN_PAGE_CONTENT"));
+
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(count_page_objects(&doc), 1);
+
+    // Page-level checks: /CustomPageRef omitted, /CustomRefs[0] null, /AA keeps only /C.
+    let page = doc.page(0).unwrap();
+    let page_dict = doc.file().resolve(page.id).unwrap();
+    let page_dict = page_dict.as_dict().unwrap();
+    assert!(page_dict.get("CustomPageRef").is_none());
+    let custom_refs = page_dict.get("CustomRefs").unwrap().as_array().unwrap();
+    assert!(matches!(custom_refs[0], PdfObject::Null));
+    assert!(matches!(custom_refs[1], PdfObject::Integer(42)));
+    let page_aa = match page_dict.get("AA").unwrap() {
+        PdfObject::Ref(r) => doc.file().resolve(*r).unwrap().as_dict().unwrap().clone(),
+        PdfObject::Dict(d) => d.clone(),
+        other => panic!("unexpected /AA: {other:?}"),
+    };
+    assert!(page_aa.get("O").is_none());
+    assert!(page_aa.get("C").is_some());
+
+    // Surviving annotations: links 10, 11, 12, 16 + widget 18 (links 13 and 25 dropped).
+    assert_eq!(page.annots.len(), 5);
+    let parsed_annots = doc.page_annotations(&page);
+    assert_eq!(
+        parsed_annots[0].uri.as_deref(),
+        Some("https://promoted.example")
+    );
+    assert_eq!(
+        parsed_annots[1].uri.as_deref(),
+        Some("https://head.example")
+    );
+    assert_eq!(
+        parsed_annots[2].uri.as_deref(),
+        Some("https://first.example")
+    );
+    assert_eq!(
+        parsed_annots[3].uri.as_deref(),
+        Some("https://cycle-break.example")
+    );
+
+    // Link 11's /Next was stripped.
+    let link11 = doc.file().resolve(page.annots[1]).unwrap();
+    assert!(link11
+        .as_dict()
+        .unwrap()
+        .get("A")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get("Next")
+        .is_none());
+
+    // Link 12 promoted first.example and kept second.example as its /Next.
+    let link12 = doc.file().resolve(page.annots[2]).unwrap();
+    let link12_next = match link12
+        .as_dict()
+        .unwrap()
+        .get("A")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get("Next")
+        .unwrap()
+    {
+        PdfObject::Ref(r) => doc.file().resolve(*r).unwrap().as_dict().unwrap().clone(),
+        PdfObject::Dict(d) => d.clone(),
+        other => panic!("unexpected /Next: {other:?}"),
+    };
+    assert!(
+        matches!(link12_next.get("URI"), Some(PdfObject::String(s)) if s.as_bytes() == b"https://second.example")
+    );
+
+    // Link 16 promoted cycle-break.example and broke the cyclic /Next.
+    let link16 = doc.file().resolve(page.annots[3]).unwrap();
+    let link16_a = match link16.as_dict().unwrap().get("A").unwrap() {
+        PdfObject::Ref(r) => doc.file().resolve(*r).unwrap().as_dict().unwrap().clone(),
+        PdfObject::Dict(d) => d.clone(),
+        other => panic!("unexpected /A: {other:?}"),
+    };
+    assert!(link16_a.get("Next").is_none());
+
+    // Widget 18 survived in both /Annots and /AcroForm, with /A removed and /AA keeping only /U.
+    let widget = doc.file().resolve(page.annots[4]).unwrap();
+    let widget = widget.as_dict().unwrap();
+    assert_eq!(widget.get_name("Subtype").unwrap(), "Widget");
+    assert!(widget.get("A").is_none());
+    let widget_aa = match widget.get("AA").unwrap() {
+        PdfObject::Ref(r) => doc.file().resolve(*r).unwrap().as_dict().unwrap().clone(),
+        PdfObject::Dict(d) => d.clone(),
+        other => panic!("unexpected widget /AA: {other:?}"),
+    };
+    assert!(widget_aa.get("D").is_none());
+    assert!(widget_aa.get("U").is_some());
+    let form = doc.acro_form().unwrap();
+    assert_eq!(form.fields.len(), 1);
+    assert_eq!(form.fields[0].name, "go_btn");
+}
+
+#[test]
+fn extract_pages_removes_empty_annots_and_aa_and_blocks_page_aliases() {
+    // Page 0 has only links to excluded page 1 (one via indirect alias 8 -> 4,
+    // one via /AA only) and an indirect /AA that only runs an excluded /GoTo.
+    // All of them must be pruned, leaving no /Annots or /AA and no copied
+    // content from page 1.
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R \
+               /Annots 7 0 R /AA 11 0 R >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+        ),
+        (5, stream_object("% ONLY_SELECTED")),
+        (6, stream_object("% TYPELESS_EXCLUDED_SECRET")),
+        (7, "[9 0 R 10 0 R]".into()),
+        // Indirect alias to typeless excluded page 4:
+        (8, "4 0 R".into()),
+        (
+            9,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [8 0 R /Fit] >>".into(),
+        ),
+        (
+            10,
+            "<< /Type /Annot /Subtype /Link /Rect [0 10 10 20] \
+               /AA << /U << /S /GoTo /D [4 0 R /Fit] >> >> >>"
+                .into(),
+        ),
+        (11, "<< /O << /S /GoTo /D [8 0 R /Fit] >> >>".into()),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("ONLY_SELECTED"));
+    assert!(!text.contains("TYPELESS_EXCLUDED_SECRET"));
+
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(count_page_objects(&doc), 1);
+    let page = doc.page(0).unwrap();
+    assert!(page.annots.is_empty());
+    let page_dict = doc.file().resolve(page.id).unwrap();
+    let page_dict = page_dict.as_dict().unwrap();
+    assert!(page_dict.get("Annots").is_none());
+    assert!(page_dict.get("AA").is_none());
+}
+
+#[test]
+fn extract_pages_maps_selected_page_aliases_without_duplicating_page_objects() {
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R \
+               /Annots [8 0 R] >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+        ),
+        (5, stream_object("% SELECTED_PAGE")),
+        (6, stream_object("% EXCLUDED_PAGE")),
+        // Indirect alias pointing to selected page 3 0 R:
+        (7, "3 0 R".into()),
+        (
+            8,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [7 0 R /Fit] >>".into(),
+        ),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(
+        count_page_objects(&doc),
+        1,
+        "selected-page alias must reuse the selected page's output ID instead of duplicating /Type /Page"
+    );
+    let annots = doc.page_annotations(&doc.page(0).unwrap());
+    assert_eq!(annots.len(), 1);
+    assert_eq!(annots[0].dest.as_ref().and_then(|d| d.page), Some(0));
+}
+
+#[test]
+fn extract_pages_prunes_deeply_wrapped_excluded_destinations_and_keeps_selected() {
+    let mut objects = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R \
+               /Annots [7 0 R 8 0 R] >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+        ),
+        (5, stream_object("% SELECTED_DEEP")),
+        (6, stream_object("% EXCLUDED_DEEP")),
+        (
+            7,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest 10 0 R >>".into(),
+        ),
+        (
+            8,
+            "<< /Type /Annot /Subtype /Link /Rect [0 10 10 20] /Dest 60 0 R >>".into(),
+        ),
+    ];
+    // 40-deep indirect /D wrapper chain pointing to excluded page 4 0 R (10..=50):
+    for n in 10..50u32 {
+        objects.push((n, format!("<< /D {} 0 R >>", n + 1)));
+    }
+    objects.push((50, "[4 0 R /Fit]".into()));
+    // 40-deep indirect /D wrapper chain pointing to selected page 3 0 R (60..=100):
+    for n in 60..100u32 {
+        objects.push((n, format!("<< /D {} 0 R >>", n + 1)));
+    }
+    objects.push((100, "[3 0 R /Fit]".into()));
+
+    let src = PdfFile::parse(pdf_from_objects(&objects)).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("SELECTED_DEEP"));
+    assert!(!text.contains("EXCLUDED_DEEP"));
+
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(count_page_objects(&doc), 1);
+    let page = doc.page(0).unwrap();
+    assert_eq!(
+        page.annots.len(),
+        1,
+        "40-deep excluded link is dropped while 40-deep selected link survives"
+    );
+}
+
+#[test]
+fn extract_pages_preserves_large_flat_surviving_next_action_arrays() {
+    let count = 300usize;
+    let next_entries: String = (0..count)
+        .map(|i| format!("<< /S /URI /URI (https://example.com/{i}) >>"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Annots [5 0 R] >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] >>".into(),
+        ),
+        (
+            5,
+            format!(
+                "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] \
+                 /A << /S /URI /URI (https://head.example) /Next [{next_entries}] >> >>"
+            ),
+        ),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let doc = PdfDocument::open(bytes).unwrap();
+    let link = doc.file().resolve(doc.page(0).unwrap().annots[0]).unwrap();
+    let next = link
+        .as_dict()
+        .unwrap()
+        .get("A")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get("Next")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        next.len(),
+        count,
+        "flat /Next array of surviving /URI actions must not be truncated"
+    );
+}
+
+#[test]
+fn extract_pages_terminates_on_cyclic_promoted_action_and_aa_replacements() {
+    use zpdf_core::PdfObject;
+
+    // Excluded /GoTo E (obj 11) has /Next [H (12), T (13)].
+    // H is a surviving /URI action with cyclic /A 11 0 R and /AA 14 0 R (whose /O is 11 0 R).
+    // Promoting H inline must keep E, H, and AA guarded so remapping terminates cleanly.
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R \
+               /Annots [10 0 R] >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+        ),
+        (5, stream_object("% CYCLIC_PROMOTE_KEPT")),
+        (6, stream_object("% CYCLIC_PROMOTE_EXCLUDED")),
+        (
+            10,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A 11 0 R >>".into(),
+        ),
+        (
+            11,
+            "<< /S /GoTo /D [4 0 R /Fit] /Next [12 0 R 13 0 R] >>".into(),
+        ),
+        (
+            12,
+            "<< /S /URI /URI (https://promoted-head.example) /A 11 0 R /AA 14 0 R >>".into(),
+        ),
+        (
+            13,
+            "<< /S /URI /URI (https://promoted-tail.example) >>".into(),
+        ),
+        (14, "<< /O 11 0 R >>".into()),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("CYCLIC_PROMOTE_KEPT"));
+    assert!(!text.contains("CYCLIC_PROMOTE_EXCLUDED"));
+
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(count_page_objects(&doc), 1);
+    let page = doc.page(0).unwrap();
+    let parsed = doc.page_annotations(&page);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(
+        parsed[0].uri.as_deref(),
+        Some("https://promoted-head.example")
+    );
+    let link = doc.file().resolve(page.annots[0]).unwrap();
+    let action = link.as_dict().unwrap().get("A").unwrap().as_dict().unwrap();
+    assert!(action.get("A").is_none());
+    assert!(action.get("AA").is_none());
+    let tail = match action.get("Next").unwrap() {
+        PdfObject::Ref(r) => doc.file().resolve(*r).unwrap().as_dict().unwrap().clone(),
+        PdfObject::Dict(d) => d.clone(),
+        other => panic!("unexpected /Next: {other:?}"),
+    };
+    assert!(
+        matches!(tail.get("URI"), Some(PdfObject::String(s)) if s.as_bytes() == b"https://promoted-tail.example")
+    );
+}

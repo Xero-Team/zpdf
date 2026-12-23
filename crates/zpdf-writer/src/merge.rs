@@ -53,8 +53,13 @@ fn stub_pdf() -> Vec<u8> {
 }
 
 /// Extract the given 0-based pages of `source` into a fresh, self-contained
-/// PDF containing only those pages (and their transitively referenced
-/// objects). Pages appear in the order given.
+/// PDF containing only those pages and the resources they need. Pages appear
+/// in the order given.
+///
+/// Unselected source pages and their content are never copied. Internal links
+/// and `/GoTo` actions pointing to other selected pages are preserved, while
+/// links and actions pointing to excluded pages are pruned without pulling in
+/// the destination page.
 pub fn extract_pages(source: &PdfFile, page_indices: &[usize]) -> Result<Vec<u8>> {
     if page_indices.is_empty() {
         return Err(invalid_data("no pages selected").into());
@@ -65,7 +70,11 @@ pub fn extract_pages(source: &PdfFile, page_indices: &[usize]) -> Result<Vec<u8>
     let selected: Vec<ObjectId> = page_indices.iter().map(|&index| page_ids[index]).collect();
     crate::extract_forms::copy_selected_form(&mut writer, source, &selected, &mut id_map)?;
 
+    let stub_page = writer.page_id(0)?;
     writer.delete_pages(&[0])?;
+    // Shadow the placeholder page object from `stub_pdf()` so the output xref
+    // contains only the extracted `/Type /Page` objects.
+    writer.overwrite_object(stub_page, PdfObject::Null);
 
     let mut out = std::io::Cursor::new(Vec::new());
     writer.write(&mut out)?;
@@ -98,6 +107,10 @@ impl IncrementalWriter {
 
     /// Append the given distinct 0-based pages of `source`, in the given order.
     /// Duplicate indices are rejected before modifying the writer.
+    ///
+    /// Unselected source pages are not copied; internal links and `/GoTo`
+    /// actions pointing to unselected pages are pruned while links to selected
+    /// pages and external actions are preserved.
     pub fn append_pages(&mut self, source: &PdfFile, page_indices: &[usize]) -> Result<()> {
         self.append_pages_mapped(source, page_indices)?;
         Ok(())
@@ -111,11 +124,28 @@ impl IncrementalWriter {
         source: &PdfFile,
         page_indices: &[usize],
     ) -> Result<ObjectIdMap> {
+        // Until the final /Kids update the copy touches only fresh objects.
+        // A failed append must not serialize any of them in a later write.
+        let first = self.next_obj_num;
+        let result = self.append_pages_inner(source, page_indices);
+        if result.is_err() && self.next_obj_num != first {
+            self.pending.split_off(&first);
+            self.next_obj_num = first;
+        }
+        result
+    }
+
+    fn append_pages_inner(
+        &mut self,
+        source: &PdfFile,
+        page_indices: &[usize],
+    ) -> Result<ObjectIdMap> {
         let mut id_map = ObjectIdMap::new();
         if page_indices.is_empty() {
             return Ok(id_map);
         }
-        let src_pages = source_page_ids(source)?;
+        let page_tree = source_page_tree(source)?;
+        let src_pages = &page_tree.pages;
         for &idx in page_indices {
             if idx >= src_pages.len() {
                 return Err(invalid_data(&format!(
@@ -132,7 +162,21 @@ impl IncrementalWriter {
             return Err(invalid_data("source page indices must be distinct").into());
         }
 
-        id_map.prepare_named_dests(source, &src_pages);
+        id_map.set_page_filter(
+            source,
+            page_indices.iter().map(|&idx| src_pages[idx]),
+            src_pages.iter().copied().chain(page_tree.interior_nodes),
+        );
+        id_map.prepare_named_dests(source, src_pages);
+
+        // Pre-reserve destination object IDs for every selected page so links
+        // between selected pages remap directly without queuing un-materialized
+        // page leaves onto the copier's work list.
+        self.ensure_object_capacity(page_indices.len())?;
+        for &idx in page_indices {
+            crate::copier::reserve(self, src_pages[idx], &mut id_map)?;
+        }
+
         let root = self.root_pages_id_pub()?;
         // One id-map per source document: pages sharing fonts/images copy the
         // shared objects once.
@@ -151,6 +195,7 @@ impl IncrementalWriter {
                     }
                 }
             }
+            prune_excluded_page_links(source, &mut leaf, &mut id_map)?;
 
             // Copy the page graph. /Parent is dropped on every copied dict:
             // for the page leaf that's what severs it from the source tree;
@@ -651,8 +696,58 @@ fn find_inherited_in_source(
     Ok(None)
 }
 
+/// Drop `/Subtype /Link` annotations from `leaf`'s `/Annots` array when their
+/// destination or action targeted excluded pages and no navigation target
+/// survives. Non-link annotations (such as form widgets) stay in `/Annots` and
+/// have only their excluded-page actions stripped during copying.
+fn prune_excluded_page_links(
+    source: &PdfFile,
+    leaf: &mut PdfDict,
+    id_map: &mut ObjectIdMap,
+) -> Result<()> {
+    let annots = match leaf.get("Annots") {
+        Some(PdfObject::Array(arr)) => arr.clone(),
+        Some(PdfObject::Ref(r)) => match source.resolve_shared(*r) {
+            Ok(obj) => match obj.as_ref() {
+                PdfObject::Array(arr) => arr.clone(),
+                _ => return Ok(()),
+            },
+            Err(_) => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let mut filtered = Vec::with_capacity(annots.len());
+    let mut dropped = false;
+    for annot in annots {
+        if crate::copier::should_drop_link_annotation(source, &annot, id_map)? {
+            dropped = true;
+        } else {
+            filtered.push(annot);
+        }
+    }
+    if dropped {
+        if filtered.is_empty() {
+            leaf.0.remove(&PdfName::new("Annots"));
+        } else {
+            leaf.insert(PdfName::new("Annots"), PdfObject::Array(filtered));
+        }
+    }
+    Ok(())
+}
+
+struct SourcePageTree {
+    pages: Vec<ObjectId>,
+    interior_nodes: HashSet<ObjectId>,
+}
+
 /// Flatten the source's page tree to leaf object ids in page order.
 fn source_page_ids(source: &PdfFile) -> Result<Vec<ObjectId>> {
+    Ok(source_page_tree(source)?.pages)
+}
+
+/// Walk the source's page tree, returning leaf page IDs in order along with
+/// every interior `/Pages` node visited.
+fn source_page_tree(source: &PdfFile) -> Result<SourcePageTree> {
     const MAX_DEPTH: usize = 64;
     const MAX_PAGES: usize = 1_000_000;
     let root = source
@@ -664,22 +759,35 @@ fn source_page_ids(source: &PdfFile) -> Result<Vec<ObjectId>> {
         .get_ref("Pages")
         .map_err(|_| invalid_data("source catalog missing /Pages"))?;
 
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut pages = Vec::new();
+    let mut interior_nodes = HashSet::new();
+    let mut seen = HashSet::new();
     walk_pages(
-        source, pages_root, 0, MAX_DEPTH, MAX_PAGES, &mut seen, &mut out,
+        source,
+        pages_root,
+        0,
+        MAX_DEPTH,
+        MAX_PAGES,
+        &mut seen,
+        &mut pages,
+        &mut interior_nodes,
     )?;
-    Ok(out)
+    Ok(SourcePageTree {
+        pages,
+        interior_nodes,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_pages(
     source: &PdfFile,
     node: ObjectId,
     depth: usize,
     max_depth: usize,
     max_pages: usize,
-    seen: &mut std::collections::HashSet<ObjectId>,
+    seen: &mut HashSet<ObjectId>,
     out: &mut Vec<ObjectId>,
+    interior_nodes: &mut HashSet<ObjectId>,
 ) -> Result<()> {
     if depth > max_depth || out.len() >= max_pages || !seen.insert(node) {
         return Ok(());
@@ -708,6 +816,7 @@ fn walk_pages(
         out.push(node);
         return Ok(());
     }
+    interior_nodes.insert(node);
     let kids = match dict.get("Kids") {
         Some(PdfObject::Array(a)) => a.clone(),
         Some(PdfObject::Ref(r)) => match source.resolve(*r) {
@@ -718,7 +827,16 @@ fn walk_pages(
     };
     for kid in kids {
         if let PdfObject::Ref(r) = kid {
-            walk_pages(source, r, depth + 1, max_depth, max_pages, seen, out)?;
+            walk_pages(
+                source,
+                r,
+                depth + 1,
+                max_depth,
+                max_pages,
+                seen,
+                out,
+                interior_nodes,
+            )?;
         }
     }
     Ok(())
