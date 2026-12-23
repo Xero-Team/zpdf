@@ -1289,3 +1289,216 @@ fn extract_pages_removes_empty_annots_and_aa_and_blocks_page_aliases() {
     assert!(page_dict.get("Annots").is_none());
     assert!(page_dict.get("AA").is_none());
 }
+
+#[test]
+fn extract_pages_maps_selected_page_aliases_without_duplicating_page_objects() {
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R \
+               /Annots [8 0 R] >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+        ),
+        (5, stream_object("% SELECTED_PAGE")),
+        (6, stream_object("% EXCLUDED_PAGE")),
+        // Indirect alias pointing to selected page 3 0 R:
+        (7, "3 0 R".into()),
+        (
+            8,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest [7 0 R /Fit] >>".into(),
+        ),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(
+        count_page_objects(&doc),
+        1,
+        "selected-page alias must reuse the selected page's output ID instead of duplicating /Type /Page"
+    );
+    let annots = doc.page_annotations(&doc.page(0).unwrap());
+    assert_eq!(annots.len(), 1);
+    assert_eq!(annots[0].dest.as_ref().and_then(|d| d.page), Some(0));
+}
+
+#[test]
+fn extract_pages_prunes_deeply_wrapped_excluded_destinations_and_keeps_selected() {
+    let mut objects = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R \
+               /Annots [7 0 R 8 0 R] >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+        ),
+        (5, stream_object("% SELECTED_DEEP")),
+        (6, stream_object("% EXCLUDED_DEEP")),
+        (
+            7,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Dest 10 0 R >>".into(),
+        ),
+        (
+            8,
+            "<< /Type /Annot /Subtype /Link /Rect [0 10 10 20] /Dest 60 0 R >>".into(),
+        ),
+    ];
+    // 40-deep indirect /D wrapper chain pointing to excluded page 4 0 R (10..=50):
+    for n in 10..50u32 {
+        objects.push((n, format!("<< /D {} 0 R >>", n + 1)));
+    }
+    objects.push((50, "[4 0 R /Fit]".into()));
+    // 40-deep indirect /D wrapper chain pointing to selected page 3 0 R (60..=100):
+    for n in 60..100u32 {
+        objects.push((n, format!("<< /D {} 0 R >>", n + 1)));
+    }
+    objects.push((100, "[3 0 R /Fit]".into()));
+
+    let src = PdfFile::parse(pdf_from_objects(&objects)).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("SELECTED_DEEP"));
+    assert!(!text.contains("EXCLUDED_DEEP"));
+
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(count_page_objects(&doc), 1);
+    let page = doc.page(0).unwrap();
+    assert_eq!(
+        page.annots.len(),
+        1,
+        "40-deep excluded link is dropped while 40-deep selected link survives"
+    );
+}
+
+#[test]
+fn extract_pages_preserves_large_flat_surviving_next_action_arrays() {
+    let count = 300usize;
+    let next_entries: String = (0..count)
+        .map(|i| format!("<< /S /URI /URI (https://example.com/{i}) >>"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Annots [5 0 R] >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] >>".into(),
+        ),
+        (
+            5,
+            format!(
+                "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] \
+                 /A << /S /URI /URI (https://head.example) /Next [{next_entries}] >> >>"
+            ),
+        ),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let doc = PdfDocument::open(bytes).unwrap();
+    let link = doc.file().resolve(doc.page(0).unwrap().annots[0]).unwrap();
+    let next = link
+        .as_dict()
+        .unwrap()
+        .get("A")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get("Next")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        next.len(),
+        count,
+        "flat /Next array of surviving /URI actions must not be truncated"
+    );
+}
+
+#[test]
+fn extract_pages_terminates_on_cyclic_promoted_action_and_aa_replacements() {
+    use zpdf_core::PdfObject;
+
+    // Excluded /GoTo E (obj 11) has /Next [H (12), T (13)].
+    // H is a surviving /URI action with cyclic /A 11 0 R and /AA 14 0 R (whose /O is 11 0 R).
+    // Promoting H inline must keep E, H, and AA guarded so remapping terminates cleanly.
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R \
+               /Annots [10 0 R] >>"
+                .into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+        ),
+        (5, stream_object("% CYCLIC_PROMOTE_KEPT")),
+        (6, stream_object("% CYCLIC_PROMOTE_EXCLUDED")),
+        (
+            10,
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A 11 0 R >>".into(),
+        ),
+        (
+            11,
+            "<< /S /GoTo /D [4 0 R /Fit] /Next [12 0 R 13 0 R] >>".into(),
+        ),
+        (
+            12,
+            "<< /S /URI /URI (https://promoted-head.example) /A 11 0 R /AA 14 0 R >>".into(),
+        ),
+        (
+            13,
+            "<< /S /URI /URI (https://promoted-tail.example) >>".into(),
+        ),
+        (14, "<< /O 11 0 R >>".into()),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("CYCLIC_PROMOTE_KEPT"));
+    assert!(!text.contains("CYCLIC_PROMOTE_EXCLUDED"));
+
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(count_page_objects(&doc), 1);
+    let page = doc.page(0).unwrap();
+    let parsed = doc.page_annotations(&page);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(
+        parsed[0].uri.as_deref(),
+        Some("https://promoted-head.example")
+    );
+    let link = doc.file().resolve(page.annots[0]).unwrap();
+    let action = link.as_dict().unwrap().get("A").unwrap().as_dict().unwrap();
+    assert!(action.get("A").is_none());
+    assert!(action.get("AA").is_none());
+    let tail = match action.get("Next").unwrap() {
+        PdfObject::Ref(r) => doc.file().resolve(*r).unwrap().as_dict().unwrap().clone(),
+        PdfObject::Dict(d) => d.clone(),
+        other => panic!("unexpected /Next: {other:?}"),
+    };
+    assert!(
+        matches!(tail.get("URI"), Some(PdfObject::String(s)) if s.as_bytes() == b"https://promoted-tail.example")
+    );
+}

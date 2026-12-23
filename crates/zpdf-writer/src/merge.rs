@@ -183,7 +183,7 @@ impl IncrementalWriter {
                     }
                 }
             }
-            prune_excluded_page_links(source, &mut leaf, &mut id_map);
+            prune_excluded_page_links(source, &mut leaf, &mut id_map)?;
 
             // Copy the page graph. /Parent is dropped on every copied dict:
             // for the page leaf that's what severs it from the source tree;
@@ -688,22 +688,26 @@ fn find_inherited_in_source(
 /// destination or action targeted excluded pages and no navigation target
 /// survives. Non-link annotations (such as form widgets) stay in `/Annots` and
 /// have only their excluded-page actions stripped during copying.
-fn prune_excluded_page_links(source: &PdfFile, leaf: &mut PdfDict, id_map: &mut ObjectIdMap) {
+fn prune_excluded_page_links(
+    source: &PdfFile,
+    leaf: &mut PdfDict,
+    id_map: &mut ObjectIdMap,
+) -> Result<()> {
     let annots = match leaf.get("Annots") {
         Some(PdfObject::Array(arr)) => arr.clone(),
         Some(PdfObject::Ref(r)) => match source.resolve_shared(*r) {
             Ok(obj) => match obj.as_ref() {
                 PdfObject::Array(arr) => arr.clone(),
-                _ => return,
+                _ => return Ok(()),
             },
-            Err(_) => return,
+            Err(_) => return Ok(()),
         },
-        _ => return,
+        _ => return Ok(()),
     };
     let mut filtered = Vec::with_capacity(annots.len());
     let mut dropped = false;
     for annot in annots {
-        if crate::copier::should_drop_link_annotation(source, &annot, id_map) {
+        if crate::copier::should_drop_link_annotation(source, &annot, id_map)? {
             dropped = true;
         } else {
             filtered.push(annot);
@@ -716,6 +720,7 @@ fn prune_excluded_page_links(source: &PdfFile, leaf: &mut PdfDict, id_map: &mut 
             leaf.insert(PdfName::new("Annots"), PdfObject::Array(filtered));
         }
     }
+    Ok(())
 }
 
 struct SourcePageTree {
