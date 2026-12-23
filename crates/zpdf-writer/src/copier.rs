@@ -26,12 +26,13 @@ const MAX_EXCLUDED_ACTION_EXPANSIONS: usize = 256;
 /// Source-page boundary enforced during page extraction and selective append.
 #[derive(Debug, Clone)]
 struct PageFilter {
-    /// Source page objects explicitly selected for copying.
-    selected_pages: HashSet<ObjectId>,
-    /// Source page objects and interior `/Pages` nodes that must never be
-    /// copied, plus any orphaned `/Type /Page` or `/Type /Pages` objects
-    /// discovered during traversal.
-    excluded_pages: HashSet<ObjectId>,
+    /// Keyed by both page-tree IDs and the objects they resolve to. Store
+    /// ordinary references here too, since checking an alias bypasses the
+    /// parser's resolved-object cache.
+    classes: HashMap<ObjectId, PageRefKind>,
+    /// Indirect /Next arrays share one filtered copy per selection. An empty
+    /// result removes the key from each action referencing the array.
+    next_arrays: HashMap<ObjectId, Option<ObjectId>>,
 }
 
 /// Mapping from source-document object IDs to destination object IDs,
@@ -70,56 +71,58 @@ impl ObjectIdMap {
     /// are pruned.
     pub(crate) fn set_page_filter(
         &mut self,
-        selected_pages: HashSet<ObjectId>,
-        excluded_pages: HashSet<ObjectId>,
+        source: &PdfFile,
+        selected_pages: impl IntoIterator<Item = ObjectId>,
+        tree_nodes: impl IntoIterator<Item = ObjectId>,
     ) {
+        let mut classes = HashMap::new();
+        // Preserve the raw /Kids ID used to reserve each destination page.
+        // A direct selection takes precedence over an alias of the same leaf.
+        for id in selected_pages {
+            let kind = PageRefKind::SelectedPage(id);
+            classes.insert(id, kind);
+            if let Some((target, _)) = resolve_alias(source, id) {
+                classes.entry(target).or_insert(kind);
+            }
+        }
+        for id in tree_nodes {
+            if classes.contains_key(&id) {
+                continue;
+            }
+            classes.insert(id, PageRefKind::ExcludedPage);
+            if let Some((target, _)) = resolve_alias(source, id) {
+                classes.entry(target).or_insert(PageRefKind::ExcludedPage);
+            }
+        }
         self.page_filter = Some(PageFilter {
-            selected_pages,
-            excluded_pages,
+            classes,
+            next_arrays: HashMap::new(),
         });
     }
 
-    /// Classify `id` against the active source-page filter: normal object,
-    /// selected page (directly or via indirect alias), or excluded page/tree node.
-    pub(crate) fn classify_page_ref(&mut self, source: &PdfFile, id: ObjectId) -> PageRefKind {
+    /// The page tree identifies leaves even if /Type is missing or invalid.
+    /// Use /Type only to catch orphaned page dictionaries outside that tree.
+    fn classify_page_ref(&mut self, source: &PdfFile, id: ObjectId) -> PageRefKind {
         let Some(filter) = self.page_filter.as_mut() else {
             return PageRefKind::Normal;
         };
-        if filter.selected_pages.contains(&id) {
-            return PageRefKind::SelectedPage(id);
+        if let Some(&kind) = filter.classes.get(&id) {
+            return kind;
         }
-        if filter.excluded_pages.contains(&id) {
-            return PageRefKind::ExcludedPage;
-        }
-        let Ok(obj) = source.resolve_shared(id) else {
-            return PageRefKind::Normal;
-        };
-        let PdfObject::Dict(dict) = obj.as_ref() else {
-            return PageRefKind::Normal;
-        };
-        if is_page_or_pages_type(source, dict) {
-            if let Some(target) = follow_alias_id(source, id) {
-                if filter.selected_pages.contains(&target) {
-                    return PageRefKind::SelectedPage(target);
-                }
+        let kind = match resolve_alias(source, id) {
+            Some((target, PdfObject::Dict(dict))) => {
+                *filter.classes.entry(target).or_insert_with(|| {
+                    if is_page_or_pages_type(source, &dict) {
+                        PageRefKind::ExcludedPage
+                    } else {
+                        PageRefKind::Normal
+                    }
+                })
             }
-            filter.excluded_pages.insert(id);
-            return PageRefKind::ExcludedPage;
-        }
-        // A typeless dict could be reached via an indirect alias chain
-        // pointing at a typeless selected or excluded page in the page tree.
-        if dict.get("Type").is_none() {
-            if let Some(target) = follow_alias_id(source, id) {
-                if filter.selected_pages.contains(&target) {
-                    return PageRefKind::SelectedPage(target);
-                }
-                if filter.excluded_pages.contains(&target) {
-                    filter.excluded_pages.insert(id);
-                    return PageRefKind::ExcludedPage;
-                }
-            }
-        }
-        PageRefKind::Normal
+            _ => PageRefKind::Normal,
+        };
+        filter.classes.insert(id, kind);
+        kind
     }
 
     /// Whether `id` resolves to an unselected source page or page-tree node
@@ -146,7 +149,8 @@ impl ObjectIdMap {
     }
 }
 
-pub(crate) enum PageRefKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageRefKind {
     Normal,
     SelectedPage(ObjectId),
     ExcludedPage,
@@ -170,20 +174,42 @@ fn is_page_or_pages_type(source: &PdfFile, dict: &PdfDict) -> bool {
     )
 }
 
+fn is_navigation_dict(source: &PdfFile, dict: &PdfDict) -> bool {
+    if resolve_name_value(source, dict.get("Subtype")).as_deref() == Some("Link") {
+        return true;
+    }
+    // Outline items have a parent and a text string title. A resource
+    // dictionary can legally contain keys called /Title and /Parent too.
+    dict.get_ref("Parent").is_ok()
+        && match dict.get("Title") {
+            Some(PdfObject::String(_)) => true,
+            Some(PdfObject::Ref(id)) => matches!(
+                source.resolve_shared(*id).ok().as_deref(),
+                Some(PdfObject::String(_))
+            ),
+            _ => false,
+        }
+}
+
 fn is_action_dict(source: &PdfFile, dict: &PdfDict) -> bool {
     dict.get("S").is_some()
         || resolve_name_value(source, dict.get("Type")).as_deref() == Some("Action")
 }
 
-fn follow_alias_id(source: &PdfFile, mut id: ObjectId) -> Option<ObjectId> {
+#[cfg(test)]
+std::thread_local!(static ALIAS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+fn resolve_alias(source: &PdfFile, mut id: ObjectId) -> Option<(ObjectId, PdfObject)> {
+    #[cfg(test)]
+    ALIAS_PROBES.set(ALIAS_PROBES.get() + 1);
     let mut seen = HashSet::new();
-    while seen.insert(id) {
+    loop {
         match source.resolve_unfollowed(id).ok()? {
-            PdfObject::Ref(next) => id = next,
-            _ => return Some(id),
+            PdfObject::Ref(next) if seen.insert(id) => id = next,
+            PdfObject::Ref(_) => return None,
+            obj => return Some((id, obj)),
         }
     }
-    None
 }
 
 enum LocalDestOutcome {
@@ -292,11 +318,16 @@ fn pop_guards(active: &mut HashSet<ObjectId>, added: Vec<ObjectId>) {
 
 enum ActionOutcome {
     KeepOriginal,
-    /// Replacement source-space action together with the indirect object IDs
-    /// pruned or inlined while constructing it, which must stay guarded while
-    /// remapping the replacement.
-    Replace(PdfObject, Vec<ObjectId>),
+    Replace(ActionSequence),
     Pruned,
+}
+
+/// Source actions replacing one /A or /AA entry. Keep siblings separate
+/// until the promoted head's own descendants have been remapped.
+struct ActionSequence {
+    actions: Vec<PdfObject>,
+    guards: Vec<ObjectId>,
+    budget: usize,
 }
 
 fn sanitize_single_action(
@@ -352,31 +383,19 @@ fn sanitize_single_action(
         depth + 1,
         &mut guards,
     );
-    let outcome = match result {
-        Ok(mut surviving) => match surviving.len() {
-            0 => Ok(ActionOutcome::Pruned),
-            1 => Ok(ActionOutcome::Replace(surviving.pop().unwrap(), guards)),
-            _ => {
-                let head = surviving.remove(0);
-                promote_action_with_tail(
-                    source,
-                    head,
-                    surviving,
-                    id_map,
-                    active_guards,
-                    budget,
-                    depth + 1,
-                    &mut guards,
-                )
-                .map(|promoted| ActionOutcome::Replace(promoted, guards))
-            }
-        },
-        Err(e) => Err(e),
-    };
     if let Some(id) = pushed_id {
         active_guards.remove(&id);
     }
-    outcome
+    let actions = result?;
+    Ok(if actions.is_empty() {
+        ActionOutcome::Pruned
+    } else {
+        ActionOutcome::Replace(ActionSequence {
+            actions,
+            guards,
+            budget: *budget,
+        })
+    })
 }
 
 fn collect_surviving_next(
@@ -388,70 +407,44 @@ fn collect_surviving_next(
     depth: usize,
     guards: &mut Vec<ObjectId>,
 ) -> Result<Vec<PdfObject>> {
-    match next_val {
-        PdfObject::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                collect_surviving_action_into(
-                    source,
-                    item,
-                    id_map,
-                    active_guards,
-                    budget,
-                    depth,
-                    guards,
-                    &mut out,
-                )?;
-            }
-            Ok(out)
-        }
+    // Array references are also graph edges. Guard an array during pruning
+    // and retain its ID for remapping direct actions inside that array.
+    let resolved;
+    let (items, array_id) = match next_val {
+        PdfObject::Array(items) => (items.as_slice(), None),
         PdfObject::Ref(id) => {
-            if let Ok(resolved) = source.resolve_shared(*id) {
-                if let PdfObject::Array(items) = resolved.as_ref() {
-                    let mut out = Vec::with_capacity(items.len());
-                    for item in items {
-                        collect_surviving_action_into(
-                            source,
-                            item,
-                            id_map,
-                            active_guards,
-                            budget,
-                            depth,
-                            guards,
-                            &mut out,
-                        )?;
-                    }
-                    return Ok(out);
-                }
+            if active_guards.contains(id) {
+                return Ok(Vec::new());
             }
-            let mut out = Vec::new();
-            collect_surviving_action_into(
-                source,
-                next_val,
-                id_map,
-                active_guards,
-                budget,
-                depth,
-                guards,
-                &mut out,
-            )?;
-            Ok(out)
+            resolved = source.resolve_shared(*id).ok();
+            if let Some(PdfObject::Array(items)) = resolved.as_deref() {
+                active_guards.insert(*id);
+                guards.push(*id);
+                (items.as_slice(), Some(*id))
+            } else {
+                (std::slice::from_ref(next_val), None)
+            }
         }
-        other => {
-            let mut out = Vec::new();
-            collect_surviving_action_into(
-                source,
-                other,
-                id_map,
-                active_guards,
-                budget,
-                depth,
-                guards,
-                &mut out,
-            )?;
-            Ok(out)
-        }
+        _ => (std::slice::from_ref(next_val), None),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    let result = items.iter().try_for_each(|item| {
+        collect_surviving_action_into(
+            source,
+            item,
+            id_map,
+            active_guards,
+            budget,
+            depth,
+            guards,
+            &mut out,
+        )
+    });
+    if let Some(id) = array_id {
+        active_guards.remove(&id);
     }
+    result?;
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,65 +517,90 @@ fn collect_surviving_action_into(
     Ok(())
 }
 
-/// Promote the first surviving `/Next` action to head a single-action entry
-/// (such as `/A` or an `/AA` trigger) and append the remaining surviving
-/// actions to its `/Next`.
-#[allow(clippy::too_many_arguments)]
-fn promote_action_with_tail(
+/// A single-action slot needs one head. Attach additional siblings after
+/// remapping the head's original /Next chain under its own cycle guard.
+fn remap_action_sequence(
+    sequence: ActionSequence,
     source: &PdfFile,
-    head: PdfObject,
-    tail: Vec<PdfObject>,
+    writer: &mut IncrementalWriter,
     id_map: &mut ObjectIdMap,
-    active_guards: &mut HashSet<ObjectId>,
-    budget: &mut usize,
-    depth: usize,
-    guards: &mut Vec<ObjectId>,
+    skip_keys: &[&str],
+    active: &mut HashSet<ObjectId>,
+    work: &mut Vec<CopyJob>,
 ) -> Result<PdfObject> {
-    let (mut dict, head_id) = match &head {
-        PdfObject::Dict(d) => (d.clone(), None),
-        PdfObject::Ref(id) => match source.resolve_shared(*id).ok().as_deref() {
-            Some(PdfObject::Dict(d)) => (d.clone(), Some(*id)),
-            _ => return Ok(head),
-        },
-        _ => return Ok(head),
+    let ActionSequence {
+        actions,
+        guards,
+        mut budget,
+    } = sequence;
+    let mut actions = actions.into_iter();
+    let head = actions.next().expect("nonempty replacement");
+    let outer = push_guards(active, &guards);
+    let head_dict = if actions.len() == 0 || skip_keys.contains(&"Next") {
+        None
+    } else {
+        match &head {
+            PdfObject::Dict(d) => Some((d.clone(), None)),
+            PdfObject::Ref(id) => source
+                .resolve_shared(*id)
+                .ok()
+                .and_then(|obj| obj.as_dict().ok().cloned())
+                .map(|d| (d, Some(*id))),
+            _ => None,
+        }
+    };
+    let Some((mut dict, head_id)) = head_dict else {
+        let result = remap(&head, source, writer, id_map, skip_keys, active, work);
+        pop_guards(active, outer);
+        return result;
     };
 
-    let mut next_items = Vec::new();
-    if let Some(id) = head_id {
-        guards.push(id);
-    }
-    if let Some(existing) = dict.get("Next").cloned() {
-        let added = head_id
-            .filter(|id| active_guards.insert(*id))
-            .into_iter()
-            .collect::<Vec<_>>();
-        let res = collect_surviving_next(
+    let head_added = head_id.filter(|id| active.insert(*id));
+    let existing = dict.0.remove("Next");
+    let mut mapped = remap_dict(&dict, source, writer, id_map, skip_keys, active, work)?;
+    let mut next = Vec::new();
+    if let Some(existing) = existing {
+        let mut guards = Vec::new();
+        let children = collect_surviving_next(
             source,
             &existing,
             id_map,
-            active_guards,
-            budget,
-            depth + 1,
-            guards,
-        );
-        pop_guards(active_guards, added);
-        next_items.extend(res?);
+            active,
+            &mut budget,
+            1,
+            &mut guards,
+        )?;
+        let added = push_guards(active, &guards);
+        for child in children {
+            next.push(remap(
+                &child, source, writer, id_map, skip_keys, active, work,
+            )?);
+        }
+        pop_guards(active, added);
     }
-    next_items.extend(tail);
-    if next_items.is_empty() {
-        dict.0.remove(&PdfName::new("Next"));
-    } else if next_items.len() == 1 {
-        dict.insert(PdfName::new("Next"), next_items.pop().unwrap());
+    if let Some(id) = head_added {
+        active.remove(&id);
+    }
+    // A sibling can legitimately invoke the very same indirect action again.
+    for sibling in actions {
+        next.push(remap(
+            &sibling, source, writer, id_map, skip_keys, active, work,
+        )?);
+    }
+    pop_guards(active, outer);
+    let value = if next.len() == 1 {
+        next.pop().unwrap()
     } else {
-        dict.insert(PdfName::new("Next"), PdfObject::Array(next_items));
-    }
-    Ok(PdfObject::Dict(dict))
+        PdfObject::Array(next)
+    };
+    mapped.insert(PdfName::new("Next"), value);
+    Ok(PdfObject::Dict(mapped))
 }
 
 enum AaOutcome {
     KeepOriginal,
     Replace {
-        entries: Vec<(PdfName, PdfObject, Vec<ObjectId>)>,
+        entries: Vec<(PdfName, ActionSequence)>,
         aa_id: Option<ObjectId>,
     },
     PrunedEmpty,
@@ -624,12 +642,19 @@ fn sanitize_aa_dict(
         let outcome = sanitize_single_action(source, v, id_map, active_guards, &mut budget, 0);
         match outcome {
             Ok(ActionOutcome::Pruned) => changed = true,
-            Ok(ActionOutcome::Replace(replacement, guards)) => {
+            Ok(ActionOutcome::Replace(replacement)) => {
                 changed = true;
-                entries.push((k.clone(), replacement, guards));
+                entries.push((k.clone(), replacement));
             }
             Ok(ActionOutcome::KeepOriginal) => {
-                entries.push((k.clone(), v.clone(), Vec::new()));
+                entries.push((
+                    k.clone(),
+                    ActionSequence {
+                        actions: vec![v.clone()],
+                        guards: Vec::new(),
+                        budget,
+                    },
+                ));
             }
             Err(e) => {
                 pop_guards(active_guards, added);
@@ -698,7 +723,7 @@ pub(crate) fn should_drop_link_annotation(
         let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
         match sanitize_single_action(source, action, id_map, &mut active_guards, &mut budget, 0)? {
             ActionOutcome::Pruned => pruned_any = true,
-            ActionOutcome::KeepOriginal | ActionOutcome::Replace(_, _) => {
+            ActionOutcome::KeepOriginal | ActionOutcome::Replace(_) => {
                 has_surviving_target = true;
             }
         }
@@ -766,7 +791,7 @@ pub fn copy_object_graph(
     // work-list. Every newly-discovered reference reserves its number when
     // first seen, so cyclic graphs terminate.
     let root_dest = reserve(writer, source_id, id_map)?;
-    let mut work: Vec<ObjectId> = vec![source_id];
+    let mut work = vec![CopyJob::Source(source_id)];
     drain_work(&mut work, source_file, writer, id_map, skip_keys)?;
     Ok(root_dest)
 }
@@ -782,7 +807,7 @@ pub(crate) fn remap_via_copy(
     id_map: &mut ObjectIdMap,
     skip_keys: &[&str],
 ) -> Result<PdfObject> {
-    let mut work: Vec<ObjectId> = Vec::new();
+    let mut work = Vec::new();
     let mut active_guards: HashSet<ObjectId> = HashSet::new();
     let remapped = remap(
         obj,
@@ -797,18 +822,41 @@ pub(crate) fn remap_via_copy(
     Ok(remapped)
 }
 
+enum CopyJob {
+    Source(ObjectId),
+    /// A pruned array is a different use of the source object from a plain
+    /// array reference elsewhere in the document.
+    NextArray {
+        dest: ObjectId,
+        items: Vec<PdfObject>,
+        guards: Vec<ObjectId>,
+    },
+}
+
 /// Copy queued source objects (and everything they newly reference) until the
 /// work-list is empty.
 fn drain_work(
-    work: &mut Vec<ObjectId>,
+    work: &mut Vec<CopyJob>,
     source_file: &PdfFile,
     writer: &mut IncrementalWriter,
     id_map: &mut ObjectIdMap,
     skip_keys: &[&str],
 ) -> Result<()> {
-    while let Some(src_id) = work.pop() {
-        let obj = source_file.resolve(src_id)?;
-        let mut active_guards = HashSet::from([src_id]);
+    while let Some(job) = work.pop() {
+        let (dest, obj, mut active_guards) = match job {
+            CopyJob::Source(src_id) => (
+                id_map
+                    .get(src_id)
+                    .expect("work-list entries are always reserved"),
+                source_file.resolve(src_id)?,
+                HashSet::from([src_id]),
+            ),
+            CopyJob::NextArray {
+                dest,
+                items,
+                guards,
+            } => (dest, PdfObject::Array(items), guards.into_iter().collect()),
+        };
         let remapped = remap(
             &obj,
             source_file,
@@ -818,9 +866,6 @@ fn drain_work(
             &mut active_guards,
             work,
         )?;
-        let dest = id_map
-            .get(src_id)
-            .expect("work-list entries are always reserved");
         writer.set_reserved_object(dest, remapped);
     }
     Ok(())
@@ -837,6 +882,20 @@ pub(crate) fn reserve(
     Ok(dest)
 }
 
+fn queue_object(
+    id: ObjectId,
+    writer: &mut IncrementalWriter,
+    id_map: &mut ObjectIdMap,
+    work: &mut Vec<CopyJob>,
+) -> Result<ObjectId> {
+    if let Some(dest) = id_map.get(id) {
+        return Ok(dest);
+    }
+    let dest = reserve(writer, id, id_map)?;
+    work.push(CopyJob::Source(id));
+    Ok(dest)
+}
+
 /// Structurally rewrite `obj`: replace each `Ref` with its destination ref,
 /// reserving numbers (and queueing the referenced object) for refs seen for
 /// the first time. Streams keep their raw (still-encoded) data.
@@ -847,33 +906,15 @@ fn remap(
     id_map: &mut ObjectIdMap,
     skip_keys: &[&str],
     active_guards: &mut HashSet<ObjectId>,
-    work: &mut Vec<ObjectId>,
+    work: &mut Vec<CopyJob>,
 ) -> Result<PdfObject> {
     Ok(match obj {
         PdfObject::Ref(r) => match id_map.classify_page_ref(source_file, *r) {
             PageRefKind::ExcludedPage => PdfObject::Null,
             PageRefKind::SelectedPage(target) => {
-                let dest = match id_map.get(target) {
-                    Some(d) => d,
-                    None => {
-                        let d = reserve(writer, target, id_map)?;
-                        work.push(target);
-                        d
-                    }
-                };
-                PdfObject::Ref(dest)
+                PdfObject::Ref(queue_object(target, writer, id_map, work)?)
             }
-            PageRefKind::Normal => {
-                let dest = match id_map.get(*r) {
-                    Some(d) => d,
-                    None => {
-                        let d = reserve(writer, *r, id_map)?;
-                        work.push(*r);
-                        d
-                    }
-                };
-                PdfObject::Ref(dest)
-            }
+            PageRefKind::Normal => PdfObject::Ref(queue_object(*r, writer, id_map, work)?),
         },
         PdfObject::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
@@ -918,6 +959,78 @@ fn remap(
     })
 }
 
+/// Keep indirect arrays on the work list. Each array is filtered once, and
+/// remapping a direct member cannot recursively inline the same array.
+fn remap_next(
+    value: &PdfObject,
+    source: &PdfFile,
+    writer: &mut IncrementalWriter,
+    id_map: &mut ObjectIdMap,
+    skip_keys: &[&str],
+    active: &mut HashSet<ObjectId>,
+    work: &mut Vec<CopyJob>,
+) -> Result<Option<PdfObject>> {
+    let array = if let PdfObject::Ref(id) = value {
+        if active.contains(id) {
+            return Ok(None);
+        }
+        if let Some(dest) = id_map
+            .page_filter
+            .as_ref()
+            .and_then(|f| f.next_arrays.get(id))
+        {
+            return Ok(dest.map(PdfObject::Ref));
+        }
+        source
+            .resolve_shared(*id)
+            .ok()
+            .filter(|obj| matches!(obj.as_ref(), PdfObject::Array(_)))
+            .map(|obj| (*id, obj))
+    } else {
+        None
+    };
+    let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
+    let mut guards = Vec::new();
+    let mut surviving =
+        collect_surviving_next(source, value, id_map, active, &mut budget, 0, &mut guards)?;
+    if let Some((id, original)) = array {
+        let dest = if surviving.is_empty() {
+            None
+        } else if original.as_array()? == surviving {
+            Some(queue_object(id, writer, id_map, work)?)
+        } else {
+            let dest = writer.reserve_object_number()?;
+            work.push(CopyJob::NextArray {
+                dest,
+                items: surviving,
+                guards,
+            });
+            Some(dest)
+        };
+        if let Some(filter) = &mut id_map.page_filter {
+            filter.next_arrays.insert(id, dest);
+        }
+        return Ok(dest.map(PdfObject::Ref));
+    }
+    let replacement = match surviving.len() {
+        0 => return Ok(None),
+        1 => surviving.pop().unwrap(),
+        _ => PdfObject::Array(surviving),
+    };
+    let added = push_guards(active, &guards);
+    let remapped = remap(
+        &replacement,
+        source,
+        writer,
+        id_map,
+        skip_keys,
+        active,
+        work,
+    );
+    pop_guards(active, added);
+    remapped.map(Some)
+}
+
 fn remap_dict(
     dict: &PdfDict,
     source_file: &PdfFile,
@@ -925,7 +1038,7 @@ fn remap_dict(
     id_map: &mut ObjectIdMap,
     skip_keys: &[&str],
     active_guards: &mut HashSet<ObjectId>,
-    work: &mut Vec<ObjectId>,
+    work: &mut Vec<CopyJob>,
 ) -> Result<PdfDict> {
     let mut out = PdfDict::new();
     let is_goto = resolve_name_value(source_file, dict.get("S")).as_deref() == Some("GoTo");
@@ -937,8 +1050,9 @@ fn remap_dict(
             continue;
         }
 
-        // Local destination: /Dest on any dict, or /D on a /GoTo action.
-        if key == "Dest" || (key == "D" && is_goto) {
+        // /Dest is also a legal resource name. Only links and outline items
+        // use it as a destination. /D is local only for /GoTo actions.
+        if (key == "Dest" && is_navigation_dict(source_file, dict)) || (key == "D" && is_goto) {
             match classify_local_dest(source_file, v, id_map) {
                 LocalDestOutcome::Excluded => continue,
                 LocalDestOutcome::Replace(replacement) => {
@@ -966,19 +1080,17 @@ fn remap_dict(
             let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
             match sanitize_single_action(source_file, v, id_map, active_guards, &mut budget, 0)? {
                 ActionOutcome::Pruned => continue,
-                ActionOutcome::Replace(replacement, guards) => {
-                    let added = push_guards(active_guards, &guards);
-                    let remapped = remap(
-                        &replacement,
+                ActionOutcome::Replace(sequence) => {
+                    let action = remap_action_sequence(
+                        sequence,
                         source_file,
                         writer,
                         id_map,
                         skip_keys,
                         active_guards,
                         work,
-                    );
-                    pop_guards(active_guards, added);
-                    out.insert(k.clone(), remapped?);
+                    )?;
+                    out.insert(k.clone(), action);
                     continue;
                 }
                 ActionOutcome::KeepOriginal => {}
@@ -997,27 +1109,17 @@ fn remap_dict(
                         .into_iter()
                         .collect::<Vec<_>>();
                     let mut aa_out = PdfDict::new();
-                    for (ek, ev, guards) in entries {
-                        let added = push_guards(active_guards, &guards);
-                        let remapped = remap(
-                            &ev,
+                    for (key, sequence) in entries {
+                        let action = remap_action_sequence(
+                            sequence,
                             source_file,
                             writer,
                             id_map,
                             skip_keys,
                             active_guards,
                             work,
-                        );
-                        pop_guards(active_guards, added);
-                        match remapped {
-                            Ok(val) => {
-                                aa_out.insert(ek, val);
-                            }
-                            Err(e) => {
-                                pop_guards(active_guards, aa_added);
-                                return Err(e);
-                            }
-                        }
+                        )?;
+                        aa_out.insert(key, action);
                     }
                     pop_guards(active_guards, aa_added);
                     out.insert(k.clone(), PdfObject::Dict(aa_out));
@@ -1029,59 +1131,18 @@ fn remap_dict(
 
         // Action chain (/Next on an action dict, never outline sibling /Next).
         if key == "Next" && is_action && id_map.page_filter.is_some() {
-            let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
-            let mut guards = Vec::new();
-            let surviving = collect_surviving_next(
-                source_file,
+            if let Some(next) = remap_next(
                 v,
+                source_file,
+                writer,
                 id_map,
+                skip_keys,
                 active_guards,
-                &mut budget,
-                0,
-                &mut guards,
-            )?;
-            match surviving.len() {
-                0 => continue,
-                1 => {
-                    let added = push_guards(active_guards, &guards);
-                    let remapped = remap(
-                        &surviving[0],
-                        source_file,
-                        writer,
-                        id_map,
-                        skip_keys,
-                        active_guards,
-                        work,
-                    );
-                    pop_guards(active_guards, added);
-                    out.insert(k.clone(), remapped?);
-                    continue;
-                }
-                _ => {
-                    let added = push_guards(active_guards, &guards);
-                    let mut arr = Vec::with_capacity(surviving.len());
-                    for elem in &surviving {
-                        match remap(
-                            elem,
-                            source_file,
-                            writer,
-                            id_map,
-                            skip_keys,
-                            active_guards,
-                            work,
-                        ) {
-                            Ok(val) => arr.push(val),
-                            Err(e) => {
-                                pop_guards(active_guards, added);
-                                return Err(e);
-                            }
-                        }
-                    }
-                    pop_guards(active_guards, added);
-                    out.insert(k.clone(), PdfObject::Array(arr));
-                    continue;
-                }
+                work,
+            )? {
+                out.insert(k.clone(), next);
             }
+            continue;
         }
 
         // Hard guard: never follow or retain a direct reference to an excluded
@@ -1091,14 +1152,7 @@ fn remap_dict(
             match id_map.classify_page_ref(source_file, *r) {
                 PageRefKind::ExcludedPage => continue,
                 PageRefKind::SelectedPage(target) => {
-                    let dest = match id_map.get(target) {
-                        Some(d) => d,
-                        None => {
-                            let d = reserve(writer, target, id_map)?;
-                            work.push(target);
-                            d
-                        }
-                    };
+                    let dest = queue_object(target, writer, id_map, work)?;
                     out.insert(k.clone(), PdfObject::Ref(dest));
                     continue;
                 }
@@ -1125,6 +1179,52 @@ fn remap_dict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_with_object(obj: PdfObject) -> (PdfFile, ObjectId) {
+        let base = crate::DocumentBuilder::new()
+            .with_allow_empty(true)
+            .build()
+            .unwrap();
+        let mut writer = IncrementalWriter::new(base).unwrap();
+        let (num, _) = writer.add_object(&obj);
+        let mut out = std::io::Cursor::new(Vec::new());
+        writer.write(&mut out).unwrap();
+        (PdfFile::parse(out.into_inner()).unwrap(), ObjectId(num, 0))
+    }
+
+    #[test]
+    fn shared_resource_classification_is_cached_for_the_selection() {
+        let (file, id) = file_with_object(PdfObject::Dict(PdfDict::new()));
+        let mut map = ObjectIdMap::new();
+        map.set_page_filter(&file, [], []);
+        ALIAS_PROBES.set(0);
+        for _ in 0..10 {
+            assert!(matches!(
+                map.classify_page_ref(&file, id),
+                PageRefKind::Normal
+            ));
+        }
+        assert_eq!(ALIAS_PROBES.get(), 1);
+    }
+
+    #[test]
+    fn active_next_array_is_not_expanded_again() {
+        let (file, id) = file_with_object(PdfObject::Array(vec![PdfObject::Dict(PdfDict::new())]));
+        let mut active = HashSet::from([id]);
+        let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
+        let surviving = collect_surviving_next(
+            &file,
+            &PdfObject::Ref(id),
+            &mut ObjectIdMap::new(),
+            &mut active,
+            &mut budget,
+            0,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(surviving.is_empty());
+        assert!(active.contains(&id));
+    }
 
     #[test]
     fn object_id_map_basics() {

@@ -124,6 +124,22 @@ impl IncrementalWriter {
         source: &PdfFile,
         page_indices: &[usize],
     ) -> Result<ObjectIdMap> {
+        // Until the final /Kids update the copy touches only fresh objects.
+        // A failed append must not serialize any of them in a later write.
+        let first = self.next_obj_num;
+        let result = self.append_pages_inner(source, page_indices);
+        if result.is_err() && self.next_obj_num != first {
+            self.pending.split_off(&first);
+            self.next_obj_num = first;
+        }
+        result
+    }
+
+    fn append_pages_inner(
+        &mut self,
+        source: &PdfFile,
+        page_indices: &[usize],
+    ) -> Result<ObjectIdMap> {
         let mut id_map = ObjectIdMap::new();
         if page_indices.is_empty() {
             return Ok(id_map);
@@ -146,15 +162,11 @@ impl IncrementalWriter {
             return Err(invalid_data("source page indices must be distinct").into());
         }
 
-        let selected_set: HashSet<ObjectId> =
-            page_indices.iter().map(|&idx| src_pages[idx]).collect();
-        let mut excluded_set = page_tree.interior_nodes;
-        for &page_id in src_pages {
-            if !selected_set.contains(&page_id) {
-                excluded_set.insert(page_id);
-            }
-        }
-        id_map.set_page_filter(selected_set, excluded_set);
+        id_map.set_page_filter(
+            source,
+            page_indices.iter().map(|&idx| src_pages[idx]),
+            src_pages.iter().copied().chain(page_tree.interior_nodes),
+        );
         id_map.prepare_named_dests(source, src_pages);
 
         // Pre-reserve destination object IDs for every selected page so links

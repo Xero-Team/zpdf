@@ -787,6 +787,248 @@ fn stream_object(body: &str) -> String {
 }
 
 #[test]
+fn indirect_next_array_removes_its_back_edge_in_full_and_selective_copies() {
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [5 0 R 6 0 R] >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".into(),
+        ),
+        (
+            5,
+            "<< /Subtype /Link /A << /S /Named /N /FirstPage /Next 7 0 R >> >>".into(),
+        ),
+        (
+            6,
+            "<< /Subtype /Link /A << /S /Named /N /LastPage /Next 7 0 R >> >>".into(),
+        ),
+        (
+            7,
+            "[<< /S /URI /URI (https://example.com/) /Next 7 0 R >> \
+              << /S /GoTo /D [4 0 R /Fit] >>]"
+                .into(),
+        ),
+    ]);
+    let src = PdfFile::parse(source.clone()).unwrap();
+    let full = merge(pdf_with_pages(1, 600), &[source]);
+    let selected = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    for (pdf, page_index, action_count) in [(full, 1, 2), (selected, 0, 1)] {
+        let doc = PdfDocument::open(pdf).unwrap();
+        let page = doc.page(page_index).unwrap();
+        let next = |i: usize| {
+            let link = doc.file().resolve(page.annots[i]).unwrap();
+            link.as_dict()
+                .unwrap()
+                .get_dict("A")
+                .unwrap()
+                .get_ref("Next")
+                .unwrap()
+        };
+        assert_eq!(next(0), next(1));
+        let array = doc.file().resolve(next(0)).unwrap();
+        let actions = array.as_array().unwrap();
+        assert_eq!(actions.len(), action_count);
+        let uri = actions[0].as_dict().unwrap();
+        assert_eq!(uri.get_name("S").unwrap(), "URI");
+        assert!(uri.get("Next").is_none());
+    }
+}
+
+fn aliased_link_source(kid: u32, dest: u32, page_type: &str) -> PdfFile {
+    PdfFile::parse(pdf_from_objects(&[
+        (
+            1,
+            format!("<< /Type /Catalog /Pages 2 0 R /Dests << /chapter [{dest} 0 R /Fit] >> >>"),
+        ),
+        (
+            2,
+            format!("<< /Type /Pages /Kids [3 0 R {kid} 0 R] /Count 2 >>"),
+        ),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [5 0 R] >>".into(),
+        ),
+        (
+            4,
+            format!("<< {page_type} /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R >>"),
+        ),
+        (
+            5,
+            "<< /Subtype /Link /Rect [0 0 20 20] /Dest 7 0 R >>".into(),
+        ),
+        (6, stream_object("% SECOND_PAGE_CONTENT")),
+        (7, "/chapter".into()),
+        (8, "4 0 R".into()),
+    ]))
+    .unwrap()
+}
+
+#[test]
+fn extract_pages_checks_aliases_on_both_sides_of_named_destinations() {
+    // Either the page-tree kid or the named destination can be the alias.
+    for (kid, dest, ty) in [(4, 8, "/Type null"), (8, 4, ""), (8, 4, "/Type /Other")] {
+        let src = aliased_link_source(kid, dest, ty);
+        let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("SECOND_PAGE_CONTENT"),
+            "{kid} {ty}"
+        );
+        let doc = PdfDocument::open(bytes).unwrap();
+        assert!(doc.page(0).unwrap().annots.is_empty());
+    }
+}
+
+#[test]
+fn extract_pages_maps_resolved_kid_to_reserved_selected_page() {
+    for (kid, dest, ty) in [(8, 4, ""), (4, 8, "/Type null"), (8, 4, "/Type /Page")] {
+        let src = aliased_link_source(kid, dest, ty);
+        let bytes = zpdf_writer::extract_pages(&src, &[1, 0]).unwrap();
+        let doc = PdfDocument::open(bytes).unwrap();
+        let page = doc.page(1).unwrap();
+        let annot = doc.file().resolve(page.annots[0]).unwrap();
+        let target = &annot.as_dict().unwrap().get_array("Dest").unwrap()[0];
+        assert_eq!(target, &zpdf_core::PdfObject::Ref(doc.page(0).unwrap().id));
+    }
+}
+
+#[test]
+fn extract_pages_preserves_dest_as_a_color_space_resource_name() {
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+              /Resources << /ColorSpace << /Dest 5 0 R /Title 5 0 R /Parent 5 0 R >> >> >>"
+                .into(),
+        ),
+        (4, stream_object("/Dest cs 1 0 0 sc 0 0 20 20 re f")),
+        (5, "/DeviceRGB".into()),
+    ]))
+    .unwrap();
+    let doc = PdfDocument::open(zpdf_writer::extract_pages(&src, &[0]).unwrap()).unwrap();
+    let page = doc.file().resolve(doc.page(0).unwrap().id).unwrap();
+    let resources = page.as_dict().unwrap().get_dict("Resources").unwrap();
+    let id = resources
+        .get_dict("ColorSpace")
+        .unwrap()
+        .get_ref("Dest")
+        .unwrap();
+    assert_eq!(
+        doc.file().resolve(id).unwrap().as_name().unwrap(),
+        "DeviceRGB"
+    );
+}
+
+#[test]
+fn append_pages_discards_every_reservation_after_a_pruning_error() {
+    // A wide list trips the promotion budget without requiring deep nesting.
+    let next = "9 0 R ".repeat(257);
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (
+            2,
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
+        ),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [7 0 R] >>".into(),
+        ),
+        (
+            5,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 8 0 R >>".into(),
+        ),
+        (6, stream_object("% FAILED_APPEND_CONTENT")),
+        (
+            7,
+            format!("<< /Subtype /Link /A << /S /GoTo /D [5 0 R /Fit] /Next [{next}] >> >>"),
+        ),
+        (8, stream_object("% RETRIED_PAGE")),
+        (
+            9,
+            "<< /S /GoTo /D [5 0 R /Fit] /Next << /S /Named /N /NextPage >> >>".into(),
+        ),
+    ]))
+    .unwrap();
+    let build = |fail_first| {
+        let mut writer = IncrementalWriter::new(pdf_with_pages(1, 600)).unwrap();
+        writer.append_pages(&src, &[2]).unwrap();
+        if fail_first {
+            let err = writer.append_pages(&src, &[0, 1]).unwrap_err();
+            assert!(err.to_string().contains("expansion limit"));
+            assert_eq!(writer.page_count(), 2);
+        }
+        writer.append_pages(&src, &[2]).unwrap();
+        let mut out = Cursor::new(Vec::new());
+        writer.write(&mut out).unwrap();
+        out.into_inner()
+    };
+    let bytes = build(true);
+    assert!(!String::from_utf8_lossy(&bytes).contains("FAILED_APPEND_CONTENT"));
+    assert_eq!(bytes, build(false));
+}
+
+#[test]
+fn promoted_action_keeps_repeated_sibling_invocations() {
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [5 0 R] >>".into()),
+        (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".into()),
+        (5, "<< /Subtype /Link /Rect [0 0 10 10] /A << /S /GoTo /D [4 0 R /Fit] /Next [6 0 R 6 0 R] >> >>".into()),
+        (6, "<< /S /Named /N /NextPage >>".into()),
+    ])).unwrap();
+    let doc = PdfDocument::open(zpdf_writer::extract_pages(&src, &[0]).unwrap()).unwrap();
+    let annot = doc.file().resolve(doc.page(0).unwrap().annots[0]).unwrap();
+    let head = annot.as_dict().unwrap().get_dict("A").unwrap();
+    assert_eq!(head.get_name("N").unwrap(), "NextPage");
+    let tail = doc.file().resolve(head.get_ref("Next").unwrap()).unwrap();
+    assert_eq!(tail.as_dict().unwrap().get_name("N").unwrap(), "NextPage");
+}
+
+#[test]
+fn extract_pages_preserves_sharing_of_indirect_next_arrays() {
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R 5 0 R] >>".into()),
+        (4, "<< /Subtype /Link /A << /S /Named /N /FirstPage /Next 6 0 R >> >>".into()),
+        (5, "<< /Subtype /Link /A << /S /Named /N /LastPage /Next 6 0 R >> >>".into()),
+        (6, "[<< /S /URI /URI (https://example.com/a) >> << /S /URI /URI (https://example.com/b) >>]".into()),
+    ])).unwrap();
+    let doc = PdfDocument::open(zpdf_writer::extract_pages(&src, &[0]).unwrap()).unwrap();
+    let page = doc.page(0).unwrap();
+    let next = |i: usize| {
+        let link = doc.file().resolve(page.annots[i]).unwrap();
+        link.as_dict()
+            .unwrap()
+            .get_dict("A")
+            .unwrap()
+            .get_ref("Next")
+            .unwrap()
+    };
+    assert_eq!(next(0), next(1));
+    assert_eq!(
+        doc.file()
+            .resolve(next(0))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn extract_pages_does_not_copy_unselected_pages_or_content_via_links() {
     use zpdf_core::PdfObject;
 

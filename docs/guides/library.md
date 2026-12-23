@@ -295,6 +295,8 @@ indices return an error before changing the writer's page tree. Unselected
 source pages are never copied: internal links and `/GoTo` actions pointing to
 other selected pages are preserved, while links and actions pointing to
 excluded pages are pruned without pulling in the target page or its content.
+Shared resource dictionaries are copied in full and may retain images used
+only by excluded pages.
 
 `extract_pages` preserves the AcroForm branches owning Widgets on selected
 pages, including inherited field attributes and default appearance resources.
