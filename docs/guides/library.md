@@ -291,7 +291,10 @@ to translate a current page position. Repeated deletion of a stable index is a
 no-op. The read-only `writer.document()` remains the original snapshot. WASM's
 `PdfEditor` translates its page arguments from current positions automatically.
 `append_pages` and `extract_pages` require distinct source indices; repeated
-indices return an error before changing the writer's page tree.
+indices return an error before changing the writer's page tree. Unselected
+source pages are never copied: internal links and `/GoTo` actions pointing to
+other selected pages are preserved, while links and actions pointing to
+excluded pages are pruned without pulling in the target page or its content.
 
 `extract_pages` preserves the AcroForm branches owning Widgets on selected
 pages, including inherited field attributes and default appearance resources.
