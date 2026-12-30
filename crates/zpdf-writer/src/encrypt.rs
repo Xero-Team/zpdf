@@ -9,7 +9,7 @@
 //!   padded user password + `/O` + `/P` + `/ID` (Algorithm 2); per-object keys
 //!   via Algorithm 1.
 //!
-//! Used by [`crate::rewrite::rewrite_pdf`] when [`crate::RewriteOptions::encrypt`]
+//! Used by `rewrite_pdf` when `RewriteOptions::encrypt`
 //! is set: every string and stream object is encrypted as it is serialized
 //! (the `/Encrypt` dict itself and the trailer `/ID` stay in the clear).
 

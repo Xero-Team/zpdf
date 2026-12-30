@@ -79,6 +79,61 @@ pub fn encode_text_string(text: &str) -> PdfString {
     PdfString(bytes)
 }
 
+/// Escape a string into a PDF literal-string body (`(`/`)`/`\` and CR), encoding
+/// each character as its WinAnsiEncoding byte (the declared appearance-font
+/// encoding); characters with no WinAnsi byte fall back to `?`.
+pub fn escape_text(s: &str, out: &mut Vec<u8>) {
+    for ch in s.chars() {
+        let b = unicode_to_winansi(ch).unwrap_or(b'?');
+        match b {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'(' => out.extend_from_slice(b"\\("),
+            b')' => out.extend_from_slice(b"\\)"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            _ => out.push(b),
+        }
+    }
+}
+
+/// Map a Unicode scalar to its WinAnsiEncoding byte. ASCII (0x20–0x7E) and
+/// Latin-1 (0xA0–0xFF) are identity; the WinAnsi C1 block (0x80–0x9F) holds
+/// typographic punctuation / currency whose Unicode code points are ≥ 0x100.
+/// Returns `None` for code points with no WinAnsi representation.
+pub fn unicode_to_winansi(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    match cp {
+        0x20..=0x7E | 0xA0..=0xFF => Some(cp as u8),
+        0x20AC => Some(0x80),
+        0x201A => Some(0x82),
+        0x0192 => Some(0x83),
+        0x201E => Some(0x84),
+        0x2026 => Some(0x85),
+        0x2020 => Some(0x86),
+        0x2021 => Some(0x87),
+        0x02C6 => Some(0x88),
+        0x2030 => Some(0x89),
+        0x0160 => Some(0x8A),
+        0x2039 => Some(0x8B),
+        0x0152 => Some(0x8C),
+        0x017D => Some(0x8E),
+        0x2018 => Some(0x91),
+        0x2019 => Some(0x92),
+        0x201C => Some(0x93),
+        0x201D => Some(0x94),
+        0x2022 => Some(0x95),
+        0x2013 => Some(0x96),
+        0x2014 => Some(0x97),
+        0x02DC => Some(0x98),
+        0x2122 => Some(0x99),
+        0x0161 => Some(0x9A),
+        0x203A => Some(0x9B),
+        0x0153 => Some(0x9C),
+        0x017E => Some(0x9E),
+        0x0178 => Some(0x9F),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

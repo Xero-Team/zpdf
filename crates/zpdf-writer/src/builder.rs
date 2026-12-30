@@ -18,41 +18,273 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use zpdf_core::{ObjectId, PdfDict, PdfName, PdfObject, Result};
+pub use zpdf_core::StructRole;
+use zpdf_core::{encode_text_string, escape_text, ObjectId, PdfDict, PdfName, PdfObject, Result};
 pub use zpdf_display_list::BlendMode;
-use zpdf_document::escape_text;
-
-use crate::metadata::encode_text_string;
 
 #[path = "builder_fallback.rs"]
 mod fallback;
+
+/// Default maximum cumulative expanded Type 2 charstring byte budget (8 MiB)
+/// used when preflighting dense CFF1 font subsetting in [`DocumentBuilder`].
+///
+/// This accommodates large CJK documents (>20,000 distinct CFF1 ideographs)
+/// while still bounding CPU and memory against adversarial CFF subroutine
+/// bombs. Override per builder via [`DocumentBuilder::with_cff_subset_budget`]
+/// or [`DocumentBuilder::set_cff_subset_budget`].
+pub const DEFAULT_CFF_SUBSET_BUDGET: usize = crate::cff::DEFAULT_MAX_EXPANDED_BYTES;
 
 /// A handle to a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageHandle(u32);
 
+/// A handle to an embedded image XObject, returned by
+/// [`DocumentBuilder::embed_image`] or [`DocumentBuilder::embed_image_with_options`].
+///
+/// Placing the same handle multiple times (on the same page or across pages)
+/// emits only a single image XObject stream (and a single `/SMask` stream for
+/// RGBA images).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageHandle(u32);
+
+/// Fidelity and color-management options for an embedded image XObject
+/// (ISO 32000-1 §8.9.5, §8.6.5.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ImageOptions {
+    /// Emit `/Interpolate true` on the image dictionary (and on its `/SMask`
+    /// when present). Defaults to `false`, omitting `/Interpolate` to preserve
+    /// the ISO 32000-1 Table 89 default.
+    pub interpolate: bool,
+    /// Optional raw ICC color profile bytes. When set, the main image uses
+    /// `/ColorSpace [/ICCBased <n> 0 R]` referencing a Flate-compressed ICC
+    /// profile stream whose `/N` matches the image's color channel count (1
+    /// for Gray, 3 for RGB, 4 for CMYK) and whose `/Alternate` matches the
+    /// corresponding device color space. Identical profiles are deduplicated
+    /// across images. Alpha `/SMask` streams always remain `/DeviceGray`.
+    pub icc_profile: Option<Vec<u8>>,
+}
+
+impl ImageOptions {
+    /// Default options (`interpolate = false`, `icc_profile = None`).
+    pub const fn new() -> Self {
+        Self {
+            interpolate: false,
+            icc_profile: None,
+        }
+    }
+
+    /// Enable or disable `/Interpolate true` on the image (and its `/SMask`).
+    pub const fn with_interpolate(mut self, interpolate: bool) -> Self {
+        self.interpolate = interpolate;
+        self
+    }
+
+    /// Attach an ICC color profile to emit `/ColorSpace [/ICCBased ...]`.
+    pub fn with_icc_profile(mut self, profile: Vec<u8>) -> Self {
+        self.icc_profile = Some(profile);
+        self
+    }
+}
+
 /// Image data for embedding.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageData {
-    /// JPEG stream (DCTDecode).
+    /// JPEG stream (DCTDecode). `components` must be `1` (Gray), `3` (RGB),
+    /// or `4` (CMYK).
     Jpeg {
         data: Vec<u8>,
         width: u32,
         height: u32,
         components: u8,
     },
-    /// Raw RGB pixels (FlateDecode).
+    /// Raw 8-bit RGB pixels (FlateDecode, `/BitsPerComponent 8`).
     Rgb8 {
         width: u32,
         height: u32,
         pixels: Vec<u8>,
     },
-    /// Raw RGBA pixels (RGB + SMask alpha).
+    /// Raw 8-bit RGBA pixels (FlateDecode RGB + 8-bit `/SMask` alpha).
     Rgba8 {
         width: u32,
         height: u32,
         pixels: Vec<u8>,
     },
+    /// Raw 16-bit RGB pixels (FlateDecode, `/BitsPerComponent 16`, serialized
+    /// big-endian per ISO 32000-1 §8.9.3). Length must be `width * height * 3`.
+    Rgb16 {
+        width: u32,
+        height: u32,
+        pixels: Vec<u16>,
+    },
+    /// Raw 16-bit RGBA pixels (FlateDecode 16-bit RGB + 16-bit `/SMask` alpha,
+    /// serialized big-endian per ISO 32000-1 §8.9.3). Length must be
+    /// `width * height * 4`.
+    Rgba16 {
+        width: u32,
+        height: u32,
+        pixels: Vec<u16>,
+    },
+}
+
+impl ImageData {
+    /// Construct [`ImageData::Rgb16`] from big-endian 16-bit RGB sample bytes
+    /// (such as raw 16-bit PNG scanline data).
+    pub fn from_rgb16_be(width: u32, height: u32, bytes: &[u8]) -> Result<Self> {
+        let expected_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(6));
+        if width == 0 || height == 0 || expected_bytes != Some(bytes.len()) {
+            return Err(zpdf_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "16-bit RGB byte buffer size does not match dimensions",
+            )));
+        }
+        let pixels = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_be_bytes(pair))
+            .collect();
+        Ok(Self::Rgb16 {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Construct [`ImageData::Rgba16`] from big-endian 16-bit RGBA sample
+    /// bytes (such as raw 16-bit PNG scanline data).
+    pub fn from_rgba16_be(width: u32, height: u32, bytes: &[u8]) -> Result<Self> {
+        let expected_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(8));
+        if width == 0 || height == 0 || expected_bytes != Some(bytes.len()) {
+            return Err(zpdf_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "16-bit RGBA byte buffer size does not match dimensions",
+            )));
+        }
+        let pixels = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_be_bytes(pair))
+            .collect();
+        Ok(Self::Rgba16 {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Color channel count for this image (excluding alpha): 1 (Gray), 3 (RGB),
+    /// or 4 (CMYK). Returns `None` for invalid JPEG component counts.
+    fn color_components(&self) -> Option<u8> {
+        match self {
+            ImageData::Jpeg { components, .. } => match components {
+                1 | 3 | 4 => Some(*components),
+                _ => None,
+            },
+            ImageData::Rgb8 { .. }
+            | ImageData::Rgba8 { .. }
+            | ImageData::Rgb16 { .. }
+            | ImageData::Rgba16 { .. } => Some(3),
+        }
+    }
+}
+
+/// Stored image entry inside [`DocumentBuilder`], deduplicated by content +
+/// options so repeated placements share one XObject (and `/SMask`).
+#[derive(PartialEq, Eq)]
+struct StoredImage {
+    image: ImageData,
+    options: ImageOptions,
+}
+
+impl StoredImage {
+    /// Deterministic 64-bit FNV-1a content hash used as a bucket key before
+    /// exact equality comparison (preventing any hash-collision aliasing).
+    fn content_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let feed = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        match &self.image {
+            ImageData::Jpeg {
+                data,
+                width,
+                height,
+                components,
+            } => {
+                feed(&mut h, &[1, *components]);
+                feed(&mut h, &width.to_le_bytes());
+                feed(&mut h, &height.to_le_bytes());
+                feed(&mut h, &(data.len() as u64).to_le_bytes());
+                feed(&mut h, data);
+            }
+            ImageData::Rgb8 {
+                width,
+                height,
+                pixels,
+            } => {
+                feed(&mut h, &[2]);
+                feed(&mut h, &width.to_le_bytes());
+                feed(&mut h, &height.to_le_bytes());
+                feed(&mut h, &(pixels.len() as u64).to_le_bytes());
+                feed(&mut h, pixels);
+            }
+            ImageData::Rgba8 {
+                width,
+                height,
+                pixels,
+            } => {
+                feed(&mut h, &[3]);
+                feed(&mut h, &width.to_le_bytes());
+                feed(&mut h, &height.to_le_bytes());
+                feed(&mut h, &(pixels.len() as u64).to_le_bytes());
+                feed(&mut h, pixels);
+            }
+            ImageData::Rgb16 {
+                width,
+                height,
+                pixels,
+            } => {
+                feed(&mut h, &[4]);
+                feed(&mut h, &width.to_le_bytes());
+                feed(&mut h, &height.to_le_bytes());
+                feed(&mut h, &(pixels.len() as u64).to_le_bytes());
+                for &sample in pixels {
+                    feed(&mut h, &sample.to_be_bytes());
+                }
+            }
+            ImageData::Rgba16 {
+                width,
+                height,
+                pixels,
+            } => {
+                feed(&mut h, &[5]);
+                feed(&mut h, &width.to_le_bytes());
+                feed(&mut h, &height.to_le_bytes());
+                feed(&mut h, &(pixels.len() as u64).to_le_bytes());
+                for &sample in pixels {
+                    feed(&mut h, &sample.to_be_bytes());
+                }
+            }
+        }
+        feed(&mut h, &[u8::from(self.options.interpolate)]);
+        match &self.options.icc_profile {
+            Some(icc) => {
+                feed(&mut h, &[1]);
+                feed(&mut h, &(icc.len() as u64).to_le_bytes());
+                feed(&mut h, icc);
+            }
+            None => feed(&mut h, &[0]),
+        }
+        h
+    }
 }
 
 /// A structure-element tag for a page item: the role (`/S`) and optional
@@ -63,7 +295,7 @@ pub enum ImageData {
 #[derive(Debug, Clone)]
 pub struct TagSpec {
     /// The structure role (`/S`), e.g. `P`, `H1`, `Figure`.
-    pub role: zpdf_document::StructRole,
+    pub role: StructRole,
     /// `/Alt` — an alternate textual description (required for `Figure`).
     pub alt: Option<String>,
     /// `/ActualText` — the exact replacement text for the item.
@@ -101,7 +333,7 @@ enum PageItem {
         tag: Option<TagSpec>,
     },
     Image {
-        image: ImageData,
+        handle: ImageHandle,
         x: f64,
         y: f64,
         width: f64,
@@ -576,10 +808,7 @@ impl DocumentMetadata {
             ("Producer", &self.producer),
         ] {
             if let Some(v) = value {
-                dict.insert(
-                    PdfName::new(key),
-                    PdfObject::String(crate::metadata::encode_text_string(v)),
-                );
+                dict.insert(PdfName::new(key), PdfObject::String(encode_text_string(v)));
             }
         }
         for (key, date) in [
@@ -747,12 +976,17 @@ pub struct DocumentBuilder {
     pages: Vec<PageState>,
     embedded_fonts: Vec<EmbeddedFont>,
     provider_faces: Vec<(std::sync::Arc<[u8]>, u32, EmbeddedFontHandle)>,
+    images: Vec<StoredImage>,
+    image_dedup: HashMap<u64, Vec<usize>>,
     /// Catalog `/Lang` (BCP 47), written when the document is tagged.
     lang: Option<String>,
     /// Document information dictionary (`/Info`) metadata.
     metadata: DocumentMetadata,
     /// Whether `build()` emits a valid 0-page PDF when no pages were added.
     allow_empty: bool,
+    /// Maximum cumulative expanded Type 2 charstring byte budget for dense CFF1
+    /// subsetting.
+    cff_subset_budget: usize,
 }
 
 impl DocumentBuilder {
@@ -762,10 +996,35 @@ impl DocumentBuilder {
             pages: Vec::new(),
             embedded_fonts: Vec::new(),
             provider_faces: Vec::new(),
+            images: Vec::new(),
+            image_dedup: HashMap::new(),
             lang: None,
             metadata: DocumentMetadata::default(),
             allow_empty: false,
+            cff_subset_budget: DEFAULT_CFF_SUBSET_BUDGET,
         }
+    }
+
+    /// Configure the cumulative expanded Type 2 charstring byte budget used
+    /// when preflighting dense CFF1 subsetting (defaults to
+    /// [`DEFAULT_CFF_SUBSET_BUDGET`], 8 MiB).
+    ///
+    /// Raising this budget allows very large multilingual/CJK CFF1 fonts to
+    /// stay densely subsetted; setting it to `0` disables dense CFF1 remapping
+    /// and falls back to sparse CFF charstring blanking.
+    pub fn set_cff_subset_budget(&mut self, max_expanded_bytes: usize) {
+        self.cff_subset_budget = max_expanded_bytes;
+    }
+
+    /// Builder-style variant of [`Self::set_cff_subset_budget`].
+    pub fn with_cff_subset_budget(mut self, max_expanded_bytes: usize) -> Self {
+        self.cff_subset_budget = max_expanded_bytes;
+        self
+    }
+
+    /// Return the configured CFF1 dense-subsetting expansion byte budget.
+    pub fn cff_subset_budget(&self) -> usize {
+        self.cff_subset_budget
     }
 
     /// Control whether [`Self::build`] allows building a 0-page document
@@ -1217,19 +1476,75 @@ impl DocumentBuilder {
         }
     }
 
-    /// Add an image to a page.
-    pub fn add_image(
+    /// Intern an image + options into `self.images` with content-hash
+    /// deduplication (verified by exact byte/option equality).
+    fn intern_image_unchecked(&mut self, image: ImageData, options: ImageOptions) -> ImageHandle {
+        let candidate = StoredImage { image, options };
+        let hash = candidate.content_hash();
+        if let Some(bucket) = self.image_dedup.get(&hash) {
+            for &idx in bucket {
+                if self.images[idx] == candidate {
+                    return ImageHandle(idx as u32);
+                }
+            }
+        }
+        let idx = self.images.len();
+        self.images.push(candidate);
+        self.image_dedup.entry(hash).or_default().push(idx);
+        ImageHandle(idx as u32)
+    }
+
+    /// Embed an image once and return a reusable [`ImageHandle`] for placement
+    /// via [`Self::add_image_handle`] or [`Self::add_tagged_image_handle`].
+    ///
+    /// Identical image payloads are deduplicated by content hash + equality,
+    /// so embedding or placing the same image multiple times reuses a single
+    /// PDF image XObject (and `/SMask` for RGBA). Validates dimensions, buffer
+    /// size, and JPEG component count eagerly without mutating builder state on
+    /// error.
+    pub fn embed_image(&mut self, image: ImageData) -> Result<ImageHandle> {
+        self.embed_image_with_options(image, ImageOptions::default())
+    }
+
+    /// Embed an image with explicit fidelity and color-management
+    /// [`ImageOptions`] (`/Interpolate`, `/ICCBased`), returning a reusable
+    /// [`ImageHandle`].
+    ///
+    /// Validates image dimensions, buffer size, JPEG component count, and ICC
+    /// profile header / channel-count compatibility eagerly without mutating
+    /// builder state on error.
+    pub fn embed_image_with_options(
+        &mut self,
+        image: ImageData,
+        options: ImageOptions,
+    ) -> Result<ImageHandle> {
+        validate_stored_image(&image, &options)?;
+        Ok(self.intern_image_unchecked(image, options))
+    }
+
+    /// Place a previously embedded [`ImageHandle`] onto `page`.
+    ///
+    /// Validates `page`, `image` handle, finite coordinates, and positive
+    /// `width`/`height` without mutating builder state on error.
+    pub fn add_image_handle(
         &mut self,
         page: PageHandle,
-        image: ImageData,
+        image: ImageHandle,
         x: f64,
         y: f64,
         width: f64,
         height: f64,
     ) -> Result<()> {
+        validate_image_rect(x, y, width, height)?;
+        if (image.0 as usize) >= self.images.len() {
+            return Err(zpdf_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "image handle not found",
+            )));
+        }
         if let Some(page_state) = self.pages.get_mut(page.0 as usize) {
             page_state.items.push(PageItem::Image {
-                image,
+                handle: image,
                 x,
                 y,
                 width,
@@ -1243,6 +1558,100 @@ impl DocumentBuilder {
                 "page handle not found",
             )))
         }
+    }
+
+    /// Place a previously embedded [`ImageHandle`] onto `page` wrapped in a
+    /// structure tag. See [`Self::add_image_handle`] and
+    /// [`Self::add_tagged_text_embedded`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tagged_image_handle(
+        &mut self,
+        page: PageHandle,
+        image: ImageHandle,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        tag: TagSpec,
+    ) -> Result<()> {
+        validate_tag_role(&tag)?;
+        self.add_image_handle(page, image, x, y, width, height)?;
+        if let Some(page_state) = self.pages.get_mut(page.0 as usize) {
+            if let Some(PageItem::Image { tag: slot, .. }) = page_state.items.last_mut() {
+                *slot = Some(tag);
+            }
+        }
+        Ok(())
+    }
+
+    /// Add an image to a page.
+    ///
+    /// Identical images placed multiple times (on the same page or across
+    /// pages) are automatically deduplicated into a single PDF image XObject
+    /// (and a single `/SMask` for RGBA). Validates `page`, finite coordinates,
+    /// and positive `width`/`height` without mutating builder state on error.
+    pub fn add_image(
+        &mut self,
+        page: PageHandle,
+        image: ImageData,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<()> {
+        validate_image_rect(x, y, width, height)?;
+        if (page.0 as usize) >= self.pages.len() {
+            return Err(zpdf_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "page handle not found",
+            )));
+        }
+        let handle = self.intern_image_unchecked(image, ImageOptions::default());
+        self.pages[page.0 as usize].items.push(PageItem::Image {
+            handle,
+            x,
+            y,
+            width,
+            height,
+            tag: None,
+        });
+        Ok(())
+    }
+
+    /// Add an image to a page with explicit [`ImageOptions`] (`/Interpolate`,
+    /// `/ICCBased`).
+    ///
+    /// Validates `page`, placement geometry, image data, and options eagerly
+    /// without mutating builder state on error. Identical `(image, options)`
+    /// pairs are deduplicated across the document.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_image_with_options(
+        &mut self,
+        page: PageHandle,
+        image: ImageData,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        options: ImageOptions,
+    ) -> Result<()> {
+        validate_image_rect(x, y, width, height)?;
+        if (page.0 as usize) >= self.pages.len() {
+            return Err(zpdf_core::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "page handle not found",
+            )));
+        }
+        let handle = self.embed_image_with_options(image, options)?;
+        self.pages[page.0 as usize].items.push(PageItem::Image {
+            handle,
+            x,
+            y,
+            width,
+            height,
+            tag: None,
+        });
+        Ok(())
     }
 
     /// Add a vector path to a page with default opaque, normal-blend paint options.
@@ -1402,6 +1811,31 @@ impl DocumentBuilder {
         Ok(())
     }
 
+    /// Add a tagged image with explicit [`ImageOptions`] (`/Interpolate`,
+    /// `/ICCBased`). See [`Self::add_image_with_options`] and
+    /// [`Self::add_tagged_text_embedded`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tagged_image_with_options(
+        &mut self,
+        page: PageHandle,
+        image: ImageData,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        options: ImageOptions,
+        tag: TagSpec,
+    ) -> Result<()> {
+        validate_tag_role(&tag)?;
+        self.add_image_with_options(page, image, x, y, width, height, options)?;
+        if let Some(page_state) = self.pages.get_mut(page.0 as usize) {
+            if let Some(PageItem::Image { tag: slot, .. }) = page_state.items.last_mut() {
+                *slot = Some(tag);
+            }
+        }
+        Ok(())
+    }
+
     /// Add a tagged vector path. See [`Self::add_tagged_text_embedded`].
     pub fn add_tagged_path(
         &mut self,
@@ -1453,10 +1887,11 @@ impl DocumentBuilder {
             })
             .collect();
 
-        // Build page content streams and track image objects
+        // Build page content streams and track deduplicated image XObjects
+        // across the whole document (first-seen order for byte determinism).
         let mut page_contents: Vec<BuiltPageContent> = Vec::new();
-        let mut image_objects: Vec<(u32, &ImageData)> = Vec::new();
-        let mut image_counter = 0usize;
+        let mut image_obj_by_handle: HashMap<ImageHandle, u32> = HashMap::new();
+        let mut used_doc_images: Vec<(ImageHandle, u32)> = Vec::new();
 
         // Choose a single ToUnicode mapping per font code before writing
         // any page so earlier occurrences can also emit ActualText.
@@ -1466,20 +1901,11 @@ impl DocumentBuilder {
             let (content_bytes, font_names, image_refs, ext_gstates, tagged) = self
                 .build_page_content(
                     page_state,
-                    &mut image_counter,
                     &mut obj_num,
+                    &mut image_obj_by_handle,
+                    &mut used_doc_images,
                     &composite_glyph_maps,
                 )?;
-
-            // Record image data for the allocated object numbers.
-            let mut ref_iter = image_refs.iter();
-            for item in &page_state.items {
-                if let PageItem::Image { image, .. } = item {
-                    if let Some(&num) = ref_iter.next() {
-                        image_objects.push((num, image));
-                    }
-                }
-            }
 
             let content_obj = obj_num;
             obj_num += 1;
@@ -2209,50 +2635,47 @@ impl DocumentBuilder {
                 );
             }
 
-            // Resources dict
-            if !page_data.font_names.is_empty()
-                || !page_data.image_refs.is_empty()
-                || !page_data.ext_gstates.is_empty()
-            {
-                let mut resources = PdfDict::new();
+            // Resources dict: ISO 32000-1 §7.7.3.3 (Table 30) requires every
+            // page to carry `/Resources` (or inherit it from `/Pages`); emit
+            // `/Resources << >>` even on resource-less pages.
+            let mut resources = PdfDict::new();
 
-                if !page_data.font_names.is_empty() {
-                    let mut fonts = PdfDict::new();
-                    for (i, font_name) in page_data.font_names.iter().enumerate() {
-                        let font_num = font_obj_by_name[font_name];
-                        fonts.insert(
-                            PdfName::new(format!("F{}", i + 1)),
-                            PdfObject::Ref(ObjectId(font_num, 0)),
-                        );
-                    }
-                    resources.insert(PdfName::new("Font"), PdfObject::Dict(fonts));
+            if !page_data.font_names.is_empty() {
+                let mut fonts = PdfDict::new();
+                for (i, font_name) in page_data.font_names.iter().enumerate() {
+                    let font_num = font_obj_by_name[font_name];
+                    fonts.insert(
+                        PdfName::new(format!("F{}", i + 1)),
+                        PdfObject::Ref(ObjectId(font_num, 0)),
+                    );
                 }
-
-                if !page_data.image_refs.is_empty() {
-                    let mut xobjects = PdfDict::new();
-                    for (i, img_ref) in page_data.image_refs.iter().enumerate() {
-                        xobjects.insert(
-                            PdfName::new(format!("Im{}", i + 1)),
-                            PdfObject::Ref(ObjectId(*img_ref, 0)),
-                        );
-                    }
-                    resources.insert(PdfName::new("XObject"), PdfObject::Dict(xobjects));
-                }
-
-                if !page_data.ext_gstates.is_empty() {
-                    let mut gs_dict = PdfDict::new();
-                    for (i, key) in page_data.ext_gstates.iter().enumerate() {
-                        let gs_num = ext_gstate_obj_by_key[key];
-                        gs_dict.insert(
-                            PdfName::new(format!("GS{}", i + 1)),
-                            PdfObject::Ref(ObjectId(gs_num, 0)),
-                        );
-                    }
-                    resources.insert(PdfName::new("ExtGState"), PdfObject::Dict(gs_dict));
-                }
-
-                page.insert(PdfName::new("Resources"), PdfObject::Dict(resources));
+                resources.insert(PdfName::new("Font"), PdfObject::Dict(fonts));
             }
+
+            if !page_data.image_refs.is_empty() {
+                let mut xobjects = PdfDict::new();
+                for (i, img_ref) in page_data.image_refs.iter().enumerate() {
+                    xobjects.insert(
+                        PdfName::new(format!("Im{}", i + 1)),
+                        PdfObject::Ref(ObjectId(*img_ref, 0)),
+                    );
+                }
+                resources.insert(PdfName::new("XObject"), PdfObject::Dict(xobjects));
+            }
+
+            if !page_data.ext_gstates.is_empty() {
+                let mut gs_dict = PdfDict::new();
+                for (i, key) in page_data.ext_gstates.iter().enumerate() {
+                    let gs_num = ext_gstate_obj_by_key[key];
+                    gs_dict.insert(
+                        PdfName::new(format!("GS{}", i + 1)),
+                        PdfObject::Ref(ObjectId(gs_num, 0)),
+                    );
+                }
+                resources.insert(PdfName::new("ExtGState"), PdfObject::Dict(gs_dict));
+            }
+
+            page.insert(PdfName::new("Resources"), PdfObject::Dict(resources));
 
             objects.push((page_num, PdfObject::Dict(page)));
 
@@ -2266,27 +2689,73 @@ impl DocumentBuilder {
             streams.push((content_num, content_dict, Cow::Owned(compressed)));
         }
 
-        // Image XObject streams. RGBA images need an extra SMask object,
-        // allocated here (before serialization sizes the xref).
-        for &(num, image) in &image_objects {
-            match image {
+        // Image XObject streams (deduplicated across the document). RGBA images
+        // allocate a single `/SMask` object; ICC profiles are deduplicated into
+        // shared `/ICCBased` streams.
+        struct IccStreamEntry<'a> {
+            components: u8,
+            profile: &'a [u8],
+            obj_num: u32,
+        }
+        let mut icc_streams_by_hash: HashMap<u64, Vec<IccStreamEntry<'_>>> = HashMap::new();
+        for &(handle, num) in &used_doc_images {
+            let stored = &self.images[handle.0 as usize];
+            validate_stored_image(&stored.image, &stored.options)?;
+            let interpolate = stored.options.interpolate;
+
+            // Resolve `/ColorSpace` for the main image: either `/ICCBased` (with
+            // deduplicated ICC profile stream) or the matching device space.
+            let components = stored.image.color_components().expect("validated above");
+            let color_space = if let Some(profile) = stored.options.icc_profile.as_deref() {
+                let hash = fnv1a64_icc(components, profile);
+                let icc_num = if let Some(existing) =
+                    icc_streams_by_hash.get(&hash).and_then(|bucket| {
+                        bucket
+                            .iter()
+                            .find(|e| e.components == components && e.profile == profile)
+                            .map(|e| e.obj_num)
+                    }) {
+                    existing
+                } else {
+                    let id = obj_num;
+                    obj_num += 1;
+                    let mut icc_dict = PdfDict::new();
+                    icc_dict.insert(PdfName::new("N"), PdfObject::Integer(i64::from(components)));
+                    icc_dict.insert(
+                        PdfName::new("Alternate"),
+                        PdfObject::Name(PdfName::new(device_color_space_name(components))),
+                    );
+                    icc_dict.insert(
+                        PdfName::new("Filter"),
+                        PdfObject::Name(PdfName::new("FlateDecode")),
+                    );
+                    streams.push((id, icc_dict, Cow::Owned(flate_compress(profile)?)));
+                    icc_streams_by_hash
+                        .entry(hash)
+                        .or_default()
+                        .push(IccStreamEntry {
+                            components,
+                            profile,
+                            obj_num: id,
+                        });
+                    id
+                };
+                PdfObject::Array(vec![
+                    PdfObject::Name(PdfName::new("ICCBased")),
+                    PdfObject::Ref(ObjectId(icc_num, 0)),
+                ])
+            } else {
+                PdfObject::Name(PdfName::new(device_color_space_name(components)))
+            };
+
+            match &stored.image {
                 ImageData::Jpeg {
                     data,
                     width,
                     height,
-                    components,
+                    ..
                 } => {
-                    let color_space = match components {
-                        1 => "DeviceGray",
-                        3 => "DeviceRGB",
-                        _ => {
-                            return Err(zpdf_core::Error::Io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "JPEG must have 1 or 3 components",
-                            )))
-                        }
-                    };
-                    let mut dict = image_xobject_dict(*width, *height, color_space);
+                    let mut dict = image_xobject_dict(*width, *height, color_space, 8, interpolate);
                     dict.insert(
                         PdfName::new("Filter"),
                         PdfObject::Name(PdfName::new("DCTDecode")),
@@ -2298,16 +2767,7 @@ impl DocumentBuilder {
                     height,
                     pixels,
                 } => {
-                    let expected = (*width as usize)
-                        .checked_mul(*height as usize)
-                        .and_then(|n| n.checked_mul(3));
-                    if expected != Some(pixels.len()) {
-                        return Err(zpdf_core::Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "RGB buffer size does not match dimensions",
-                        )));
-                    }
-                    let mut dict = image_xobject_dict(*width, *height, "DeviceRGB");
+                    let mut dict = image_xobject_dict(*width, *height, color_space, 8, interpolate);
                     dict.insert(
                         PdfName::new("Filter"),
                         PdfObject::Name(PdfName::new("FlateDecode")),
@@ -2319,15 +2779,6 @@ impl DocumentBuilder {
                     height,
                     pixels,
                 } => {
-                    let expected = (*width as usize)
-                        .checked_mul(*height as usize)
-                        .and_then(|n| n.checked_mul(4));
-                    if expected != Some(pixels.len()) {
-                        return Err(zpdf_core::Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "RGBA buffer size does not match dimensions",
-                        )));
-                    }
                     let mut rgb = Vec::with_capacity(pixels.len() / 4 * 3);
                     let mut alpha = Vec::with_capacity(pixels.len() / 4);
                     for chunk in pixels.as_chunks::<4>().0 {
@@ -2336,14 +2787,78 @@ impl DocumentBuilder {
                     }
                     let smask_num = obj_num;
                     obj_num += 1;
-                    let mut mask_dict = image_xobject_dict(*width, *height, "DeviceGray");
+                    let mut mask_dict = image_xobject_dict(
+                        *width,
+                        *height,
+                        PdfObject::Name(PdfName::new("DeviceGray")),
+                        8,
+                        interpolate,
+                    );
                     mask_dict.insert(
                         PdfName::new("Filter"),
                         PdfObject::Name(PdfName::new("FlateDecode")),
                     );
                     streams.push((smask_num, mask_dict, Cow::Owned(flate_compress(&alpha)?)));
 
-                    let mut dict = image_xobject_dict(*width, *height, "DeviceRGB");
+                    let mut dict = image_xobject_dict(*width, *height, color_space, 8, interpolate);
+                    dict.insert(
+                        PdfName::new("Filter"),
+                        PdfObject::Name(PdfName::new("FlateDecode")),
+                    );
+                    dict.insert(
+                        PdfName::new("SMask"),
+                        PdfObject::Ref(ObjectId(smask_num, 0)),
+                    );
+                    streams.push((num, dict, Cow::Owned(flate_compress(&rgb)?)));
+                }
+                ImageData::Rgb16 {
+                    width,
+                    height,
+                    pixels,
+                } => {
+                    let mut raw = Vec::with_capacity(pixels.len() * 2);
+                    for &sample in pixels {
+                        raw.extend_from_slice(&sample.to_be_bytes());
+                    }
+                    let mut dict =
+                        image_xobject_dict(*width, *height, color_space, 16, interpolate);
+                    dict.insert(
+                        PdfName::new("Filter"),
+                        PdfObject::Name(PdfName::new("FlateDecode")),
+                    );
+                    streams.push((num, dict, Cow::Owned(flate_compress(&raw)?)));
+                }
+                ImageData::Rgba16 {
+                    width,
+                    height,
+                    pixels,
+                } => {
+                    let pixel_count = pixels.len() / 4;
+                    let mut rgb = Vec::with_capacity(pixel_count * 6);
+                    let mut alpha = Vec::with_capacity(pixel_count * 2);
+                    for chunk in pixels.as_chunks::<4>().0 {
+                        rgb.extend_from_slice(&chunk[0].to_be_bytes());
+                        rgb.extend_from_slice(&chunk[1].to_be_bytes());
+                        rgb.extend_from_slice(&chunk[2].to_be_bytes());
+                        alpha.extend_from_slice(&chunk[3].to_be_bytes());
+                    }
+                    let smask_num = obj_num;
+                    obj_num += 1;
+                    let mut mask_dict = image_xobject_dict(
+                        *width,
+                        *height,
+                        PdfObject::Name(PdfName::new("DeviceGray")),
+                        16,
+                        interpolate,
+                    );
+                    mask_dict.insert(
+                        PdfName::new("Filter"),
+                        PdfObject::Name(PdfName::new("FlateDecode")),
+                    );
+                    streams.push((smask_num, mask_dict, Cow::Owned(flate_compress(&alpha)?)));
+
+                    let mut dict =
+                        image_xobject_dict(*width, *height, color_space, 16, interpolate);
                     dict.insert(
                         PdfName::new("Filter"),
                         PdfObject::Name(PdfName::new("FlateDecode")),
@@ -2463,7 +2978,8 @@ impl DocumentBuilder {
                 }
                 if !keep.is_empty() {
                     keep.insert(0);
-                    map.remapped_subset = crate::cff::subset_cff_remapped(&font.data, &keep);
+                    map.remapped_subset =
+                        crate::cff::subset_cff_remapped(&font.data, &keep, self.cff_subset_budget);
                     // An unchanged CFF2 has neither a CID charset nor a
                     // CIDToGIDMap to preserve a predefined CMap.
                     if map.remapped_subset.is_none()
@@ -2529,8 +3045,9 @@ impl DocumentBuilder {
     fn build_page_content(
         &self,
         page_state: &PageState,
-        image_counter: &mut usize,
         next_obj: &mut u32,
+        image_obj_by_handle: &mut HashMap<ImageHandle, u32>,
+        used_doc_images: &mut Vec<(ImageHandle, u32)>,
         composite_glyph_maps: &HashMap<u32, PreparedCompositeFont>,
     ) -> Result<(
         Vec<u8>,
@@ -2544,7 +3061,7 @@ impl DocumentBuilder {
         let mut image_refs = Vec::new();
         let mut ext_gstates = Vec::new();
         let mut used_fonts = HashMap::new();
-        let mut used_images = HashMap::new();
+        let mut used_images: HashMap<ImageHandle, usize> = HashMap::new();
         let mut used_ext_gstates = HashMap::new();
         // Per-page marked-content identifiers for tagged items, assigned in
         // item order (0, 1, 2, …). The /StructTreeRoot's /ParentTree maps each
@@ -2661,7 +3178,7 @@ impl DocumentBuilder {
                     }
                 }
                 PageItem::Image {
-                    image: _,
+                    handle,
                     x,
                     y,
                     width,
@@ -2671,16 +3188,28 @@ impl DocumentBuilder {
                     // End text mode
                     ops.extend_from_slice(b"ET\n");
 
-                    // Get or create image object
-                    let image_key = *image_counter;
-                    *image_counter += 1;
+                    // Allocate one indirect XObject per distinct ImageHandle
+                    // across the document, and one `/ImN` resource name per
+                    // distinct ImageHandle on this page.
+                    let img_obj = match image_obj_by_handle.entry(*handle) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let id = *next_obj;
+                            *next_obj += 1;
+                            entry.insert(id);
+                            used_doc_images.push((*handle, id));
+                            id
+                        }
+                    };
+                    let im_idx = if let Some(&idx) = used_images.get(handle) {
+                        idx
+                    } else {
+                        let idx = used_images.len() + 1;
+                        used_images.insert(*handle, idx);
+                        image_refs.push(img_obj);
+                        idx
+                    };
 
-                    let img_ref = *next_obj;
-                    *next_obj += 1;
-                    used_images.insert(image_key, img_ref);
-                    image_refs.push(img_ref);
-
-                    // Emit image ops (use placeholder; actual image objects added externally)
                     ops.extend_from_slice(b"q\n");
                     if let Some(spec) = tag {
                         let mcid = next_mcid;
@@ -2691,7 +3220,7 @@ impl DocumentBuilder {
                     ops.extend_from_slice(
                         format!("{} 0 0 {} {} {} cm\n", width, height, x, y).as_bytes(),
                     );
-                    ops.extend_from_slice(format!("/Im{} Do\n", used_images.len()).as_bytes());
+                    ops.extend_from_slice(format!("/Im{} Do\n", im_idx).as_bytes());
                     if tag.is_some() {
                         ops.extend_from_slice(b"EMC\n");
                     }
@@ -3093,7 +3622,167 @@ fn composite_cid(face: &ttf_parser::Face<'_>, gid: u16) -> u16 {
         .unwrap_or(gid)
 }
 
-fn image_xobject_dict(width: u32, height: u32, color_space: &str) -> PdfDict {
+fn validate_image_rect(x: f64, y: f64, width: f64, height: f64) -> Result<()> {
+    if ![x, y, width, height].iter().all(|v| v.is_finite()) || width <= 0.0 || height <= 0.0 {
+        return Err(zpdf_core::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "image coordinates must be finite and width/height must be positive",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_stored_image(image: &ImageData, options: &ImageOptions) -> Result<()> {
+    let invalid = |msg: &str| {
+        zpdf_core::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+    };
+    match image {
+        ImageData::Jpeg {
+            data,
+            width,
+            height,
+            components,
+        } => {
+            if *width == 0 || *height == 0 {
+                return Err(invalid("image dimensions must be non-zero"));
+            }
+            if data.is_empty() {
+                return Err(invalid("JPEG image data must not be empty"));
+            }
+            if !matches!(components, 1 | 3 | 4) {
+                return Err(invalid("JPEG must have 1, 3, or 4 components"));
+            }
+        }
+        ImageData::Rgb8 {
+            width,
+            height,
+            pixels,
+        } => {
+            if *width == 0 || *height == 0 {
+                return Err(invalid("image dimensions must be non-zero"));
+            }
+            let expected = (*width as usize)
+                .checked_mul(*height as usize)
+                .and_then(|n| n.checked_mul(3));
+            if expected != Some(pixels.len()) {
+                return Err(invalid("RGB buffer size does not match dimensions"));
+            }
+        }
+        ImageData::Rgba8 {
+            width,
+            height,
+            pixels,
+        } => {
+            if *width == 0 || *height == 0 {
+                return Err(invalid("image dimensions must be non-zero"));
+            }
+            let expected = (*width as usize)
+                .checked_mul(*height as usize)
+                .and_then(|n| n.checked_mul(4));
+            if expected != Some(pixels.len()) {
+                return Err(invalid("RGBA buffer size does not match dimensions"));
+            }
+        }
+        ImageData::Rgb16 {
+            width,
+            height,
+            pixels,
+        } => {
+            if *width == 0 || *height == 0 {
+                return Err(invalid("image dimensions must be non-zero"));
+            }
+            let expected = (*width as usize)
+                .checked_mul(*height as usize)
+                .and_then(|n| n.checked_mul(3));
+            if expected != Some(pixels.len()) {
+                return Err(invalid("16-bit RGB buffer size does not match dimensions"));
+            }
+        }
+        ImageData::Rgba16 {
+            width,
+            height,
+            pixels,
+        } => {
+            if *width == 0 || *height == 0 {
+                return Err(invalid("image dimensions must be non-zero"));
+            }
+            let expected = (*width as usize)
+                .checked_mul(*height as usize)
+                .and_then(|n| n.checked_mul(4));
+            if expected != Some(pixels.len()) {
+                return Err(invalid("16-bit RGBA buffer size does not match dimensions"));
+            }
+        }
+    }
+
+    if let Some(profile) = options.icc_profile.as_deref() {
+        let components = image.color_components().expect("validated above");
+        validate_icc_profile(profile, components)?;
+    }
+
+    Ok(())
+}
+
+/// Validate an ICC profile header (ICC.1 §7.2) and verify its data color space
+/// signature matches the image's channel count (`N = 1, 3, 4`).
+fn validate_icc_profile(profile: &[u8], expected_components: u8) -> Result<()> {
+    let invalid = |msg: &str| {
+        zpdf_core::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+    };
+    if profile.len() < 128 {
+        return Err(invalid("ICC profile must be at least 128 bytes"));
+    }
+    let declared_size =
+        u32::from_be_bytes([profile[0], profile[1], profile[2], profile[3]]) as usize;
+    if declared_size < 128 || declared_size > profile.len() {
+        return Err(invalid(
+            "ICC profile header size does not match buffer length",
+        ));
+    }
+    if &profile[36..40] != b"acsp" {
+        return Err(invalid("ICC profile missing 'acsp' header signature"));
+    }
+    let expected_sig: &[u8; 4] = match expected_components {
+        1 => b"GRAY",
+        3 => b"RGB ",
+        4 => b"CMYK",
+        _ => return Err(invalid("unsupported ICC color component count")),
+    };
+    if &profile[16..20] != expected_sig {
+        return Err(invalid(
+            "ICC profile color space does not match image channel count",
+        ));
+    }
+    Ok(())
+}
+
+fn device_color_space_name(components: u8) -> &'static str {
+    match components {
+        1 => "DeviceGray",
+        3 => "DeviceRGB",
+        4 => "DeviceCMYK",
+        _ => unreachable!("validated component count"),
+    }
+}
+
+fn fnv1a64_icc(components: u8, profile: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= u64::from(components);
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in profile {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn image_xobject_dict(
+    width: u32,
+    height: u32,
+    color_space: PdfObject,
+    bits_per_component: u8,
+    interpolate: bool,
+) -> PdfDict {
     let mut dict = PdfDict::new();
     dict.insert(
         PdfName::new("Type"),
@@ -3105,11 +3794,14 @@ fn image_xobject_dict(width: u32, height: u32, color_space: &str) -> PdfDict {
     );
     dict.insert(PdfName::new("Width"), PdfObject::Integer(width as i64));
     dict.insert(PdfName::new("Height"), PdfObject::Integer(height as i64));
+    dict.insert(PdfName::new("ColorSpace"), color_space);
     dict.insert(
-        PdfName::new("ColorSpace"),
-        PdfObject::Name(PdfName::new(color_space)),
+        PdfName::new("BitsPerComponent"),
+        PdfObject::Integer(i64::from(bits_per_component)),
     );
-    dict.insert(PdfName::new("BitsPerComponent"), PdfObject::Integer(8));
+    if interpolate {
+        dict.insert(PdfName::new("Interpolate"), PdfObject::Bool(true));
+    }
     dict
 }
 

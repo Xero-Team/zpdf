@@ -8,20 +8,33 @@ use subsetter::GlyphRemapper;
 
 // Subsetter retains decompiled instructions for all selected glyphs at once.
 // Bound their cumulative Type 2 source bytes, counting each call separately.
-pub(super) const MAX_EXPANDED_BYTES: usize = 1024 * 1024;
+// 8 MiB comfortably accommodates large CJK documents (>20,000 distinct CFF1
+// glyphs from fonts such as NotoSansCJK) while still capping adversarial
+// subroutine bombs. Callers can adjust the budget via
+// `DocumentBuilder::with_cff_subset_budget`.
+pub(crate) const DEFAULT_MAX_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
+
+// Minimum metadata scan budget so small explicit charstring expansion budgets
+// (e.g. unit tests or tight caller caps) still parse standard CFF DICTs.
+const MIN_METADATA_BUDGET: usize = 1024 * 1024;
 
 pub(super) fn subset_cff1(
     font: &[u8],
     remapper: &GlyphRemapper,
     mut remaining: usize,
 ) -> Option<Vec<u8>> {
+    if remaining == 0 {
+        return None;
+    }
     let (offset, len) = find_cff_table(font)?;
     let cff = font.get(offset..offset.checked_add(len)?)?;
     let top_index = skip_cff_index(cff, usize::from(*cff.get(2)?))?;
     let strings = skip_cff_index(cff, top_index)?;
     let global_index = skip_cff_index(cff, strings)?;
-    // Bound repeated metadata scans, including shared FD data and FDSelect lookups.
-    let mut metadata = MAX_EXPANDED_BYTES;
+    // Bound repeated metadata scans, including shared FD data and FDSelect
+    // lookups, scaling with the caller's configured expansion budget so large
+    // CID-keyed CJK subsets are not capped at an unrelated fixed ceiling.
+    let mut metadata = remaining.max(MIN_METADATA_BUDGET);
     let top = Dict::parse(cff_index_entry(cff, top_index, 0)?, &mut metadata)?;
     let global = subrs(cff, global_index, &mut metadata)?;
     let chars = top.char_strings?;
@@ -374,6 +387,106 @@ mod tests {
         assert_eq!(
             CharString::default().walk(&glyph, &global, &[], &mut budget, 1),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn default_budget_exceeds_one_mib_for_large_cff1_expansion() {
+        // Build a synthetic CFF1 font whose single glyph expands to >1 MiB via
+        // nested global subroutines (depth 4: 8^4 = 4,096 leaves × ~260 B
+        // ≈ 1.07 MiB), well above the old 1 MiB ceiling yet within the 8 MiB
+        // default budget.
+        fn index(out: &mut Vec<u8>, entries: &[&[u8]]) {
+            out.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+            if entries.is_empty() {
+                return;
+            }
+            let total: usize = entries.iter().map(|e| e.len()).sum();
+            let off_size: u8 = if total < 0xff { 1 } else { 2 };
+            out.push(off_size);
+            let mut end = 1usize;
+            let push_off = |out: &mut Vec<u8>, val: usize| {
+                if off_size == 1 {
+                    out.push(val as u8);
+                } else {
+                    out.extend_from_slice(&(val as u16).to_be_bytes());
+                }
+            };
+            push_off(out, end);
+            for entry in entries {
+                end += entry.len();
+                push_off(out, end);
+            }
+            for entry in entries {
+                out.extend_from_slice(entry);
+            }
+        }
+        fn push_int(out: &mut Vec<u8>, val: i32) {
+            if (-107..=107).contains(&val) {
+                out.push((val + 139) as u8);
+            } else {
+                out.push(28);
+                out.extend_from_slice(&(val as i16).to_be_bytes());
+            }
+        }
+        // Global subr 0 (leaf): 256-byte return body (84 × (0 0 rlineto) + return)
+        let mut leaf = Vec::new();
+        for _ in 0..84 {
+            leaf.extend_from_slice(&[139, 139, 5]); // 0 0 rlineto
+        }
+        leaf.push(11); // return (253 bytes)
+                       // Global subr 1: calls subr 0 (biased -107) 16 times -> ~4,080 B
+        let mut lvl1 = Vec::new();
+        for _ in 0..16 {
+            push_int(&mut lvl1, -107);
+            lvl1.push(29); // callgsubr
+        }
+        lvl1.push(11);
+        // Global subr 2: calls subr 1 (biased -106) 16 times -> ~65,300 B
+        let mut lvl2 = Vec::new();
+        for _ in 0..16 {
+            push_int(&mut lvl2, -106);
+            lvl2.push(29);
+        }
+        lvl2.push(11);
+        // Global subr 3: calls subr 2 (biased -105) 18 times -> ~1,175,000 B (>1 MiB)
+        let mut lvl3 = Vec::new();
+        for _ in 0..18 {
+            push_int(&mut lvl3, -105);
+            lvl3.push(29);
+        }
+        lvl3.push(11);
+
+        let mut cff = vec![1, 0, 4, 1];
+        index(&mut cff, &[b"BigCJK"]);
+        // Top DICT with 3-byte placeholder for CharStrings offset (28 hi lo 17).
+        let top_dict_start = cff.len() + 5;
+        index(&mut cff, &[&[28, 0, 0, 17]]);
+        index(&mut cff, &[]); // String INDEX
+        index(&mut cff, &[&leaf, &lvl1, &lvl2, &lvl3]); // Global Subrs
+        let charstrings_off = cff.len() as u16;
+        cff[top_dict_start + 1..top_dict_start + 3].copy_from_slice(&charstrings_off.to_be_bytes());
+        // Glyph 1: rmoveto(0,0), callgsubr(3 -> -104), endchar.
+        let glyph1 = [139, 139, 21, 35, 29, 14];
+        index(&mut cff, &[&[14], &glyph1]);
+
+        let base = include_bytes!("../../../zpdf-font/tests/fixtures/coverage-cid.otf");
+        let font = crate::subset::rebuild_sfnt(base, &[(*b"CFF ", cff)], false).unwrap();
+
+        let mut remapper = GlyphRemapper::new();
+        remapper.remap(1);
+
+        assert!(
+            subset_cff1(&font, &remapper, 0).is_none(),
+            "zero budget must disable dense CFF1 subsetting"
+        );
+        assert!(
+            subset_cff1(&font, &remapper, 1024 * 1024).is_none(),
+            "old 1 MiB ceiling must reject >1 MiB expansion"
+        );
+        assert!(
+            subset_cff1(&font, &remapper, DEFAULT_MAX_EXPANDED_BYTES).is_some(),
+            "raised 8 MiB default budget must allow >1 MiB CFF1 expansion"
         );
     }
 }

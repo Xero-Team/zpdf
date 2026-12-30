@@ -27,60 +27,100 @@
 //! - Objects orphaned by an edit (e.g. deleted pages) are left in place, not
 //!   added to the free list — harmless for incremental updates.
 
+#[cfg(feature = "rewrite")]
 use std::collections::BTreeMap;
-use std::io::{self, BufWriter, Seek, Write};
+#[cfg(any(feature = "rewrite", feature = "encrypt"))]
+use std::io;
+#[cfg(feature = "rewrite")]
+use std::io::{BufWriter, Seek, Write};
+#[cfg(feature = "rewrite")]
 use std::sync::Arc;
+#[cfg(feature = "rewrite")]
 use zpdf_core::{ObjectId, PdfDict, PdfName, PdfObject, Result};
+#[cfg(feature = "rewrite")]
 use zpdf_document::{InkAnnotDict, PdfDocument};
 
 mod serialize;
+#[cfg(feature = "rewrite")]
 use serialize::{serialize_dict, write_object, write_stream};
 
+#[cfg(feature = "rewrite")]
 pub mod annotate;
+#[cfg(feature = "rewrite")]
 mod annotation_edits;
+#[cfg(feature = "rewrite")]
 mod bounded;
 pub mod builder;
 mod cff;
+#[cfg(feature = "rewrite")]
 mod contents;
+#[cfg(feature = "rewrite")]
 pub mod copier;
+#[cfg(feature = "encrypt")]
 pub mod encrypt;
+#[cfg(feature = "rewrite")]
 mod extract_forms;
+#[cfg(feature = "rewrite")]
 pub mod forms;
+#[cfg(feature = "rewrite")]
 pub mod linearize;
+#[cfg(feature = "rewrite")]
 pub mod merge;
+#[cfg(feature = "rewrite")]
 pub mod metadata;
+#[cfg(feature = "rewrite")]
 pub mod pages;
+#[cfg(feature = "rewrite")]
 mod pdfa_convert;
+#[cfg(feature = "rewrite")]
 pub mod redact;
+#[cfg(feature = "rewrite")]
 pub mod rewrite;
+#[cfg(feature = "sign")]
 pub mod sign;
+#[cfg(feature = "rewrite")]
 pub mod stamp;
 pub mod subset;
+#[cfg(feature = "rewrite")]
 mod tag;
 mod tounicode;
+#[cfg(feature = "rewrite")]
 mod unicode_text;
 
+#[cfg(feature = "rewrite")]
 pub use annotate::{AnnotationSpec, MarkupKind};
 pub use builder::{
     classify_font_program, BlendMode, CidEncoding, DocumentBuilder, DocumentMetadata,
-    EmbeddedFontHandle, FontProgram, ImageData, PageHandle, PathPaintOptions, PathSegment,
-    PathStyle, PredefinedOrdering, ShapedTextOptions, TagSpec, TextDirection,
+    EmbeddedFontHandle, FontProgram, ImageData, ImageHandle, ImageOptions, PageHandle,
+    PathPaintOptions, PathSegment, PathStyle, PredefinedOrdering, ShapedTextOptions, StructRole,
+    TagSpec, TextDirection, DEFAULT_CFF_SUBSET_BUDGET,
 };
+#[cfg(feature = "rewrite")]
 pub use copier::{copy_object_graph, ObjectIdMap};
+#[cfg(feature = "encrypt")]
 pub use encrypt::{EncryptionAlgorithm, EncryptionConfig, Permissions};
+#[cfg(feature = "rewrite")]
 pub use forms::FormFiller;
+#[cfg(feature = "rewrite")]
 pub use linearize::linearize_pdf;
+#[cfg(feature = "rewrite")]
 pub use merge::extract_pages;
+#[cfg(feature = "rewrite")]
 pub use metadata::InfoUpdate;
+#[cfg(feature = "rewrite")]
 pub use redact::{redact_pdf, RedactOptions};
+#[cfg(feature = "rewrite")]
 pub use rewrite::{rewrite_pdf, PdfaConvertConfig, PdfaProfile, RewriteOptions};
 #[cfg(feature = "timestamp")]
 pub use sign::UreqTimestampRequester;
+#[cfg(feature = "sign")]
 pub use sign::{AppearanceSpec, SignatureOptions, SigningKey, SubFilter, TimestampRequester};
+#[cfg(feature = "rewrite")]
 pub use stamp::{jpeg_dimensions, StampImage, StampItem};
 
 /// An object queued for the incremental update, kept unserialized so later
 /// edits can still read/replace it ("last write wins").
+#[cfg(feature = "rewrite")]
 enum PendingObject {
     Object(PdfObject),
     /// Stream dict + (possibly already compressed) data.
@@ -88,11 +128,13 @@ enum PendingObject {
     /// A pre-serialized object body, emitted verbatim between `N G obj` and
     /// `endobj`. Used by the signer, whose `/ByteRange` and `/Contents`
     /// placeholders must land in the file at exactly known widths.
+    #[cfg_attr(not(feature = "sign"), allow(dead_code))]
     Raw(Arc<[u8]>),
 }
 
 /// The cross-reference flavor of the original file, which the update must
 /// match (ISO 32000-1 §7.5.8): classic `xref` table or cross-reference stream.
+#[cfg(feature = "rewrite")]
 enum XrefKind {
     Table,
     Stream,
@@ -100,6 +142,7 @@ enum XrefKind {
 
 /// An incremental PDF writer. Accumulates new and modified objects and writes
 /// them as an incremental update appended to the original file.
+#[cfg(feature = "rewrite")]
 pub struct IncrementalWriter {
     /// The parsed original document (its raw bytes are copied verbatim to the
     /// output; its object store backs [`Self::resolve_current`]).
@@ -124,6 +167,7 @@ pub struct IncrementalWriter {
     page_order: Vec<usize>,
 }
 
+#[cfg(feature = "rewrite")]
 impl IncrementalWriter {
     /// Create a new incremental writer from the original PDF bytes. Parses the
     /// document once; all subsequent edits resolve objects through it.
@@ -292,6 +336,7 @@ impl IncrementalWriter {
     /// Add an object whose body is already serialized (emitted verbatim
     /// between `obj`/`endobj`). The signer uses this for the signature dict,
     /// whose placeholder byte offsets must be exactly predictable.
+    #[cfg(feature = "sign")]
     pub(crate) fn try_add_raw_object(&mut self, body: &[u8]) -> Result<(u32, u32)> {
         self.ensure_object_capacity(1)?;
         let num = self.next_obj_num;
@@ -1020,11 +1065,13 @@ impl IncrementalWriter {
 
 /// Wrapper that tracks the current byte offset of an underlying `Write` without
 /// issuing `Seek::stream_position` calls (which would flush a `BufWriter`).
+#[cfg(feature = "rewrite")]
 struct CountingWriter<W> {
     inner: W,
     pos: u64,
 }
 
+#[cfg(feature = "rewrite")]
 impl<W> CountingWriter<W> {
     fn new(inner: W, start_pos: u64) -> Self {
         Self {
@@ -1038,6 +1085,7 @@ impl<W> CountingWriter<W> {
     }
 }
 
+#[cfg(feature = "rewrite")]
 impl<W: Write> Write for CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(buf)?;
@@ -1063,6 +1111,7 @@ impl<W: Write> Write for CountingWriter<W> {
 }
 
 /// Group xref entries into runs of contiguous object numbers (subsections).
+#[cfg(feature = "rewrite")]
 fn contiguous_runs(entries: &[(u32, u16, u64)]) -> Vec<&[(u32, u16, u64)]> {
     let mut runs = Vec::new();
     let mut start = 0;
@@ -1076,6 +1125,7 @@ fn contiguous_runs(entries: &[(u32, u16, u64)]) -> Vec<&[(u32, u16, u64)]> {
 }
 
 /// FlateDecode (zlib) compression for new streams.
+#[cfg(feature = "rewrite")]
 fn flate_compress(raw: &[u8]) -> Vec<u8> {
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
@@ -1088,15 +1138,18 @@ fn flate_compress(raw: &[u8]) -> Vec<u8> {
         .expect("Vec-backed zlib finalization cannot fail")
 }
 
+#[cfg(any(feature = "rewrite", feature = "encrypt"))]
 pub(crate) fn invalid_data(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+#[cfg(feature = "rewrite")]
 pub(crate) fn unsupported(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, msg.to_string())
 }
 
 /// Find the `startxref` offset in a PDF file by scanning backward from the end.
+#[cfg(feature = "rewrite")]
 fn find_startxref(data: &[u8]) -> Option<u64> {
     const MARKER: &[u8] = b"startxref";
     // Search the whole file, matching the parser. Although conforming writers
@@ -1125,6 +1178,7 @@ fn find_startxref(data: &[u8]) -> Option<u64> {
 /// Classic `xref` table vs. cross-reference stream, sniffed at the original
 /// startxref target. Anything that does not begin with the `xref` keyword is
 /// an indirect object holding an xref stream.
+#[cfg(feature = "rewrite")]
 fn detect_xref_kind(data: &[u8], pos: u64) -> XrefKind {
     let start = usize::try_from(pos).unwrap_or(data.len()).min(data.len());
     let slice = &data[start..];
@@ -1140,10 +1194,10 @@ fn detect_xref_kind(data: &[u8], pos: u64) -> XrefKind {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rewrite", feature = "encrypt"))]
 mod object_stream_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rewrite"))]
 mod tests {
     use super::*;
     use std::io::Cursor;

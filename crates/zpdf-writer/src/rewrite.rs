@@ -23,6 +23,7 @@ use std::io;
 use zpdf_core::{ObjectId, PdfDict, PdfName, PdfObject, PdfStream, Result};
 use zpdf_parser::PdfFile;
 
+#[cfg(feature = "encrypt")]
 use crate::encrypt::{EncryptionConfig, Encryptor};
 use crate::serialize::{write_object, write_stream};
 use crate::{flate_compress, invalid_data};
@@ -73,6 +74,7 @@ pub struct RewriteOptions {
     pub compress_uncompressed: bool,
     /// Encrypt the output (Standard security handler). The source is written
     /// decrypted-then-re-encrypted, so this also re-keys an encrypted input.
+    #[cfg(feature = "encrypt")]
     pub encrypt: Option<EncryptionConfig>,
     /// Downsample FlateDecode RGB/Gray images whose longer side exceeds this
     /// many pixels (box filter, halved until within bounds). `None` keeps all
@@ -89,6 +91,7 @@ impl Default for RewriteOptions {
     fn default() -> Self {
         Self {
             compress_uncompressed: true,
+            #[cfg(feature = "encrypt")]
             encrypt: None,
             max_image_dimension: None,
             pdfa: None,
@@ -137,6 +140,7 @@ pub fn rewrite_pdf(source: &PdfFile, options: &RewriteOptions) -> Result<Vec<u8>
         },
         _ => derive_file_id(source),
     };
+    #[cfg(feature = "encrypt")]
     let encryptor = match &options.encrypt {
         Some(config) => Some(Encryptor::new(config, &id_first)?),
         None => None,
@@ -150,6 +154,7 @@ pub fn rewrite_pdf(source: &PdfFile, options: &RewriteOptions) -> Result<Vec<u8>
         None => crate::pdfa_convert::PdfaEdits::default(),
     };
     let pdfa_active = options.pdfa.is_some();
+    #[cfg(feature = "encrypt")]
     if pdfa_active && encryptor.is_some() {
         return Err(invalid_data(
             "--pdfa cannot be combined with --encrypt (PDF/A forbids encryption)",
@@ -179,6 +184,7 @@ pub fn rewrite_pdf(source: &PdfFile, options: &RewriteOptions) -> Result<Vec<u8>
                 }
             }
         }
+        #[cfg(feature = "encrypt")]
         if let Some(enc) = &encryptor {
             let new_id = ObjectId(new_num, 0);
             enc.try_encrypt_strings(&mut obj, new_id)?;
@@ -218,6 +224,7 @@ pub fn rewrite_pdf(source: &PdfFile, options: &RewriteOptions) -> Result<Vec<u8>
 
     // The /Encrypt dictionary itself is stored in the clear, after all
     // encrypted objects.
+    #[cfg(feature = "encrypt")]
     let encrypt_ref = match &encryptor {
         Some(enc) => {
             let num = (order.len() + 1) as u32;
@@ -233,6 +240,8 @@ pub fn rewrite_pdf(source: &PdfFile, options: &RewriteOptions) -> Result<Vec<u8>
         }
         None => None,
     };
+    #[cfg(not(feature = "encrypt"))]
+    let encrypt_ref: Option<ObjectId> = None;
 
     // Xref table + trailer.
     let xref_pos = out.len();
@@ -301,6 +310,7 @@ fn derive_file_id(source: &PdfFile) -> Vec<u8> {
 
 /// The (dict, data) a stream would serialize as under the compression option,
 /// without writing it. Mirrors [`emit`]'s stream arm.
+#[cfg(feature = "encrypt")]
 fn prepared_stream_parts(stream: &PdfStream, compress: bool) -> (PdfDict, Vec<u8>) {
     let has_filter = stream.dict.get("Filter").is_some();
     if compress && !has_filter && stream.data.len() >= 64 {

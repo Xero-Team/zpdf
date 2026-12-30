@@ -181,9 +181,9 @@
     `OSError("memory monitor unavailable: ...")` so slow `ps` on macOS never
     masquerades as a renderer timeout.
 
-### Writer (`zpdf-writer`)
+### Writer (`zpdf-writer`, `zpdf-core`)
 
-- **Audit performance fixes (#249):**
+- **Audit performance fixes (`zpdf-writer`, #249):**
   - Buffer `IncrementalWriter::write` through a byte-counting `BufWriter`
     (reading `stream_position()` once instead of flushing per object) and emit
     contiguous ordinary byte runs in `serialize_name` and literal string
@@ -195,6 +195,44 @@
   - Borrow `&ImageData` and use `Cow<'_, [u8]>` stream payloads in
     `DocumentBuilder::build` so raw pixel buffers and JPEG streams are no
     longer cloned during PDF serialization.
+- **Production export parity improvements (`zpdf-writer`, #255):**
+  - **Spec-compliant `/Resources` on resource-less pages:** `DocumentBuilder`
+    now always emits `/Resources << >>` on every page dictionary (ISO 32000-1
+    §7.7.3.3 Table 30), including blank and opaque path-only pages.
+  - **Image XObject deduplication and shared handles:** Added reusable
+    `ImageHandle`, `DocumentBuilder::embed_image`,
+    `DocumentBuilder::embed_image_with_options`,
+    `DocumentBuilder::add_image_handle`, and
+    `DocumentBuilder::add_tagged_image_handle`, plus content-hash + equality
+    deduplication across both `add_image` and `embed_image` so repeated images
+    (within a page or across pages) share a single image XObject (and single
+    `/SMask` for RGBA) without cloning pixel buffers.
+  - **Image fidelity options (`/Interpolate`, `/ICCBased`, 16-bit images):**
+    Added `ImageOptions` (`interpolate: bool`, `icc_profile: Option<Vec<u8>>`),
+    `add_image_with_options`, `add_tagged_image_with_options`,
+    `ImageData::Rgb16`, `ImageData::Rgba16`, `ImageData::from_rgb16_be`,
+    `ImageData::from_rgba16_be`, and 4-component CMYK JPEG support. Opt-in
+    `/Interpolate true` applies to both the main image and `/SMask`; ICC
+    profiles are validated against header signature and channel count (`N` =
+    1/3/4), deduplicated across images, and emitted as
+    `/ColorSpace [/ICCBased ...]`; 16-bit images emit `/BitsPerComponent 16`
+    big-endian streams (with 16-bit `/DeviceGray` `/SMask` for `Rgba16`).
+  - **Image placement input validation:** `add_image`, `add_image_handle`,
+    `add_image_with_options`, and their tagged variants now reject non-finite
+    coordinates or non-positive `width`/`height` without mutating builder state.
+  - **Large CJK CFF1 subsetting budget:** Raised the default CFF1 dense
+    subsetting preflight budget from 1 MiB to 8 MiB
+    (`DEFAULT_CFF_SUBSET_BUDGET`), scaled the metadata/FDSelect scan budget
+    with it, and exposed `DocumentBuilder::set_cff_subset_budget`,
+    `with_cff_subset_budget`, and `cff_subset_budget`.
+  - **Granular optional Cargo features:** Split `zpdf-writer` into opt-in
+    `rewrite`, `encrypt`, `sign`, and `timestamp` features (with
+    `default = ["rewrite", "encrypt", "sign"]` preserving 100% backward
+    compatibility) and moved `StructRole`, `escape_text`, and
+    `unicode_to_winansi` into `zpdf-core` (re-exported by `zpdf-document` and
+    `zpdf-writer`). Pure `DocumentBuilder` consumers using
+    `default-features = false` drop signing, encryption, parser, document,
+    content, and JPEG2000 transitive dependencies.
 
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
