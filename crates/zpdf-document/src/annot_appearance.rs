@@ -530,7 +530,11 @@ fn inset_convex_quad(c: [(f64, f64); 4], d: f64) -> [(f64, f64); 4] {
     let left_normal = |a: (f64, f64), b: (f64, f64)| {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let len = (dx * dx + dy * dy).sqrt();
-        (len > 0.0).then(|| (-dy / len, dx / len))
+        if len > 0.0 {
+            Some((-dy / len, dx / len))
+        } else {
+            None
+        }
     };
     let mut out = c;
     for i in 0..4 {
