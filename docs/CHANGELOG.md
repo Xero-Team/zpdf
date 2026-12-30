@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Parser & Security (`zpdf-parser`)
+
+- **Harden JBIG2 generic/refinement decoding against tiny-payload CPU DoS timeouts:**
+  - Bound scalar (non-MPS-run) `MqDecoder::decode()` calls by the reachable MQ
+    codestream length up to the first marker (`0xFF` followed by `> 0x8F`) and
+    cap synthetic post-EOF `0xFF00` byte-ins, while keeping O(1) uniform MPS
+    fast runs free so sparse 300-dpi pages still decode within milliseconds.
+  - Validate adaptive template (AT) pixel causality per ITU-T T.88 §6.2.5.4 and
+    §6.3.5.4 for standard generic region templates, arithmetic symbol
+    dictionaries, and refinement template-0 coding pixels (`GRATX1`/`GRATY1`).
+  - Accelerate generic refinement decoding (`decode_refinement`) with O(1)
+    out-of-bounds row skips, 64-pixel word-level bitwise TPGRON masks,
+    word-level uniform MPS fast runs, and clipped word-level page-reference
+    extraction (plus borrowing referred intermediate regions without cloning);
+    extend generic region uniform MPS fast runs to row tails and causal custom
+    AT white-row streaks, and guard Huffman text regions against truncated
+    `num_instances` EOF spins.
+
 ### Performance
 
 - **GPU rendering (`zpdf-render-wgpu`, #245):**
