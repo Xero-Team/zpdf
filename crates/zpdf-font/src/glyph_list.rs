@@ -16,8 +16,11 @@
 //! The curated table covers every glyph name in the Latin text encodings
 //! (StandardEncoding, WinAnsiEncoding, MacRomanEncoding, PDFDocEncoding), common
 //! typographic punctuation and ligatures, the full Latin-1 letter set, and the
-//! Greek alphabet plus a partial set of Symbol-font math glyphs. Less common
-//! Symbol/ZapfDingbats names fall through to `None` (or the `uniXXXX` rules).
+//! Greek alphabet plus a partial set of Symbol-font math glyphs. The complete
+//! Adobe ITC ZapfDingbats Glyph List (ZDGL, `a1`..`a206`) is exposed via
+//! [`zapf_dingbats_glyph_name_to_string`] and [`zapf_dingbats_glyph_name_to_char`]
+//! so ZapfDingbats fonts resolve all 201 dingbat names without colliding with
+//! custom `a<N>` glyph names in non-ZapfDingbats fonts (ISO 32000-1 §9.10.2).
 
 /// Glyph name -> Unicode string (usually 1 char; ligatures may be >1).
 pub fn glyph_name_to_string(name: &str) -> Option<String> {
@@ -128,6 +131,243 @@ pub fn glyph_name_to_char(name: &str) -> Option<char> {
         }
     }
     None
+}
+
+/// ZapfDingbats glyph name -> Unicode string using the complete Adobe ITC
+/// ZapfDingbats Glyph List (ZDGL, `a1`..`a206`), falling back to the standard
+/// Adobe Glyph List ([`glyph_name_to_string`]) for names such as `"space"` or
+/// `/Differences` overrides.
+pub fn zapf_dingbats_glyph_name_to_string(name: &str) -> Option<String> {
+    if let Some(ch) = lookup_zapf_dingbats_stripped(name) {
+        return Some(ch.to_string());
+    }
+    glyph_name_to_string(name)
+}
+
+/// ZapfDingbats glyph name -> first Unicode scalar using ZDGL (`a1`..`a206`),
+/// falling back to [`glyph_name_to_char`].
+pub fn zapf_dingbats_glyph_name_to_char(name: &str) -> Option<char> {
+    if let Some(ch) = lookup_zapf_dingbats_stripped(name) {
+        return Some(ch);
+    }
+    glyph_name_to_char(name)
+}
+
+fn lookup_zapf_dingbats_stripped(name: &str) -> Option<char> {
+    let base = name.split('.').next()?;
+    if base.is_empty() {
+        return None;
+    }
+    lookup_zapf_dingbats(base)
+}
+
+/// Complete Adobe ITC ZapfDingbats Glyph List (ZDGL, `zapfdingbats.txt`, 201
+/// entries covering `a1`..`a206`).
+fn lookup_zapf_dingbats(name: &str) -> Option<char> {
+    Some(match name {
+        "a1" => '\u{2701}',
+        "a2" => '\u{2702}',
+        "a3" => '\u{2704}',
+        "a4" => '\u{260E}',
+        "a5" => '\u{2706}',
+        "a6" => '\u{271D}',
+        "a7" => '\u{271E}',
+        "a8" => '\u{271F}',
+        "a9" => '\u{2720}',
+        "a10" => '\u{2721}',
+        "a11" => '\u{261B}',
+        "a12" => '\u{261E}',
+        "a13" => '\u{270C}',
+        "a14" => '\u{270D}',
+        "a15" => '\u{270E}',
+        "a16" => '\u{270F}',
+        "a17" => '\u{2711}',
+        "a18" => '\u{2712}',
+        "a19" => '\u{2713}',
+        "a20" => '\u{2714}',
+        "a21" => '\u{2715}',
+        "a22" => '\u{2716}',
+        "a23" => '\u{2717}',
+        "a24" => '\u{2718}',
+        "a25" => '\u{2719}',
+        "a26" => '\u{271A}',
+        "a27" => '\u{271B}',
+        "a28" => '\u{271C}',
+        "a29" => '\u{2722}',
+        "a30" => '\u{2723}',
+        "a31" => '\u{2724}',
+        "a32" => '\u{2725}',
+        "a33" => '\u{2726}',
+        "a34" => '\u{2727}',
+        "a35" => '\u{2605}',
+        "a36" => '\u{2729}',
+        "a37" => '\u{272A}',
+        "a38" => '\u{272B}',
+        "a39" => '\u{272C}',
+        "a40" => '\u{272D}',
+        "a41" => '\u{272E}',
+        "a42" => '\u{272F}',
+        "a43" => '\u{2730}',
+        "a44" => '\u{2731}',
+        "a45" => '\u{2732}',
+        "a46" => '\u{2733}',
+        "a47" => '\u{2734}',
+        "a48" => '\u{2735}',
+        "a49" => '\u{2736}',
+        "a50" => '\u{2737}',
+        "a51" => '\u{2738}',
+        "a52" => '\u{2739}',
+        "a53" => '\u{273A}',
+        "a54" => '\u{273B}',
+        "a55" => '\u{273C}',
+        "a56" => '\u{273D}',
+        "a57" => '\u{273E}',
+        "a58" => '\u{273F}',
+        "a59" => '\u{2740}',
+        "a60" => '\u{2741}',
+        "a61" => '\u{2742}',
+        "a62" => '\u{2743}',
+        "a63" => '\u{2744}',
+        "a64" => '\u{2745}',
+        "a65" => '\u{2746}',
+        "a66" => '\u{2747}',
+        "a67" => '\u{2748}',
+        "a68" => '\u{2749}',
+        "a69" => '\u{274A}',
+        "a70" => '\u{274B}',
+        "a71" => '\u{25CF}',
+        "a72" => '\u{274D}',
+        "a73" => '\u{25A0}',
+        "a74" => '\u{274F}',
+        "a75" => '\u{2751}',
+        "a76" => '\u{25B2}',
+        "a77" => '\u{25BC}',
+        "a78" => '\u{25C6}',
+        "a79" => '\u{2756}',
+        "a81" => '\u{25D7}',
+        "a82" => '\u{2758}',
+        "a83" => '\u{2759}',
+        "a84" => '\u{275A}',
+        "a85" => '\u{276F}',
+        "a86" => '\u{2771}',
+        "a87" => '\u{2772}',
+        "a88" => '\u{2773}',
+        "a89" => '\u{2768}',
+        "a90" => '\u{2769}',
+        "a91" => '\u{276C}',
+        "a92" => '\u{276D}',
+        "a93" => '\u{276A}',
+        "a94" => '\u{276B}',
+        "a95" => '\u{2774}',
+        "a96" => '\u{2775}',
+        "a97" => '\u{275B}',
+        "a98" => '\u{275C}',
+        "a99" => '\u{275D}',
+        "a100" => '\u{275E}',
+        "a101" => '\u{2761}',
+        "a102" => '\u{2762}',
+        "a103" => '\u{2763}',
+        "a104" => '\u{2764}',
+        "a105" => '\u{2710}',
+        "a106" => '\u{2765}',
+        "a107" => '\u{2766}',
+        "a108" => '\u{2767}',
+        "a109" => '\u{2660}',
+        "a110" => '\u{2665}',
+        "a111" => '\u{2666}',
+        "a112" => '\u{2663}',
+        "a117" => '\u{2709}',
+        "a118" => '\u{2708}',
+        "a119" => '\u{2707}',
+        "a120" => '\u{2460}',
+        "a121" => '\u{2461}',
+        "a122" => '\u{2462}',
+        "a123" => '\u{2463}',
+        "a124" => '\u{2464}',
+        "a125" => '\u{2465}',
+        "a126" => '\u{2466}',
+        "a127" => '\u{2467}',
+        "a128" => '\u{2468}',
+        "a129" => '\u{2469}',
+        "a130" => '\u{2776}',
+        "a131" => '\u{2777}',
+        "a132" => '\u{2778}',
+        "a133" => '\u{2779}',
+        "a134" => '\u{277A}',
+        "a135" => '\u{277B}',
+        "a136" => '\u{277C}',
+        "a137" => '\u{277D}',
+        "a138" => '\u{277E}',
+        "a139" => '\u{277F}',
+        "a140" => '\u{2780}',
+        "a141" => '\u{2781}',
+        "a142" => '\u{2782}',
+        "a143" => '\u{2783}',
+        "a144" => '\u{2784}',
+        "a145" => '\u{2785}',
+        "a146" => '\u{2786}',
+        "a147" => '\u{2787}',
+        "a148" => '\u{2788}',
+        "a149" => '\u{2789}',
+        "a150" => '\u{278A}',
+        "a151" => '\u{278B}',
+        "a152" => '\u{278C}',
+        "a153" => '\u{278D}',
+        "a154" => '\u{278E}',
+        "a155" => '\u{278F}',
+        "a156" => '\u{2790}',
+        "a157" => '\u{2791}',
+        "a158" => '\u{2792}',
+        "a159" => '\u{2793}',
+        "a160" => '\u{2794}',
+        "a161" => '\u{2192}',
+        "a162" => '\u{27A3}',
+        "a163" => '\u{2194}',
+        "a164" => '\u{2195}',
+        "a165" => '\u{2799}',
+        "a166" => '\u{279B}',
+        "a167" => '\u{279C}',
+        "a168" => '\u{279D}',
+        "a169" => '\u{279E}',
+        "a170" => '\u{279F}',
+        "a171" => '\u{27A0}',
+        "a172" => '\u{27A1}',
+        "a173" => '\u{27A2}',
+        "a174" => '\u{27A4}',
+        "a175" => '\u{27A5}',
+        "a176" => '\u{27A6}',
+        "a177" => '\u{27A7}',
+        "a178" => '\u{27A8}',
+        "a179" => '\u{27A9}',
+        "a180" => '\u{27AB}',
+        "a181" => '\u{27AD}',
+        "a182" => '\u{27AF}',
+        "a183" => '\u{27B2}',
+        "a184" => '\u{27B3}',
+        "a185" => '\u{27B5}',
+        "a186" => '\u{27B8}',
+        "a187" => '\u{27BA}',
+        "a188" => '\u{27BB}',
+        "a189" => '\u{27BC}',
+        "a190" => '\u{27BD}',
+        "a191" => '\u{27BE}',
+        "a192" => '\u{279A}',
+        "a193" => '\u{27AA}',
+        "a194" => '\u{27B6}',
+        "a195" => '\u{27B9}',
+        "a196" => '\u{2798}',
+        "a197" => '\u{27B4}',
+        "a198" => '\u{27B7}',
+        "a199" => '\u{27AC}',
+        "a200" => '\u{27AE}',
+        "a201" => '\u{27B1}',
+        "a202" => '\u{2703}',
+        "a203" => '\u{2750}',
+        "a204" => '\u{2752}',
+        "a205" => '\u{276E}',
+        "a206" => '\u{2770}',
+        _ => return None,
+    })
 }
 
 /// Returns true iff every byte is a digit 0-9 or an uppercase hex letter A-F.
@@ -613,5 +853,91 @@ mod tests {
         assert_eq!(glyph_name_to_char("fi"), Some('f')); // first scalar of ligature
         assert_eq!(glyph_name_to_char("uni4E2D"), Some('\u{4E2D}'));
         assert_eq!(glyph_name_to_char("bogus"), None);
+    }
+
+    #[test]
+    fn zapf_dingbats_glyph_list_is_complete_and_scoped() {
+        // Non-ZapfDingbats AGL lookup must not collide with ZDGL `a<N>` names.
+        assert_eq!(glyph_name_to_string("a19"), None);
+        assert_eq!(glyph_name_to_char("a19"), None);
+
+        // Issue #256 examples.
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_string("a19"),
+            Some("\u{2713}".to_string())
+        ); // ✓
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_string("a20"),
+            Some("\u{2714}".to_string())
+        ); // ✔
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_string("a21"),
+            Some("\u{2715}".to_string())
+        ); // ✕
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_string("a60"),
+            Some("\u{2741}".to_string())
+        ); // ❁
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_string("a61"),
+            Some("\u{2742}".to_string())
+        ); // ❂
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_string("a62"),
+            Some("\u{2743}".to_string())
+        ); // ❃
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_string("a120"),
+            Some("\u{2460}".to_string())
+        ); // ①
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_string("a123"),
+            Some("\u{2463}".to_string())
+        ); // ④
+
+        // Every built-in ZapfDingbats encoding entry resolves to a Unicode scalar.
+        for (code, name) in crate::encoding::ZAPF_DINGBATS_ENCODING.iter().enumerate() {
+            if let Some(name) = name {
+                assert!(
+                    zapf_dingbats_glyph_name_to_char(name).is_some(),
+                    "ZapfDingbats code {code:#x} ({name}) must map to Unicode"
+                );
+            }
+        }
+
+        // All 14 extra AFM ornamental bracket glyphs resolve too.
+        for (name, expected) in [
+            ("a89", '\u{2768}'),
+            ("a90", '\u{2769}'),
+            ("a93", '\u{276A}'),
+            ("a94", '\u{276B}'),
+            ("a91", '\u{276C}'),
+            ("a92", '\u{276D}'),
+            ("a205", '\u{276E}'),
+            ("a85", '\u{276F}'),
+            ("a206", '\u{2770}'),
+            ("a86", '\u{2771}'),
+            ("a87", '\u{2772}'),
+            ("a88", '\u{2773}'),
+            ("a95", '\u{2774}'),
+            ("a96", '\u{2775}'),
+        ] {
+            assert_eq!(zapf_dingbats_glyph_name_to_char(name), Some(expected));
+        }
+
+        // Period suffix stripping and AGL fallback ("space", "uniXXXX") still work.
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_char("a19.alt"),
+            Some('\u{2713}')
+        );
+        assert_eq!(zapf_dingbats_glyph_name_to_char("space"), Some(' '));
+        assert_eq!(
+            zapf_dingbats_glyph_name_to_char("uni2702"),
+            Some('\u{2702}')
+        );
+        // Gaps in ZDGL numbering (a80, a113..a116) remain unmapped.
+        for gap in ["a80", "a113", "a114", "a115", "a116"] {
+            assert_eq!(zapf_dingbats_glyph_name_to_char(gap), None);
+        }
     }
 }

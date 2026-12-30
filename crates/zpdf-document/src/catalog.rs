@@ -7,6 +7,50 @@ use zpdf_parser::PdfFile;
 
 use crate::page::{PdfPage, MAX_PAGE_COUNT, MAX_PAGE_TREE_DEPTH};
 
+/// Diagnostics collected while traversing or recovering the document's
+/// `/Pages` tree during [`crate::PdfDocument::open`].
+///
+/// When a PDF has a damaged `/Pages` tree (missing or corrupt `/Kids` entries,
+/// cycles, overly deep chains, or an unreachable `/Pages` root), zpdf recovers
+/// the surviving pages instead of failing to open. Callers can inspect these
+/// diagnostics via [`crate::PdfDocument::page_tree_diagnostics`] to detect
+/// dropped page nodes or shifted page indices rather than assuming the
+/// recovered page list matches the document's original numbering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PageTreeDiagnostics {
+    /// Advisory `/Count` declared on the root `/Pages` dictionary, when
+    /// present and non-negative.
+    pub declared_count: Option<usize>,
+    /// Number of usable pages recovered into the document's page list (matches
+    /// [`crate::PdfDocument::page_count`]).
+    pub recovered_count: usize,
+    /// Number of missing, null, corrupt, non-dictionary, cyclic, over-deep, or
+    /// non-reference `/Pages`/`/Page` nodes or `/Kids` entries skipped during
+    /// `/Pages` traversal.
+    pub skipped_page_nodes: usize,
+    /// `true` when the `/Pages` tree yielded no pages and zpdf fell back to a
+    /// whole-document scan for `/Type /Page` or page-shaped dictionaries.
+    pub used_fallback_scan: bool,
+    /// `true` when traversal stopped because the maximum page count limit was
+    /// reached.
+    pub truncated_at_limit: bool,
+}
+
+impl PageTreeDiagnostics {
+    /// Returns `true` when any `/Pages` tree anomaly occurred during open
+    /// (skipped/broken nodes, fallback scan, limit truncation, or a mismatch
+    /// between declared `/Count` and recovered pages).
+    pub fn has_issues(&self) -> bool {
+        self.skipped_page_nodes > 0
+            || self.used_fallback_scan
+            || self.truncated_at_limit
+            || self
+                .declared_count
+                .is_some_and(|declared| declared != self.recovered_count)
+    }
+}
+
 pub struct Catalog {
     pub pages_ref: ObjectId,
     pub page_count: usize,
@@ -14,6 +58,7 @@ pub struct Catalog {
     /// Reverse index page-object id → 0-based page index, for resolving a
     /// destination's target page reference to a page number. Built once at open.
     page_index: HashMap<ObjectId, usize>,
+    diagnostics: PageTreeDiagnostics,
 }
 
 impl Catalog {
@@ -21,10 +66,21 @@ impl Catalog {
         // /Count is advisory only; the guarded kid walk determines the real
         // page list (broken kids are skipped, cycles and over-deep chains pruned).
         let pages_ref = Self::resolve_pages_ref(file);
+        let mut diagnostics = PageTreeDiagnostics {
+            declared_count: pages_ref.and_then(|id| Self::declared_page_count(file, id)),
+            ..PageTreeDiagnostics::default()
+        };
         let mut page_refs = Vec::new();
         let mut visited = HashSet::new();
         if let Some(pages_ref) = pages_ref {
-            Self::collect_page_refs(file, pages_ref, &mut page_refs, &mut visited, 0)?;
+            Self::collect_page_refs(
+                file,
+                pages_ref,
+                &mut page_refs,
+                &mut visited,
+                0,
+                &mut diagnostics,
+            )?;
         }
 
         if page_refs.is_empty() {
@@ -33,10 +89,14 @@ impl Catalog {
                 // Only real orphan pages contradict an explicitly empty tree.
                 // A raw repair scan can mistake text inside /Title for an object.
                 page_refs = file.find_live_objects_matching_dict(MAX_PAGE_COUNT, is_page)?;
+                if !page_refs.is_empty() {
+                    diagnostics.used_fallback_scan = true;
+                }
             } else {
                 // A broken tree may still have pages missing from the xref, or
                 // pages whose /Type was itself damaged.
                 warn!("page tree unreachable via /Pages; scanning all objects for /Type /Page");
+                diagnostics.used_fallback_scan = true;
                 page_refs = file.find_resolved_objects_matching_dict(MAX_PAGE_COUNT, is_page)?;
                 if page_refs.is_empty() {
                     warn!("no /Type /Page objects; scanning for page-shaped dicts");
@@ -51,6 +111,8 @@ impl Catalog {
             }
         }
 
+        diagnostics.recovered_count = page_refs.len();
+
         // Reverse index for destination resolution. First occurrence wins, so a
         // page object reused in two slots (malformed) maps to its earliest index.
         let mut page_index = HashMap::with_capacity(page_refs.len());
@@ -63,7 +125,29 @@ impl Catalog {
             page_count: page_refs.len(),
             page_refs,
             page_index,
+            diagnostics,
         })
+    }
+
+    /// Diagnostics collected while walking or recovering the `/Pages` tree.
+    pub fn diagnostics(&self) -> PageTreeDiagnostics {
+        self.diagnostics
+    }
+
+    /// Read the advisory non-negative `/Count` from the root `/Pages` dict,
+    /// following a single indirect reference when needed.
+    fn declared_page_count(file: &PdfFile, pages_ref: ObjectId) -> Option<usize> {
+        let obj = file.resolve_shared(pages_ref).ok()?;
+        let dict = obj.as_dict().ok()?;
+        let count = match dict.get("Count")? {
+            PdfObject::Integer(n) => *n,
+            PdfObject::Ref(r) => match file.resolve(*r).ok()? {
+                PdfObject::Integer(n) => n,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        usize::try_from(count).ok()
     }
 
     /// The 0-based page index of a page object, or `None` when the reference is
@@ -141,27 +225,33 @@ impl Catalog {
         refs: &mut Vec<ObjectId>,
         visited: &mut HashSet<ObjectId>,
         depth: usize,
+        diagnostics: &mut PageTreeDiagnostics,
     ) -> Result<()> {
         if refs.len() >= MAX_PAGE_COUNT {
+            diagnostics.truncated_at_limit = true;
             return Ok(());
         }
         if depth > MAX_PAGE_TREE_DEPTH {
             warn!("page tree deeper than {MAX_PAGE_TREE_DEPTH} at {node_id}; pruning subtree");
+            diagnostics.skipped_page_nodes = diagnostics.skipped_page_nodes.saturating_add(1);
             return Ok(());
         }
         if !visited.insert(node_id) {
             warn!("page tree cycle: node {node_id} already visited; pruning");
+            diagnostics.skipped_page_nodes = diagnostics.skipped_page_nodes.saturating_add(1);
             return Ok(());
         }
 
         let node = match file.resolve(node_id) {
             Ok(PdfObject::Null) => {
                 warn!("page tree node {node_id} resolves to null; skipping");
+                diagnostics.skipped_page_nodes = diagnostics.skipped_page_nodes.saturating_add(1);
                 return Ok(());
             }
             Ok(obj) => obj,
             Err(e) => {
                 warn!("failed to resolve page tree node {node_id}: {e}; skipping");
+                diagnostics.skipped_page_nodes = diagnostics.skipped_page_nodes.saturating_add(1);
                 return Ok(());
             }
         };
@@ -170,6 +260,7 @@ impl Catalog {
                 "page tree node {node_id} is {}, expected Dict; skipping",
                 node.type_name()
             );
+            diagnostics.skipped_page_nodes = diagnostics.skipped_page_nodes.saturating_add(1);
             return Ok(());
         };
 
@@ -189,30 +280,39 @@ impl Catalog {
                     Ok(PdfObject::Array(a)) => Cow::Owned(a),
                     _ => {
                         warn!("pages node {node_id}: /Kids ref {r} is not an array; skipping");
+                        diagnostics.skipped_page_nodes =
+                            diagnostics.skipped_page_nodes.saturating_add(1);
                         return Ok(());
                     }
                 },
                 _ => {
                     warn!("pages node {node_id} has no /Kids array; skipping");
+                    diagnostics.skipped_page_nodes =
+                        diagnostics.skipped_page_nodes.saturating_add(1);
                     return Ok(());
                 }
             };
             for kid in kids.iter() {
                 if refs.len() >= MAX_PAGE_COUNT {
+                    diagnostics.truncated_at_limit = true;
                     break;
                 }
                 match kid {
                     PdfObject::Ref(r) => {
-                        Self::collect_page_refs(file, *r, refs, visited, depth + 1)?;
+                        Self::collect_page_refs(file, *r, refs, visited, depth + 1, diagnostics)?;
                     }
                     PdfObject::Null => {
                         warn!("pages node {node_id}: null kid; skipping");
+                        diagnostics.skipped_page_nodes =
+                            diagnostics.skipped_page_nodes.saturating_add(1);
                     }
                     other => {
                         warn!(
                             "pages node {node_id}: kid is {}, expected Ref; skipping",
                             other.type_name()
                         );
+                        diagnostics.skipped_page_nodes =
+                            diagnostics.skipped_page_nodes.saturating_add(1);
                     }
                 }
             }
@@ -220,6 +320,7 @@ impl Catalog {
             // L8 Fix: Check page count limit before adding new page
             if refs.len() >= MAX_PAGE_COUNT {
                 warn!("page tree exceeds {MAX_PAGE_COUNT} pages; stopping collection");
+                diagnostics.truncated_at_limit = true;
                 return Ok(());
             }
             refs.push(node_id);
@@ -396,5 +497,88 @@ mod tests {
         let doc = PdfDocument::open(pdf).expect("open");
         assert_eq!(doc.page_count(), 1);
         assert!(doc.page(0).is_ok());
+    }
+
+    #[test]
+    fn page_tree_diagnostics_reports_skipped_missing_node_from_issue_256() {
+        // Exact repro from issue #256: /Count 3 with /Kids [3 0 R 9 0 R 6 0 R]
+        // where 9 0 R is missing. Surviving pages compact to length 2 while
+        // diagnostics surface the dropped node and count mismatch.
+        let doc = PdfDocument::open(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 3 /Kids [3 0 R 9 0 R 6 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+            "<< >>",
+            "<< >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        ]))
+        .expect("open");
+        assert_eq!(doc.page_count(), 2);
+        let diag = doc.page_tree_diagnostics();
+        assert_eq!(diag.declared_count, Some(3));
+        assert_eq!(diag.recovered_count, 2);
+        assert_eq!(diag.skipped_page_nodes, 1);
+        assert!(!diag.used_fallback_scan);
+        assert!(!diag.truncated_at_limit);
+        assert!(diag.has_issues());
+    }
+
+    #[test]
+    fn page_tree_diagnostics_clean_for_healthy_and_explicit_empty_trees() {
+        let healthy = PdfDocument::open(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+        ]))
+        .expect("open");
+        let diag = healthy.page_tree_diagnostics();
+        assert_eq!(diag.declared_count, Some(2));
+        assert_eq!(diag.recovered_count, 2);
+        assert_eq!(diag.skipped_page_nodes, 0);
+        assert!(!diag.used_fallback_scan);
+        assert!(!diag.truncated_at_limit);
+        assert!(!diag.has_issues());
+
+        let empty = PdfDocument::open(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [] /Count 0 >>",
+        ]))
+        .expect("open");
+        let empty_diag = empty.page_tree_diagnostics();
+        assert_eq!(empty_diag.declared_count, Some(0));
+        assert_eq!(empty_diag.recovered_count, 0);
+        assert_eq!(empty_diag.skipped_page_nodes, 0);
+        assert!(!empty_diag.used_fallback_scan);
+        assert!(!empty_diag.has_issues());
+    }
+
+    #[test]
+    fn page_tree_diagnostics_tracks_cycles_non_dict_kids_and_fallback_scan() {
+        let cycled = PdfDocument::open(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 2 0 R 4 0 R null 42] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+            "123", // non-dict page node
+        ]))
+        .expect("open");
+        let diag = cycled.page_tree_diagnostics();
+        assert_eq!(diag.recovered_count, 1);
+        // 2 0 R (cycle) + 4 0 R (non-dict) + null kid + integer 42 kid = 4 skipped
+        assert_eq!(diag.skipped_page_nodes, 4);
+        assert!(!diag.used_fallback_scan);
+        assert!(diag.has_issues());
+
+        let fallback = PdfDocument::open(build_pdf(&[
+            "<< /Type /Catalog /Pages 99 0 R >>",
+            "<< /Type /Page /MediaBox [0 0 100 100] >>",
+        ]))
+        .expect("open via fallback scan");
+        let fb_diag = fallback.page_tree_diagnostics();
+        assert_eq!(fb_diag.declared_count, None);
+        assert_eq!(fb_diag.recovered_count, 1);
+        assert_eq!(fb_diag.skipped_page_nodes, 1);
+        assert!(fb_diag.used_fallback_scan);
+        assert!(fb_diag.has_issues());
     }
 }

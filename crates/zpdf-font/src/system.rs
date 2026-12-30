@@ -285,16 +285,36 @@ pub fn canonical_cid_ordering(ordering: &str) -> Option<&'static str> {
 /// Default CJK families for a composite font's CID ordering.
 fn ordering_defaults(ordering: Option<&str>) -> &'static [&'static str] {
     match ordering {
-        Some("GB1") => &["microsoftyahei", "simsun", "simhei", "notosanscjksc"],
-        Some("CNS1") => &["microsoftjhenghei", "mingliu", "pmingliu", "notosanscjktc"],
+        Some("GB1") => &[
+            "microsoftyahei",
+            "simsun",
+            "simhei",
+            "pingfangsc",
+            "stheiti",
+            "notosanscjksc",
+        ],
+        Some("CNS1") => &[
+            "microsoftjhenghei",
+            "mingliu",
+            "pmingliu",
+            "pingfangtc",
+            "notosanscjktc",
+        ],
         Some("Japan1") => &[
             "yugothic",
             "msgothic",
             "meiryo",
             "msmincho",
+            "hiraginosans",
             "notosanscjkjp",
         ],
-        Some("Korea1" | "KR") => &["malgungothic", "batang", "gulim", "notosanscjkkr"],
+        Some("Korea1" | "KR") => &[
+            "malgungothic",
+            "batang",
+            "gulim",
+            "applesdgothicneo",
+            "notosanscjkkr",
+        ],
         _ => &[],
     }
 }
@@ -302,11 +322,19 @@ fn ordering_defaults(ordering: Option<&str>) -> &'static [&'static str] {
 /// Last-resort families by descriptor hints.
 fn generic_defaults(hints: SubstituteHints) -> &'static [&'static str] {
     if hints.fixed_pitch {
-        &["couriernew", "consolas", "dejavusansmono", "liberationmono"]
+        &[
+            "couriernew",
+            "consolas",
+            "menlo",
+            "courier",
+            "dejavusansmono",
+            "liberationmono",
+        ]
     } else if hints.serif {
         &[
             "timesnewroman",
             "georgia",
+            "times",
             "dejavuserif",
             "liberationserif",
             "notoserif",
@@ -316,6 +344,7 @@ fn generic_defaults(hints: SubstituteHints) -> &'static [&'static str] {
             "arial",
             "segoeui",
             "helvetica",
+            "helveticaneue",
             "dejavusans",
             "liberationsans",
             "notosans",
@@ -370,6 +399,30 @@ fn build_font_index() -> FontIndex {
     FontIndex { faces }
 }
 
+#[cfg(any(
+    test,
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos"
+))]
+fn apple_mobile_font_dirs(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/System/Library/Fonts/Core"),
+        PathBuf::from("/System/Library/Fonts/CoreAddition"),
+        PathBuf::from("/System/Library/Fonts/CoreUI"),
+        PathBuf::from("/System/Library/Fonts/AppFonts"),
+        PathBuf::from("/System/Library/Fonts/Supplemental"),
+        PathBuf::from("/System/Library/Fonts/Cache"),
+        PathBuf::from("/System/Library/Fonts"),
+        PathBuf::from("/Library/Fonts"),
+    ];
+    if let Some(home) = home {
+        dirs.push(PathBuf::from(home).join("Library/Fonts"));
+    }
+    dirs
+}
+
 fn font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
@@ -397,7 +450,26 @@ fn font_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(home).join("Library/Fonts"));
         }
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        let home = std::env::var_os("HOME");
+        dirs.extend(apple_mobile_font_dirs(home.as_deref()));
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        ))
+    ))]
     {
         dirs.push(PathBuf::from("/usr/share/fonts"));
         dirs.push(PathBuf::from("/usr/local/share/fonts"));
@@ -725,6 +797,21 @@ mod tests {
 
         let names = parse_name_table(&table);
         assert_eq!(names.ps_name.as_deref(), Some("WinName"));
+    }
+
+    #[test]
+    fn apple_mobile_font_dirs_cover_ios_system_paths() {
+        let dirs = apple_mobile_font_dirs(Some(std::ffi::OsStr::new("/var/mobile")));
+        assert!(dirs.contains(&PathBuf::from("/System/Library/Fonts/Core")));
+        assert!(dirs.contains(&PathBuf::from("/System/Library/Fonts/CoreAddition")));
+        assert!(dirs.contains(&PathBuf::from("/System/Library/Fonts/CoreUI")));
+        assert!(dirs.contains(&PathBuf::from("/System/Library/Fonts")));
+        assert!(dirs.contains(&PathBuf::from("/Library/Fonts")));
+        assert!(dirs.contains(&PathBuf::from("/var/mobile/Library/Fonts")));
+        assert!(!dirs.contains(&PathBuf::from("/usr/share/fonts")));
+
+        let no_home = apple_mobile_font_dirs(None);
+        assert_eq!(no_home.len() + 1, dirs.len());
     }
 
     #[test]

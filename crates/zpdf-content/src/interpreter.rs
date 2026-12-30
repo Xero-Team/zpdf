@@ -58,8 +58,9 @@ pub struct ContentInterpreter<'a> {
     /// Font IDs whose embedded-program fallback diagnostics have already been
     /// merged into `self.stats.diagnostics` during this interpretation.
     reported_font_fallbacks: Vec<zpdf_font::FontId>,
-    /// Font IDs whose embedded-program fallback failed to recover at least one
-    /// visible glyph outline and already recorded `missing_glyph_outlines`.
+    /// Font IDs that already recorded an outline-omission diagnostic
+    /// (`missing_glyph_outlines` for embedded-program fallbacks, or
+    /// `non_embedded_missing_outlines` for non-embedded fonts).
     reported_font_outline_misses: Vec<zpdf_font::FontId>,
     /// Font IDs whose embedded-program fallback already recorded a
     /// `decode_failures` entry (either from load-time limits or undecodable text).
@@ -12967,9 +12968,13 @@ impl<'a> ContentInterpreter<'a> {
         Some(fallback_diag)
     }
 
-    /// Record embedded-font fallback diagnostics for visible/clipped runs and
-    /// verify that every shown visible glyph has a drawable outline. Missing
-    /// outlines record `missing_glyph_outlines` independently of text decoding.
+    /// Record font outline diagnostics for visible/clipped runs and verify
+    /// that every shown visible glyph has a drawable outline.
+    ///
+    /// Embedded-font fallbacks record `missing_glyph_outlines` (failing
+    /// `is_complete()`), while non-embedded fonts without renderable outlines
+    /// record `non_embedded_missing_outlines` so omitted non-embedded text is
+    /// visible to callers instead of being silently dropped.
     fn check_embedded_fallback_outlines(
         &mut self,
         font_id: FontId,
@@ -12981,6 +12986,40 @@ impl<'a> ContentInterpreter<'a> {
             return;
         }
         let Some(fallback_diag) = self.merge_embedded_fallback(font_id) else {
+            if self.reported_font_outline_misses.contains(&font_id) {
+                return;
+            }
+            let needs_non_embedded_check = self
+                .font_cache
+                .as_deref()
+                .and_then(|fc| fc.get(font_id))
+                .is_some_and(|font| {
+                    if !font.has_font_data() {
+                        return true;
+                    }
+                    if !font.is_substitute {
+                        return false;
+                    }
+                    if resolved_runs.is_some() {
+                        return true;
+                    }
+                    if matches!(font.font_type, zpdf_font::PdfFontType::Type0CidType2)
+                        && !font.uses_direct_composite_gids()
+                    {
+                        return font.cid_to_gid.as_ref().is_none_or(|map| {
+                            glyphs
+                                .iter()
+                                .any(|g| map.get(&g.glyph_id).copied().unwrap_or(0) == 0)
+                        });
+                    }
+                    glyphs.iter().any(|g| g.glyph_id == 0)
+                });
+            if needs_non_embedded_check
+                && !self.fallback_outlines_complete(font_id, bytes, glyphs, resolved_runs)
+            {
+                self.reported_font_outline_misses.push(font_id);
+                self.stats.diagnostics.record_non_embedded_missing_outline();
+            }
             return;
         };
         if self.reported_font_outline_misses.contains(&font_id) {

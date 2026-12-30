@@ -20,6 +20,13 @@ pub struct ProcessingDiagnostics {
     /// Visual exports treat this as incomplete, while text-only exports still
     /// succeed when every shown character decoded cleanly.
     pub missing_glyph_outlines: u32,
+    /// Non-embedded fonts whose shown visible glyphs had no renderable outline
+    /// (no matching system/registered substitute or incomplete glyph coverage)
+    /// and were skipped when painting. Tracked separately from
+    /// [`Self::missing_glyph_outlines`] so callers can detect omitted
+    /// non-embedded text without failing [`Self::is_complete`] in environments
+    /// without optional system fonts.
+    pub non_embedded_missing_outlines: u32,
     /// Zero-based first affected page, populated by high-level APIs.
     pub first_affected_page: Option<usize>,
     /// First failed indirect object, when the failing operation has one.
@@ -50,9 +57,11 @@ impl ProcessingDiagnostics {
             && self.unsupported_features == 0
             && self.malformed_content == 0
     }
-    /// Whether no failure, limit, or embedded-font fallback has been recorded.
+    /// Whether no failure, limit, or font-outline fallback/omission has been recorded.
     pub fn is_empty(&self) -> bool {
-        self.is_complete() && self.embedded_font_fallbacks == 0
+        self.is_complete()
+            && self.embedded_font_fallbacks == 0
+            && self.non_embedded_missing_outlines == 0
     }
     pub fn ensure_complete(&self) -> Result<()> {
         if self.is_complete() {
@@ -91,6 +100,9 @@ impl ProcessingDiagnostics {
         self.missing_glyph_outlines = self
             .missing_glyph_outlines
             .saturating_add(other.missing_glyph_outlines);
+        self.non_embedded_missing_outlines = self
+            .non_embedded_missing_outlines
+            .saturating_add(other.non_embedded_missing_outlines);
     }
     pub fn record_decode_failure(&mut self, error: &Error) {
         self.decode_failures = self.decode_failures.saturating_add(1);
@@ -118,6 +130,9 @@ impl ProcessingDiagnostics {
             self.first_failed_object.get_or_insert(id);
         }
     }
+    pub fn record_non_embedded_missing_outline(&mut self) {
+        self.non_embedded_missing_outlines = self.non_embedded_missing_outlines.saturating_add(1);
+    }
     pub fn set_page(&mut self, index: usize) {
         if !self.is_empty() {
             self.first_affected_page.get_or_insert(index);
@@ -132,16 +147,16 @@ impl ProcessingDiagnostics {
         let object = self
             .first_failed_object
             .map_or_else(|| "null".into(), |id| format!("[{},{}]", id.0, id.1));
-        format!("{{\"complete\":{},\"resource_limit_reached\":{},\"time_limit_reached\":{},\"decode_failures\":{},\"missing_resources\":{},\"unsupported_features\":{},\"malformed_content\":{},\"embedded_font_fallbacks\":{},\"missing_glyph_outlines\":{},\"first_affected_page\":{page},\"first_failed_object\":{object}}}",
+        format!("{{\"complete\":{},\"resource_limit_reached\":{},\"time_limit_reached\":{},\"decode_failures\":{},\"missing_resources\":{},\"unsupported_features\":{},\"malformed_content\":{},\"embedded_font_fallbacks\":{},\"missing_glyph_outlines\":{},\"non_embedded_missing_outlines\":{},\"first_affected_page\":{page},\"first_failed_object\":{object}}}",
             self.is_complete(), self.resource_limit_reached, self.time_limit_reached, self.decode_failures,
-            self.missing_resources, self.unsupported_features, self.malformed_content, self.embedded_font_fallbacks, self.missing_glyph_outlines)
+            self.missing_resources, self.unsupported_features, self.malformed_content, self.embedded_font_fallbacks, self.missing_glyph_outlines, self.non_embedded_missing_outlines)
     }
 }
 impl std::fmt::Display for ProcessingDiagnostics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "resource_limit={} time_limit={} decode_failures={} missing_resources={} unsupported_features={} malformed_content={} embedded_font_fallbacks={} missing_glyph_outlines={} first_page={:?} first_object={:?}",
+        write!(f, "resource_limit={} time_limit={} decode_failures={} missing_resources={} unsupported_features={} malformed_content={} embedded_font_fallbacks={} missing_glyph_outlines={} non_embedded_missing_outlines={} first_page={:?} first_object={:?}",
             self.resource_limit_reached, self.time_limit_reached, self.decode_failures,
             self.missing_resources, self.unsupported_features, self.malformed_content,
-            self.embedded_font_fallbacks, self.missing_glyph_outlines, self.first_affected_page, self.first_failed_object)
+            self.embedded_font_fallbacks, self.missing_glyph_outlines, self.non_embedded_missing_outlines, self.first_affected_page, self.first_failed_object)
     }
 }

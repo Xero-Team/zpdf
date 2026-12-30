@@ -192,7 +192,7 @@ pub(crate) struct BundledOtf {
 /// charstring widths are in 1000-unit design space, independent of PDF
 /// /Widths and of any /Differences applied by a particular document.
 #[cfg(feature = "embed-standard-14-fonts")]
-fn wrap_bundled_cff(data: &[u8]) -> Option<Vec<u8>> {
+fn wrap_bundled_cff(data: &[u8], is_zapf: bool) -> Option<Vec<u8>> {
     let cff = ttf_parser::cff::Table::parse(data)?;
     let mut hmtx = Vec::with_capacity(usize::from(cff.number_of_glyphs()) * 4);
     let mut unicode = std::collections::BTreeMap::new();
@@ -200,10 +200,13 @@ fn wrap_bundled_cff(data: &[u8]) -> Option<Vec<u8>> {
         let id = ttf_parser::GlyphId(gid);
         hmtx.extend_from_slice(&cff.glyph_width(id)?.to_be_bytes());
         hmtx.extend_from_slice(&0i16.to_be_bytes()); // CFF positions the outline.
-        let Some(text) = cff
-            .glyph_name(id)
-            .and_then(crate::glyph_list::glyph_name_to_string)
-        else {
+        let Some(text) = cff.glyph_name(id).and_then(|name| {
+            if is_zapf {
+                crate::glyph_list::zapf_dingbats_glyph_name_to_string(name)
+            } else {
+                crate::glyph_list::glyph_name_to_string(name)
+            }
+        }) else {
             continue;
         };
         // A ligature such as fi must not claim the Unicode slot for f.
@@ -243,9 +246,10 @@ pub(crate) fn bundled_otf(name: &str) -> Option<&'static BundledOtf> {
     static WRAPPED: [OnceLock<Option<BundledOtf>>; 14] = [const { OnceLock::new() }; 14];
 
     let slot = bundled_slot(name)?;
+    let is_zapf = normalize_name(name) == "ZapfDingbats";
     WRAPPED[slot]
         .get_or_init(|| {
-            let otf = wrap_bundled_cff(BUNDLED_CFFS[slot])?;
+            let otf = wrap_bundled_cff(BUNDLED_CFFS[slot], is_zapf)?;
             let face = ttf_parser::Face::parse(&otf, 0).ok()?;
             let units_per_em = f64::from(face.units_per_em());
             let builtin_encoding_gids = crate::build_cff_encoding_map(&otf);
