@@ -194,7 +194,7 @@ pub(crate) struct BundledOtf {
 /// /Widths and of any /Differences applied by a particular document.
 #[cfg(feature = "embed-standard-14-fonts")]
 fn wrap_bundled_cff(data: &[u8], is_zapf: bool) -> Option<Vec<u8>> {
-    let cff = ttf_parser::cff::Table::parse(data)?;
+    let cff = crate::parse_cff_table_safe(data)?;
     let mut hmtx = Vec::with_capacity(usize::from(cff.number_of_glyphs()) * 4);
     let mut unicode = std::collections::BTreeMap::new();
     for gid in 0..cff.number_of_glyphs() {
@@ -251,7 +251,7 @@ pub(crate) fn bundled_otf(name: &str) -> Option<&'static BundledOtf> {
     WRAPPED[slot]
         .get_or_init(|| {
             let otf = wrap_bundled_cff(BUNDLED_CFFS[slot], is_zapf)?;
-            let face = ttf_parser::Face::parse(&otf, 0).ok()?;
+            let face = crate::parse_ttf_face_safe(&otf, 0).ok()?;
             let units_per_em = f64::from(face.units_per_em());
             let builtin_encoding_gids = crate::build_cff_encoding_map(&otf);
             Some(BundledOtf {

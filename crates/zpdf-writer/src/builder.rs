@@ -858,7 +858,7 @@ impl DocumentBuilder {
         // Parse in an inner scope so the borrow of `font_bytes` ends before we
         // move it into the stored EmbeddedFont.
         let (ps_name, widths, ascent, descent, cap_height, bbox, italic_angle) = {
-            let face = ttf_parser::Face::parse(&font_bytes, 0).map_err(|e| {
+            let face = zpdf_font::parse_ttf_face_safe(&font_bytes, 0).map_err(|e| {
                 zpdf_core::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("cannot parse font: {e}"),
@@ -1005,7 +1005,7 @@ impl DocumentBuilder {
         };
 
         let (ps_name, ascent, descent, cap_height, bbox, italic_angle) = {
-            let face = ttf_parser::Face::parse(&data, 0).map_err(|e| {
+            let face = zpdf_font::parse_ttf_face_safe(&data, 0).map_err(|e| {
                 zpdf_core::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("cannot parse composite font: {e}"),
@@ -1655,7 +1655,7 @@ impl DocumentBuilder {
                         // code is the GID (Identity) or the Unicode scalar
                         // (Predefined). /W and /W2 use collection CIDs; those
                         // differ from both source codes and physical GIDs.
-                        let face = ttf_parser::Face::parse(&font.data, 0).map_err(|e| {
+                        let face = zpdf_font::parse_ttf_face_safe(&font.data, 0).map_err(|e| {
                             zpdf_core::Error::Io(std::io::Error::new(
                                 std::io::ErrorKind::InvalidInput,
                                 format!("cannot parse composite font for emission: {e}"),
@@ -2410,7 +2410,7 @@ impl DocumentBuilder {
             else {
                 continue;
             };
-            let Ok(face) = ttf_parser::Face::parse(&font.data, 0) else {
+            let Ok(face) = zpdf_font::parse_ttf_face_safe(&font.data, 0) else {
                 continue;
             };
             let marker = format!("\u{0}EMB{idx}");

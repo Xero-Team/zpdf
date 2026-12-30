@@ -97,7 +97,7 @@ impl IncrementalWriter {
                     hints,
                 )
                 .ok_or_else(|| invalid_data("missing font coverage"))?;
-            let face = ttf_parser::Face::parse(&glyph.font.data, glyph.font.face_index)
+            let face = zpdf_font::parse_ttf_face_safe(&glyph.font.data, glyph.font.face_index)
                 .map_err(|_| invalid_data("invalid Unicode font"))?;
             let em = face.units_per_em() as f64;
             let advance = face

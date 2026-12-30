@@ -105,6 +105,17 @@
     `PdfDocument::outline_with_limits(limits)` backed by iterative breadth-first
     traversal so a bloated subtree under an earlier bookmark cannot exhaust the
     item budget before later top-level bookmarks are collected.
+- **Pre-validate untrusted TTC/SFNT/CFF font headers before `ttf-parser` (`zpdf-font`, `zpdf-writer`):**
+  - Added pure-Rust pre-validation wrappers (`validate_sfnt_or_ttc_header`,
+    `fonts_in_collection_safe`, `parse_raw_face_safe`, `parse_ttf_face_safe`,
+    `parse_cff_table_safe`) in `zpdf-font` and routed all `ttf-parser` face and
+    CFF parsing call sites in `zpdf-font` and `zpdf-writer` through them.
+  - Prevents `ttf-parser 0.25.1`'s `Stream::read_bytes`
+    `offset + len <= u32::MAX` assertion panic (and 32-bit `usize` wrap on
+    `wasm32`) on malformed TrueType Collection (`"ttcf"`) headers with huge
+    `numFonts` as well as overflowing `u32` counts/offsets in `sbix`, `COLR` v1,
+    `GSUB`/`GPOS` `FeatureVariations`, `cmap` formats 10/12/13/14, and CFF1/CFF2
+    INDEX structures (caught by `fuzz (font)`).
 
 ### CI, fuzzing, benchmarks, and tooling
 
