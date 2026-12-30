@@ -86,6 +86,20 @@ impl InkCanvasTransform {
     }
 }
 
+fn build_round_cap_path(center: Point<Pixels>, radius: f32) -> Option<Path<Pixels>> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let r = px(radius);
+    let radii = point(r, r);
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(center.x - r, center.y));
+    builder.arc_to(radii, px(0.0), false, true, point(center.x + r, center.y));
+    builder.arc_to(radii, px(0.0), false, true, point(center.x - r, center.y));
+    builder.close();
+    builder.build().ok()
+}
+
 fn build_stroke_chunk_path(
     points: &[(f32, f32)],
     transform: InkCanvasTransform,
@@ -94,14 +108,8 @@ fn build_stroke_chunk_path(
         [] => None,
         [only] => {
             let center = transform.to_window_point(*only);
-            let half = px((transform.stroke_width() * 0.5).max(2.0));
-            let mut builder = PathBuilder::fill();
-            builder.move_to(point(center.x - half, center.y - half));
-            builder.line_to(point(center.x + half, center.y - half));
-            builder.line_to(point(center.x + half, center.y + half));
-            builder.line_to(point(center.x - half, center.y + half));
-            builder.close();
-            builder.build().ok()
+            let radius = (transform.stroke_width() * 0.5).max(2.0);
+            build_round_cap_path(center, radius)
         }
         [first, rest @ ..] => {
             let mut builder = PathBuilder::stroke(px(transform.stroke_width()));
@@ -112,6 +120,31 @@ fn build_stroke_chunk_path(
             builder.build().ok()
         }
     }
+}
+
+fn build_chunk_with_junction_cap(
+    points: &[(f32, f32)],
+    transform: InkCanvasTransform,
+    include_start_junction_cap: bool,
+) -> Vec<Path<Pixels>> {
+    let mut paths = Vec::with_capacity(if include_start_junction_cap { 2 } else { 1 });
+    if include_start_junction_cap {
+        if let Some(&junction) = points.first() {
+            // GPUI's `PathBuilder::stroke` uses butt caps without exposing
+            // line-cap options, so bridge each 512-point chunk junction with a
+            // filled round cap of radius `stroke_width / 2` to avoid a notch.
+            if let Some(cap) = build_round_cap_path(
+                transform.to_window_point(junction),
+                transform.stroke_width() * 0.5,
+            ) {
+                paths.push(cap);
+            }
+        }
+    }
+    if let Some(path) = build_stroke_chunk_path(points, transform) {
+        paths.push(path);
+    }
+    paths
 }
 
 fn build_stroke_paths(points: &[(f32, f32)], transform: InkCanvasTransform) -> Vec<Path<Pixels>> {
@@ -129,9 +162,11 @@ fn build_stroke_paths(points: &[(f32, f32)], transform: InkCanvasTransform) -> V
     let mut start = 0;
     while start + 1 < points.len() {
         let end = (start + INK_STROKE_CHUNK_POINTS).min(points.len());
-        if let Some(path) = build_stroke_chunk_path(&points[start..end], transform) {
-            paths.push(path);
-        }
+        paths.extend(build_chunk_with_junction_cap(
+            &points[start..end],
+            transform,
+            start > 0,
+        ));
         if end == points.len() {
             break;
         }
@@ -150,8 +185,8 @@ enum InkPointResult {
 
 struct InkPaintBatch {
     finished: Vec<Arc<[Path<Pixels>]>>,
-    active_chunks: Vec<Arc<Path<Pixels>>>,
-    active_tail: Option<Path<Pixels>>,
+    active_chunks: Vec<Arc<[Path<Pixels>]>>,
+    active_tail: Option<Arc<[Path<Pixels>]>>,
 }
 
 struct InkOverlayState {
@@ -159,6 +194,7 @@ struct InkOverlayState {
     current_stroke: Vec<(f32, f32)>,
     completed_points: usize,
     is_drawing: bool,
+    page_limit_reported: bool,
     page_origin: Point<Pixels>,
     max_points_per_stroke: usize,
     max_points_per_page: usize,
@@ -168,9 +204,9 @@ struct InkOverlayState {
     cached_transform: Option<InkCanvasTransform>,
     cached_finished_paths: Vec<Arc<[Path<Pixels>]>>,
     cached_active_revision: u64,
-    cached_active_chunks: Vec<Arc<Path<Pixels>>>,
+    cached_active_chunks: Vec<Arc<[Path<Pixels>]>>,
     cached_active_len: usize,
-    cached_active_tail: Option<Path<Pixels>>,
+    cached_active_tail: Option<Arc<[Path<Pixels>]>>,
     finished_stroke_builds: usize,
 }
 
@@ -185,6 +221,7 @@ impl InkOverlayState {
             current_stroke: Vec::new(),
             completed_points: 0,
             is_drawing: false,
+            page_limit_reported: false,
             page_origin: point(px(0.0), px(0.0)),
             max_points_per_stroke,
             max_points_per_page,
@@ -225,6 +262,7 @@ impl InkOverlayState {
             return false;
         }
         self.is_drawing = true;
+        self.page_limit_reported = false;
         self.current_stroke.push(unzoomed_point);
         true
     }
@@ -237,6 +275,10 @@ impl InkOverlayState {
             return InkPointResult::StrokeLimitReached;
         }
         if self.total_points() >= self.max_points_per_page {
+            if self.page_limit_reported {
+                return InkPointResult::Ignored;
+            }
+            self.page_limit_reported = true;
             return InkPointResult::PageLimitReached;
         }
         if self.current_stroke.last().is_some_and(|last| {
@@ -270,6 +312,7 @@ impl InkOverlayState {
         self.current_stroke.clear();
         self.completed_points = 0;
         self.is_drawing = false;
+        self.page_limit_reported = false;
         self.revision = self.revision.wrapping_add(1);
         self.active_revision = self.active_revision.wrapping_add(1);
         self.cached_transform = None;
@@ -325,22 +368,25 @@ impl InkOverlayState {
                 let chunk_idx = self.cached_active_chunks.len();
                 let start = chunk_idx * step;
                 let end = start + INK_STROKE_CHUNK_POINTS;
-                if let Some(path) =
-                    build_stroke_chunk_path(&self.current_stroke[start..end], transform)
-                {
-                    self.cached_active_chunks.push(Arc::new(path));
-                }
+                let paths = build_chunk_with_junction_cap(
+                    &self.current_stroke[start..end],
+                    transform,
+                    chunk_idx > 0,
+                );
+                self.cached_active_chunks.push(Arc::from(paths));
             }
 
             if self.cached_active_len != self.current_stroke.len() {
                 let tail_start = num_full_chunks * step;
                 let tail = &self.current_stroke[tail_start..];
-                self.cached_active_tail =
-                    if tail.len() >= 2 || (num_full_chunks == 0 && tail.len() == 1) {
-                        build_stroke_chunk_path(tail, transform)
-                    } else {
-                        None
-                    };
+                self.cached_active_tail = if tail.len() >= 2
+                    || (num_full_chunks == 0 && tail.len() == 1)
+                {
+                    let paths = build_chunk_with_junction_cap(tail, transform, num_full_chunks > 0);
+                    (!paths.is_empty()).then(|| Arc::from(paths))
+                } else {
+                    None
+                };
                 self.cached_active_len = self.current_stroke.len();
             }
         }
@@ -852,6 +898,8 @@ impl Viewer {
         ));
         if let Some(e) = reload_error {
             self.last_error = Some(format!("Stamp saved, but failed to reload PDF: {e}"));
+        } else if self.annotation_mode == AnnotationMode::Select {
+            self.load_page_annotations(cx);
         }
         cx.notify();
     }
@@ -866,21 +914,31 @@ impl Viewer {
             return;
         }
         let zoom = self.effective_zoom(window).max(MIN_ZOOM);
-        let started = {
+        let (started, report_limit) = {
             let mut ink = self.ink.borrow_mut();
             let origin = ink.page_origin();
             let unzoomed = (
                 f32::from(event.position.x - origin.x) / zoom,
                 f32::from(event.position.y - origin.y) / zoom,
             );
-            ink.begin_stroke(unzoomed)
+            let started = ink.begin_stroke(unzoomed);
+            let report_limit = if started {
+                false
+            } else {
+                let first = !ink.page_limit_reported;
+                ink.page_limit_reported = true;
+                first
+            };
+            (started, report_limit)
         };
-        if !started {
+        if started {
+            cx.notify();
+        } else if report_limit || self.last_error.is_none() {
             self.last_error = Some(format!(
                 "Ink point limit reached for this page ({MAX_INK_POINTS_PER_PAGE} points)"
             ));
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn handle_ink_mouse_move(
@@ -1462,11 +1520,15 @@ impl Render for Viewer {
                                     window.paint_path(path.clone(), stroke_color);
                                 }
                             }
-                            for path in batch.active_chunks {
-                                window.paint_path((*path).clone(), stroke_color);
+                            for chunk_paths in batch.active_chunks {
+                                for path in chunk_paths.iter() {
+                                    window.paint_path(path.clone(), stroke_color);
+                                }
                             }
-                            if let Some(path) = batch.active_tail {
-                                window.paint_path(path, stroke_color);
+                            if let Some(tail_paths) = batch.active_tail {
+                                for path in tail_paths.iter() {
+                                    window.paint_path(path.clone(), stroke_color);
+                                }
                             }
                         },
                     )
@@ -2319,6 +2381,10 @@ mod tests {
             ink.push_point((20.0, 20.0), 1.0),
             InkPointResult::PageLimitReached
         );
+        // Subsequent mouse-move events during the same drag do not re-emit
+        // PageLimitReached once it has already been reported.
+        assert_eq!(ink.push_point((30.0, 20.0), 1.0), InkPointResult::Ignored);
+        assert_eq!(ink.push_point((40.0, 20.0), 1.0), InkPointResult::Ignored);
         assert!(ink.finish_stroke());
         assert_eq!(ink.total_points(), 6);
 
@@ -2326,6 +2392,11 @@ mod tests {
         assert!(!ink.begin_stroke((0.0, 40.0)));
         assert_eq!(ink.total_points(), 6);
         assert_eq!(ink.finished_stroke_count(), 2);
+
+        // Clearing resets the reported-limit flag so a fresh page can draw and report again.
+        ink.clear();
+        assert!(!ink.page_limit_reported);
+        assert!(ink.begin_stroke((0.0, 0.0)));
     }
 
     #[test]
@@ -2391,12 +2462,56 @@ mod tests {
         assert_eq!(dot_paths.len(), 1);
         assert!(!dot_paths[0].vertices.is_empty());
 
-        // Long stroke exceeding INK_STROKE_CHUNK_POINTS splits cleanly into chunks.
+        // A stroke fitting in a single chunk produces one path with no junction cap.
+        let single_chunk: Vec<(f32, f32)> = (0..INK_STROKE_CHUNK_POINTS)
+            .map(|i| (i as f32 * 2.0, 0.0))
+            .collect();
+        let single_paths = build_stroke_paths(&single_chunk, transform);
+        assert_eq!(single_paths.len(), 1);
+
+        // Long stroke exceeding INK_STROKE_CHUNK_POINTS splits cleanly into chunks
+        // with a filled round junction cap bridging the 512-point boundary.
         let long_stroke: Vec<(f32, f32)> = (0..(INK_STROKE_CHUNK_POINTS + 100))
             .map(|i| (i as f32 * 2.0, (i % 10) as f32 * 3.0))
             .collect();
         let chunked_paths = build_stroke_paths(&long_stroke, transform);
-        assert_eq!(chunked_paths.len(), 2);
+        assert_eq!(chunked_paths.len(), 3);
         assert!(chunked_paths.iter().all(|p| !p.vertices.is_empty()));
+
+        // Verify the junction cap sits around the shared boundary vertex with
+        // radius stroke_width / 2 (2.0 px).
+        let junction = long_stroke[INK_STROKE_CHUNK_POINTS - 1];
+        let cap_verts = &chunked_paths[1].vertices;
+        let min_x = cap_verts
+            .iter()
+            .map(|v| f32::from(v.xy_position.x))
+            .fold(f32::INFINITY, f32::min);
+        let max_x = cap_verts
+            .iter()
+            .map(|v| f32::from(v.xy_position.x))
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = cap_verts
+            .iter()
+            .map(|v| f32::from(v.xy_position.y))
+            .fold(f32::INFINITY, f32::min);
+        let max_y = cap_verts
+            .iter()
+            .map(|v| f32::from(v.xy_position.y))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_x - (junction.0 - 2.0)).abs() < 0.25);
+        assert!((max_x - (junction.0 + 2.0)).abs() < 0.25);
+        assert!((min_y - (junction.1 - 2.0)).abs() < 0.25);
+        assert!((max_y - (junction.1 + 2.0)).abs() < 0.25);
+
+        // Active strokes crossing the chunk boundary also emit the junction cap.
+        let mut ink = InkOverlayState::new();
+        assert!(ink.begin_stroke(long_stroke[0]));
+        for &pt in &long_stroke[1..] {
+            assert_eq!(ink.push_point(pt, 1.0), InkPointResult::Added);
+        }
+        let batch = ink.prepare_paint_paths(transform);
+        assert_eq!(batch.active_chunks.len(), 1);
+        assert_eq!(batch.active_chunks[0].len(), 1);
+        assert_eq!(batch.active_tail.as_deref().map(<[_]>::len), Some(2));
     }
 }

@@ -75,13 +75,19 @@ impl SaveTemp {
         }
     }
 
-    /// Like [`Self::commit`], but runs `pre_rename_check` immediately before
-    /// replacing the destination. If the check fails, the temporary file is
-    /// removed on drop and the destination is left untouched.
+    /// Like [`Self::commit`], but runs `pre_rename_check` before copying the
+    /// destination's access policy or replacing the destination. If the check
+    /// fails, the temporary file stays private, is removed on drop, and the
+    /// destination is left untouched.
     pub(crate) fn commit_if<E>(
         mut self,
         pre_rename_check: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), CommitError<E>> {
+        // Verify destination identity/state before reading or copying its
+        // access policy so a replaced destination reports the caller's check
+        // error rather than failing in `preserve_destination_access`, and the
+        // temp file never briefly inherits a foreign file's permissions/ACLs.
+        pre_rename_check().map_err(CommitError::Check)?;
         // Keep incomplete output private, then restore the destination's whole
         // access policy before rename. Any failure leaves the original intact.
         #[cfg(unix)]
@@ -92,7 +98,6 @@ impl SaveTemp {
         .map_err(CommitError::Io)?;
         // Close before rename (and before error cleanup), including on Windows.
         drop(self.file.take());
-        pre_rename_check().map_err(CommitError::Check)?;
         fs::rename(&self.path, &self.destination).map_err(CommitError::Io)?;
         self.committed = true;
         Ok(())
@@ -666,6 +671,38 @@ mod tests {
         assert!(save.commit().is_err());
         assert!(destination.is_dir());
         assert!(!temp_path.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn commit_if_runs_check_before_preserving_destination_access() {
+        let dir = TestDir::new();
+        let destination = dir.0.join("document.pdf");
+        fs::write(&destination, b"original").unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut save = SaveTemp::new(&destination).unwrap();
+        let temp_path = save.path.clone();
+        save.file_mut().write_all(b"updated").unwrap();
+        save.file_mut().sync_all().unwrap();
+
+        // Replace destination with an unreadable file before commit_if. Even if
+        // preserve_destination_access would fail with PermissionDenied, the
+        // pre_rename_check error must be returned and the temp must stay 0o600.
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut observed_temp_mode = None;
+        let result = save.commit_if(|| {
+            observed_temp_mode =
+                Some(fs::metadata(&temp_path).unwrap().permissions().mode() & 0o777);
+            Err("changed")
+        });
+        // Restore destination permissions so cleanup/assertions can inspect it.
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(matches!(result, Err(CommitError::Check("changed"))));
+        assert_eq!(observed_temp_mode, Some(0o600));
+        assert!(!temp_path.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
     }
 
     #[test]

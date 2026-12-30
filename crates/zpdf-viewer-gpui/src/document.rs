@@ -144,6 +144,31 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn stream_sha256_bounded(
+    reader: &mut impl Read,
+    max_len: u64,
+) -> io::Result<Option<(u64, [u8; 32])>> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total_read = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > max_len {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some((total_read, hasher.finalize().into())))
+}
+
 fn read_file_with_snapshot(path: &Path) -> io::Result<(Arc<[u8]>, FileSnapshot)> {
     let mut file = open_regular_file(path)?;
     let metadata = file.metadata()?;
@@ -269,25 +294,14 @@ impl LoadedDocument {
             return Err(SaveError::FileChangedOnDisk);
         }
 
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 8192];
-        let mut total_read = 0u64;
-        loop {
-            let n = file.read(&mut buf).map_err(|source| SaveError::ReadFile {
+        let Some((total_read, digest)) = stream_sha256_bounded(&mut file, self.snapshot.len)
+            .map_err(|source| SaveError::ReadFile {
                 path: self.summary.path.clone(),
                 source,
-            })?;
-            if n == 0 {
-                break;
-            }
-            total_read = total_read.saturating_add(n as u64);
-            if total_read > self.snapshot.len {
-                return Err(SaveError::FileChangedOnDisk);
-            }
-            hasher.update(&buf[..n]);
-        }
-
-        let digest: [u8; 32] = hasher.finalize().into();
+            })?
+        else {
+            return Err(SaveError::FileChangedOnDisk);
+        };
         if total_read != self.snapshot.len || digest != self.snapshot.sha256 {
             return Err(SaveError::FileChangedOnDisk);
         }
@@ -662,5 +676,68 @@ mod tests {
         let err = doc.save_incremental_update(|_| Ok(())).unwrap_err();
         assert!(matches!(err, SaveError::FileChangedOnDisk));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn stream_sha256_bounded_retries_interrupted_reads() {
+        struct InterruptedReader<'a> {
+            chunks: &'a [io::Result<&'a [u8]>],
+            idx: usize,
+        }
+
+        impl Read for InterruptedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(next) = self.chunks.get(self.idx) else {
+                    return Ok(0);
+                };
+                self.idx += 1;
+                match next {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(err) => Err(io::Error::new(err.kind(), "simulated error")),
+                }
+            }
+        }
+
+        let chunks = [
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(b"hello ".as_slice()),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(b"world".as_slice()),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+        ];
+        let mut reader = InterruptedReader {
+            chunks: &chunks,
+            idx: 0,
+        };
+        let (len, digest) = stream_sha256_bounded(&mut reader, 11).unwrap().unwrap();
+        assert_eq!(len, 11);
+        assert_eq!(digest, sha256_bytes(b"hello world"));
+
+        // Exceeding max_len returns Ok(None) cleanly.
+        let mut over_reader = InterruptedReader {
+            chunks: &chunks,
+            idx: 0,
+        };
+        assert_eq!(stream_sha256_bounded(&mut over_reader, 5).unwrap(), None);
+
+        // Non-Interrupted I/O errors are propagated.
+        let err_chunks = [
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        ];
+        let mut err_reader = InterruptedReader {
+            chunks: &err_chunks,
+            idx: 0,
+        };
+        assert_eq!(
+            stream_sha256_bounded(&mut err_reader, 16)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }
