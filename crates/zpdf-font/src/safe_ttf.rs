@@ -245,9 +245,9 @@ pub(crate) fn validate_cmap_table(data: &[u8]) -> Result<(), FaceParsingError> {
 }
 
 /// Walk the SFNT table directory (matching `Face::collect_tables`'s last-wins
-/// semantics) and verify no eagerly parsed table — or lazily queried `cmap` —
+/// semantics) and verify no eagerly parsed table — or lazily queried table —
 /// contains a `u32` count or offset that trips `ttf-parser`'s
-/// `offset + len <= u32::MAX` assertion.
+/// `offset + len <= u32::MAX` assertion (or debug integer overflow).
 fn validate_sfnt_tables_no_u32_overflow(
     data: &[u8],
     sfnt_offset: usize,
@@ -258,11 +258,18 @@ fn validate_sfnt_tables_no_u32_overflow(
     let mut sbix: Option<&[u8]> = None;
     let mut colr: Option<&[u8]> = None;
     let mut cpal: Option<&[u8]> = None;
+    let mut gdef: Option<&[u8]> = None;
     let mut gpos: Option<&[u8]> = None;
     let mut gsub: Option<&[u8]> = None;
+    let mut hvar: Option<&[u8]> = None;
+    let mut vvar: Option<&[u8]> = None;
+    let mut mvar: Option<&[u8]> = None;
     let mut cff: Option<&[u8]> = None;
     let mut cff2: Option<&[u8]> = None;
     let mut cmap: Option<&[u8]> = None;
+    let mut kern: Option<&[u8]> = None;
+    let mut kerx: Option<&[u8]> = None;
+    let mut morx: Option<&[u8]> = None;
 
     for i in 0..usize::from(num_tables) {
         let rec = records_start + i * 16;
@@ -277,11 +284,18 @@ fn validate_sfnt_tables_no_u32_overflow(
             b"sbix" => sbix = slice,
             b"COLR" => colr = slice,
             b"CPAL" => cpal = slice,
+            b"GDEF" => gdef = slice,
             b"GPOS" => gpos = slice,
             b"GSUB" => gsub = slice,
+            b"HVAR" => hvar = slice,
+            b"VVAR" => vvar = slice,
+            b"MVAR" => mvar = slice,
             b"CFF " => cff = slice,
             b"CFF2" => cff2 = slice,
             b"cmap" => cmap = slice,
+            b"kern" => kern = slice,
+            b"kerx" => kerx = slice,
+            b"morx" => morx = slice,
             _ => {}
         }
     }
@@ -294,11 +308,23 @@ fn validate_sfnt_tables_no_u32_overflow(
             validate_colr_table(table)?;
         }
     }
+    if let Some(table) = gdef {
+        validate_gdef_table(table)?;
+    }
     if let Some(table) = gpos {
         validate_layout_feature_variations(table)?;
     }
     if let Some(table) = gsub {
         validate_layout_feature_variations(table)?;
+    }
+    if let Some(table) = hvar {
+        validate_hvar_or_vvar_table(table)?;
+    }
+    if let Some(table) = vvar {
+        validate_hvar_or_vvar_table(table)?;
+    }
+    if let Some(table) = mvar {
+        validate_mvar_table(table)?;
     }
     if let Some(table) = cff {
         validate_cff1_table(table)?;
@@ -309,8 +335,176 @@ fn validate_sfnt_tables_no_u32_overflow(
     if let Some(table) = cmap {
         validate_cmap_table(table)?;
     }
+    if let Some(table) = kern {
+        validate_kern_table(table)?;
+    }
+    if let Some(table) = kerx {
+        validate_kerx_table(table)?;
+    }
+    if let Some(table) = morx {
+        validate_morx_table(table)?;
+    }
 
     Ok(())
+}
+
+/// `ttf-parser/src/var_store.rs:45, 97-102`: `ItemVariationStore::parse` calls
+/// `regions_s.advance(region_list_offset)` before `regions_s.read::<u16>()`,
+/// which trips `offset + 2 <= u32::MAX` when `base_offset + region_list_offset`
+/// exceeds `u32::MAX - 2`. `parse_delta` also computes
+/// `word_delta_count + region_index_count` / `* 2` without overflow checks and
+/// `s.advance(inner_index * delta_set_len)` before reading deltas.
+fn validate_item_variation_store(data: &[u8], base_offset: usize) -> Result<(), FaceParsingError> {
+    if base_offset > data.len() {
+        return Ok(());
+    }
+    let Some(format) = read_u16_be(data, base_offset) else {
+        return Ok(());
+    };
+    if format != 1 {
+        return Ok(());
+    }
+    let Some(region_list_offset) = read_u32_be(data, base_offset + 2) else {
+        return Ok(());
+    };
+    let Some(count) = read_u16_be(data, base_offset + 6) else {
+        return Ok(());
+    };
+    let offsets_start = base_offset + 8;
+    let offsets_len = usize::from(count) * 4;
+    let Some(offsets_end) = offsets_start.checked_add(offsets_len) else {
+        return Ok(());
+    };
+    if offsets_end > data.len() {
+        return Ok(());
+    }
+
+    if overflows_u32_read(base_offset, u64::from(region_list_offset).saturating_add(2)) {
+        return Err(FaceParsingError::MalformedFont);
+    }
+
+    let store_data = &data[base_offset..];
+    let mut seen_sub: Option<HashSet<usize>> = None;
+    for i in 0..usize::from(count) {
+        let Some(sub_off) = read_u32_be(data, offsets_start + i * 4) else {
+            continue;
+        };
+        let sub_off = sub_off as usize;
+        if count > 1 {
+            let seen = seen_sub.get_or_insert_with(HashSet::new);
+            if !seen.insert(sub_off) {
+                continue;
+            }
+        }
+        let Some(sub) = store_data.get(sub_off..) else {
+            continue;
+        };
+        let (Some(item_count), Some(raw_word_delta_count), Some(region_index_count)) = (
+            read_u16_be(sub, 0),
+            read_u16_be(sub, 2),
+            read_u16_be(sub, 4),
+        ) else {
+            continue;
+        };
+        let Some(region_indices_end) = 6usize.checked_add(usize::from(region_index_count) * 2)
+        else {
+            continue;
+        };
+        if region_indices_end > sub.len() {
+            continue;
+        }
+        let has_long_words = (raw_word_delta_count & 0x8000) != 0;
+        let word_delta_count = raw_word_delta_count & 0x7FFF;
+        let Some(mut delta_set_len) = word_delta_count.checked_add(region_index_count) else {
+            return Err(FaceParsingError::MalformedFont);
+        };
+        if has_long_words {
+            let Some(doubled) = delta_set_len.checked_mul(2) else {
+                return Err(FaceParsingError::MalformedFont);
+            };
+            delta_set_len = doubled;
+        }
+        if item_count > 0 {
+            let max_advance = u64::from(item_count - 1) * u64::from(delta_set_len);
+            let read_base = sub_off.saturating_add(region_indices_end);
+            if overflows_u32_read(read_base, max_advance.saturating_add(4)) {
+                return Err(FaceParsingError::MalformedFont);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// `ttf-parser/src/delta_set.rs:39`: `DeltaSetIndexMap::map` advances by
+/// `entry_size * index` where `index` is clamped to `map_count - 1` (`u32`).
+fn validate_delta_set_index_map(data: &[u8]) -> Result<(), FaceParsingError> {
+    let (Some(&format), Some(&entry_format)) = (data.first(), data.get(1)) else {
+        return Ok(());
+    };
+    if format == 0 {
+        return Ok(());
+    }
+    let Some(map_count) = read_u32_be(data, 2) else {
+        return Ok(());
+    };
+    if map_count == 0 {
+        return Ok(());
+    }
+    let entry_size = u64::from(((entry_format >> 4) & 3) + 1);
+    let max_advance = u64::from(map_count - 1) * entry_size;
+    if overflows_u32_read(6, max_advance.saturating_add(entry_size)) {
+        return Err(FaceParsingError::MalformedFont);
+    }
+    Ok(())
+}
+
+/// `ttf-parser/src/tables/gdef.rs:97`: GDEF v1.3 `ItemVariationStore::parse`.
+fn validate_gdef_table(data: &[u8]) -> Result<(), FaceParsingError> {
+    if read_u32_be(data, 0) != Some(0x0001_0003) {
+        return Ok(());
+    }
+    let Some(var_store_off) = read_u32_be(data, 14).filter(|&o| o != 0) else {
+        return Ok(());
+    };
+    if let Some(sub) = data.get(var_store_off as usize..) {
+        validate_item_variation_store(sub, 0)?;
+    }
+    Ok(())
+}
+
+/// `ttf-parser/src/tables/hvar.rs:32` / `vvar.rs:33`: `ItemVariationStore::parse`
+/// via `Stream::new_at(data, variation_store_offset)`.
+pub(crate) fn validate_hvar_or_vvar_table(data: &[u8]) -> Result<(), FaceParsingError> {
+    if read_u32_be(data, 0) != Some(0x0001_0000) {
+        return Ok(());
+    }
+    let Some(var_store_off) = read_u32_be(data, 4) else {
+        return Ok(());
+    };
+    validate_item_variation_store(data, var_store_off as usize)
+}
+
+/// `ttf-parser/src/tables/mvar.rs:61`: `ItemVariationStore::parse` via
+/// `Stream::new_at(data, var_store_offset)`.
+fn validate_mvar_table(data: &[u8]) -> Result<(), FaceParsingError> {
+    if read_u32_be(data, 0) != Some(0x0001_0000) {
+        return Ok(());
+    }
+    if read_u16_be(data, 6) != Some(8) {
+        return Ok(());
+    }
+    let Some(count) = read_u16_be(data, 8).filter(|&c| c != 0) else {
+        return Ok(());
+    };
+    let Some(var_store_off) = read_u16_be(data, 10).filter(|&o| o != 0) else {
+        return Ok(());
+    };
+    let records_end = 12usize + usize::from(count) * 8;
+    if records_end > data.len() {
+        return Ok(());
+    }
+    validate_item_variation_store(data, usize::from(var_store_off))
 }
 
 /// `ttf-parser/src/tables/sbix.rs:213`: `read_array32::<Offset32>(strikes_count)`.
@@ -327,7 +521,8 @@ fn validate_sbix_table(data: &[u8]) -> Result<(), FaceParsingError> {
     Ok(())
 }
 
-/// `ttf-parser/src/tables/colr.rs:782, 789, 800`: COLR v1 `read_array32` calls.
+/// `ttf-parser/src/tables/colr.rs:782, 789, 800, 809, 818`: COLR v1
+/// `read_array32`, `ItemVariationStore::parse`, and `DeltaSetIndexMap`.
 fn validate_colr_table(data: &[u8]) -> Result<(), FaceParsingError> {
     if read_u16_be(data, 0) != Some(1) {
         return Ok(());
@@ -337,6 +532,8 @@ fn validate_colr_table(data: &[u8]) -> Result<(), FaceParsingError> {
     };
     let layer_list_off = read_u32_be(data, 18).unwrap_or(0);
     let clip_list_off = read_u32_be(data, 22).unwrap_or(0);
+    let var_index_map_off = read_u32_be(data, 26).unwrap_or(0);
+    let item_variation_off = read_u32_be(data, 30).unwrap_or(0);
 
     // BaseGlyphPaintRecord::SIZE == 6
     let off = base_paints_off as usize;
@@ -367,6 +564,188 @@ fn validate_colr_table(data: &[u8]) -> Result<(), FaceParsingError> {
         }
     }
 
+    if item_variation_off != 0 {
+        if let Some(item_var_data) = data.get(item_variation_off as usize..) {
+            validate_item_variation_store(item_var_data, 0)?;
+        }
+    }
+
+    if var_index_map_off != 0 {
+        if let Some(var_map_data) = data.get(var_index_map_off as usize..) {
+            validate_delta_set_index_map(var_map_data)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// `ttf-parser/src/tables/kern.rs:231`: AAT `kern` subtable `read_bytes(table_len - 8)`.
+fn validate_kern_table(data: &[u8]) -> Result<(), FaceParsingError> {
+    let Some(version) = read_u16_be(data, 0) else {
+        return Ok(());
+    };
+    if version == 0 {
+        return Ok(());
+    }
+    let Some(count) = read_u32_be(data, 4) else {
+        return Ok(());
+    };
+    let Some(sub_data) = data.get(8..) else {
+        return Ok(());
+    };
+    let mut pos = 0usize;
+    for _ in 0..count {
+        if pos >= sub_data.len() {
+            break;
+        }
+        let Some(table_len) = read_u32_be(sub_data, pos) else {
+            break;
+        };
+        let Some(&format_id) = sub_data.get(pos + 5) else {
+            break;
+        };
+        if format_id > 3 {
+            break;
+        }
+        let Some(data_len) = table_len.checked_sub(8) else {
+            break;
+        };
+        if overflows_u32_read(pos + 8, u64::from(data_len)) {
+            return Err(FaceParsingError::MalformedFont);
+        }
+        let Some(next) = (pos + 8).checked_add(data_len as usize) else {
+            return Err(FaceParsingError::MalformedFont);
+        };
+        if next > sub_data.len() {
+            break;
+        }
+        pos = next;
+    }
+    Ok(())
+}
+
+/// `ttf-parser/src/tables/kerx.rs:33, 437`: `kerx` subtable `read_bytes` and
+/// Format 0 `read_array32::<KerningPair>`.
+fn validate_kerx_table(data: &[u8]) -> Result<(), FaceParsingError> {
+    let Some(count) = read_u32_be(data, 4) else {
+        return Ok(());
+    };
+    let Some(sub_data) = data.get(8..) else {
+        return Ok(());
+    };
+    let mut pos = 0usize;
+    for _ in 0..count {
+        if pos >= sub_data.len() {
+            break;
+        }
+        let Some(table_len) = read_u32_be(sub_data, pos) else {
+            break;
+        };
+        let Some(&raw_format) = sub_data.get(pos + 7) else {
+            break;
+        };
+        if read_u32_be(sub_data, pos + 8).is_none() {
+            break;
+        }
+        let Some(data_len) = table_len.checked_sub(12) else {
+            break;
+        };
+        if overflows_u32_read(pos + 12, u64::from(data_len)) {
+            return Err(FaceParsingError::MalformedFont);
+        }
+        let Some(next) = (pos + 12).checked_add(data_len as usize) else {
+            return Err(FaceParsingError::MalformedFont);
+        };
+        let Some(sub) = sub_data.get(pos + 12..next) else {
+            break;
+        };
+        if raw_format == 0 {
+            if let Some(num_pairs) = read_u32_be(sub, 0) {
+                // KerningPair::SIZE == 6, header == 16
+                if overflows_u32_read(16, u64::from(num_pairs) * 6) {
+                    return Err(FaceParsingError::MalformedFont);
+                }
+            }
+        }
+        pos = next;
+    }
+    Ok(())
+}
+
+/// `ttf-parser/src/tables/morx.rs:302, 424, 431`: `morx` chain
+/// `read_array32::<Feature>` and chain/subtable `read_bytes`.
+fn validate_morx_table(data: &[u8]) -> Result<(), FaceParsingError> {
+    let Some(count) = read_u32_be(data, 4) else {
+        return Ok(());
+    };
+    let Some(chains_data) = data.get(8..) else {
+        return Ok(());
+    };
+    let mut pos = 0usize;
+    for _ in 0..count {
+        if pos >= chains_data.len() {
+            break;
+        }
+        let (Some(len), Some(features_count), Some(subtables_count)) = (
+            read_u32_be(chains_data, pos + 4),
+            read_u32_be(chains_data, pos + 8),
+            read_u32_be(chains_data, pos + 12),
+        ) else {
+            break;
+        };
+        // Feature::SIZE == 12
+        let feat_bytes = u64::from(features_count) * 12;
+        if overflows_u32_read(pos + 16, feat_bytes) {
+            return Err(FaceParsingError::MalformedFont);
+        }
+        let Some(after_feat) = (pos + 16).checked_add(feat_bytes as usize) else {
+            return Err(FaceParsingError::MalformedFont);
+        };
+        if after_feat > chains_data.len() {
+            break;
+        }
+        let Some(sub_len) = u64::from(len)
+            .checked_sub(16)
+            .and_then(|v| v.checked_sub(feat_bytes))
+        else {
+            break;
+        };
+        if overflows_u32_read(after_feat, sub_len) {
+            return Err(FaceParsingError::MalformedFont);
+        }
+        let Some(next) = after_feat.checked_add(sub_len as usize) else {
+            return Err(FaceParsingError::MalformedFont);
+        };
+        let Some(sub_data) = chains_data.get(after_feat..next) else {
+            break;
+        };
+        let mut spos = 0usize;
+        for _ in 0..subtables_count {
+            if spos >= sub_data.len() {
+                break;
+            }
+            let Some(slen) = read_u32_be(sub_data, spos) else {
+                break;
+            };
+            if read_u32_be(sub_data, spos + 8).is_none() {
+                break;
+            }
+            let Some(dlen) = slen.checked_sub(12) else {
+                break;
+            };
+            if overflows_u32_read(spos + 12, u64::from(dlen)) {
+                return Err(FaceParsingError::MalformedFont);
+            }
+            let Some(snext) = (spos + 12).checked_add(dlen as usize) else {
+                return Err(FaceParsingError::MalformedFont);
+            };
+            if snext > sub_data.len() {
+                break;
+            }
+            spos = snext;
+        }
+        pos = next;
+    }
     Ok(())
 }
 
@@ -402,6 +781,7 @@ struct CffIndexSlice {
     offset_size: u8,
     offsets_start: usize,
     data_start: usize,
+    data_end: usize,
 }
 
 impl CffIndexSlice {
@@ -417,7 +797,7 @@ impl CffIndexSlice {
         if end < start {
             return None;
         }
-        table.get(self.data_start.checked_add(start)?..self.data_start.checked_add(end)?)
+        table.get(self.data_start..self.data_end)?.get(start..end)
     }
 }
 
@@ -467,6 +847,7 @@ fn validate_cff_index(
             offset_size: 1,
             offsets_start: *offset,
             data_start: *offset,
+            data_end: *offset,
         }));
     }
 
@@ -508,6 +889,7 @@ fn validate_cff_index(
             offset_size,
             offsets_start,
             data_start: offsets_end,
+            data_end: offsets_end,
         }));
     };
 
@@ -531,129 +913,282 @@ fn validate_cff_index(
         offset_size,
         offsets_start,
         data_start: offsets_end,
+        data_end,
     }))
 }
 
 #[derive(Default)]
 struct CffDictOffsets {
     char_strings: Option<usize>,
-    private_range: Option<(usize, usize)>,
+    private_ranges: Vec<(usize, usize)>,
     fd_array: Option<usize>,
-    local_subrs: Option<usize>,
+    variation_store: Option<usize>,
+    local_subrs: Vec<usize>,
     has_ros: bool,
 }
 
-/// Minimal CFF1/CFF2 DICT scanner that extracts only the INDEX offsets
-/// `ttf-parser` dereferences during `cff1::Table::parse` / `cff2::Table::parse`.
-fn scan_cff_dict_offsets(dict: &[u8]) -> CffDictOffsets {
-    let mut out = CffDictOffsets::default();
-    let mut operands = [0i64; 48];
-    let mut op_len = 0usize;
-    let mut i = 0usize;
+/// Exact mirror of `ttf-parser/src/tables/cff/dict.rs::is_dict_one_byte_op`.
+///
+/// Crucially includes reserved bytes `22..=27`, `31`, and `255` as one-byte
+/// operators so a reserved byte never causes our scanner to abort early while
+/// `ttf-parser`'s `DictionaryParser` keeps scanning past it.
+#[inline]
+fn is_cff_dict_one_byte_op(b: u8) -> bool {
+    matches!(b, 0..=27 | 31 | 255)
+}
 
-    while i < dict.len() {
-        let b0 = dict[i];
-        i += 1;
-        match b0 {
-            0..=21 => {
-                let op = if b0 == 12 {
-                    let Some(&b1) = dict.get(i) else {
+/// Exact mirror of `ttf-parser/src/tables/cff/dict.rs::skip_number`.
+fn skip_cff_dict_number(b0: u8, data: &[u8], offset: &mut usize) -> bool {
+    match b0 {
+        28 => *offset = offset.saturating_add(2),
+        29 => *offset = offset.saturating_add(4),
+        30 => {
+            while let Some(&b1) = data.get(*offset) {
+                *offset += 1;
+                if (b1 >> 4) == 0xF || (b1 & 0xF) == 0xF {
+                    break;
+                }
+            }
+        }
+        32..=246 => {}
+        247..=254 => *offset = offset.saturating_add(1),
+        _ => return false,
+    }
+    true
+}
+
+/// Exact mirror of `ttf-parser/src/tables/cff/dict.rs::parse_float`.
+fn parse_cff_dict_float(data: &[u8], offset: &mut usize) -> Option<f64> {
+    const FLOAT_STACK_LEN: usize = 64;
+    let mut buf = [0u8; FLOAT_STACK_LEN];
+    let mut idx = 0usize;
+
+    let push_nibble =
+        |nibble: u8, idx: &mut usize, buf: &mut [u8; FLOAT_STACK_LEN]| -> Option<()> {
+            if *idx == FLOAT_STACK_LEN {
+                return None;
+            }
+            match nibble {
+                0..=9 => {
+                    buf[*idx] = b'0' + nibble;
+                    *idx += 1;
+                }
+                10 => {
+                    buf[*idx] = b'.';
+                    *idx += 1;
+                }
+                11 => {
+                    buf[*idx] = b'E';
+                    *idx += 1;
+                }
+                12 => {
+                    if *idx + 1 == FLOAT_STACK_LEN {
+                        return None;
+                    }
+                    buf[*idx] = b'E';
+                    buf[*idx + 1] = b'-';
+                    *idx += 2;
+                }
+                14 => {
+                    buf[*idx] = b'-';
+                    *idx += 1;
+                }
+                _ => return None,
+            }
+            Some(())
+        };
+
+    loop {
+        let &b1 = data.get(*offset)?;
+        *offset += 1;
+        let nibble1 = b1 >> 4;
+        let nibble2 = b1 & 0xF;
+        if nibble1 == 0xF {
+            break;
+        }
+        push_nibble(nibble1, &mut idx, &mut buf)?;
+        if nibble2 == 0xF {
+            break;
+        }
+        push_nibble(nibble2, &mut idx, &mut buf)?;
+    }
+
+    core::str::from_utf8(&buf[..idx]).ok()?.parse().ok()
+}
+
+/// Exact mirror of `ttf-parser/src/tables/cff/dict.rs::parse_number`.
+fn parse_cff_dict_number(b0: u8, data: &[u8], offset: &mut usize) -> Option<f64> {
+    match b0 {
+        28 => {
+            let n = read_u16_be(data, *offset)? as i16;
+            *offset += 2;
+            Some(f64::from(n))
+        }
+        29 => {
+            let n = read_u32_be(data, *offset)? as i32;
+            *offset += 4;
+            Some(f64::from(n))
+        }
+        30 => parse_cff_dict_float(data, offset),
+        32..=246 => Some(f64::from(i32::from(b0) - 139)),
+        247..=250 => {
+            let b1 = i32::from(*data.get(*offset)?);
+            *offset += 1;
+            Some(f64::from((i32::from(b0) - 247) * 256 + b1 + 108))
+        }
+        251..=254 => {
+            let b1 = i32::from(*data.get(*offset)?);
+            *offset += 1;
+            Some(f64::from(-(i32::from(b0) - 251) * 256 - b1 - 108))
+        }
+        _ => None,
+    }
+}
+
+/// Exact mirror of `ttf-parser/src/tables/cff/dict.rs::DictionaryParser::parse_operands`.
+fn parse_cff_dict_operands(dict: &[u8], start: usize, operands: &mut [f64]) -> Option<usize> {
+    let mut pos = start;
+    let mut len = 0usize;
+    while pos < dict.len() {
+        let b = dict[pos];
+        pos += 1;
+        if is_cff_dict_one_byte_op(b) {
+            break;
+        }
+        let val = parse_cff_dict_number(b, dict, &mut pos)?;
+        operands[len] = val;
+        len += 1;
+        if len >= operands.len() {
+            break;
+        }
+    }
+    Some(len)
+}
+
+/// CFF1/CFF2 DICT scanner matching `ttf-parser`'s `DictionaryParser` operator
+/// framing, reserved-byte handling, float-to-offset conversion, and operand
+/// stack limits (48 for CFF1, 513 for CFF2).
+///
+/// Records every valid Private DICT range (operator 18) and Local Subrs offset
+/// (operator 19) so both first-wins (`parse_font_dict`, CFF2 `parse_private_dict`)
+/// and last-wins (`parse_top_dict`, CFF1 `parse_private_dict`) callers are covered.
+/// Returns `None` only when `ttf-parser`'s `parse_top_dict` itself returns `None`
+/// (invalid `CHAR_STRINGS_OFFSET` operand when `is_top_dict == true`).
+fn scan_cff_dict_offsets(dict: &[u8], is_cff2: bool, is_top_dict: bool) -> Option<CffDictOffsets> {
+    let mut out = CffDictOffsets::default();
+    let mut operands_buf = [0.0f64; 513];
+    let max_operands = if is_cff2 { 513 } else { 48 };
+    let operands = &mut operands_buf[..max_operands];
+    let mut offset = 0usize;
+
+    while offset < dict.len() {
+        let operands_offset = offset;
+        let mut op_found: Option<u16> = None;
+
+        while offset < dict.len() {
+            let b = dict[offset];
+            offset += 1;
+            if is_cff_dict_one_byte_op(b) {
+                let mut operator = u16::from(b);
+                if b == 12 {
+                    let Some(&b1) = dict.get(offset) else {
                         break;
                     };
-                    i += 1;
-                    1200u16 + u16::from(b1)
-                } else {
-                    u16::from(b0)
-                };
-                match op {
-                    17 if op_len >= 1 => {
-                        out.char_strings = usize::try_from(operands[op_len - 1]).ok();
-                    }
-                    18 if op_len >= 2 => {
+                    offset += 1;
+                    operator = 1200 + u16::from(b1);
+                }
+                op_found = Some(operator);
+                break;
+            } else if !skip_cff_dict_number(b, dict, &mut offset) {
+                break;
+            }
+        }
+
+        let Some(op) = op_found else {
+            break;
+        };
+
+        let parse_offset = |operands: &mut [f64]| -> Option<usize> {
+            let n = parse_cff_dict_operands(dict, operands_offset, operands)?;
+            if n == 1 {
+                usize::try_from(operands[0] as i32).ok()
+            } else {
+                None
+            }
+        };
+
+        match op {
+            17 => {
+                if is_top_dict {
+                    out.char_strings = Some(parse_offset(operands)?);
+                }
+            }
+            18 => {
+                if let Some(n) = parse_cff_dict_operands(dict, operands_offset, operands) {
+                    if n == 2 {
                         if let (Ok(len), Ok(start)) = (
-                            usize::try_from(operands[op_len - 2]),
-                            usize::try_from(operands[op_len - 1]),
+                            usize::try_from(operands[0] as i32),
+                            usize::try_from(operands[1] as i32),
                         ) {
                             if let Some(end) = start.checked_add(len) {
-                                out.private_range = Some((start, end));
+                                out.private_ranges.push((start, end));
                             }
                         }
                     }
-                    19 if op_len >= 1 => {
-                        out.local_subrs = usize::try_from(operands[op_len - 1]).ok();
-                    }
-                    1230 => out.has_ros = true,
-                    1236 if op_len >= 1 => {
-                        out.fd_array = usize::try_from(operands[op_len - 1]).ok();
-                    }
-                    _ => {}
-                }
-                op_len = 0;
-            }
-            28 => {
-                let Some(val) = read_u16_be(dict, i) else {
-                    break;
-                };
-                i += 2;
-                if op_len < operands.len() {
-                    operands[op_len] = i64::from(val as i16);
-                    op_len += 1;
                 }
             }
-            29 => {
-                let Some(val) = read_u32_be(dict, i) else {
-                    break;
-                };
-                i += 4;
-                if op_len < operands.len() {
-                    operands[op_len] = i64::from(val as i32);
-                    op_len += 1;
+            19 => {
+                if let Some(subr) = parse_offset(operands) {
+                    out.local_subrs.push(subr);
                 }
             }
-            30 => {
-                // Real number: nibble-packed until 0xF terminator.
-                while let Some(&byte) = dict.get(i) {
-                    i += 1;
-                    if (byte >> 4) == 0xF || (byte & 0xF) == 0xF {
-                        break;
-                    }
-                }
-                if op_len < operands.len() {
-                    operands[op_len] = 0;
-                    op_len += 1;
-                }
+            24 if is_cff2 => {
+                out.variation_store = parse_offset(operands);
             }
-            32..=246 => {
-                if op_len < operands.len() {
-                    operands[op_len] = i64::from(b0) - 139;
-                    op_len += 1;
-                }
+            1230 => out.has_ros = true,
+            1236 => {
+                out.fd_array = parse_offset(operands);
             }
-            247..=250 => {
-                let Some(&b1) = dict.get(i) else {
-                    break;
-                };
-                i += 1;
-                if op_len < operands.len() {
-                    operands[op_len] = (i64::from(b0) - 247) * 256 + i64::from(b1) + 108;
-                    op_len += 1;
-                }
-            }
-            251..=254 => {
-                let Some(&b1) = dict.get(i) else {
-                    break;
-                };
-                i += 1;
-                if op_len < operands.len() {
-                    operands[op_len] = -(i64::from(b0) - 251) * 256 - i64::from(b1) - 108;
-                    op_len += 1;
-                }
-            }
-            _ => break,
+            _ => {}
         }
     }
 
-    out
+    Some(out)
+}
+
+fn validate_cff_private_subrs(
+    data: &[u8],
+    range: (usize, usize),
+    is_cff2: bool,
+    seen_priv: &mut Option<HashSet<(usize, usize)>>,
+) -> Result<(), FaceParsingError> {
+    let (start, end) = range;
+    if let Some(seen) = seen_priv.as_mut() {
+        if !seen.insert((start, end)) {
+            return Ok(());
+        }
+    }
+    let Some(priv_bytes) = data.get(start..end) else {
+        return Ok(());
+    };
+    let Some(pdict) = scan_cff_dict_offsets(priv_bytes, is_cff2, false) else {
+        return Ok(());
+    };
+    let mut seen_subr = (pdict.local_subrs.len() > 1).then(HashSet::new);
+    for subr_rel in pdict.local_subrs {
+        if let Some(subr_start) = start.checked_add(subr_rel) {
+            if let Some(seen) = seen_subr.as_mut() {
+                if !seen.insert(subr_start) {
+                    continue;
+                }
+            }
+            if let Some(subr_slice) = data.get(subr_start..) {
+                let mut subr_off = 0usize;
+                validate_cff_index(subr_slice, &mut subr_off, is_cff2)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_cff1_table(data: &[u8]) -> Result<(), FaceParsingError> {
@@ -677,7 +1212,9 @@ fn validate_cff1_table(data: &[u8]) -> Result<(), FaceParsingError> {
     let Some(top_dict_bytes) = top_dict_idx.entry(data, 0) else {
         return Ok(());
     };
-    let top_dict = scan_cff_dict_offsets(top_dict_bytes);
+    let Some(top_dict) = scan_cff_dict_offsets(top_dict_bytes, false, true) else {
+        return Ok(());
+    };
     if top_dict.char_strings.unwrap_or(0) == 0 {
         return Ok(());
     }
@@ -702,46 +1239,25 @@ fn validate_cff1_table(data: &[u8]) -> Result<(), FaceParsingError> {
         if let Some(mut fd_off) = top_dict.fd_array {
             if fd_off < data.len() {
                 if let Some(fd_idx) = validate_cff_index(data, &mut fd_off, false)? {
-                    let mut seen_priv: Option<HashSet<(usize, usize)>> = None;
+                    let mut seen_priv = (fd_idx.count > 1).then(HashSet::new);
                     for i in 0..fd_idx.count {
                         let Some(fd_bytes) = fd_idx.entry(data, i) else {
                             continue;
                         };
-                        let fd = scan_cff_dict_offsets(fd_bytes);
-                        if let Some((start, end)) = fd.private_range {
-                            if fd_idx.count > 1 {
-                                let seen = seen_priv.get_or_insert_with(HashSet::new);
-                                if !seen.insert((start, end)) {
-                                    continue;
-                                }
-                            }
-                            if let Some(priv_bytes) = data.get(start..end) {
-                                let pdict = scan_cff_dict_offsets(priv_bytes);
-                                if let Some(subr_rel) = pdict.local_subrs {
-                                    if let Some(subr_start) = start.checked_add(subr_rel) {
-                                        if let Some(subr_slice) = data.get(subr_start..) {
-                                            let mut subr_off = 0usize;
-                                            validate_cff_index(subr_slice, &mut subr_off, false)?;
-                                        }
-                                    }
-                                }
-                            }
+                        let Some(fd) = scan_cff_dict_offsets(fd_bytes, false, false) else {
+                            continue;
+                        };
+                        for range in fd.private_ranges {
+                            validate_cff_private_subrs(data, range, false, &mut seen_priv)?;
                         }
                     }
                 }
             }
         }
-    } else if let Some((start, end)) = top_dict.private_range {
-        if let Some(priv_bytes) = data.get(start..end) {
-            let pdict = scan_cff_dict_offsets(priv_bytes);
-            if let Some(subr_rel) = pdict.local_subrs {
-                if let Some(subr_start) = start.checked_add(subr_rel) {
-                    if let Some(subr_slice) = data.get(subr_start..) {
-                        let mut subr_off = 0usize;
-                        validate_cff_index(subr_slice, &mut subr_off, false)?;
-                    }
-                }
-            }
+    } else {
+        let mut seen_priv = (top_dict.private_ranges.len() > 1).then(HashSet::new);
+        for range in top_dict.private_ranges {
+            validate_cff_private_subrs(data, range, false, &mut seen_priv)?;
         }
     }
 
@@ -763,7 +1279,9 @@ fn validate_cff2_table(data: &[u8]) -> Result<(), FaceParsingError> {
     let Some(top_dict_bytes) = data.get(top_dict_start..top_dict_end) else {
         return Ok(());
     };
-    let top_dict = scan_cff_dict_offsets(top_dict_bytes);
+    let Some(top_dict) = scan_cff_dict_offsets(top_dict_bytes, true, true) else {
+        return Ok(());
+    };
 
     // Global Subroutines INDEX
     let mut offset = top_dict_end;
@@ -778,34 +1296,29 @@ fn validate_cff2_table(data: &[u8]) -> Result<(), FaceParsingError> {
         }
     }
 
+    // ItemVariationStore (preceded by a 2-byte length field)
+    if let Some(var_off) = top_dict.variation_store {
+        if let Some(store_off) = var_off.checked_add(2) {
+            if store_off <= data.len() {
+                validate_item_variation_store(data, store_off)?;
+            }
+        }
+    }
+
     // FDArray INDEX and Private DICT Local Subrs INDEX
     if let Some(mut fd_off) = top_dict.fd_array {
         if fd_off < data.len() {
             if let Some(fd_idx) = validate_cff_index(data, &mut fd_off, true)? {
-                let mut seen_priv: Option<HashSet<(usize, usize)>> = None;
+                let mut seen_priv = (fd_idx.count > 1).then(HashSet::new);
                 for i in 0..fd_idx.count {
                     let Some(fd_bytes) = fd_idx.entry(data, i) else {
                         continue;
                     };
-                    let fd = scan_cff_dict_offsets(fd_bytes);
-                    if let Some((start, end)) = fd.private_range {
-                        if fd_idx.count > 1 {
-                            let seen = seen_priv.get_or_insert_with(HashSet::new);
-                            if !seen.insert((start, end)) {
-                                continue;
-                            }
-                        }
-                        if let Some(priv_bytes) = data.get(start..end) {
-                            let pdict = scan_cff_dict_offsets(priv_bytes);
-                            if let Some(subr_rel) = pdict.local_subrs {
-                                if let Some(subr_start) = start.checked_add(subr_rel) {
-                                    if let Some(subr_slice) = data.get(subr_start..) {
-                                        let mut subr_off = 0usize;
-                                        validate_cff_index(subr_slice, &mut subr_off, true)?;
-                                    }
-                                }
-                            }
-                        }
+                    let Some(fd) = scan_cff_dict_offsets(fd_bytes, true, false) else {
+                        continue;
+                    };
+                    for range in fd.private_ranges {
+                        validate_cff_private_subrs(data, range, true, &mut seen_priv)?;
                     }
                 }
             }

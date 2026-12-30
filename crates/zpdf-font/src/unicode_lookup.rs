@@ -69,6 +69,9 @@ fn lookup_program<const METRICS: bool>(
     if let Some(cmap_bytes) = tables.cmap {
         crate::safe_ttf::validate_cmap_table(cmap_bytes).ok()?;
     }
+    if let Some(hvar_bytes) = tables.hvar {
+        crate::safe_ttf::validate_hvar_or_vvar_table(hvar_bytes).ok()?;
+    }
     if METRICS && tables.fvar.is_some() {
         return variable_lookup(font?, character, tables);
     }
