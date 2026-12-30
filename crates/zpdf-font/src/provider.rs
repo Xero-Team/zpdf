@@ -78,10 +78,10 @@ fn registered_character_gid(data: &[u8], face_index: u32, character: FontCharact
             return None;
         }
         let gid = crate::unicode_lookup::scalar_gid(data, face_index, character.character)?;
-        let face = ttf_parser::Face::parse(data, face_index).ok()?;
+        let face = crate::parse_ttf_face_safe(data, face_index).ok()?;
         crate::resolution::usable_glyph(&face, gid).then_some(gid)
     } else {
-        let face = ttf_parser::Face::parse(data, face_index).ok()?;
+        let face = crate::parse_ttf_face_safe(data, face_index).ok()?;
         character.glyph_index(&face)
     }
 }
@@ -486,7 +486,7 @@ impl FontProvider {
         if aliases.len() > MAX_ALIASES || aliases.iter().any(|name| name.len() > 1024) {
             return Err(Error::StreamDecode("font alias limit exceeded".into()));
         }
-        let face = ttf_parser::Face::parse(&data, face_index)
+        let face = crate::parse_ttf_face_safe(&data, face_index)
             .map_err(|error| Error::StreamDecode(format!("invalid registered font: {error}")))?;
         let bold = face.is_bold();
         let italic = face.is_italic();

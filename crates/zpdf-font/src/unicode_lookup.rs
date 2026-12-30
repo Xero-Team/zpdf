@@ -2,7 +2,7 @@
 //! Variable fonts retain ttf-parser's full variation-aware metrics path.
 
 use crate::LoadedFont;
-use ttf_parser::{cmap, head, hhea, hmtx, maxp, Face, RawFace, RawFaceTables};
+use ttf_parser::{cmap, head, hhea, hmtx, maxp, Face, RawFaceTables};
 
 #[derive(Default)]
 struct QueryTables<'a> {
@@ -40,7 +40,7 @@ fn lookup_program<const METRICS: bool>(
     font: Option<&LoadedFont>,
 ) -> Option<(u16, f64)> {
     let units_per_em = if METRICS { font?.units_per_em } else { 1.0 };
-    let raw = RawFace::parse(data, face_index).ok()?;
+    let raw = crate::parse_raw_face_safe(data, face_index).ok()?;
     let mut tables = QueryTables::default();
     // Face::parse also walks the directory and keeps the last record, even
     // when that record clears an earlier table with an invalid data range.
@@ -65,6 +65,9 @@ fn lookup_program<const METRICS: bool>(
             b"loca" if METRICS => tables.loca = data,
             _ => {}
         }
+    }
+    if let Some(cmap_bytes) = tables.cmap {
+        crate::safe_ttf::validate_cmap_table(cmap_bytes).ok()?;
     }
     if METRICS && tables.fvar.is_some() {
         return variable_lookup(font?, character, tables);

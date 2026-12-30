@@ -119,7 +119,7 @@ impl DocumentBuilder {
                 {
                     Some(index) => index,
                     None => {
-                        let face = ttf_parser::Face::parse(&glyph.font.data, key.1)
+                        let face = zpdf_font::parse_ttf_face_safe(&glyph.font.data, key.1)
                             .map_err(|error| invalid(format!("invalid selected font: {error}")))?;
                         faces.push((key.0, key.1, face));
                         faces.len() - 1
@@ -340,7 +340,7 @@ impl DocumentBuilder {
             let mut embedded_runs: Vec<(EmbeddedFontHandle, Vec<ShapedGlyph>)> = Vec::new();
 
             for run in &visual_font_runs {
-                let ttf_face = ttf_parser::Face::parse(&run.font_data, run.face_index)
+                let ttf_face = zpdf_font::parse_ttf_face_safe(&run.font_data, run.face_index)
                     .map_err(|error| invalid(format!("invalid selected font: {error}")))?;
                 let rb_face = rustybuzz::Face::from_slice(&run.font_data, run.face_index)
                     .ok_or_else(|| invalid("cannot create rustybuzz face from font data"))?;
@@ -491,7 +491,7 @@ fn extract_cluster_texts(text: &str, infos: &[rustybuzz::GlyphInfo], is_rtl: boo
 }
 
 fn standalone_face(bytes: &[u8], face_index: u32) -> Result<Vec<u8>> {
-    let face = ttf_parser::Face::parse(bytes, face_index)
+    let face = zpdf_font::parse_ttf_face_safe(bytes, face_index)
         .map_err(|error| invalid(format!("invalid font face: {error}")))?;
     if !bytes.starts_with(b"ttcf") {
         return Ok(bytes.to_vec());
@@ -581,7 +581,7 @@ fn standalone_face(bytes: &[u8], face_index: u32) -> Result<Vec<u8>> {
     let head = head.ok_or_else(|| invalid("TTC has no head table"))?;
     let adjustment = 0xB1B0AFBAu32.wrapping_sub(checksum(&output));
     output[head + 8..head + 12].copy_from_slice(&adjustment.to_be_bytes());
-    ttf_parser::Face::parse(&output, 0)
+    zpdf_font::parse_ttf_face_safe(&output, 0)
         .map_err(|error| invalid(format!("rebuilt TTC face is invalid: {error}")))?;
     Ok(output)
 }

@@ -10,6 +10,7 @@ pub mod ksc;
 pub mod pack;
 pub mod provider;
 mod resolution;
+mod safe_ttf;
 pub mod sjis;
 pub mod standard_fonts;
 pub mod system;
@@ -38,6 +39,10 @@ pub use provider::{
     RegisteredFontPackId, RegisteredGlyph,
 };
 pub use resolution::{is_visible_text, BlankGlyphTable, DrawingGlyph};
+pub use safe_ttf::{
+    fonts_in_collection_safe, parse_cff_table_safe, parse_raw_face_safe, parse_ttf_face_safe,
+    validate_sfnt_or_ttc_header,
+};
 pub use system::{SubstituteHints, SystemFontMatch};
 
 /// Glyph outline as a series of path commands.
@@ -648,7 +653,7 @@ impl LoadedFont {
             font_data
         };
 
-        if let Ok(face) = ttf_parser::Face::parse(&font_data, 0) {
+        if let Ok(face) = parse_ttf_face_safe(&font_data, 0) {
             let units_per_em = face.units_per_em() as f64;
             let ascent = face.ascender() as f64;
             let descent = face.descender() as f64;
@@ -793,7 +798,7 @@ impl LoadedFont {
         face_index: u32,
         cid_widths: CidWidths,
     ) -> Option<Self> {
-        let face = ttf_parser::Face::parse(&data, face_index).ok()?;
+        let face = parse_ttf_face_safe(&data, face_index).ok()?;
         let units_per_em = face.units_per_em() as f64;
         let ascent = face.ascender() as f64;
         let descent = face.descender() as f64;
@@ -849,7 +854,7 @@ impl LoadedFont {
         // Legacy byte-encoded substitutes bypass this table explicitly.
         self.cid_to_gid = Some(HashMap::new());
         let Some(data) = &self.font_data else { return };
-        let Ok(face) = ttf_parser::Face::parse(data, self.face_index) else {
+        let Ok(face) = parse_ttf_face_safe(data, self.face_index) else {
             return;
         };
         let to_unicode = to_unicode.or(self.to_unicode.as_ref());
@@ -1092,7 +1097,7 @@ impl LoadedFont {
         let Some(data) = &self.font_data else {
             return false;
         };
-        let Ok(face) = ttf_parser::Face::parse(data, self.face_index) else {
+        let Ok(face) = parse_ttf_face_safe(data, self.face_index) else {
             return false;
         };
         let to_unicode = to_unicode.or(self.to_unicode.as_ref());
@@ -1127,7 +1132,7 @@ impl LoadedFont {
         let has_unicode_cmap = self
             .font_data
             .as_deref()
-            .and_then(|d| ttf_parser::Face::parse(d, self.face_index).ok())
+            .and_then(|d| parse_ttf_face_safe(d, self.face_index).ok())
             .and_then(|f| f.tables().cmap)
             .map(|c| c.subtables.into_iter().any(|s| s.is_unicode()))
             .unwrap_or(false);
@@ -1240,7 +1245,7 @@ impl LoadedFont {
                 .filter(|&gid| gid != 0);
         }
         let data = self.font_data.as_ref()?;
-        let face = ttf_parser::Face::parse(data, self.face_index).ok()?;
+        let face = parse_ttf_face_safe(data, self.face_index).ok()?;
         character.mapped_glyph_index(&face)
     }
 
@@ -1302,7 +1307,7 @@ impl LoadedFont {
             return t1.glyph_outline_by_gid(glyph_id);
         }
         let data = self.font_data.as_ref()?;
-        let mut face = ttf_parser::Face::parse(data, self.face_index).ok()?;
+        let mut face = parse_ttf_face_safe(data, self.face_index).ok()?;
         self.apply_variations(&mut face);
 
         let actual_gid = self.drawing_gid_with_face(glyph_id, &face)?;
@@ -1397,7 +1402,7 @@ impl LoadedFont {
         let Some(data) = &self.font_data else {
             return 0.0;
         };
-        let Ok(face) = ttf_parser::Face::parse(data, self.face_index) else {
+        let Ok(face) = parse_ttf_face_safe(data, self.face_index) else {
             return 0.0;
         };
         let mut cids: Vec<u16> = map.keys().copied().collect();
@@ -1449,7 +1454,7 @@ impl LoadedFont {
         let Some(data) = &self.font_data else {
             return EmbeddedOutlineProbe::Unusable;
         };
-        let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) else {
+        let Ok(mut face) = parse_ttf_face_safe(data, self.face_index) else {
             return EmbeddedOutlineProbe::Unusable;
         };
         self.apply_variations(&mut face);
@@ -1575,7 +1580,7 @@ impl LoadedFont {
             }
             return;
         };
-        let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) else {
+        let Ok(mut face) = parse_ttf_face_safe(data, self.face_index) else {
             for &gid in glyph_ids {
                 record(gid, gid != 0);
             }
@@ -1658,7 +1663,7 @@ impl LoadedFont {
             }
             return;
         };
-        let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) else {
+        let Ok(mut face) = parse_ttf_face_safe(data, self.face_index) else {
             for &(gid, _, _, _) in items {
                 let outcome = if gid != 0 {
                     EmbeddedGlyphHealthOutcome::Unreadable
@@ -1811,7 +1816,7 @@ impl LoadedFont {
         }
         // For simple TrueType, try the font program's hmtx table
         if let Some(data) = &self.font_data {
-            if let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) {
+            if let Ok(mut face) = parse_ttf_face_safe(data, self.face_index) {
                 self.apply_variations(&mut face);
                 let gid = ttf_parser::GlyphId(glyph_id);
                 if let Some(a) = face.glyph_hor_advance(gid) {
@@ -1946,7 +1951,7 @@ impl LoadedFont {
         }
 
         let data = self.font_data.as_ref()?;
-        let face = ttf_parser::Face::parse(data, self.face_index).ok()?;
+        let face = parse_ttf_face_safe(data, self.face_index).ok()?;
         let code8 = code as u8;
 
         // 1. /Encoding → glyph name → (by-name lookup, else name→Unicode→cmap).
@@ -2145,7 +2150,7 @@ impl LoadedFont {
             return self.cid_widths.default_width() / 1000.0 * self.units_per_em;
         }
         if let Some(data) = &self.font_data {
-            if let Ok(mut face) = ttf_parser::Face::parse(data, self.face_index) {
+            if let Ok(mut face) = parse_ttf_face_safe(data, self.face_index) {
                 // Match the varied outline: a variable font's hmtx advance must
                 // be read at the same instance `glyph_outline` renders.
                 self.apply_variations(&mut face);
@@ -2162,7 +2167,7 @@ impl LoadedFont {
     /// font without re-parsing the OpenType header on every glyph.
     pub fn substitute_advance_lookup(&self) -> SubstituteAdvanceLookup<'_> {
         let face = self.font_data.as_deref().and_then(|data| {
-            let mut face = ttf_parser::Face::parse(data, self.face_index).ok()?;
+            let mut face = parse_ttf_face_safe(data, self.face_index).ok()?;
             self.apply_variations(&mut face);
             Some(face)
         });

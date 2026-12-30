@@ -955,3 +955,12 @@ fn empty_document_supports_metadata_lang_and_rejects_invalid_handles() {
     builder.set_mod_date("not-a-date");
     assert!(builder.build().is_err());
 }
+
+#[test]
+fn embed_font_rejects_malformed_ttc_without_panicking() {
+    // Regression test for fuzz (font) crash-82f7e6e12da257d1255ae092494444df9e88fc09
+    let malformed_ttc = b"ttcfccxaA\r\x01\x00".to_vec();
+    let mut builder = DocumentBuilder::new();
+    assert!(builder.embed_font(malformed_ttc.clone()).is_err());
+    assert!(builder.embed_composite_font(malformed_ttc).is_err());
+}

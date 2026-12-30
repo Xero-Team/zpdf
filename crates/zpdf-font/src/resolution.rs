@@ -128,7 +128,7 @@ impl LoadedFont {
         }
         self.font_data
             .as_ref()
-            .and_then(|data| ttf_parser::Face::parse(data, self.face_index).ok())
+            .and_then(|data| crate::parse_ttf_face_safe(data, self.face_index).ok())
             .is_some_and(|mut face| {
                 self.apply_variations(&mut face);
                 self.drawing_gid_with_face(glyph_id, &face)
@@ -420,7 +420,7 @@ impl LoadedFont {
         let face = self
             .font_data
             .as_ref()
-            .and_then(|bytes| ttf_parser::Face::parse(bytes, self.face_index).ok());
+            .and_then(|bytes| crate::parse_ttf_face_safe(bytes, self.face_index).ok());
         SubstituteHints {
             bold: name.contains("bold") || face.as_ref().is_some_and(|face| face.is_bold()),
             italic: name.contains("italic")
@@ -1012,7 +1012,7 @@ impl LoadedFont {
         }
         // Only the table directory is read; no table is parsed.
         let data = self.font_data.as_ref()?;
-        let raw = ttf_parser::RawFace::parse(data, self.face_index).ok()?;
+        let raw = crate::parse_raw_face_safe(data, self.face_index).ok()?;
         let table = |tag: &[u8; 4]| raw.table(ttf_parser::Tag::from_bytes(tag));
         let range = |tag: &[u8; 4]| {
             let table = table(tag)?;
@@ -1072,7 +1072,7 @@ impl BlankGlyphTable {
 
 /// The font's own face at its configured variation instance.
 fn parsed_face(font: &LoadedFont) -> Option<ttf_parser::Face<'_>> {
-    let mut face = ttf_parser::Face::parse(font.font_data.as_ref()?, font.face_index).ok()?;
+    let mut face = crate::parse_ttf_face_safe(font.font_data.as_ref()?, font.face_index).ok()?;
     font.apply_variations(&mut face);
     Some(face)
 }
@@ -1268,7 +1268,7 @@ impl FontCache {
                 && font
                     .font_data
                     .as_ref()
-                    .and_then(|bytes| ttf_parser::Face::parse(bytes, font.face_index).ok())
+                    .and_then(|bytes| crate::parse_ttf_face_safe(bytes, font.face_index).ok())
                     .is_none_or(|face| {
                         character.and_then(|ch| ch.mapped_glyph_index(&face))
                             != font.drawing_gid_with_face(original.glyph_id, &face)

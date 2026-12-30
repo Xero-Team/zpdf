@@ -53,7 +53,7 @@ pub(crate) struct RemappedCffSubset {
 pub(crate) fn subset_cff_remapped(font: &[u8], keep: &HashSet<u16>) -> Option<RemappedCffSubset> {
     // The preflight and subsetter must see the same sfnt tables. Subsetter
     // uses binary search, and would prefer a competing glyf table over CFF.
-    let face = ttf_parser::RawFace::parse(font, 0).ok()?;
+    let face = zpdf_font::parse_raw_face_safe(font, 0).ok()?;
     if font.starts_with(b"ttcf")
         || !face
             .table_records
@@ -90,7 +90,7 @@ pub(crate) fn subset_cff_remapped(font: &[u8], keep: &HashSet<u16>) -> Option<Re
 
     // Subsetter can succeed without writing hhea when the input lacks hmtx.
     // Keep the original codes and sparse program together if the result is unreadable.
-    ttf_parser::Face::parse(&data, 0).ok()?;
+    zpdf_font::parse_ttf_face_safe(&data, 0).ok()?;
 
     let mut old_to_new = HashMap::with_capacity(sorted_gids.len() + 1);
     old_to_new.insert(0, 0);
