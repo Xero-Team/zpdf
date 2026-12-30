@@ -1780,3 +1780,78 @@ fn cff1_subset_budget_controls_dense_vs_sparse_subsetting() {
         "zero budget must fall back to sparse CFF1 subsetting"
     );
 }
+
+#[test]
+fn adobe_app14_cmyk_jpeg_emits_inverted_decode_in_parsed_xobject() {
+    let adobe_cmyk = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../zpdf-image/src/testdata/cmyk_cyan_8x8.jpg"
+    ))
+    .expect("read cmyk_cyan_8x8.jpg");
+    let plain_cmyk = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9];
+
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 200.0);
+    builder
+        .add_image(
+            page,
+            ImageData::Jpeg {
+                data: adobe_cmyk,
+                width: 8,
+                height: 8,
+                components: 4,
+            },
+            10.0,
+            10.0,
+            80.0,
+            80.0,
+        )
+        .unwrap();
+    builder
+        .add_image(
+            page,
+            ImageData::Jpeg {
+                data: plain_cmyk,
+                width: 8,
+                height: 8,
+                components: 4,
+            },
+            100.0,
+            10.0,
+            80.0,
+            80.0,
+        )
+        .unwrap();
+
+    let pdf = builder.build().unwrap();
+    let doc = PdfDocument::open(pdf).unwrap();
+    let p0 = doc.page(0).unwrap();
+
+    let im1 = doc
+        .file()
+        .resolve(*p0.resources.xobjects.get("Im1").unwrap())
+        .unwrap();
+    let im1_dict = &im1.as_stream().unwrap().dict;
+    assert_eq!(im1_dict.get_name("ColorSpace").unwrap(), "DeviceCMYK");
+    let decode = im1_dict
+        .get("Decode")
+        .expect("Adobe APP14 4-component JPEG must emit /Decode")
+        .as_array()
+        .unwrap();
+    let expected: Vec<zpdf_core::PdfObject> = [1, 0, 1, 0, 1, 0, 1, 0]
+        .into_iter()
+        .map(zpdf_core::PdfObject::Integer)
+        .collect();
+    assert_eq!(decode, expected.as_slice());
+
+    let im2 = doc
+        .file()
+        .resolve(*p0.resources.xobjects.get("Im2").unwrap())
+        .unwrap();
+    let im2_dict = &im2.as_stream().unwrap().dict;
+    assert_eq!(im2_dict.get_name("ColorSpace").unwrap(), "DeviceCMYK");
+    assert!(
+        im2_dict.get("Decode").is_none(),
+        "plain 4-component JPEG without Adobe APP14 must omit /Decode"
+    );
+}

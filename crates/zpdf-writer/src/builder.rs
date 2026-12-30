@@ -1012,11 +1012,18 @@ impl DocumentBuilder {
     /// Raising this budget allows very large multilingual/CJK CFF1 fonts to
     /// stay densely subsetted; setting it to `0` disables dense CFF1 remapping
     /// and falls back to sparse CFF charstring blanking.
+    ///
+    /// Callers handling untrusted fonts should keep this budget bounded to
+    /// prevent excessive memory or CPU use from deeply nested CFF subroutines.
     pub fn set_cff_subset_budget(&mut self, max_expanded_bytes: usize) {
         self.cff_subset_budget = max_expanded_bytes;
     }
 
     /// Builder-style variant of [`Self::set_cff_subset_budget`].
+    ///
+    /// Callers handling untrusted fonts should keep `max_expanded_bytes`
+    /// bounded to avoid unbounded memory or CPU work from adversarial CFF
+    /// subroutines.
     pub fn with_cff_subset_budget(mut self, max_expanded_bytes: usize) -> Self {
         self.cff_subset_budget = max_expanded_bytes;
         self
@@ -1588,8 +1595,13 @@ impl DocumentBuilder {
     ///
     /// Identical images placed multiple times (on the same page or across
     /// pages) are automatically deduplicated into a single PDF image XObject
-    /// (and a single `/SMask` for RGBA). Validates `page`, finite coordinates,
-    /// and positive `width`/`height` without mutating builder state on error.
+    /// (and a single `/SMask` for RGBA).
+    ///
+    /// Validates `page`, finite coordinates, and positive `width`/`height`
+    /// eagerly without mutating builder state on error. Pixel buffer length
+    /// and image payload validation occurs at [`Self::build`] time (unlike
+    /// [`Self::embed_image`] and [`Self::add_image_with_options`], which
+    /// validate image payloads eagerly).
     pub fn add_image(
         &mut self,
         page: PageHandle,
@@ -2753,13 +2765,33 @@ impl DocumentBuilder {
                     data,
                     width,
                     height,
-                    ..
+                    components,
                 } => {
                     let mut dict = image_xobject_dict(*width, *height, color_space, 8, interpolate);
                     dict.insert(
                         PdfName::new("Filter"),
                         PdfObject::Name(PdfName::new("DCTDecode")),
                     );
+                    // Adobe-encoded 4-component CMYK/YCCK JPEGs (carrying an
+                    // Adobe APP14 marker) store inverted samples (0 = full ink,
+                    // 255 = no ink). Emitting `/Decode [1 0 1 0 1 0 1 0]`
+                    // restores standard PDF CMYK polarity across Acrobat,
+                    // PDFium, Poppler, and zpdf (ISO 32000-1 §8.9.5.2).
+                    if *components == 4 && has_adobe_app14(data) {
+                        dict.insert(
+                            PdfName::new("Decode"),
+                            PdfObject::Array(vec![
+                                PdfObject::Integer(1),
+                                PdfObject::Integer(0),
+                                PdfObject::Integer(1),
+                                PdfObject::Integer(0),
+                                PdfObject::Integer(1),
+                                PdfObject::Integer(0),
+                                PdfObject::Integer(1),
+                                PdfObject::Integer(0),
+                            ]),
+                        );
+                    }
                     streams.push((num, dict, Cow::Borrowed(data.as_slice())));
                 }
                 ImageData::Rgb8 {
@@ -3776,6 +3808,60 @@ fn fnv1a64_icc(components: u8, profile: &[u8]) -> u64 {
     h
 }
 
+/// Detect whether a JPEG byte stream carries an Adobe APP14 (`0xFF 0xEE`)
+/// marker segment before `SOS` (`0xFF 0xDA`) or `EOI` (`0xFF 0xD9`).
+///
+/// Adobe-encoded 4-component CMYK/YCCK JPEGs store inverted samples (`0` =
+/// full ink, `255` = no ink) and require `/Decode [1 0 1 0 1 0 1 0]` in PDF
+/// image XObjects (ISO 32000-1 §8.9.5.2; Adobe Technical Note #5116).
+///
+/// Every step strictly advances the cursor and checks slice bounds, so
+/// truncated or malformed JPEG streams never panic or loop indefinitely.
+fn has_adobe_app14(data: &[u8]) -> bool {
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return false;
+    }
+    let mut i = 2;
+    while i + 1 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        match data[i + 1] {
+            // Fill bytes before a marker (ISO/IEC 10918-1 §B.1.1.2).
+            0xFF => i += 1,
+            // Start of scan or end of image: header is over.
+            0xDA | 0xD9 => break,
+            // Standalone markers without a length field (stuffed 0x00, TEM,
+            // RST0..=RST7, SOI).
+            0x00 | 0x01 | 0xD0..=0xD8 => i += 2,
+            marker => {
+                let (Some(&hi), Some(&lo)) = (data.get(i + 2), data.get(i + 3)) else {
+                    break;
+                };
+                let seg_len = usize::from(u16::from_be_bytes([hi, lo]));
+                if seg_len < 2 {
+                    break;
+                }
+                let Some(end) = i.checked_add(2).and_then(|base| base.checked_add(seg_len)) else {
+                    break;
+                };
+                let Some(segment) = data.get(i + 4..end) else {
+                    break;
+                };
+                // Adobe APP14 payload (12 bytes):
+                // "Adobe" (5), version (2, e.g. 0x00 0x64), flags0 (2),
+                // flags1 (2), transform (1).
+                if marker == 0xEE && segment.len() >= 12 && segment.starts_with(b"Adobe") {
+                    return true;
+                }
+                i = end;
+            }
+        }
+    }
+    false
+}
+
 fn image_xobject_dict(
     width: u32,
     height: u32,
@@ -3894,5 +3980,166 @@ mod tests {
         let pdf = builder.build().unwrap();
         // The alias should be normalized internally
         assert!(bytes_contain(&pdf, b"Helvetica"));
+    }
+
+    fn adobe_app14_jpeg(transform: u8) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8];
+        // Preceding APP0 segment + 0xFF fill bytes before APP14 to exercise scanning.
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]);
+        jpeg.extend_from_slice(&[0xFF, 0xFF, 0xEE, 0x00, 0x0E]);
+        jpeg.extend_from_slice(b"Adobe");
+        jpeg.extend_from_slice(&[0x00, 0x64, 0x00, 0x00, 0x00, 0x00, transform]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn cmyk_jpeg_with_adobe_app14_emits_inverted_decode() {
+        for transform in [0u8, 2u8] {
+            let mut builder = DocumentBuilder::new();
+            let page = builder.add_page(200.0, 200.0);
+            builder
+                .add_image(
+                    page,
+                    ImageData::Jpeg {
+                        data: adobe_app14_jpeg(transform),
+                        width: 8,
+                        height: 8,
+                        components: 4,
+                    },
+                    10.0,
+                    10.0,
+                    80.0,
+                    80.0,
+                )
+                .unwrap();
+            let pdf = builder.build().unwrap();
+            assert!(
+                bytes_contain(&pdf, b"/ColorSpace /DeviceCMYK"),
+                "transform {transform}: expected DeviceCMYK"
+            );
+            assert!(
+                bytes_contain(&pdf, b"/Decode [1 0 1 0 1 0 1 0]"),
+                "transform {transform}: Adobe APP14 4-component JPEG must emit inverted /Decode"
+            );
+        }
+
+        // 3-component JPEG with Adobe APP14 must NOT emit a 4-component /Decode.
+        let mut rgb_builder = DocumentBuilder::new();
+        let page = rgb_builder.add_page(200.0, 200.0);
+        rgb_builder
+            .add_image(
+                page,
+                ImageData::Jpeg {
+                    data: adobe_app14_jpeg(1),
+                    width: 8,
+                    height: 8,
+                    components: 3,
+                },
+                10.0,
+                10.0,
+                80.0,
+                80.0,
+            )
+            .unwrap();
+        let rgb_pdf = rgb_builder.build().unwrap();
+        assert!(!bytes_contain(&rgb_pdf, b"/Decode"));
+    }
+
+    #[test]
+    fn cmyk_jpeg_without_adobe_app14_omits_decode() {
+        // Plain 4-component JPEG with APP0 only.
+        let plain_jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9,
+        ];
+        // APP14 bytes placed *after* SOS must be ignored (entropy-coded data).
+        let mut after_sos = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02];
+        after_sos.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x0E]);
+        after_sos.extend_from_slice(b"Adobe\0\x64\0\0\0\0\0");
+        after_sos.extend_from_slice(&[0xFF, 0xD9]);
+
+        for data in [plain_jpeg, after_sos] {
+            let mut builder = DocumentBuilder::new();
+            let page = builder.add_page(200.0, 200.0);
+            builder
+                .add_image(
+                    page,
+                    ImageData::Jpeg {
+                        data,
+                        width: 8,
+                        height: 8,
+                        components: 4,
+                    },
+                    10.0,
+                    10.0,
+                    80.0,
+                    80.0,
+                )
+                .unwrap();
+            let pdf = builder.build().unwrap();
+            assert!(bytes_contain(&pdf, b"/ColorSpace /DeviceCMYK"));
+            assert!(!bytes_contain(&pdf, b"/Decode"));
+        }
+    }
+
+    #[test]
+    fn adobe_app14_scanner_handles_truncated_and_malformed_jpegs() {
+        let cases: &[&[u8]] = &[
+            &[],
+            &[0xFF],
+            b"not a jpeg",
+            &[0xFF, 0xD8],
+            &[0xFF, 0xD8, 0xFF],
+            &[0xFF, 0xD8, 0xFF, 0xEE],
+            &[0xFF, 0xD8, 0xFF, 0xEE, 0x00],
+            // Invalid segment length < 2 (0 and 1).
+            &[
+                0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x00, b'A', b'd', b'o', b'b', b'e',
+            ],
+            &[
+                0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x01, b'A', b'd', b'o', b'b', b'e',
+            ],
+            // Segment length exceeds remaining buffer.
+            &[
+                0xFF, 0xD8, 0xFF, 0xEE, 0xFF, 0xFF, b'A', b'd', b'o', b'b', b'e',
+            ],
+            // Payload too short (< 12 bytes, length = 13 -> 11 payload bytes).
+            &[
+                0xFF, 0xD8, 0xFF, 0xEE, 0x00, 0x0D, b'A', b'd', b'o', b'b', b'e', 0, 0x64, 0, 0, 0,
+                0, 0xFF, 0xD9,
+            ],
+            // APP14 after EOI must not match.
+            &[
+                0xFF, 0xD8, 0xFF, 0xD9, 0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0,
+                0x64, 0, 0, 0, 0, 0,
+            ],
+        ];
+        for &bytes in cases {
+            assert!(
+                !has_adobe_app14(bytes),
+                "malformed/truncated input should return false: {bytes:?}"
+            );
+            if !bytes.is_empty() {
+                let mut builder = DocumentBuilder::new();
+                let page = builder.add_page(100.0, 100.0);
+                builder
+                    .add_image(
+                        page,
+                        ImageData::Jpeg {
+                            data: bytes.to_vec(),
+                            width: 1,
+                            height: 1,
+                            components: 4,
+                        },
+                        0.0,
+                        0.0,
+                        10.0,
+                        10.0,
+                    )
+                    .unwrap();
+                let pdf = builder.build().unwrap();
+                assert!(!bytes_contain(&pdf, b"/Decode"));
+            }
+        }
     }
 }

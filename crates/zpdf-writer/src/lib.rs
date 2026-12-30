@@ -15,13 +15,13 @@
 //! parse or re-serialize the entire object graph).
 //!
 //! Edits **compose**: every modification reads the latest pending version of an
-//! object via [`IncrementalWriter::resolve_current`], so e.g. stamping and
-//! rotating the same page in one update works. Objects are serialized once, at
-//! [`IncrementalWriter::write`] time.
+//! object via `IncrementalWriter::resolve_current` (requires the `rewrite`
+//! feature), so e.g. stamping and rotating the same page in one update works.
+//! Objects are serialized once, at `IncrementalWriter::write` time.
 //!
 //! # Limitations
 //!
-//! - Encrypted documents are refused ([`IncrementalWriter::new`] errors):
+//! - Encrypted documents are refused (`IncrementalWriter::new` errors):
 //!   new objects would have to be encrypted with the document's key, which is
 //!   not yet supported.
 //! - Objects orphaned by an edit (e.g. deleted pages) are left in place, not
