@@ -2,6 +2,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test font-packs.test.mjs package.test.mjs"
+    "test": "node --test font-packs.test.mjs package.test.mjs demo-view.test.mjs"
   }
 }

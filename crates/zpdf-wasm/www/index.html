@@ -73,7 +73,13 @@
 </main>
 <script type="module">
 import init, { Pdf } from "./pkg/zpdf_wasm.js";
-import { showDocument } from "./demo-view.mjs";
+import {
+  clearTextOutput,
+  createFileOpener,
+  exportPageSvg,
+  extractPageText,
+  renderPageView,
+} from "./demo-view.mjs";
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => { $("status").textContent = msg; };
@@ -85,48 +91,24 @@ let zoom = 1.0;
 await init();
 status("ready — open a PDF");
 
-async function openFile(file) {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  if (pdf) { pdf.free(); pdf = null; }
-  try {
-    pdf = Pdf.open(bytes);
-  } catch (e) {
-    const msg = String(e);
-    if (/password/i.test(msg)) {
-      const pw = prompt("This PDF is encrypted. Password:");
-      if (pw === null) { status("open cancelled"); return; }
-      try { pdf = Pdf.open_with_password(bytes, pw); }
-      catch (e2) { status("open failed: " + e2); return; }
-    } else {
-      status("open failed: " + msg);
-      return;
-    }
-  }
-  pageIndex = 0;
-  const title = pdf.title;
-  document.title = (title ? title + " — " : "") + "zpdf wasm demo";
-  showDocument(pdf.page_count, $, renderPage);
-}
+const openFile = createFileOpener({
+  Pdf,
+  get: $,
+  getPdf: () => pdf,
+  setPdf: (next) => {
+    pdf = next;
+    pageIndex = 0;
+  },
+  renderPage,
+  promptPassword: (msg) => prompt(msg),
+  setTitle: (title) => { document.title = title; },
+});
 
 function renderPage() {
-  if (!pdf) return;
-  const t0 = performance.now();
-  // scale: CSS zoom × devicePixelRatio, relative to the PDF's 72 dpi space.
-  const dpr = window.devicePixelRatio || 1;
-  const bitmap = pdf.render_page(pageIndex, zoom * dpr);
-  const w = bitmap.width, h = bitmap.height;
-  const canvas = $("page-canvas");
-  canvas.width = w;
-  canvas.height = h;
-  canvas.style.width = (w / dpr) + "px";
-  canvas.style.height = (h / dpr) + "px";
-  canvas.hidden = false;
-  const image = new ImageData(new Uint8ClampedArray(bitmap.into_rgba().buffer), w, h);
-  canvas.getContext("2d").putImageData(image, 0, 0);
-  const ms = (performance.now() - t0).toFixed(0);
-  $("page-label").textContent = `${pageIndex + 1} / ${pdf.page_count}`;
-  $("zoom-label").textContent = Math.round(zoom * 100) + "%";
-  status(`rendered ${w}×${h}px in ${ms} ms`);
+  return renderPageView(pdf, pageIndex, zoom, $, {
+    devicePixelRatio: window.devicePixelRatio || 1,
+    ImageData,
+  });
 }
 
 $("file-input").addEventListener("change", (e) => {
@@ -140,31 +122,28 @@ document.body.addEventListener("drop", (e) => {
   const f = e.dataTransfer.files[0];
   if (f) openFile(f);
 });
-$("prev").addEventListener("click", () => { if (pdf && pageIndex > 0) { pageIndex--; renderPage(); } });
-$("next").addEventListener("click", () => { if (pdf && pageIndex + 1 < pdf.page_count) { pageIndex++; renderPage(); } });
+$("prev").addEventListener("click", () => { if (pdf && pageIndex > 0) { pageIndex--; clearTextOutput($); renderPage(); } });
+$("next").addEventListener("click", () => { if (pdf && pageIndex + 1 < pdf.page_count) { pageIndex++; clearTextOutput($); renderPage(); } });
 $("zoom-in").addEventListener("click", () => { zoom = Math.min(zoom * 1.25, 6); renderPage(); });
 $("zoom-out").addEventListener("click", () => { zoom = Math.max(zoom / 1.25, 0.25); renderPage(); });
 
 $("btn-text").addEventListener("click", () => {
-  if (!pdf) return;
-  const t0 = performance.now();
-  const text = pdf.page_text(pageIndex);
-  $("sidebar").classList.add("open");
-  $("text-out").textContent = text || "(no text on this page)";
-  status(`extracted ${text.length} chars in ${(performance.now() - t0).toFixed(0)} ms`);
+  extractPageText(pdf, pageIndex, $);
 });
 
 $("btn-svg").addEventListener("click", () => {
-  if (!pdf) return;
-  const t0 = performance.now();
-  const svg = pdf.page_svg(pageIndex);
-  const blob = new Blob([svg], { type: "image/svg+xml" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `page-${pageIndex + 1}.svg`;
-  a.click();
-  URL.revokeObjectURL(a.href);
-  status(`exported SVG (${(svg.length / 1024).toFixed(1)} KiB) in ${(performance.now() - t0).toFixed(0)} ms`);
+  exportPageSvg(pdf, pageIndex, $, (svg, filename) => {
+    const blob = new Blob([svg], { type: "image/svg+xml" });
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  });
 });
 
 document.addEventListener("keydown", (e) => {

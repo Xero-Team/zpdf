@@ -379,9 +379,7 @@ impl PdfEditor {
             .font_provider()
             .cloned()
             .unwrap_or_else(|| std::sync::Arc::new(zpdf::FontProvider::memory_only()));
-        let id = provider
-            .register(bytes.to_vec(), face_index)
-            .map_err(js_err)?;
+        let id = provider.register(bytes, face_index).map_err(js_err)?;
         self.writer.set_font_provider(provider);
         Ok(id.0)
     }
@@ -838,7 +836,7 @@ impl PdfEditor {
     /// Append all pages of `other` to this document. Returns the number of
     /// pages appended. Call `save()` to materialize.
     pub fn merge(&mut self, other: &[u8]) -> Result<usize, JsError> {
-        let source = zpdf::PdfFile::parse(other.to_vec()).map_err(js_err)?;
+        let source = zpdf::PdfFile::parse(other).map_err(js_err)?;
         self.writer.append_document(&source).map_err(js_err)
     }
 }
