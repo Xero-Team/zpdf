@@ -15,6 +15,16 @@
     open shelf for smaller glyphs, and negatively cache rejected `GlyphKey`s
     per page to skip repeat rasterization attempts.
 
+### CLI (`zpdf-cli`)
+
+- **Atomic file writes, file-identity same-file checks, and derived-output overwrite protection (#244):**
+  - Route every file-writing subcommand (`render`, `convert`, `split`, `optimize`, `merge`, `fill`, `annotate`, `redact`, `sign`, `pages`, `set-meta`, `stamp`, `tag`, `compare --out`, `export-pptx`, `export-svg`) through a shared atomic temp-file writer (`create_new`, `BufWriter`, `flush`, `sync_all`, permission preservation, atomic rename/publish, and drop cleanup) so write failures never truncate or destroy an existing file.
+  - Replace string-based `output == input` checks with a real file-identity check comparing `fs::canonicalize` (resolving `.`/`..`, symlinks, and case-insensitive paths) and, on Unix, `(dev, ino)` (catching hard links), enforced across all commands including `render` and inside `write_output`.
+  - Refuse to overwrite existing files at derived output paths (`split`, `convert` text/markdown/HTML and rich `*_assets/page-*.png`, `export-pptx`, `export-svg`, and `render` default `output.png`) unless `--force` is passed.
+- **Graceful broken-pipe handling (`zpdf-cli`, #244):**
+  - Write stdout results through a locked, buffered stdout writer that propagates `io::Error` and exits cleanly (`0`) on `ErrorKind::BrokenPipe` instead of panicking (exit `101`).
+  - Send progress/status lines (including per-file progress in `split` and `export-svg`) to stderr ignoring broken-pipe errors so closing stdout never aborts multi-file writes partway through.
+
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
 Released 2026-12-20.

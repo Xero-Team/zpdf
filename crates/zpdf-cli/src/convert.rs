@@ -26,16 +26,17 @@ struct ConvertArgs {
     format: Option<OutputFormat>,
     pages: PageSelection,
     use_structure: bool,
+    force: bool,
 }
 
 const USAGE: &str = "Usage: zpdf convert <file.pdf> [-o <output.txt|output.md|output.html>] \
     [--mode text|rich] [--format txt|md|html] [-p <page>|--pages <list>|--all] \
-    [--struct] [--images-dir <dir>] [--password <pw>]";
+    [--struct] [--images-dir <dir>] [--force] [--password <pw>]";
 
 pub(crate) fn run(args: &[String]) -> zpdf::Result<()> {
     let (args, password) = super::extract_password(args);
     let parsed = parse_args(&args).unwrap_or_else(|error| {
-        eprintln!("{error}\n{USAGE}");
+        statusln!("{error}\n{USAGE}");
         std::process::exit(2);
     });
 
@@ -46,16 +47,18 @@ pub(crate) fn run(args: &[String]) -> zpdf::Result<()> {
         })
     });
     if parsed.mode == ConversionMode::Rich && format == OutputFormat::Text {
-        eprintln!(
+        statusln!(
             "rich conversion requires --format md or html because TXT cannot reference images"
         );
         std::process::exit(2);
     }
     if parsed.mode == ConversionMode::TextOnly && parsed.images_dir.is_some() {
-        eprintln!("--images-dir is only valid with --mode rich");
+        statusln!("--images-dir is only valid with --mode rich");
         std::process::exit(2);
     }
 
+    let output_is_derived = parsed.output.is_none();
+    let allow_overwrite_output = !output_is_derived || parsed.force;
     let output = parsed.output.clone().unwrap_or_else(|| {
         parsed.input.with_extension(match format {
             OutputFormat::Text => "txt",
@@ -63,15 +66,18 @@ pub(crate) fn run(args: &[String]) -> zpdf::Result<()> {
             OutputFormat::Html => "html",
         })
     });
-    if parsed.input == output {
-        eprintln!("output path must differ from the input PDF");
+    if crate::output::paths_refer_to_same_file(&parsed.input, &output) {
+        statusln!("output path must differ from the input PDF");
         std::process::exit(2);
+    }
+    if !allow_overwrite_output {
+        crate::output::check_derived_overwrite(&output, false).map_err(zpdf::Error::Io)?;
     }
 
     let input_string = parsed.input.to_string_lossy();
     let doc = super::open_document(&input_string, password.as_deref())?;
     let pages = selected_pages(&parsed.pages, doc.page_count()).unwrap_or_else(|error| {
-        eprintln!("{error}");
+        statusln!("{error}");
         std::process::exit(2);
     });
     let converted = zpdf::convert_pdf(
@@ -84,17 +90,19 @@ pub(crate) fn run(args: &[String]) -> zpdf::Result<()> {
     )?;
     converted.ensure_complete()?;
     if parsed.use_structure && !converted.structure_order_used {
-        eprintln!("no usable structure tree; used geometric reading order");
+        statusln!("no usable structure tree; used geometric reading order");
     }
 
     match format {
-        OutputFormat::Text => write_text(&output, &converted)?,
+        OutputFormat::Text => write_text(&output, &converted, allow_overwrite_output)?,
         OutputFormat::Markdown => write_markdown(
             &output,
             parsed.images_dir.as_deref(),
             &parsed.input,
             converted,
             parsed.mode,
+            allow_overwrite_output,
+            parsed.force,
         )?,
         OutputFormat::Html => write_html(
             &output,
@@ -102,10 +110,12 @@ pub(crate) fn run(args: &[String]) -> zpdf::Result<()> {
             &parsed.input,
             converted,
             parsed.mode,
+            allow_overwrite_output,
+            parsed.force,
         )?,
     }
 
-    println!("Converted {} page(s) to {}", pages.len(), output.display());
+    statusln!("Converted {} page(s) to {}", pages.len(), output.display());
     Ok(())
 }
 
@@ -121,6 +131,7 @@ fn parse_args(args: &[String]) -> Result<ConvertArgs, String> {
     let mut format = None;
     let mut pages = None;
     let mut use_structure = false;
+    let mut force = false;
     let mut i = 0;
 
     while i < args.len() {
@@ -178,6 +189,10 @@ fn parse_args(args: &[String]) -> Result<ConvertArgs, String> {
                 use_structure = true;
                 i += 1;
             }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
             value if value.starts_with('-') => {
                 return Err(format!("unknown convert option: {value}"));
             }
@@ -199,6 +214,7 @@ fn parse_args(args: &[String]) -> Result<ConvertArgs, String> {
         format,
         pages: pages.unwrap_or(PageSelection::All),
         use_structure,
+        force,
     })
 }
 
@@ -252,7 +268,11 @@ fn selected_pages(selection: &PageSelection, page_count: usize) -> Result<Vec<us
     Ok(result)
 }
 
-fn write_text(output: &Path, converted: &ConvertedDocument) -> zpdf::Result<()> {
+fn write_text(
+    output: &Path,
+    converted: &ConvertedDocument,
+    allow_overwrite: bool,
+) -> zpdf::Result<()> {
     let mut text = String::new();
     for (index, page) in converted.pages.iter().enumerate() {
         if index > 0 {
@@ -263,7 +283,34 @@ fn write_text(output: &Path, converted: &ConvertedDocument) -> zpdf::Result<()> 
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    std::fs::write(output, text).map_err(zpdf::Error::Io)
+    crate::output::write_atomic_bytes_checked(output, text.as_bytes(), allow_overwrite)
+        .map_err(zpdf::Error::Io)
+}
+
+fn check_planned_image_outputs(
+    disk_dir: &Path,
+    input: &Path,
+    converted: &ConvertedDocument,
+    force: bool,
+) -> zpdf::Result<()> {
+    for page in &converted.pages {
+        for image_index in 0..page.images.len() {
+            let filename = format!(
+                "page-{:04}-image-{:03}.png",
+                page.index + 1,
+                image_index + 1
+            );
+            let path = disk_dir.join(&filename);
+            if crate::output::paths_refer_to_same_file(input, &path) {
+                return Err(zpdf::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "image output path must differ from the input PDF",
+                )));
+            }
+            crate::output::check_derived_overwrite(&path, force).map_err(zpdf::Error::Io)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_markdown(
@@ -272,6 +319,8 @@ fn write_markdown(
     input: &Path,
     mut converted: ConvertedDocument,
     mode: ConversionMode,
+    allow_overwrite_output: bool,
+    force: bool,
 ) -> zpdf::Result<()> {
     let rich = mode == ConversionMode::Rich;
     let fallback_title = input
@@ -305,11 +354,14 @@ fn write_markdown(
             .join(&link_dir)
     };
     let has_images = rich && converted.pages.iter().any(|page| !page.images.is_empty());
+    if has_images {
+        check_planned_image_outputs(&disk_dir, input, &converted, force)?;
+    }
     let can_write_images = if has_images {
         match std::fs::create_dir_all(&disk_dir) {
             Ok(()) => true,
             Err(error) => {
-                eprintln!(
+                statusln!(
                     "could not create image directory {}: {error}; continuing with text",
                     disk_dir.display()
                 );
@@ -359,12 +411,18 @@ fn write_markdown(
                     image_index + 1
                 );
                 let path = disk_dir.join(&filename);
-                if let Err(error) = save_image(&path, &mut converted_image.image) {
-                    eprintln!(
-                        "could not export image on page {}: {error}; continuing with text",
-                        page.index + 1
-                    );
-                    continue;
+                match save_image(&path, &mut converted_image.image, force) {
+                    Ok(()) => {}
+                    Err(SaveImageError::OverwriteRefused(io_err)) => {
+                        return Err(zpdf::Error::Io(io_err));
+                    }
+                    Err(SaveImageError::Other(error)) => {
+                        statusln!(
+                            "could not export image on page {}: {error}; continuing with text",
+                            page.index + 1
+                        );
+                        continue;
+                    }
                 }
                 let destination = asset_destination(&link_dir.join(&filename));
                 writeln!(
@@ -390,7 +448,8 @@ fn write_markdown(
         }
     }
 
-    std::fs::write(output, markdown).map_err(zpdf::Error::Io)
+    crate::output::write_atomic_bytes_checked(output, markdown.as_bytes(), allow_overwrite_output)
+        .map_err(zpdf::Error::Io)
 }
 
 fn write_html(
@@ -399,6 +458,8 @@ fn write_html(
     input: &Path,
     mut converted: ConvertedDocument,
     mode: ConversionMode,
+    allow_overwrite_output: bool,
+    force: bool,
 ) -> zpdf::Result<()> {
     let rich = mode == ConversionMode::Rich;
     let fallback_title = input
@@ -432,11 +493,14 @@ fn write_html(
             .join(&link_dir)
     };
     let has_images = rich && converted.pages.iter().any(|page| !page.images.is_empty());
+    if has_images {
+        check_planned_image_outputs(&disk_dir, input, &converted, force)?;
+    }
     let can_write_images = if has_images {
         match std::fs::create_dir_all(&disk_dir) {
             Ok(()) => true,
             Err(error) => {
-                eprintln!(
+                statusln!(
                     "could not create image directory {}: {error}; continuing with text",
                     disk_dir.display()
                 );
@@ -513,12 +577,18 @@ fn write_html(
                     image_index + 1
                 );
                 let path = disk_dir.join(&filename);
-                if let Err(error) = save_image(&path, &mut converted_image.image) {
-                    eprintln!(
-                        "could not export image on page {}: {error}; continuing with text",
-                        page.index + 1
-                    );
-                    continue;
+                match save_image(&path, &mut converted_image.image, force) {
+                    Ok(()) => {}
+                    Err(SaveImageError::OverwriteRefused(io_err)) => {
+                        return Err(zpdf::Error::Io(io_err));
+                    }
+                    Err(SaveImageError::Other(error)) => {
+                        statusln!(
+                            "could not export image on page {}: {error}; continuing with text",
+                            page.index + 1
+                        );
+                        continue;
+                    }
                 }
                 let destination = escape_html(&asset_destination(&link_dir.join(&filename)));
                 writeln!(
@@ -548,7 +618,8 @@ fn write_html(
     }
 
     html.push_str("</main>\n</body>\n</html>\n");
-    std::fs::write(output, html).map_err(zpdf::Error::Io)
+    crate::output::write_atomic_bytes_checked(output, html.as_bytes(), allow_overwrite_output)
+        .map_err(zpdf::Error::Io)
 }
 
 fn append_markdown_metadata(markdown: &mut String, converted: &ConvertedDocument) {
@@ -712,26 +783,44 @@ fn escape_html(value: &str) -> String {
     escaped
 }
 
-fn save_image(path: &Path, image: &mut zpdf::DecodedImage) -> Result<(), String> {
+enum SaveImageError {
+    OverwriteRefused(std::io::Error),
+    Other(String),
+}
+
+fn save_image(
+    path: &Path,
+    image: &mut zpdf::DecodedImage,
+    force: bool,
+) -> Result<(), SaveImageError> {
     let expected = (image.width as usize)
         .checked_mul(image.height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| "image dimensions overflow".to_string())?;
+        .ok_or_else(|| SaveImageError::Other("image dimensions overflow".to_string()))?;
     if image.data.len() != expected {
-        return Err("decoded RGBA buffer size mismatch".to_string());
+        return Err(SaveImageError::Other(
+            "decoded RGBA buffer size mismatch".to_string(),
+        ));
     }
     if image.premultiplied {
         unpremultiply_rgba(&mut image.data);
         image.premultiplied = false;
     }
-    image::save_buffer(
+    crate::output::write_atomic_image(
         path,
-        &image.data,
+        force,
         image.width,
         image.height,
-        image::ColorType::Rgba8,
+        &image.data,
+        image::ImageFormat::Png,
     )
-    .map_err(|error| format!("save {}: {error}", path.display()))
+    .map_err(|error| {
+        if !force && error.kind() == std::io::ErrorKind::AlreadyExists {
+            SaveImageError::OverwriteRefused(error)
+        } else {
+            SaveImageError::Other(format!("save {}: {error}", path.display()))
+        }
+    })
 }
 
 fn unpremultiply_rgba(data: &mut [u8]) {
@@ -822,6 +911,14 @@ mod tests {
             infer_format(Some(Path::new("result.htm"))),
             Some(OutputFormat::Html)
         );
+    }
+
+    #[test]
+    fn parses_force_flag() {
+        let default_args = ["input.pdf"].map(str::to_string);
+        assert!(!parse_args(&default_args).expect("parse").force);
+        let forced_args = ["input.pdf", "--force"].map(str::to_string);
+        assert!(parse_args(&forced_args).expect("parse").force);
     }
 
     #[test]
