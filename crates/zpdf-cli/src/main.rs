@@ -839,6 +839,12 @@ fn cmd_attachments(args: &[String], out: &mut StdoutWriter) -> zpdf::Result<()> 
         return Ok(());
     };
 
+    // Flush the buffered listing before extraction starts so `create_dir_all`
+    // errors, stderr progress lines, or `process::exit(1)` on an unmatched
+    // selector cannot drop or reorder ahead of stdout. Ignore `BrokenPipe` so
+    // a closed stdout pipe never prevents extraction.
+    out.flush_ignore_broken_pipe().map_err(zpdf::Error::Io)?;
+
     // `--extract` selects all files (`all`), one listing index, or every file
     // whose name matches exactly (so unnamed/duplicate files are reachable by
     // index, names by name).

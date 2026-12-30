@@ -113,6 +113,53 @@ fn make_pdf_with_image() -> Vec<u8> {
     pdf
 }
 
+/// Minimal 1-page PDF containing one embedded file in `/Names /EmbeddedFiles`.
+fn make_pdf_with_attachment(name: &str, payload: &[u8]) -> Vec<u8> {
+    let objects: Vec<Vec<u8>> = vec![
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [({name}) 4 0 R] >> >> >>"
+        )
+        .into_bytes(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_vec(),
+        format!("<< /Type /Filespec /F ({name}) /UF ({name}) /EF << /F 5 0 R /UF 5 0 R >> >>")
+            .into_bytes(),
+        {
+            let mut s = format!(
+                "<< /Type /EmbeddedFile /Length {} >>\nstream\n",
+                payload.len()
+            )
+            .into_bytes();
+            s.extend_from_slice(payload);
+            s.extend_from_slice(b"\nendstream");
+            s
+        },
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Root 1 0 R /Size {} >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
 fn zpdf() -> Command {
     Command::new(env!("CARGO_BIN_EXE_zpdf"))
 }
@@ -631,4 +678,67 @@ fn broken_stdout_pipe_exits_cleanly_and_split_writes_all_files() {
     assert_eq!(status.code(), Some(0), "stderr: {stderr}");
     assert!(!stderr.contains("panicked"), "stderr: {stderr}");
     assert!(fs::read(&pptx_out).unwrap().starts_with(b"PK"));
+}
+
+#[test]
+fn attachments_extract_flushes_listing_before_missing_match_exit_and_tolerates_broken_pipe() {
+    let dir = TempDir::new("attachments-flush");
+    let pdf_path = dir.path().join("attached.pdf");
+    let payload = b"hello attachment payload\n";
+    fs::write(&pdf_path, make_pdf_with_attachment("note.txt", payload)).unwrap();
+
+    // 1. `--extract nonexistent` exits non-zero AND still emits the buffered
+    // attachment listing to stdout before `process::exit(1)`.
+    let miss_dir = dir.path().join("miss_out");
+    let res = zpdf()
+        .args(["attachments"])
+        .arg(&pdf_path)
+        .args(["--extract", "nonexistent", "--out-dir"])
+        .arg(&miss_dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(1),
+        "expected exit 1 for missing attachment, stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stdout.contains("1 embedded/associated file(s):"),
+        "expected listing header on stdout, got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("note.txt"),
+        "expected attachment entry on stdout, got: {stdout:?}"
+    );
+    assert!(
+        stderr.contains("No attachment matched"),
+        "expected unmatched diagnostic on stderr, got: {stderr:?}"
+    );
+
+    // 2. `--extract all` with stdout closed still extracts the file and exits 0.
+    let ok_dir = dir.path().join("ok_out");
+    let mut child = zpdf()
+        .args(["attachments"])
+        .arg(&pdf_path)
+        .args(["--extract", "all", "--out-dir"])
+        .arg(&ok_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    assert_eq!(fs::read(ok_dir.join("note.txt")).unwrap(), payload);
 }

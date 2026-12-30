@@ -23,6 +23,16 @@ impl StdoutWriter {
         self.inner.flush()
     }
 
+    /// Flush buffered stdout, silently swallowing `BrokenPipe` while still
+    /// propagating any other I/O error.
+    pub(crate) fn flush_ignore_broken_pipe(&mut self) -> io::Result<()> {
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Write a formatted line to stdout, silently swallowing `BrokenPipe` while
     /// still propagating any other I/O error. Used for informational lines
     /// emitted before a file write that must still complete if stdout closes.
@@ -232,8 +242,9 @@ where
 
     // Capture existing regular-file permissions before creating the temp file.
     // When replacing an existing file on Unix, create the temp file privately
-    // (0600) while writing, then restore the destination's permissions prior
-    // to publishing.
+    // (0600) while writing, then restore only the destination's standard rwx
+    // permission bits (0o777, stripping setuid/setgid/sticky) prior to
+    // publishing.
     let existing_perms = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => Some(meta.permissions()),
         Ok(_) => None,
@@ -255,8 +266,17 @@ where
     if let Some(perms) = existing_perms {
         #[cfg(unix)]
         {
-            file.set_permissions(perms)?;
-            file.sync_all()?;
+            use std::os::unix::fs::PermissionsExt;
+            let safe_perms = fs::Permissions::from_mode(safe_preserved_mode(perms.mode()));
+            match file.set_permissions(safe_perms) {
+                Ok(()) => file.sync_all()?,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+                    ) => {}
+                Err(e) => return Err(e),
+            }
         }
         #[cfg(not(unix))]
         {
@@ -277,6 +297,11 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(unix)]
+fn safe_preserved_mode(mode: u32) -> u32 {
+    mode & 0o777
 }
 
 fn create_temp_file(parent: &Path, private: bool) -> io::Result<(PathBuf, File)> {
@@ -397,6 +422,32 @@ mod tests {
 
         let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
         assert_eq!(entries.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_strips_special_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(safe_preserved_mode(0o106755), 0o755);
+        assert_eq!(safe_preserved_mode(0o101640), 0o640);
+
+        let dir = temp_dir("special-perms");
+        let dest = dir.join("out.pdf");
+        fs::write(&dest, b"before").unwrap();
+
+        // Set setuid/setgid or sticky bits where permitted by the OS, then
+        // verify atomic replacement copies only the 0o777 permission bits.
+        if fs::set_permissions(&dest, fs::Permissions::from_mode(0o6640)).is_ok()
+            || fs::set_permissions(&dest, fs::Permissions::from_mode(0o1640)).is_ok()
+        {
+            write_atomic_bytes(&dest, b"after").unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), b"after");
+            let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o640, "special mode bits must not be preserved");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 
