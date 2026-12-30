@@ -28,7 +28,7 @@
 //!   added to the free list — harmless for incremental updates.
 
 use std::collections::BTreeMap;
-use std::io::{self, Seek, Write};
+use std::io::{self, BufWriter, Seek, Write};
 use std::sync::Arc;
 use zpdf_core::{ObjectId, PdfDict, PdfName, PdfObject, Result};
 use zpdf_document::{InkAnnotDict, PdfDocument};
@@ -580,6 +580,13 @@ impl IncrementalWriter {
     /// Write the incremental update to the output. The output must be seekable
     /// (to record xref offsets).
     pub fn write<W: Write + Seek>(&self, mut out: W) -> io::Result<()> {
+        // Read the starting offset once and buffer all writes behind a
+        // byte-counting wrapper. Calling `stream_position()` per object on a
+        // `BufWriter` would flush it on every object; tracking bytes directly
+        // preserves exact offsets while coalescing small writes into bulk I/O.
+        let start_pos = out.stream_position()?;
+        let mut out = CountingWriter::new(BufWriter::with_capacity(64 * 1024, out), start_pos);
+
         // 1. Copy the original PDF, ensuring the first new object starts on a
         //    fresh line.
         let original = self.doc.file().data();
@@ -598,7 +605,7 @@ impl IncrementalWriter {
         let decryptor = self.doc.file().decryptor();
         let mut xref_entries: Vec<(u32, u16, u64)> = Vec::new();
         for (&num, (gen, pending)) in &self.pending {
-            let offset = out.stream_position()?;
+            let offset = out.position();
             xref_entries.push((num, *gen, offset));
             let id = ObjectId(num, *gen);
             match pending {
@@ -638,7 +645,7 @@ impl IncrementalWriter {
 
         // 3. Append the new cross-reference section + trailer, matching the
         //    original file's flavor.
-        let xref_pos = out.stream_position()?;
+        let xref_pos = out.position();
         match self.xref_kind {
             XrefKind::Table => {
                 self.write_xref_table(&mut out, &xref_entries)?;
@@ -650,6 +657,7 @@ impl IncrementalWriter {
         writeln!(out, "startxref")?;
         writeln!(out, "{}", xref_pos)?;
         writeln!(out, "%%EOF")?;
+        out.flush()?;
         Ok(())
     }
 
@@ -1010,6 +1018,50 @@ impl IncrementalWriter {
     }
 }
 
+/// Wrapper that tracks the current byte offset of an underlying `Write` without
+/// issuing `Seek::stream_position` calls (which would flush a `BufWriter`).
+struct CountingWriter<W> {
+    inner: W,
+    pos: u64,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W, start_pos: u64) -> Self {
+        Self {
+            inner,
+            pos: start_pos,
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.pos
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.pos = self
+            .pos
+            .checked_add(written as u64)
+            .ok_or_else(|| invalid_data("output byte offset overflow"))?;
+        Ok(written)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.inner.write_all(buf)?;
+        self.pos = self
+            .pos
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| invalid_data("output byte offset overflow"))?;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Group xref entries into runs of contiguous object numbers (subsections).
 fn contiguous_runs(entries: &[(u32, u16, u64)]) -> Vec<&[(u32, u16, u64)]> {
     let mut runs = Vec::new();
@@ -1345,5 +1397,138 @@ mod tests {
         let mut data = b"startxref\n12345\n%%EOF\n".to_vec();
         data.extend(std::iter::repeat_n(0xff, 2_048));
         assert_eq!(find_startxref(&data), Some(12_345));
+    }
+
+    struct CountingCursor {
+        inner: Cursor<Vec<u8>>,
+        write_calls: usize,
+        single_byte_writes: usize,
+        seek_calls: usize,
+    }
+
+    impl CountingCursor {
+        fn new() -> Self {
+            Self {
+                inner: Cursor::new(Vec::new()),
+                write_calls: 0,
+                single_byte_writes: 0,
+                seek_calls: 0,
+            }
+        }
+    }
+
+    impl Write for CountingCursor {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_calls += 1;
+            if buf.len() == 1 {
+                self.single_byte_writes += 1;
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for CountingCursor {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.seek_calls += 1;
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn incremental_write_buffers_output_and_avoids_per_byte_syscalls() {
+        let pdf = create_test_pdf_with_annotation();
+        let mut writer = IncrementalWriter::new(pdf).unwrap();
+
+        let mut added = Vec::new();
+        for i in 0..80 {
+            let mut dict = PdfDict::new();
+            dict.insert(
+                PdfName::new("LongDictionaryKeyName"),
+                PdfObject::String(zpdf_core::PdfString(
+                    format!("Incremental payload string #{i} (with) \\ escapes\n").into_bytes(),
+                )),
+            );
+            dict.insert(
+                PdfName::new("SecondaryIdentifier"),
+                PdfObject::Name(PdfName::new(format!("ValueName_{i}"))),
+            );
+            let (num, gen) = writer.add_object(&PdfObject::Dict(dict));
+            added.push((num, gen as u16, i));
+        }
+
+        let mut out = CountingCursor::new();
+        writer.write(&mut out).unwrap();
+
+        // Only the initial stream_position() call should touch Seek.
+        assert_eq!(out.seek_calls, 1, "expected a single initial seek");
+        assert_eq!(
+            out.single_byte_writes, 0,
+            "buffered incremental write must not emit 1-byte write() calls"
+        );
+        // Entire ~11 KiB update fits in the 64 KiB BufWriter -> 1 write() call.
+        assert!(
+            out.write_calls <= 4,
+            "expected bulk buffered writes, got {} write() calls",
+            out.write_calls
+        );
+
+        // Output must be a valid PDF with every new object resolvable at its
+        // recorded xref offset.
+        let bytes = out.inner.into_inner();
+        let doc = PdfDocument::open(bytes).unwrap();
+        for (num, gen, i) in added {
+            let obj = doc.file().resolve(ObjectId(num, gen)).unwrap();
+            let dict = obj.as_dict().unwrap();
+            assert_eq!(
+                dict.get("LongDictionaryKeyName")
+                    .and_then(|o| o.as_str().ok())
+                    .map(|s| s.as_bytes()),
+                Some(format!("Incremental payload string #{i} (with) \\ escapes\n").as_bytes())
+            );
+            assert_eq!(
+                dict.get_name("SecondaryIdentifier").ok(),
+                Some(format!("ValueName_{i}")).as_deref()
+            );
+        }
+    }
+
+    #[test]
+    fn incremental_write_respects_nonzero_starting_position() {
+        let pdf = create_test_pdf_with_annotation();
+        let mut writer = IncrementalWriter::new(pdf).unwrap();
+        let (num, gen) = writer.add_object(&PdfObject::Integer(99));
+
+        let mut baseline = Cursor::new(Vec::new());
+        writer.write(&mut baseline).unwrap();
+        let baseline_bytes = baseline.into_inner();
+        let baseline_startxref = find_startxref(&baseline_bytes).unwrap();
+
+        let prefix = b"0123456789abcdef";
+        let mut shifted = CountingCursor::new();
+        shifted.inner.write_all(prefix).unwrap();
+        writer.write(&mut shifted).unwrap();
+        let shifted_bytes = shifted.inner.into_inner();
+
+        assert_eq!(&shifted_bytes[..prefix.len()], prefix);
+        assert_eq!(
+            find_startxref(&shifted_bytes).unwrap(),
+            baseline_startxref + prefix.len() as u64
+        );
+        // Verify the object offset recorded in the shifted xref matches its
+        // actual position in the stream.
+        let obj_marker = format!("{num} {gen} obj\n");
+        let expected_offset = shifted_bytes
+            .windows(obj_marker.len())
+            .rposition(|w| w == obj_marker.as_bytes())
+            .unwrap() as u64;
+        let expected_entry = format!("{expected_offset:010} {gen:05} n ");
+        assert!(
+            String::from_utf8_lossy(&shifted_bytes).contains(&expected_entry),
+            "xref entry {expected_entry:?} missing from shifted output"
+        );
     }
 }
