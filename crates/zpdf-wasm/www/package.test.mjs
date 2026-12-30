@@ -422,6 +422,25 @@ test("packaged editor saves Unicode, page edits, extraction and optimization", (
   } finally { one.free(); }
 });
 
+test("packaged editor merge appends pages and owns input after caller reuses buffer", () => {
+  const base = fixture();
+  const other = fixture();
+  const editor = bindings.PdfEditor.open(base);
+  let saved;
+  try {
+    assert.equal(editor.merge(other), 3);
+    other.fill(0);
+    assert.equal(editor.page_count, 6);
+    saved = editor.save();
+  } finally { editor.free(); }
+  const merged = bindings.Pdf.open(saved);
+  try {
+    assert.equal(merged.page_count, 6);
+    assert.match(merged.page_text(0), /HELLO/);
+    assert.match(merged.page_text(3), /HELLO/);
+  } finally { merged.free(); }
+});
+
 test("packaged redaction saves a fresh document and preserves later edits", () => {
   const input = fixture();
   const editor = bindings.PdfEditor.open(input);

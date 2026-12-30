@@ -31,6 +31,16 @@
   non-isolated `PushBlendGroup` and the SVG filter path is refused (for example
   on pages above 16M sq pt or with an exhausted filter budget). (#246)
 
+### WebAssembly (`zpdf-wasm`)
+
+- Clear the demo viewer's canvas, page label, and text sidebar before rendering
+  a new document or page, and catch errors from `render_page`, `page_text`, and
+  `page_svg` to report them via `#status` instead of leaving stale output or
+  unhandled rejections. (#248)
+- Avoid an extra `.to_vec()` copy of input bytes in `PdfEditor::merge` and
+  `PdfEditor::register_font` by passing slices directly to `PdfFile::parse` and
+  `FontProvider::register` (`impl Into<Arc<[u8]>>`). (#248)
+
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
 Released 2026-12-20.
