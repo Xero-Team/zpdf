@@ -989,13 +989,17 @@ impl<'a> SvgWriter<'a> {
                             let end_idx = svg_find_matching_pop_blend(commands, idx);
                             let affected =
                                 self.clip_bounds.unwrap_or_else(|| self.full_page_rect());
-                            let handled =
-                                svg_slice_needs_non_isolated_backdrop(&commands[idx + 1..end_idx])
-                                    && self.emit_raster_backdrop_range_fallback(
-                                        idx, end_idx, affected,
-                                    );
+                            let fallback_end = end_idx.min(commands.len().saturating_sub(1));
+                            let handled = commands
+                                .get(idx + 1..end_idx)
+                                .is_some_and(svg_slice_needs_non_isolated_backdrop)
+                                && self.emit_raster_backdrop_range_fallback(
+                                    idx,
+                                    fallback_end,
+                                    affected,
+                                );
                             if handled {
-                                idx = end_idx + 1;
+                                idx = fallback_end + 1;
                             }
                             handled
                         }
@@ -8044,7 +8048,7 @@ fn svg_find_matching_pop_blend(commands: &[RenderCommand], start_idx: usize) -> 
             _ => {}
         }
     }
-    commands.len().saturating_sub(1)
+    commands.len()
 }
 
 fn svg_slice_needs_non_isolated_backdrop(commands: &[RenderCommand]) -> bool {
@@ -17200,5 +17204,140 @@ mod tests {
             mismatched, 0,
             "SVG native linear/radial gradients diverged from CPU on {mismatched} pixels"
         );
+    }
+
+    #[test]
+    fn svg_find_matching_pop_blend_returns_len_when_unclosed() {
+        let fill = RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 10.0, 10.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::black()),
+            alpha: 1.0,
+            overprint: None,
+        };
+        let push = RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: false,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+            alpha: 0.5,
+            mask: None,
+        };
+        let pop = RenderCommand::PopBlendGroup;
+
+        let closed = vec![push.clone(), pop.clone()];
+        assert_eq!(svg_find_matching_pop_blend(&closed, 0), 1);
+
+        let nested_closed = vec![push.clone(), push.clone(), pop.clone(), pop.clone()];
+        assert_eq!(svg_find_matching_pop_blend(&nested_closed, 0), 3);
+
+        let unclosed_at_end = vec![fill.clone(), push.clone()];
+        assert_eq!(
+            svg_find_matching_pop_blend(&unclosed_at_end, 1),
+            unclosed_at_end.len()
+        );
+
+        let unclosed_with_trailing = vec![fill.clone(), push.clone(), fill.clone()];
+        assert_eq!(
+            svg_find_matching_pop_blend(&unclosed_with_trailing, 1),
+            unclosed_with_trailing.len()
+        );
+
+        let unclosed_nested = vec![push.clone(), push, pop];
+        assert_eq!(
+            svg_find_matching_pop_blend(&unclosed_nested, 0),
+            unclosed_nested.len()
+        );
+    }
+
+    #[test]
+    fn display_list_to_svg_handles_unclosed_blend_group_at_end() {
+        let (fonts, images) = empty_caches();
+        // Normal page (600x600 pt: filter step accepted) and oversized page
+        // (5000x5000 pt > 16M sq pt: filter step refused, exercising the
+        // svg_find_matching_pop_blend fallback path).
+        for side in [600.0_f64, 5000.0_f64] {
+            for (blend_mode, alpha) in [(BlendMode::Multiply, 1.0_f32), (BlendMode::Normal, 0.5)] {
+                let mut dl = DisplayList::new(Rect::new(0.0, 0.0, side, side));
+                dl.push(RenderCommand::FillPath {
+                    path: rect_path(0.0, 0.0, side, side),
+                    rule: FillRule::NonZero,
+                    paint: Paint::Solid(Color::rgb(0.2, 0.4, 0.8)),
+                    alpha: 1.0,
+                    overprint: None,
+                });
+                dl.push(RenderCommand::PushBlendGroup {
+                    blend_mode,
+                    isolated: false,
+                    knockout: false,
+                    bounds: Rect::new(0.0, 0.0, side, side),
+                    alpha,
+                    mask: None,
+                });
+
+                let svg = display_list_to_svg(&dl, &fonts, &images, &SvgOptions::default());
+                assert!(
+                    svg.contains("<svg ") && svg.trim_end().ends_with("</svg>"),
+                    "side={side}, blend_mode={blend_mode:?}: invalid SVG envelope"
+                );
+                resvg::usvg::Tree::from_data(
+                    svg.as_bytes(),
+                    &resvg::usvg::Options::default(),
+                    &resvg::usvg::Resolvers::default(),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("side={side}, blend_mode={blend_mode:?}: invalid SVG: {e}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn display_list_to_svg_handles_unclosed_blend_group_with_trailing_backdrop_cmd() {
+        let (fonts, images) = empty_caches();
+        let side = 5000.0_f64;
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, side, side));
+        dl.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, side, side),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::rgb(0.9, 0.8, 0.2)),
+            alpha: 1.0,
+            overprint: None,
+        });
+        // Unclosed outer non-isolated group whose body contains a nested
+        // non-Normal blend group, triggering svg_slice_needs_non_isolated_backdrop
+        // and emit_raster_backdrop_range_fallback with end_idx == commands.len().
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Normal,
+            isolated: false,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, side, side),
+            alpha: 0.5,
+            mask: None,
+        });
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: false,
+            knockout: false,
+            bounds: Rect::new(0.0, 0.0, side, side),
+            alpha: 0.5,
+            mask: None,
+        });
+        dl.push(RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 1000.0, 1000.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::rgb(0.1, 0.5, 0.9)),
+            alpha: 1.0,
+            overprint: None,
+        });
+
+        let svg = display_list_to_svg(&dl, &fonts, &images, &SvgOptions::default());
+        assert!(svg.contains("<svg ") && svg.trim_end().ends_with("</svg>"));
+        resvg::usvg::Tree::from_data(
+            svg.as_bytes(),
+            &resvg::usvg::Options::default(),
+            &resvg::usvg::Resolvers::default(),
+        )
+        .expect("valid SVG for unclosed blend group with trailing backdrop command");
     }
 }
