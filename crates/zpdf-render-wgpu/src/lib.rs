@@ -4210,6 +4210,26 @@ fn apply_soft_mask(
     Ok(masked)
 }
 
+/// Tracks the currently-bound pipeline to skip redundant `set_pipeline` calls.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Pipe {
+    None,
+    Solid,
+    ClipWrite,
+    ClipReset,
+    Textured,
+    Glyph,
+}
+
+/// Tracks which vertex/index buffer pair is bound (solid arena vs textured vs glyph arena).
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum BufSet {
+    None,
+    Solid,
+    Tex,
+    Glyph,
+}
+
 #[cfg(test)]
 mod resource_tests {
     use super::*;
@@ -5810,24 +5830,4 @@ mod resource_tests {
             &straight_page.data[px_idx..px_idx + 4]
         );
     }
-}
-
-/// Tracks the currently-bound pipeline to skip redundant `set_pipeline` calls.
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Pipe {
-    None,
-    Solid,
-    ClipWrite,
-    ClipReset,
-    Textured,
-    Glyph,
-}
-
-/// Tracks which vertex/index buffer pair is bound (solid arena vs textured vs glyph arena).
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum BufSet {
-    None,
-    Solid,
-    Tex,
-    Glyph,
 }
