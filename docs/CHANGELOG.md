@@ -41,6 +41,33 @@
   `PdfEditor::register_font` by passing slices directly to `PdfFile::parse` and
   `FontProvider::register` (`impl Into<Arc<[u8]>>`). (#248)
 
+### Viewer and writer (`zpdf-viewer-gpui`, `zpdf-writer`)
+
+- **Save conflict protection and annotation deletion error reporting (#247):**
+  - `LoadedDocument` now keeps the loaded PDF bytes (`Arc<[u8]>`) alongside a
+    file snapshot (length, SHA-256 digest, and Unix device/inode identity). All
+    viewer save paths (buffered annotation edits, ink annotations, and stamps)
+    build incremental updates from the loaded bytes via
+    `IncrementalWriter::from_shared` and verify the destination file on disk
+    immediately before committing the atomic replacement, refusing with
+    `File changed on disk; reload before saving` when the file changed instead
+    of applying stale object IDs or overwriting external writes.
+  - `reload_document` now clears pending `edit_buffer` operations (and in-progress
+    ink strokes) whenever the reloaded document's content digest differs from
+    the previous version, preventing stale edits from carrying across reloads
+    such as stamps.
+  - `IncrementalWriter::delete_annotation` now returns
+    `zpdf_core::Error::ObjectNotFound` when the page has no `/Annots` array or
+    the target annotation ID is not present, instead of silently succeeding.
+- **Single-canvas GPUI ink overlay with stroke path caching and per-page cap (#247):**
+  - Replaced per-point `div` rendering in `zpdf-viewer-gpui` ink mode with a
+    single GPUI `canvas` element using `PathBuilder` and `window.paint_path`.
+  - Cached tessellated paths for each finished stroke (and completed chunks of
+    the active stroke), rebuilding cleanly on zoom/origin changes so mouse drag
+    updates only the active tail.
+  - Added a per-page total ink points cap (`MAX_INK_POINTS_PER_PAGE`) alongside
+    `MAX_INK_POINTS_PER_STROKE`.
+
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
 Released 2026-12-20.
