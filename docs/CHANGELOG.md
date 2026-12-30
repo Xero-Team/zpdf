@@ -88,6 +88,19 @@
 
 ### Reader, fonts, and document (`zpdf-font`, `zpdf-document`, `zpdf-content`, `zpdf-core`, `zpdf`)
 
+- **Harden `safe_ttf` against remaining `ttf-parser 0.25.1` `u32::MAX` overflow panics in CFF1/CFF2, `ItemVariationStore`, and AAT tables (`zpdf-font`):**
+  - Align `safe_ttf`'s CFF1/CFF2 DICT scanner with `ttf-parser`'s `DictionaryParser`
+    (handling reserved one-byte operators `22..=27`, `31`, and `255`, BCD real
+    operands `30`, CFF2's 513-operand stack, bounded `CffIndexSlice::entry`
+    slicing, and every Private DICT / Local Subrs offset so both first-wins and
+    last-wins callers are guarded), fixing the `fuzz (font)` panic on malformed
+    raw CFF1 streams (`crash-3eb932ac05ef6a0713c9a478b6e169f2cb3ab3be`).
+  - Pre-validate `ItemVariationStore` (`region_list_offset` and
+    `ItemVariationData` `parse_delta` `u16`/advance bounds) across all six
+    callers (`GDEF` v1.3, `HVAR`, `VVAR`, `MVAR`, `COLR` v1, and `CFF2`, plus
+    `unicode_lookup`'s `Face::from_raw_tables` `HVAR` path), `COLR` v1
+    `DeltaSetIndexMap`, and AAT `kern` / `kerx` / `morx` tables.
+
 - **iOS system font discovery, platform font lookup hook, and non-embedded
   missing-outline diagnostics (#256):**
   - Added Apple mobile (`ios`, `tvos`, `watchos`, `visionos`) system font
