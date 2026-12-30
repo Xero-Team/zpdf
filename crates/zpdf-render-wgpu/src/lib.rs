@@ -5772,6 +5772,111 @@ mod resource_tests {
     }
 
     #[test]
+    fn type3_repeated_glyph_interprets_charproc_once_across_solid_and_tiling_runs() {
+        let mut glyph_stream = b"BI /W 8 /H 8 /BPC 1 /IM true ID ".to_vec();
+        glyph_stream.extend(std::iter::repeat_n(0x00u8, 8));
+        glyph_stream.extend_from_slice(b" EI");
+        let font = zpdf_font::LoadedFont::new_with_data(
+            zpdf_font::PdfFontType::Type3 {
+                font_matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                char_procs: std::collections::HashMap::from([(
+                    "A".into(),
+                    std::sync::Arc::<[u8]>::from(glyph_stream),
+                )]),
+                encoding: vec!["A".into()],
+                widths: vec![1.0],
+                first_char: 0,
+            },
+            "Type3CachedProgram".into(),
+            Vec::new(),
+            zpdf_font::CidWidths::new(1.0),
+        );
+        let mut fonts = zpdf_font::FontCache::new();
+        let font_id = fonts.insert("F1".into(), font);
+
+        let glyphs: Vec<_> = (0..5)
+            .map(|i| zpdf_display_list::PositionedGlyph {
+                glyph_id: 0,
+                x: i as f32 * 10.0,
+                y: 0.0,
+                code: b'A' as u32,
+                code_len: 1,
+                advance: 10.0,
+                x_scale: 1.0,
+            })
+            .collect();
+        let solid_run = zpdf_display_list::GlyphRun {
+            font_id,
+            font_size: 8.0,
+            transform: zpdf_core::Matrix::identity(),
+            glyphs: glyphs.clone(),
+            paint: Paint::Solid(zpdf_display_list::Color::black()),
+            alpha: 1.0,
+            h_scale: 1.0,
+            overprint: None,
+        };
+
+        let mut cell = DisplayList::new(Rect::new(0.0, 0.0, 4.0, 4.0));
+        let mut cell_path = zpdf_display_list::Path::new();
+        cell_path.rect(Rect::new(0.0, 0.0, 4.0, 4.0));
+        cell.push(RenderCommand::FillPath {
+            path: cell_path,
+            rule: zpdf_display_list::FillRule::NonZero,
+            paint: Paint::Solid(zpdf_display_list::Color::rgb(0.2, 0.4, 0.8)),
+            alpha: 1.0,
+            overprint: None,
+        });
+        let tiling = std::sync::Arc::new(zpdf_display_list::TilingPattern {
+            commands: std::sync::Arc::new(cell),
+            bbox: Rect::new(0.0, 0.0, 4.0, 4.0),
+            x_step: 4.0,
+            y_step: 4.0,
+            matrix: zpdf_core::Matrix::identity(),
+            tiling_type: 1,
+        });
+        let tiling_run = zpdf_display_list::GlyphRun {
+            font_id,
+            font_size: 8.0,
+            transform: zpdf_core::Matrix::translate(0.0, 12.0),
+            glyphs,
+            paint: Paint::Tiling(std::sync::Arc::clone(&tiling)),
+            alpha: 1.0,
+            h_scale: 1.0,
+            overprint: None,
+        };
+
+        let page_rect = Rect::new(0.0, 0.0, 64.0, 32.0);
+        let map = PageMap::new(page_rect, 1.0);
+        let limits = zpdf_core::ParseLimits {
+            max_page_operators: 10,
+            ..zpdf_core::ParseLimits::default()
+        };
+        let mut rec = PageRecorder::default()
+            .with_limits(&limits)
+            .with_page_rect(page_rect);
+        glyph::render_glyph_run(&mut rec, &fonts, &map, &solid_run);
+        record_tiling_glyph_run(
+            &mut rec,
+            &tiling_run,
+            &tiling,
+            &zpdf_core::Matrix::identity(),
+            &fonts,
+            None,
+            &map,
+            0,
+        );
+        assert!(rec.ensure_within_budget().is_ok());
+        assert_eq!(
+            rec.type3_interpret_count, 1,
+            "10 occurrences of the same Type 3 glyph across solid and tiling runs must interpret once"
+        );
+        // An 11th occurrence hits the shared 10-operator work budget even on a cache hit.
+        glyph::render_glyph_run(&mut rec, &fonts, &map, &solid_run);
+        assert!(rec.ensure_within_budget().is_err());
+        assert_eq!(rec.type3_interpret_count, 1);
+    }
+
+    #[test]
     fn inline_image_straight_alpha_matches_premultiplied_on_gpu() {
         let straight = [128u8, 0, 0, 128];
         let premul = [64u8, 0, 0, 128];

@@ -17,7 +17,7 @@
 //! falls back to vector fill for new glyphs. The atlas is a pure optimization,
 //! correctness requirement — every failure mode here degrades gracefully.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tiny_skia::{FillRule as SkFillRule, Mask, PathBuilder, Transform};
 
@@ -35,6 +35,10 @@ const PAD: u32 = 1;
 /// smallest guaranteed `max_texture_dimension_2d` across D3D11/Vulkan/Metal/
 /// WebGPU is 4096), so no negotiation against `GpuContext` is needed here.
 const GLYPH_ATLAS_SIZE: u32 = 2048;
+
+/// Upper bound on negatively cached (unfit/degenerate) glyph keys per page so
+/// adversarial pages with millions of distinct oversized keys stay bounded.
+const MAX_REJECTED_KEYS: usize = 65_536;
 
 /// Identifies one rasterizable glyph: font, glyph id, and its *device-pixel*
 /// horizontal/vertical em-size, each in **millipixels** (1/1000 device
@@ -80,6 +84,16 @@ pub struct AtlasEntry {
     pub pen_y: f32,
 }
 
+/// Computed shelf placement without mutating the atlas.
+#[derive(Clone, Copy)]
+struct ShelfPlacement {
+    x: u32,
+    y: u32,
+    next_shelf_x: u32,
+    next_shelf_y: u32,
+    next_shelf_h: u32,
+}
+
 /// A page-scoped coverage atlas. `pixels` is uploaded to an R8Unorm texture
 /// once in `end_page`; nothing in this module touches the GPU.
 pub struct GlyphAtlas {
@@ -88,11 +102,20 @@ pub struct GlyphAtlas {
     /// fixed 4 MiB host allocation.
     pixels: Vec<u8>,
     slots: HashMap<GlyphKey, AtlasEntry>,
+    /// Keys known not to fit this page (oversized, degenerate, or atlas full).
+    /// Because the atlas never evicts within a page, a key that failed once
+    /// cannot fit later on the same page; remembering it skips repeated bbox
+    /// and mask-rasterization work before falling back to vector fill.
+    rejected: HashSet<GlyphKey>,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
     used_width: u32,
     used_height: u32,
+    #[cfg(test)]
+    bbox_count: usize,
+    #[cfg(test)]
+    rasterize_count: usize,
 }
 
 impl Default for GlyphAtlas {
@@ -107,11 +130,16 @@ impl GlyphAtlas {
             size,
             pixels: Vec::new(),
             slots: HashMap::new(),
+            rejected: HashSet::new(),
             shelf_x: 0,
             shelf_y: 0,
             shelf_h: 0,
             used_width: 0,
             used_height: 0,
+            #[cfg(test)]
+            bbox_count: 0,
+            #[cfg(test)]
+            rasterize_count: 0,
         }
     }
 
@@ -122,6 +150,17 @@ impl GlyphAtlas {
     /// Page-local hits need no font parsing, outline extraction or rasterization.
     pub fn lookup(&self, key: GlyphKey) -> Option<AtlasEntry> {
         self.slots.get(&key).copied()
+    }
+
+    /// True if `key` already failed to fit this page and should bypass rasterization.
+    pub fn is_rejected(&self, key: GlyphKey) -> bool {
+        self.rejected.contains(&key)
+    }
+
+    fn remember_rejected(&mut self, key: GlyphKey) {
+        if self.rejected.len() < MAX_REJECTED_KEYS {
+            self.rejected.insert(key);
+        }
     }
 
     pub fn pixels(&self) -> &[u8] {
@@ -156,6 +195,9 @@ impl GlyphAtlas {
         if let Some(entry) = self.slots.get(&key) {
             return Some(*entry);
         }
+        if self.rejected.contains(&key) {
+            return None;
+        }
         if key.x_millipx_per_em <= 0
             || key.y_millipx_per_em <= 0
             || !upem.is_finite()
@@ -164,7 +206,14 @@ impl GlyphAtlas {
             return None;
         }
 
-        let (min_x, _min_y, max_x, max_y) = outline_bbox(outline)?;
+        #[cfg(test)]
+        {
+            self.bbox_count += 1;
+        }
+        let Some((min_x, _min_y, max_x, max_y)) = outline_bbox(outline) else {
+            self.remember_rejected(key);
+            return None;
+        };
         let scale_x = key.x_millipx_per_em as f64 / GlyphKey::MILLI / upem as f64;
         let scale_y = key.y_millipx_per_em as f64 / GlyphKey::MILLI / upem as f64;
         // `as u32` saturates a huge extent; the padding must not then wrap it
@@ -175,18 +224,39 @@ impl GlyphAtlas {
         let h = (((max_y - _min_y) * scale_y).ceil() as u32)
             .saturating_add(2 * PAD)
             .max(1);
-        if w > self.size || h > self.size {
-            return None; // pathologically large glyph — not atlas-able
+        // Test shelf fit before rasterizing the mask, and do not mutate shelf
+        // state on failure so an oversized glyph never closes an open shelf.
+        let Some(placement) = self.plan_shelf_alloc(w, h) else {
+            self.remember_rejected(key);
+            return None;
+        };
+        let pixel_len = if self.pixels.is_empty() {
+            let Some(len) = (self.size as usize).checked_mul(self.size as usize) else {
+                self.remember_rejected(key);
+                return None;
+            };
+            Some(len)
+        } else {
+            None
+        };
+        let Some(path) = build_raster_path(outline, min_x, max_y, scale_x, scale_y) else {
+            self.remember_rejected(key);
+            return None;
+        };
+        let Some(mut mask) = Mask::new(w, h) else {
+            self.remember_rejected(key);
+            return None;
+        };
+        #[cfg(test)]
+        {
+            self.rasterize_count += 1;
         }
-        let path = build_raster_path(outline, min_x, max_y, scale_x, scale_y)?;
-        let mut mask = Mask::new(w, h)?;
         mask.fill_path(&path, SkFillRule::Winding, true, Transform::identity());
 
-        let (x, y) = self.allocate(w, h)?;
-        if self.pixels.is_empty() {
-            let len = (self.size as usize).checked_mul(self.size as usize)?;
+        if let Some(len) = pixel_len {
             self.pixels.resize(len, 0);
         }
+        let (x, y) = self.commit_shelf_alloc(placement);
         blit_mask(&mut self.pixels, self.size, x, y, w, h, mask.data());
         self.used_width = self.used_width.max(x + w);
         self.used_height = self.used_height.max(y + h);
@@ -203,25 +273,35 @@ impl GlyphAtlas {
         Some(entry)
     }
 
-    /// Shelf-pack a `w x h` rect. Existing slots cannot be reused because
+    /// Test whether a `w x h` rect fits in the remaining shelves without
+    /// mutating shelf state. Existing slots cannot be reused because
     /// already-recorded quads keep referencing them until page submission.
-    fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        self.try_shelf_alloc(w, h)
-    }
-
-    fn try_shelf_alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        if self.shelf_x + w > self.size {
-            self.shelf_x = 0;
-            self.shelf_y += self.shelf_h;
-            self.shelf_h = 0;
-        }
-        if self.shelf_y + h > self.size {
+    fn plan_shelf_alloc(&self, w: u32, h: u32) -> Option<ShelfPlacement> {
+        if w > self.size || h > self.size {
             return None;
         }
-        let pos = (self.shelf_x, self.shelf_y);
-        self.shelf_x += w;
-        self.shelf_h = self.shelf_h.max(h);
-        Some(pos)
+        let (x, y, shelf_h) = if self.shelf_x.checked_add(w)? > self.size {
+            (0, self.shelf_y.checked_add(self.shelf_h)?, 0)
+        } else {
+            (self.shelf_x, self.shelf_y, self.shelf_h)
+        };
+        if y.checked_add(h)? > self.size {
+            return None;
+        }
+        Some(ShelfPlacement {
+            x,
+            y,
+            next_shelf_x: x.checked_add(w)?,
+            next_shelf_y: y,
+            next_shelf_h: shelf_h.max(h),
+        })
+    }
+
+    fn commit_shelf_alloc(&mut self, placement: ShelfPlacement) -> (u32, u32) {
+        self.shelf_x = placement.next_shelf_x;
+        self.shelf_y = placement.next_shelf_y;
+        self.shelf_h = placement.next_shelf_h;
+        (placement.x, placement.y)
     }
 }
 
@@ -646,5 +726,196 @@ mod tests {
     #[test]
     fn blank_atlas_has_no_fixed_pixel_allocation() {
         assert!(GlyphAtlas::new(2048).pixels().is_empty());
+    }
+
+    #[test]
+    fn tall_glyph_failure_preserves_open_shelf_for_smaller_glyphs() {
+        let mut atlas = GlyphAtlas::new(64);
+        let outline = square_outline();
+
+        // First glyph: 20x20 + 2px pad = 22x22 at (0, 0). Shelf 0 stays open at x=22.
+        let small1 = GlyphKey {
+            font_id: 0,
+            glyph_id: 1,
+            x_millipx_per_em: 20_000,
+            y_millipx_per_em: 20_000,
+        };
+        let e1 = atlas.get_or_rasterize(small1, &outline, 1000.0).unwrap();
+        assert_eq!((e1.x, e1.y, e1.w, e1.h), (0, 0, 22, 22));
+        assert_eq!(atlas.rasterize_count, 1);
+
+        // Tall glyph: 50x50 + 2px pad = 52x52. Cannot fit on shelf 0 (22+52 > 64)
+        // and cannot fit on a new shelf (22+52 > 64). Must fail BEFORE rasterizing
+        // and without closing shelf 0.
+        let tall = GlyphKey {
+            font_id: 0,
+            glyph_id: 2,
+            x_millipx_per_em: 50_000,
+            y_millipx_per_em: 50_000,
+        };
+        assert!(atlas.get_or_rasterize(tall, &outline, 1000.0).is_none());
+        assert_eq!(
+            atlas.rasterize_count, 1,
+            "unfit glyph must fail before mask rasterization"
+        );
+        assert_eq!((atlas.shelf_x, atlas.shelf_y, atlas.shelf_h), (22, 0, 22));
+
+        // Second small glyph must still pack on shelf 0 at (22, 0), not a new shelf.
+        let small2 = GlyphKey {
+            font_id: 0,
+            glyph_id: 3,
+            x_millipx_per_em: 20_000,
+            y_millipx_per_em: 20_000,
+        };
+        let e2 = atlas.get_or_rasterize(small2, &outline, 1000.0).unwrap();
+        assert_eq!((e2.x, e2.y, e2.w, e2.h), (22, 0, 22, 22));
+        assert_eq!(atlas.rasterize_count, 2);
+
+        // Advance onto the final shelf (y=22) with a 22x22 glyph at (0, 22) via a
+        // 30x30 (32x32) glyph that opens shelf 1 at y=22, leaving x=32..64 open.
+        let shelf1_first = GlyphKey {
+            font_id: 0,
+            glyph_id: 4,
+            x_millipx_per_em: 30_000,
+            y_millipx_per_em: 30_000,
+        };
+        let e3 = atlas
+            .get_or_rasterize(shelf1_first, &outline, 1000.0)
+            .unwrap();
+        assert_eq!((e3.x, e3.y, e3.w, e3.h), (0, 22, 32, 32));
+
+        // Wide glyph (40x20 -> 42x22) wraps past shelf 1 (32+42 > 64) and overflows
+        // vertically (22+32+22 > 64). Must NOT close shelf 1.
+        let wide_overflow = GlyphKey {
+            font_id: 0,
+            glyph_id: 5,
+            x_millipx_per_em: 40_000,
+            y_millipx_per_em: 20_000,
+        };
+        assert!(atlas
+            .get_or_rasterize(wide_overflow, &outline, 1000.0)
+            .is_none());
+        assert_eq!(atlas.rasterize_count, 3);
+
+        // Tall glyph (20x45 -> 22x47) fits horizontally on shelf 1 (32+22 <= 64)
+        // but overflows vertically (22+47 > 64). Must NOT mutate shelf 1.
+        let tall_overflow = GlyphKey {
+            font_id: 0,
+            glyph_id: 6,
+            x_millipx_per_em: 20_000,
+            y_millipx_per_em: 45_000,
+        };
+        assert!(atlas
+            .get_or_rasterize(tall_overflow, &outline, 1000.0)
+            .is_none());
+        assert_eq!(atlas.rasterize_count, 3);
+
+        // A 30x30 (32x32) glyph still packs into the remaining space on shelf 1 at (32, 22).
+        let shelf1_second = GlyphKey {
+            font_id: 0,
+            glyph_id: 7,
+            x_millipx_per_em: 30_000,
+            y_millipx_per_em: 30_000,
+        };
+        let e4 = atlas
+            .get_or_rasterize(shelf1_second, &outline, 1000.0)
+            .unwrap();
+        assert_eq!((e4.x, e4.y, e4.w, e4.h), (32, 22, 32, 32));
+        assert_eq!(atlas.rasterize_count, 4);
+    }
+
+    #[test]
+    fn failed_keys_are_negatively_cached_and_skip_rasterization() {
+        // Fill a 64x64 atlas with four 30px (+2px pad = 32x32) glyphs.
+        let mut atlas = GlyphAtlas::new(64);
+        let outline = square_outline();
+        for glyph_id in 1..=4 {
+            let k = GlyphKey {
+                font_id: 0,
+                glyph_id,
+                x_millipx_per_em: 30_000,
+                y_millipx_per_em: 30_000,
+            };
+            assert!(atlas.get_or_rasterize(k, &outline, 1000.0).is_some());
+        }
+        assert_eq!(atlas.bbox_count, 4);
+        assert_eq!(atlas.rasterize_count, 4);
+
+        let rejected_key = GlyphKey {
+            font_id: 0,
+            glyph_id: 5,
+            x_millipx_per_em: 30_000,
+            y_millipx_per_em: 30_000,
+        };
+        assert!(!atlas.is_rejected(rejected_key));
+        assert!(atlas
+            .get_or_rasterize(rejected_key, &outline, 1000.0)
+            .is_none());
+        assert!(atlas.is_rejected(rejected_key));
+        assert_eq!(atlas.bbox_count, 5);
+        assert_eq!(
+            atlas.rasterize_count, 4,
+            "failed key must not rasterize a mask"
+        );
+
+        // Repeat lookups short-circuit via the negative cache before outline_bbox or Mask::new.
+        for _ in 0..10 {
+            assert!(atlas
+                .get_or_rasterize(rejected_key, &outline, 1000.0)
+                .is_none());
+        }
+        assert_eq!(atlas.bbox_count, 5);
+        assert_eq!(atlas.rasterize_count, 4);
+
+        // Oversized glyph on an empty atlas is also negatively cached without allocating pixels.
+        let mut empty_atlas = GlyphAtlas::new(64);
+        let huge_key = key(1000, 1000);
+        assert!(empty_atlas
+            .get_or_rasterize(huge_key, &outline, 1000.0)
+            .is_none());
+        assert!(empty_atlas.is_rejected(huge_key));
+        assert!(empty_atlas.pixels().is_empty());
+        assert_eq!(empty_atlas.bbox_count, 1);
+        assert_eq!(empty_atlas.rasterize_count, 0);
+        assert!(empty_atlas
+            .get_or_rasterize(huge_key, &outline, 1000.0)
+            .is_none());
+        assert_eq!(empty_atlas.bbox_count, 1);
+        assert_eq!(empty_atlas.rasterize_count, 0);
+    }
+
+    #[test]
+    fn normal_atlas_packing_across_shelves_still_matches() {
+        let mut atlas = GlyphAtlas::new(64);
+        let outline = square_outline();
+        let mut entries = Vec::new();
+        for glyph_id in 1..=4 {
+            let k = GlyphKey {
+                font_id: 0,
+                glyph_id,
+                x_millipx_per_em: 30_000,
+                y_millipx_per_em: 30_000,
+            };
+            let e = atlas.get_or_rasterize(k, &outline, 1000.0).unwrap();
+            entries.push((e.x, e.y, e.w, e.h));
+            // Repeat lookup hits slots without re-computing bbox or re-rasterizing.
+            let e_cached = atlas.get_or_rasterize(k, &outline, 1000.0).unwrap();
+            assert_eq!(
+                (e.x, e.y, e.w, e.h),
+                (e_cached.x, e_cached.y, e_cached.w, e_cached.h)
+            );
+        }
+        assert_eq!(
+            entries,
+            vec![
+                (0, 0, 32, 32),
+                (32, 0, 32, 32),
+                (0, 32, 32, 32),
+                (32, 32, 32, 32),
+            ]
+        );
+        assert_eq!(atlas.used_extent(), (64, 64));
+        assert_eq!(atlas.bbox_count, 4);
+        assert_eq!(atlas.rasterize_count, 4);
     }
 }

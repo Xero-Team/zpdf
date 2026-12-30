@@ -353,6 +353,13 @@ pub struct PageRecorder {
     pub type3_images: Vec<zpdf_image::DecodedImage>,
     type3_image_cache: std::collections::HashMap<Type3ImageKey, u32>,
     type3_image_bytes: u64,
+    /// Per-page cache of interpreted Type 3 glyph programs keyed by `(font_id, glyph_id)`.
+    /// Bounded by `MAX_CACHED_TYPE3_COMMANDS` and `MAX_CACHED_TYPE3_IMAGE_BYTES`.
+    type3_glyphs: std::collections::HashMap<(zpdf_font::FontId, u16), CachedType3Glyph>,
+    type3_glyph_commands: usize,
+    type3_glyph_image_bytes: u64,
+    #[cfg(test)]
+    pub(crate) type3_interpret_count: usize,
     /// Per-page memo of `TilingPattern::is_backdrop_dependent()`, retaining
     /// each cell `Arc<DisplayList>` so pointer keys never alias freed memory.
     tiling_backdrop_cache:
@@ -411,6 +418,23 @@ pub struct Type3ImageKey {
 /// Base image ID reserved for inline images decoded inside Type 3 CharProcs
 /// (`PageRecorder::type3_images`), disjoint from page `ImageCache` IDs.
 pub const TYPE3_IMAGE_ID_BASE: u32 = 0x8000_0000;
+
+/// Display commands and decoded image bytes of interpreted Type 3 glyphs kept
+/// per page (mirrors `zpdf-render-cpu`); glyphs past either cap are interpreted
+/// on every draw.
+const MAX_CACHED_TYPE3_COMMANDS: usize = 256 * 1024;
+const MAX_CACHED_TYPE3_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Interpreted Type 3 glyph program shared across occurrences on one page.
+pub type Type3Program = std::sync::Arc<(zpdf_display_list::DisplayList, zpdf_image::ImageCache)>;
+
+#[derive(Clone)]
+struct CachedType3Glyph {
+    program: Type3Program,
+    /// Operator count charged to `type3_work_used` (`operators_executed.max(1)`),
+    /// re-debited on every cache hit so the page-wide Type 3 work budget holds.
+    work_cost: u64,
+}
 
 impl PageRecorder {
     pub fn with_limits(mut self, limits: &ParseLimits) -> Self {
@@ -586,19 +610,35 @@ impl PageRecorder {
         stream: &[u8],
         resources: Option<&zpdf_font::Type3Resources>,
     ) -> Option<(zpdf_display_list::DisplayList, zpdf_image::ImageCache)> {
-        self.interpret_type3_stream_with_bbox(stream, resources, None, None)
-            .map(|(dl, images, _)| (dl, images))
+        self.interpret_type3_stream_with_bbox(None, stream, resources, None, None)
+            .and_then(|(program, _)| std::sync::Arc::try_unwrap(program).ok())
     }
 
     pub fn interpret_type3_stream_with_bbox(
         &mut self,
+        cache_key: Option<(zpdf_font::FontId, u16)>,
         stream: &[u8],
         resources: Option<&zpdf_font::Type3Resources>,
         font_bbox: Option<zpdf_core::Rect>,
         fallback_bounds: Option<zpdf_core::Rect>,
-    ) -> Option<(zpdf_display_list::DisplayList, zpdf_image::ImageCache, bool)> {
+    ) -> Option<(Type3Program, bool)> {
         if !self.can_record() {
             return None;
+        }
+        if let Some(key) = cache_key {
+            if let Some(cached) = self.type3_glyphs.get(&key) {
+                let remaining = self
+                    .limits
+                    .max_page_operators
+                    .saturating_sub(self.type3_work_used);
+                if remaining == 0 || cached.work_cost > remaining {
+                    self.type3_work_used = self.type3_work_used.saturating_add(remaining);
+                    self.recording_error = Some("GPU Type3 interpretation exceeded content limits");
+                    return None;
+                }
+                self.type3_work_used = self.type3_work_used.saturating_add(cached.work_cost);
+                return Some((std::sync::Arc::clone(&cached.program), false));
+            }
         }
         let mut limits = self.limits.clone();
         limits.max_page_operators = limits
@@ -613,6 +653,10 @@ impl PageRecorder {
             .get_or_insert_with(|| Instant::now() + RECORD_BUDGET);
         let rect = zpdf_core::Rect::new(-1000.0, -1000.0, 1000.0, 1000.0);
         let mut images = zpdf_image::ImageCache::new();
+        #[cfg(test)]
+        {
+            self.type3_interpret_count += 1;
+        }
         let (dl, stats) = zpdf_content::interpreter::ContentInterpreter::new(rect)
             .for_type3_glyph()
             .with_type3_resources(resources)
@@ -622,13 +666,14 @@ impl PageRecorder {
             .with_limits(&limits)
             .with_deadline(deadline)
             .interpret_with_stats(stream);
-        self.type3_work_used = self
-            .type3_work_used
-            .saturating_add(stats.operators_executed.max(1));
+        let work_cost = stats.operators_executed.max(1);
+        self.type3_work_used = self.type3_work_used.saturating_add(work_cost);
         if stats.diagnostics.time_limit_reached {
             self.recording_error = Some("GPU Type3 interpretation exceeded page time budget");
+            images.mark_partial();
         } else if stats.diagnostics.resource_limit_reached {
             self.recording_error = Some("GPU Type3 interpretation exceeded content limits");
+            images.mark_partial();
         }
         // Reject a partial child before any of its geometry is recorded. The
         // post-check also catches short children below the interpreter's clock
@@ -636,7 +681,31 @@ impl PageRecorder {
         if !self.can_record() {
             return None;
         }
-        Some((dl, images, stats.type3_used_dest_bounds))
+        let used_dest_bounds = stats.type3_used_dest_bounds;
+        let skip_cache = used_dest_bounds || images.is_partial();
+        let commands = dl.commands.len().max(1);
+        let image_bytes = images.bytes_used();
+        let program = std::sync::Arc::new((dl, images));
+        if !skip_cache {
+            if let Some(key) = cache_key {
+                let total_commands = self.type3_glyph_commands.saturating_add(commands);
+                let total_image_bytes = self.type3_glyph_image_bytes.saturating_add(image_bytes);
+                if total_commands <= MAX_CACHED_TYPE3_COMMANDS
+                    && total_image_bytes <= MAX_CACHED_TYPE3_IMAGE_BYTES
+                {
+                    self.type3_glyph_commands = total_commands;
+                    self.type3_glyph_image_bytes = total_image_bytes;
+                    self.type3_glyphs.insert(
+                        key,
+                        CachedType3Glyph {
+                            program: std::sync::Arc::clone(&program),
+                            work_cost,
+                        },
+                    );
+                }
+            }
+        }
+        Some((program, used_dest_bounds))
     }
 
     fn reserve_geometry<V>(
@@ -1674,6 +1743,229 @@ mod tests {
         assert_eq!(r.deadline, deadline);
         assert_eq!(r.type3_work_used, 0);
         assert!(r.ensure_within_budget().is_err());
+    }
+
+    #[test]
+    fn type3_program_cache_reuses_arc_and_charges_work_on_replay() {
+        let limits = ParseLimits {
+            max_page_operators: 5,
+            ..ParseLimits::default()
+        };
+        let mut r = PageRecorder::default().with_limits(&limits);
+        let stream = b"0 0 1 1 re f"; // 2 operators, 1 command
+
+        let (first, used_dest_1) = r
+            .interpret_type3_stream_with_bbox(Some((1, 65)), stream, None, None, None)
+            .expect("first interpretation succeeds");
+        assert!(!used_dest_1);
+        assert_eq!(r.type3_interpret_count, 1);
+        assert_eq!(r.type3_work_used, 2);
+
+        // Second lookup inside nested sub-ops hits the cache (same Arc, no re-interpretation)
+        // while still charging work_cost = 2 against type3_work_used.
+        let mut second_ptr = None;
+        let _ = r.record_subops(|nested| {
+            let (second, used_dest_2) = nested
+                .interpret_type3_stream_with_bbox(Some((1, 65)), stream, None, None, None)
+                .expect("cached replay succeeds");
+            assert!(!used_dest_2);
+            second_ptr = Some(second);
+        });
+        assert!(std::sync::Arc::ptr_eq(&first, second_ptr.as_ref().unwrap()));
+        assert_eq!(r.type3_interpret_count, 1);
+        assert_eq!(r.type3_work_used, 4);
+
+        // Third lookup needs 2 operators with only 1 remaining: must fail and debit
+        // the remaining operator so the page-wide Type 3 work bound stays enforced.
+        assert!(r
+            .interpret_type3_stream_with_bbox(Some((1, 65)), stream, None, None, None)
+            .is_none());
+        assert_eq!(r.type3_interpret_count, 1);
+        assert_eq!(r.type3_work_used, 5);
+        assert!(r.ensure_within_budget().is_err());
+
+        // Subsequent lookups after failure stop immediately.
+        assert!(r
+            .interpret_type3_stream_with_bbox(Some((1, 65)), stream, None, None, None)
+            .is_none());
+        assert_eq!(r.type3_work_used, 5);
+    }
+
+    #[test]
+    fn type3_program_cache_isolates_distinct_font_and_glyph_keys() {
+        let mut r = PageRecorder::default().with_limits(&ParseLimits::default());
+        let (a, _) = r
+            .interpret_type3_stream_with_bbox(Some((1, 1)), b"0 0 1 1 re f", None, None, None)
+            .unwrap();
+        let (b, _) = r
+            .interpret_type3_stream_with_bbox(Some((1, 2)), b"0 0 2 2 re f", None, None, None)
+            .unwrap();
+        let (c, _) = r
+            .interpret_type3_stream_with_bbox(Some((2, 1)), b"0 0 3 3 re f", None, None, None)
+            .unwrap();
+        assert_eq!(r.type3_interpret_count, 3);
+        assert!(!std::sync::Arc::ptr_eq(&a, &b));
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+
+        let (a2, _) = r
+            .interpret_type3_stream_with_bbox(Some((1, 1)), b"0 0 1 1 re f", None, None, None)
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &a2));
+        assert_eq!(r.type3_interpret_count, 3);
+    }
+
+    #[test]
+    fn type3_program_cache_respects_command_and_image_byte_caps() {
+        // Command cap: leave room for 1 command, so a 2-command glyph is returned
+        // without being inserted into the cache.
+        let mut r = PageRecorder::default().with_limits(&ParseLimits::default());
+        r.type3_glyph_commands = MAX_CACHED_TYPE3_COMMANDS - 1;
+        let two_cmd_stream = b"0 0 1 1 re f 2 2 1 1 re f";
+        let (first, _) = r
+            .interpret_type3_stream_with_bbox(Some((1, 1)), two_cmd_stream, None, None, None)
+            .unwrap();
+        assert_eq!(first.0.commands.len(), 2);
+        assert_eq!(r.type3_glyph_commands, MAX_CACHED_TYPE3_COMMANDS - 1);
+        assert!(r.type3_glyphs.is_empty());
+
+        let (second, _) = r
+            .interpret_type3_stream_with_bbox(Some((1, 1)), two_cmd_stream, None, None, None)
+            .unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(r.type3_interpret_count, 2);
+
+        // A 1-command glyph still fits within the remaining command cap.
+        let (fits, _) = r
+            .interpret_type3_stream_with_bbox(Some((1, 2)), b"0 0 1 1 re f", None, None, None)
+            .unwrap();
+        assert_eq!(r.type3_glyph_commands, MAX_CACHED_TYPE3_COMMANDS);
+        let (fits_hit, _) = r
+            .interpret_type3_stream_with_bbox(Some((1, 2)), b"0 0 1 1 re f", None, None, None)
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&fits, &fits_hit));
+        assert_eq!(r.type3_interpret_count, 3);
+
+        // Image byte cap: a 1x1 inline image uses 4 RGBA bytes; leave room for 3.
+        let mut r_img = PageRecorder::default().with_limits(&ParseLimits::default());
+        r_img.type3_glyph_image_bytes = MAX_CACHED_TYPE3_IMAGE_BYTES - 3;
+        let img_stream = b"BI /W 1 /H 1 /BPC 8 /CS /G ID x EI";
+        let (img1, _) = r_img
+            .interpret_type3_stream_with_bbox(Some((1, 3)), img_stream, None, None, None)
+            .unwrap();
+        assert_eq!(img1.1.bytes_used(), 4);
+        assert!(r_img.type3_glyphs.is_empty());
+        assert_eq!(
+            r_img.type3_glyph_image_bytes,
+            MAX_CACHED_TYPE3_IMAGE_BYTES - 3
+        );
+        let (img2, _) = r_img
+            .interpret_type3_stream_with_bbox(Some((1, 3)), img_stream, None, None, None)
+            .unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&img1, &img2));
+        assert_eq!(r_img.type3_interpret_count, 2);
+    }
+
+    #[test]
+    fn type3_program_cache_skips_dest_bounds_and_partial_results() {
+        use std::sync::Arc;
+        use zpdf_core::{PdfDict, PdfName, PdfObject, Rect};
+        use zpdf_font::{Type3Function, Type3Resources, Type3Shading};
+
+        // 1. Placement-dependent (`type3_used_dest_bounds == true`) glyph must not be cached.
+        let mut func_dict = PdfDict::new();
+        func_dict.insert(PdfName::new("FunctionType"), PdfObject::Integer(2));
+        func_dict.insert(
+            PdfName::new("Domain"),
+            PdfObject::Array(vec![PdfObject::Real(0.0), PdfObject::Real(1.0)]),
+        );
+        func_dict.insert(
+            PdfName::new("C0"),
+            PdfObject::Array(vec![
+                PdfObject::Real(1.0),
+                PdfObject::Real(0.0),
+                PdfObject::Real(0.0),
+            ]),
+        );
+        func_dict.insert(
+            PdfName::new("C1"),
+            PdfObject::Array(vec![
+                PdfObject::Real(0.0),
+                PdfObject::Real(0.0),
+                PdfObject::Real(1.0),
+            ]),
+        );
+        func_dict.insert(PdfName::new("N"), PdfObject::Real(1.0));
+
+        let mut sh_dict = PdfDict::new();
+        sh_dict.insert(PdfName::new("ShadingType"), PdfObject::Integer(2));
+        sh_dict.insert(
+            PdfName::new("ColorSpace"),
+            PdfObject::Name(PdfName::new("DeviceRGB")),
+        );
+        sh_dict.insert(
+            PdfName::new("Coords"),
+            PdfObject::Array(vec![
+                PdfObject::Real(0.0),
+                PdfObject::Real(0.0),
+                PdfObject::Real(100.0),
+                PdfObject::Real(0.0),
+            ]),
+        );
+        sh_dict.insert(
+            PdfName::new("Extend"),
+            PdfObject::Array(vec![PdfObject::Bool(true), PdfObject::Bool(true)]),
+        );
+
+        let mut t3_res = Type3Resources::default();
+        t3_res.shadings.insert(
+            "Fade".into(),
+            Arc::new(Type3Shading {
+                dict: sh_dict,
+                stream_data: None,
+                functions: vec![Arc::new(Type3Function::Dict {
+                    dict: func_dict,
+                    children: Vec::new(),
+                })],
+            }),
+        );
+
+        let mut r = PageRecorder::default().with_limits(&ParseLimits::default());
+        let (p1, used1) = r
+            .interpret_type3_stream_with_bbox(
+                Some((1, 7)),
+                b"/Fade sh",
+                Some(&t3_res),
+                None,
+                Some(Rect::new(0.0, 0.0, 50.0, 50.0)),
+            )
+            .unwrap();
+        assert!(used1, "unbounded shading without FontBBox uses dest bounds");
+        assert!(r.type3_glyphs.is_empty());
+
+        let (p2, used2) = r
+            .interpret_type3_stream_with_bbox(
+                Some((1, 7)),
+                b"/Fade sh",
+                Some(&t3_res),
+                None,
+                Some(Rect::new(10.0, 0.0, 60.0, 50.0)),
+            )
+            .unwrap();
+        assert!(used2);
+        assert!(!Arc::ptr_eq(&p1, &p2));
+        assert_eq!(r.type3_interpret_count, 2);
+
+        // 2. Partial / limit-aborted interpretation must not populate the cache.
+        let limits = ParseLimits {
+            max_page_operators: 1,
+            ..ParseLimits::default()
+        };
+        let mut r_partial = PageRecorder::default().with_limits(&limits);
+        assert!(r_partial
+            .interpret_type3_stream_with_bbox(Some((1, 8)), b"0 0 1 1 re f", None, None, None)
+            .is_none());
+        assert!(r_partial.type3_glyphs.is_empty());
+        assert!(r_partial.ensure_within_budget().is_err());
     }
 
     fn triangle() -> Mesh {

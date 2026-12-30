@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Performance
+
+- **GPU rendering (`zpdf-render-wgpu`, #245):**
+  - Cache interpreted Type 3 glyph programs per page by `(font_id, glyph_id)`
+    with the same 256K-command and 64 MiB decoded-image caps as
+    `zpdf-render-cpu`, skipping placement-dependent (`type3_used_dest_bounds`)
+    and partial results while continuing to debit the stored operator cost
+    against the page-wide Type 3 work budget on every replay.
+  - Test glyph-atlas shelf fit before rasterizing coverage masks, commit shelf
+    state only on successful allocation so oversized glyphs do not close an
+    open shelf for smaller glyphs, and negatively cache rejected `GlyphKey`s
+    per page to skip repeat rasterization attempts.
+
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
 Released 2026-12-20.

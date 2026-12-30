@@ -184,15 +184,24 @@ fn render_glyph_run_colored(
             x_millipx_per_em,
             y_millipx_per_em,
         });
-        if let Some(entry) = atlas_key.and_then(|key| rec.glyph_atlas.lookup(key)) {
-            let origin = outline_to_pixel(0.0, 0.0, (g.x, g.y), tm, &gx);
-            let quad =
-                glyph_atlas::glyph_quad(entry, rec.glyph_atlas.size(), (origin.x, origin.y), color);
-            touch_px(quad[0].pos[0], quad[0].pos[1]);
-            touch_px(quad[2].pos[0], quad[2].pos[1]);
-            rec.add_glyph_quad(quad);
-            continue;
-        }
+        let atlas_key = if let Some(key) = atlas_key {
+            if let Some(entry) = rec.glyph_atlas.lookup(key) {
+                let origin = outline_to_pixel(0.0, 0.0, (g.x, g.y), tm, &gx);
+                let quad = glyph_atlas::glyph_quad(
+                    entry,
+                    rec.glyph_atlas.size(),
+                    (origin.x, origin.y),
+                    color,
+                );
+                touch_px(quad[0].pos[0], quad[0].pos[1]);
+                touch_px(quad[2].pos[0], quad[2].pos[1]);
+                rec.add_glyph_quad(quad);
+                continue;
+            }
+            (!rec.glyph_atlas.is_rejected(key)).then_some(key)
+        } else {
+            None
+        };
         let Some(outline) = font.glyph_outline(g.glyph_id) else {
             continue;
         };
@@ -458,16 +467,16 @@ fn render_type3(
                 )
             })
             .flatten();
-        let Some((glyph_dl, glyph_images, used_dest_bounds)) = rec
-            .interpret_type3_stream_with_bbox(
-                stream,
-                font.type3_resources(),
-                font_bbox,
-                fallback_bounds,
-            )
-        else {
+        let Some((glyph_program, used_dest_bounds)) = rec.interpret_type3_stream_with_bbox(
+            Some((run.font_id, g.glyph_id)),
+            stream,
+            font.type3_resources(),
+            font_bbox,
+            fallback_bounds,
+        ) else {
             return;
         };
+        let (glyph_dl, glyph_images) = glyph_program.as_ref();
         let placement_bounds =
             used_dest_bounds.then(|| type3_placement_bounds_key(fallback_bounds));
         let mut glyph_clip_depth = 0usize;
@@ -510,7 +519,7 @@ fn render_type3(
                                 Some(crate::RecordImages::Type3 {
                                     font_id: run.font_id,
                                     glyph_id: g.glyph_id,
-                                    images: &glyph_images,
+                                    images: glyph_images,
                                     placement_bounds,
                                 }),
                                 map,
@@ -811,16 +820,16 @@ pub fn render_type3_tiling_transformed(
                 )
             })
             .flatten();
-        let Some((glyph_dl, glyph_images, used_dest_bounds)) = rec
-            .interpret_type3_stream_with_bbox(
-                stream,
-                font.type3_resources(),
-                font_bbox,
-                fallback_bounds,
-            )
-        else {
+        let Some((glyph_program, used_dest_bounds)) = rec.interpret_type3_stream_with_bbox(
+            Some((run.font_id, g.glyph_id)),
+            stream,
+            font.type3_resources(),
+            font_bbox,
+            fallback_bounds,
+        ) else {
             return;
         };
+        let (glyph_dl, glyph_images) = glyph_program.as_ref();
         let placement_bounds =
             used_dest_bounds.then(|| type3_placement_bounds_key(fallback_bounds));
         let mut glyph_clip_depth = 0usize;
@@ -879,7 +888,7 @@ pub fn render_type3_tiling_transformed(
                                 Some(crate::RecordImages::Type3 {
                                     font_id: run.font_id,
                                     glyph_id: g.glyph_id,
-                                    images: &glyph_images,
+                                    images: glyph_images,
                                     placement_bounds,
                                 }),
                                 map,
