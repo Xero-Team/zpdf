@@ -964,3 +964,114 @@ fn embed_font_rejects_malformed_ttc_without_panicking() {
     assert!(builder.embed_font(malformed_ttc.clone()).is_err());
     assert!(builder.embed_composite_font(malformed_ttc).is_err());
 }
+
+#[test]
+fn built_pdf_with_borrowed_jpeg_and_pixel_images_round_trips_deterministically() {
+    let jpeg_rgb = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9,
+    ];
+    let jpeg_gray = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22, 0xFF, 0xD9];
+
+    let mut builder = DocumentBuilder::new();
+    let p1 = builder.add_page(300.0, 300.0);
+    builder
+        .add_image(
+            p1,
+            ImageData::Jpeg {
+                data: jpeg_rgb.clone(),
+                width: 16,
+                height: 12,
+                components: 3,
+            },
+            10.0,
+            10.0,
+            100.0,
+            75.0,
+        )
+        .unwrap();
+    builder
+        .add_image(
+            p1,
+            ImageData::Jpeg {
+                data: jpeg_gray.clone(),
+                width: 8,
+                height: 8,
+                components: 1,
+            },
+            120.0,
+            10.0,
+            64.0,
+            64.0,
+        )
+        .unwrap();
+
+    let p2 = builder.add_page(300.0, 300.0);
+    builder
+        .add_image(
+            p2,
+            ImageData::Rgb8 {
+                width: 2,
+                height: 1,
+                pixels: vec![255, 0, 0, 0, 0, 255],
+            },
+            10.0,
+            10.0,
+            50.0,
+            25.0,
+        )
+        .unwrap();
+    builder
+        .add_image(
+            p2,
+            ImageData::Rgba8 {
+                width: 1,
+                height: 2,
+                pixels: vec![10, 20, 30, 128, 40, 50, 60, 255],
+            },
+            80.0,
+            10.0,
+            25.0,
+            50.0,
+        )
+        .unwrap();
+
+    // Calling build(&self) twice borrows the stored images without consuming
+    // or mutating them and must yield identical PDF bytes.
+    let bytes1 = builder.build().unwrap();
+    let bytes2 = builder.build().unwrap();
+    assert_eq!(bytes1, bytes2);
+
+    let doc = PdfDocument::open(bytes1).unwrap();
+    assert_eq!(doc.page_count(), 2);
+
+    let page1 = doc.page(0).unwrap();
+    let im1_id = page1.resources.xobjects["Im1"];
+    let im1 = doc.file().resolve(im1_id).unwrap();
+    let im1_stream = im1.as_stream().unwrap();
+    assert_eq!(im1_stream.dict.get_name("Filter").unwrap(), "DCTDecode");
+    assert_eq!(im1_stream.dict.get_name("ColorSpace").unwrap(), "DeviceRGB");
+    assert_eq!(im1_stream.data.as_ref(), jpeg_rgb.as_slice());
+
+    let im2_id = page1.resources.xobjects["Im2"];
+    let im2 = doc.file().resolve(im2_id).unwrap();
+    let im2_stream = im2.as_stream().unwrap();
+    assert_eq!(im2_stream.dict.get_name("Filter").unwrap(), "DCTDecode");
+    assert_eq!(
+        im2_stream.dict.get_name("ColorSpace").unwrap(),
+        "DeviceGray"
+    );
+    assert_eq!(im2_stream.data.as_ref(), jpeg_gray.as_slice());
+
+    let page2 = doc.page(1).unwrap();
+    let rgb_id = page2.resources.xobjects["Im1"];
+    let rgb_decoded = doc.file().resolve_stream_data(rgb_id).unwrap();
+    assert_eq!(rgb_decoded, vec![255, 0, 0, 0, 0, 255]);
+
+    let rgba_id = page2.resources.xobjects["Im2"];
+    let rgba_decoded = doc.file().resolve_stream_data(rgba_id).unwrap();
+    assert_eq!(rgba_decoded, vec![10, 20, 30, 40, 50, 60]);
+    let rgba_obj = doc.file().resolve(rgba_id).unwrap();
+    let smask_id = rgba_obj.as_stream().unwrap().dict.get_ref("SMask").unwrap();
+    let smask_decoded = doc.file().resolve_stream_data(smask_id).unwrap();
+    assert_eq!(smask_decoded, vec![128, 255]);
+}

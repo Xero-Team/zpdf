@@ -46,9 +46,22 @@ pub fn linearize_pdf(source: &PdfFile) -> Result<Vec<u8>> {
     }
     let first_page = page_ids[0];
 
-    // Objects reachable from page 1 (its whole graph, /Parent links skipped).
+    // Objects reachable from page 1 (its whole graph, /Parent links skipped
+    // and traversal stopped at every other page so links from page 1 do not
+    // pull the rest of the document into the first-page section).
+    let other_pages: HashSet<ObjectId> = page_ids[1..]
+        .iter()
+        .copied()
+        .filter(|&id| id != first_page)
+        .collect();
     let mut first_set: HashSet<ObjectId> = HashSet::new();
-    reach(source, first_page, &mut first_set, &["Parent"])?;
+    reach(
+        source,
+        first_page,
+        &mut first_set,
+        &["Parent"],
+        &other_pages,
+    )?;
     // The catalog and pages root belong to the first-page section too.
     first_set.insert(root);
     first_set.insert(pages_root);
@@ -297,24 +310,26 @@ fn emit(out: &mut Vec<u8>, num: u32, obj: PdfObject) -> Result<()> {
     }
 }
 
-/// BFS over the reference graph from `start`, skipping `skip_keys` dict keys.
+/// Traverse the reference graph from `start`, skipping `skip_keys` dict keys
+/// and refusing to enter any object in `stop`.
 fn reach(
     source: &PdfFile,
     start: ObjectId,
     seen: &mut HashSet<ObjectId>,
     skip_keys: &[&str],
+    stop: &HashSet<ObjectId>,
 ) -> Result<()> {
     let mut queue = vec![start];
     seen.insert(start);
     while let Some(id) = queue.pop() {
         let obj = source.resolve(id)?;
-        collect_refs_filtered(&obj, seen, &mut queue, skip_keys);
+        collect_refs_filtered(&obj, seen, &mut queue, skip_keys, Some(stop));
     }
     Ok(())
 }
 
 fn collect_refs(obj: &PdfObject, seen: &mut HashSet<ObjectId>, queue: &mut Vec<ObjectId>) {
-    collect_refs_filtered(obj, seen, queue, &[]);
+    collect_refs_filtered(obj, seen, queue, &[], None);
 }
 
 fn collect_refs_filtered(
@@ -322,29 +337,33 @@ fn collect_refs_filtered(
     seen: &mut HashSet<ObjectId>,
     queue: &mut Vec<ObjectId>,
     skip_keys: &[&str],
+    stop: Option<&HashSet<ObjectId>>,
 ) {
     match obj {
         PdfObject::Ref(r) => {
+            if stop.is_some_and(|s| s.contains(r)) {
+                return;
+            }
             if seen.insert(*r) {
                 queue.push(*r);
             }
         }
         PdfObject::Array(arr) => {
             for e in arr {
-                collect_refs_filtered(e, seen, queue, skip_keys);
+                collect_refs_filtered(e, seen, queue, skip_keys, stop);
             }
         }
         PdfObject::Dict(d) => {
             for (k, v) in &d.0 {
                 if !skip_keys.contains(&k.as_str()) {
-                    collect_refs_filtered(v, seen, queue, skip_keys);
+                    collect_refs_filtered(v, seen, queue, skip_keys, stop);
                 }
             }
         }
         PdfObject::Stream(s) => {
             for (k, v) in &s.dict.0 {
                 if !skip_keys.contains(&k.as_str()) {
-                    collect_refs_filtered(v, seen, queue, skip_keys);
+                    collect_refs_filtered(v, seen, queue, skip_keys, stop);
                 }
             }
         }

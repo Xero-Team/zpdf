@@ -15,6 +15,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use zpdf_core::{ObjectId, PdfDict, PdfName, PdfObject, Result};
@@ -1454,7 +1455,7 @@ impl DocumentBuilder {
 
         // Build page content streams and track image objects
         let mut page_contents: Vec<BuiltPageContent> = Vec::new();
-        let mut image_objects: Vec<(u32, ImageData)> = Vec::new();
+        let mut image_objects: Vec<(u32, &ImageData)> = Vec::new();
         let mut image_counter = 0usize;
 
         // Choose a single ToUnicode mapping per font code before writing
@@ -1475,7 +1476,7 @@ impl DocumentBuilder {
             for item in &page_state.items {
                 if let PageItem::Image { image, .. } = item {
                     if let Some(&num) = ref_iter.next() {
-                        image_objects.push((num, image.clone()));
+                        image_objects.push((num, image));
                     }
                 }
             }
@@ -1526,7 +1527,7 @@ impl DocumentBuilder {
 
         // Build all objects
         let mut objects = Vec::new();
-        let mut streams = Vec::new();
+        let mut streams: Vec<(u32, PdfDict, Cow<'_, [u8]>)> = Vec::new();
 
         for &(key, num) in &ext_gstate_objects {
             objects.push((num, PdfObject::Dict(key.to_pdf_dict())));
@@ -1574,7 +1575,11 @@ impl DocumentBuilder {
                             PdfName::new("Length1"),
                             PdfObject::Integer(file_bytes.len() as i64),
                         );
-                        streams.push((file_num, file_dict, flate_compress(file_bytes)?));
+                        streams.push((
+                            file_num,
+                            file_dict,
+                            Cow::Owned(flate_compress(file_bytes)?),
+                        ));
 
                         // FontDescriptor.
                         let desc_num = obj_num;
@@ -1830,7 +1835,11 @@ impl DocumentBuilder {
                                 );
                             }
                         }
-                        streams.push((file_num, file_dict, flate_compress(file_bytes)?));
+                        streams.push((
+                            file_num,
+                            file_dict,
+                            Cow::Owned(flate_compress(file_bytes)?),
+                        ));
 
                         // FontDescriptor.
                         let desc_num = obj_num;
@@ -1956,7 +1965,11 @@ impl DocumentBuilder {
                                         PdfName::new("Filter"),
                                         PdfObject::Name(PdfName::new("FlateDecode")),
                                     );
-                                    streams.push((c2g_num, c2g_dict, flate_compress(&c2g_bytes)?));
+                                    streams.push((
+                                        c2g_num,
+                                        c2g_dict,
+                                        Cow::Owned(flate_compress(&c2g_bytes)?),
+                                    ));
                                     cid.insert(
                                         PdfName::new("CIDToGIDMap"),
                                         PdfObject::Ref(ObjectId(c2g_num, 0)),
@@ -1977,7 +1990,11 @@ impl DocumentBuilder {
                             PdfName::new("Filter"),
                             PdfObject::Name(PdfName::new("FlateDecode")),
                         );
-                        streams.push((tounicode_num, tu_dict, flate_compress(&tounicode_bytes)?));
+                        streams.push((
+                            tounicode_num,
+                            tu_dict,
+                            Cow::Owned(flate_compress(&tounicode_bytes)?),
+                        ));
 
                         // Type0 font dict (the font object itself).
                         let mut font_dict = PdfDict::new();
@@ -2246,12 +2263,12 @@ impl DocumentBuilder {
                 PdfObject::Name(PdfName::new("FlateDecode")),
             );
             let compressed = flate_compress(&page_data.content_bytes)?;
-            streams.push((content_num, content_dict, compressed));
+            streams.push((content_num, content_dict, Cow::Owned(compressed)));
         }
 
         // Image XObject streams. RGBA images need an extra SMask object,
         // allocated here (before serialization sizes the xref).
-        for (num, image) in &image_objects {
+        for &(num, image) in &image_objects {
             match image {
                 ImageData::Jpeg {
                     data,
@@ -2274,7 +2291,7 @@ impl DocumentBuilder {
                         PdfName::new("Filter"),
                         PdfObject::Name(PdfName::new("DCTDecode")),
                     );
-                    streams.push((*num, dict, data.clone()));
+                    streams.push((num, dict, Cow::Borrowed(data.as_slice())));
                 }
                 ImageData::Rgb8 {
                     width,
@@ -2295,7 +2312,7 @@ impl DocumentBuilder {
                         PdfName::new("Filter"),
                         PdfObject::Name(PdfName::new("FlateDecode")),
                     );
-                    streams.push((*num, dict, flate_compress(pixels)?));
+                    streams.push((num, dict, Cow::Owned(flate_compress(pixels)?)));
                 }
                 ImageData::Rgba8 {
                     width,
@@ -2324,7 +2341,7 @@ impl DocumentBuilder {
                         PdfName::new("Filter"),
                         PdfObject::Name(PdfName::new("FlateDecode")),
                     );
-                    streams.push((smask_num, mask_dict, flate_compress(&alpha)?));
+                    streams.push((smask_num, mask_dict, Cow::Owned(flate_compress(&alpha)?)));
 
                     let mut dict = image_xobject_dict(*width, *height, "DeviceRGB");
                     dict.insert(
@@ -2335,7 +2352,7 @@ impl DocumentBuilder {
                         PdfName::new("SMask"),
                         PdfObject::Ref(ObjectId(smask_num, 0)),
                     );
-                    streams.push((*num, dict, flate_compress(&rgb)?));
+                    streams.push((num, dict, Cow::Owned(flate_compress(&rgb)?)));
                 }
             }
         }

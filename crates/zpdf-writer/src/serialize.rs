@@ -78,16 +78,26 @@ fn serialize_direct_object<W: Write>(buf: &mut W, obj: &PdfObject) -> io::Result
         PdfObject::String(s) => {
             // Literal string: (escaped)
             buf.write_all(b"(")?;
-            for &b in s.as_bytes() {
-                match b {
-                    b'(' | b')' | b'\\' => {
-                        buf.write_all(&[b'\\', b])?;
-                    }
-                    b'\n' => buf.write_all(b"\\n")?,
-                    b'\r' => buf.write_all(b"\\r")?,
-                    b'\t' => buf.write_all(b"\\t")?,
-                    _ => buf.write_all(&[b])?,
+            let bytes = s.as_bytes();
+            let mut start = 0;
+            for (i, &b) in bytes.iter().enumerate() {
+                let escaped: &[u8] = match b {
+                    b'(' => b"\\(",
+                    b')' => b"\\)",
+                    b'\\' => b"\\\\",
+                    b'\n' => b"\\n",
+                    b'\r' => b"\\r",
+                    b'\t' => b"\\t",
+                    _ => continue,
+                };
+                if start < i {
+                    buf.write_all(&bytes[start..i])?;
                 }
+                buf.write_all(escaped)?;
+                start = i + 1;
+            }
+            if start < bytes.len() {
+                buf.write_all(&bytes[start..])?;
             }
             buf.write_all(b")")?;
         }
@@ -121,12 +131,20 @@ fn serialize_direct_object<W: Write>(buf: &mut W, obj: &PdfObject) -> io::Result
 /// Serialize a name token (`/Name`), escaping special characters as `#XX`.
 pub(crate) fn serialize_name<W: Write>(buf: &mut W, name: &str) -> io::Result<()> {
     buf.write_all(b"/")?;
-    for &b in name.as_bytes() {
+    let bytes = name.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
         if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' {
-            buf.write_all(&[b])?;
-        } else {
-            write!(buf, "#{b:02X}")?;
+            continue;
         }
+        if start < i {
+            buf.write_all(&bytes[start..i])?;
+        }
+        write!(buf, "#{b:02X}")?;
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        buf.write_all(&bytes[start..])?;
     }
     Ok(())
 }
@@ -242,5 +260,63 @@ mod tests {
     fn non_finite_real_is_rejected() {
         let err = serialize_object(1, 0, &PdfObject::Real(f64::NAN)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    struct WriteCounter {
+        buf: Vec<u8>,
+        calls: usize,
+    }
+
+    impl WriteCounter {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                calls: 0,
+            }
+        }
+    }
+
+    impl Write for WriteCounter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn serialize_string_batches_ordinary_runs() {
+        let mut out = WriteCounter::new();
+        let obj = PdfObject::String(zpdf_core::PdfString(
+            b"ordinary run without escapes at all".to_vec(),
+        ));
+        serialize_direct_object(&mut out, &obj).unwrap();
+        assert_eq!(out.buf, b"(ordinary run without escapes at all)");
+        // "(" + run + ")" = 3 writes, not 1 per byte.
+        assert_eq!(out.calls, 3);
+
+        let mut escaped = WriteCounter::new();
+        let obj = PdfObject::String(zpdf_core::PdfString(
+            b"(lead) mid\\path\r\n\ttrail)".to_vec(),
+        ));
+        serialize_direct_object(&mut escaped, &obj).unwrap();
+        assert_eq!(escaped.buf, br"(\(lead\) mid\\path\r\n\ttrail\))");
+    }
+
+    #[test]
+    fn serialize_name_batches_ordinary_runs() {
+        let mut out = WriteCounter::new();
+        serialize_name(&mut out, "VeryLong_PDF-Name.123").unwrap();
+        assert_eq!(out.buf, b"/VeryLong_PDF-Name.123");
+        // "/" + run = 2 writes, not 1 per byte.
+        assert_eq!(out.calls, 2);
+
+        let mut escaped = WriteCounter::new();
+        serialize_name(&mut escaped, "#lead Foo/Bar ").unwrap();
+        assert_eq!(escaped.buf, b"/#23lead#20Foo#2FBar#20");
     }
 }

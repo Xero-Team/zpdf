@@ -181,6 +181,21 @@
     `OSError("memory monitor unavailable: ...")` so slow `ps` on macOS never
     masquerades as a renderer timeout.
 
+### Writer (`zpdf-writer`)
+
+- **Audit performance fixes (#249):**
+  - Buffer `IncrementalWriter::write` through a byte-counting `BufWriter`
+    (reading `stream_position()` once instead of flushing per object) and emit
+    contiguous ordinary byte runs in `serialize_name` and literal string
+    serialization as single slices, eliminating per-byte `write()` syscalls.
+  - Stop `linearize_pdf`'s first-page reachability walk at other page object
+    IDs (`page_ids[1..]`) so links from page 1 keep their annotations in the
+    first-page section without pulling linked target pages and the rest of the
+    document into `/E`.
+  - Borrow `&ImageData` and use `Cow<'_, [u8]>` stream payloads in
+    `DocumentBuilder::build` so raw pixel buffers and JPEG streams are no
+    longer cloned during PDF serialization.
+
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
 Released 2026-12-20.
