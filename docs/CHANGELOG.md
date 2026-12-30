@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+## 0.26.0 — Production writer export parity, iOS/platform font fallback, CLI/viewer safety, and fuzz hardening
+
+Released 2026-12-30.
+
 ### Parser & Security (`zpdf-parser`)
 
-- **Harden JBIG2 generic/refinement decoding against tiny-payload CPU DoS timeouts:**
+- **Harden JBIG2 generic/refinement decoding against tiny-payload CPU DoS timeouts (#268):**
   - Bound scalar (non-MPS-run) `MqDecoder::decode()` calls by the reachable MQ
     codestream length up to the first marker (`0xFF` followed by `> 0x8F`) and
     cap synthetic post-EOF `0xFF00` byte-ins, while keeping O(1) uniform MPS
@@ -88,7 +92,7 @@
 
 ### Reader, fonts, and document (`zpdf-font`, `zpdf-document`, `zpdf-content`, `zpdf-core`, `zpdf`)
 
-- **Harden `safe_ttf` against remaining `ttf-parser 0.25.1` `u32::MAX` overflow panics in CFF1/CFF2, `ItemVariationStore`, and AAT tables (`zpdf-font`):**
+- **Harden `safe_ttf` against remaining `ttf-parser 0.25.1` `u32::MAX` overflow panics in CFF1/CFF2, `ItemVariationStore`, and AAT tables (`zpdf-font`, #269):**
   - Align `safe_ttf`'s CFF1/CFF2 DICT scanner with `ttf-parser`'s `DictionaryParser`
     (handling reserved one-byte operators `22..=27`, `31`, and `255`, BCD real
     operands `30`, CFF2's 513-operand stack, bounded `CffIndexSlice::entry`
@@ -136,7 +140,7 @@
     `PdfDocument::outline_with_limits(limits)` backed by iterative breadth-first
     traversal so a bloated subtree under an earlier bookmark cannot exhaust the
     item budget before later top-level bookmarks are collected.
-- **Pre-validate untrusted TTC/SFNT/CFF font headers before `ttf-parser` (`zpdf-font`, `zpdf-writer`):**
+- **Pre-validate untrusted TTC/SFNT/CFF font headers before `ttf-parser` (`zpdf-font`, `zpdf-writer`, #267):**
   - Added pure-Rust pre-validation wrappers (`validate_sfnt_or_ttc_header`,
     `fonts_in_collection_safe`, `parse_raw_face_safe`, `parse_ttf_face_safe`,
     `parse_cff_table_safe`) in `zpdf-font` and routed all `ttf-parser` face and
@@ -183,6 +187,11 @@
 
 ### Writer (`zpdf-writer`, `zpdf-core`)
 
+- **Selective page extraction and merge isolation (`zpdf-writer`, #251):**
+  - Prevent copying unselected pages during selective extraction/merge, prune
+    links and navigation actions targeting excluded pages with cycle-guarded
+    action promotion, and roll back failed appends before committing the page
+    tree.
 - **Audit performance fixes (`zpdf-writer`, #249):**
   - Buffer `IncrementalWriter::write` through a byte-counting `BufWriter`
     (reading `stream_position()` once instead of flushing per object) and emit
@@ -238,7 +247,9 @@
 
 - Upgrade `quick-xml` (`0.42` → `0.43`, `zpdf-pptx-export`) and pin
   `wasm-bindgen` (`=0.2.130` → `=0.2.131`, `zpdf-wasm`), rebuilding the shipped
-  browser WASM package and bindings. (#252, #254)
+  browser WASM package and bindings (#270, superseding #252 and #254).
+- Fix `clippy::unnecessary_lazy_evaluations` in `zpdf-document` for Rust 1.101
+  compatibility (#266).
 
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
