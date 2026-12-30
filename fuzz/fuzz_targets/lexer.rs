@@ -14,9 +14,8 @@ fuzz_target!(|data: &[u8]| {
     let mut lex = Lexer::new(data, 0, &limits);
 
     // Bound the loop independently of the lexer: each successful token must
-    // advance `pos`, but guard against a hypothetical zero-width token wedging
-    // the loop (that would itself be a bug worth surfacing, but we don't want
-    // the fuzzer to hang on it).
+    // advance `pos`; a zero-width token or livelock must panic so libFuzzer
+    // surfaces the hang as a crash instead of silently passing.
     let mut budget = data.len().saturating_mul(2) + 16;
     let mut last_pos = usize::MAX;
     loop {
@@ -25,9 +24,10 @@ fuzz_target!(|data: &[u8]| {
         }
         let pos_before = lex.pos();
         if pos_before == last_pos {
-            // No forward progress since the previous iteration — stop rather
-            // than spin.
-            break;
+            panic!(
+                "lexer made no forward progress at offset {pos_before} (input len {})",
+                data.len()
+            );
         }
         last_pos = pos_before;
 
@@ -38,7 +38,11 @@ fuzz_target!(|data: &[u8]| {
 
         budget = match budget.checked_sub(1) {
             Some(b) => b,
-            None => break,
+            None => panic!(
+                "lexer exceeded token budget for input len {} (offset {})",
+                data.len(),
+                lex.pos()
+            ),
         };
     }
 });

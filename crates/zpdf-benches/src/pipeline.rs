@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 
 use zpdf::display_list::DisplayList;
-use zpdf::{FontCache, IccCache, ImageCache, PdfDocument, PdfPage};
+use zpdf::{FontCache, ImageCache, PdfDocument, PdfPage};
 use zpdf_core::Rect;
 
 /// Everything a render backend needs to draw one page, with the parse and
@@ -80,7 +80,7 @@ pub fn parse(path: &Path, page_index: usize, dpi: f32) -> Result<ParsedPage, Str
     let page = doc
         .page(page_index)
         .map_err(|e| format!("page {page_index} of {}: {e}", path.display()))?;
-    let page_box = page.effective_box();
+    let page_box = page.effective_box_points();
     Ok(ParsedPage {
         doc,
         page,
@@ -105,13 +105,13 @@ pub enum InterpretTarget {
 
 /// Stage 2 — load page fonts, decode content, interpret into a `DisplayList`.
 ///
-/// Mirrors the CLI's CPU interpreter construction exactly (annotations, optional
-/// content, output-intent CMYK, and CPU clip-elision scale). An earlier version
-/// of these benches omitted `.with_annotations`, which under-measured rendering
-/// by ~20x: annotation form fields and note text add many glyph runs. Don't
-/// drop these without re-checking against `zpdf-cli --stats`.
+/// Goes through [`zpdf::interpret_page`] with
+/// [`zpdf::PageInterpretOptions::for_cpu_raster`] so image downscaling, shared
+/// fonts, `/UserUnit`, annotations, optional content, output-intent CMYK, and
+/// CPU clip-elision scale match `zpdf-cli` and `zpdf-wasm` exactly.
 pub fn interpret(parsed: &ParsedPage) -> Result<PageSetup, String> {
-    interpret_page(&parsed.doc, &parsed.page, parsed.page_box, parsed.dpi).map(|(setup, _)| setup)
+    interpret_page(&parsed.doc, parsed.page_index, parsed.page_box, parsed.dpi)
+        .map(|(setup, _)| setup)
 }
 
 /// Interpret one page of an already-parsed document for the CPU backend.
@@ -121,23 +121,23 @@ pub fn interpret(parsed: &ParsedPage) -> Result<PageSetup, String> {
 /// file per page.
 pub fn interpret_page(
     doc: &PdfDocument,
-    page: &PdfPage,
+    page_index: usize,
     page_box: Rect,
     dpi: f32,
 ) -> Result<(PageSetup, zpdf::InterpretStats), String> {
-    interpret_page_for(doc, page, page_box, dpi, InterpretTarget::Cpu)
+    interpret_page_for(doc, page_index, page_box, dpi, InterpretTarget::Cpu)
 }
 
-/// Interpret one page of an already-parsed document using the clip-elision
-/// policy for `target` (CPU vs GPU, matching `zpdf-cli`).
+/// Interpret one page of an already-parsed document using the interpretation
+/// options for `target` (CPU vs GPU, matching `zpdf-cli`).
 pub fn interpret_page_for(
     doc: &PdfDocument,
-    page: &PdfPage,
+    page_index: usize,
     page_box: Rect,
     dpi: f32,
     target: InterpretTarget,
 ) -> Result<(PageSetup, zpdf::InterpretStats), String> {
-    interpret_page_impl(doc, page, page_box, dpi, false, target)
+    interpret_page_impl(doc, page_index, page_box, dpi, false, target)
 }
 
 /// Interpret one page with the per-category work buckets enabled — the
@@ -151,7 +151,7 @@ pub fn interpret_instrumented(
 ) -> Result<(PageSetup, zpdf::InterpretStats), String> {
     interpret_page_impl(
         &parsed.doc,
-        &parsed.page,
+        parsed.page_index,
         parsed.page_box,
         parsed.dpi,
         true,
@@ -161,32 +161,15 @@ pub fn interpret_instrumented(
 
 fn interpret_page_impl(
     doc: &PdfDocument,
-    page: &PdfPage,
+    page_index: usize,
     page_box: Rect,
     dpi: f32,
     work_timing: bool,
     target: InterpretTarget,
 ) -> Result<(PageSetup, zpdf::InterpretStats), String> {
-    let setup_started = std::time::Instant::now();
-    let mut font_cache = doc.load_page_fonts(page);
-    let content_bytes = doc
-        .page_content_bytes(page)
-        .map_err(|e| format!("content bytes: {e}"))?;
-
-    let mut image_cache = ImageCache::new();
-    let annotations = doc.page_annotations(page);
-    let oc_config = doc.oc_config();
-    let mut icc_cache = IccCache::new();
-    let doc_intents = doc.output_intents();
-    let oi_cmyk = zpdf::output_intent_cmyk_profile(
-        doc.file(),
-        doc.page_output_intents(page),
-        &doc_intents,
-        &mut icc_cache,
-    );
-
+    let started = std::time::Instant::now();
     let scale = dpi / 72.0;
-    let clip_elision_scale = match target {
+    let raster_scale = match target {
         InterpretTarget::Cpu => {
             #[cfg(feature = "cpu-render")]
             {
@@ -202,39 +185,23 @@ fn interpret_page_impl(
         InterpretTarget::Gpu => None,
     };
 
-    let mut interpreter = zpdf::ContentInterpreter::new(page_box)
-        .with_page_rotation(page.rotate)
-        .with_fonts(&mut font_cache)
-        .with_document(doc.file(), &page.resources)
-        .with_images(&mut image_cache)
-        .with_colors(&mut icc_cache)
-        .with_annotations(&annotations)
-        .with_work_timing(work_timing)
-        .with_operand_stack_limit(doc.file().limits().max_operand_stack_depth as usize);
-    if let Some(clip_scale) = clip_elision_scale {
-        interpreter = interpreter.with_clip_elision_scale(clip_scale);
-    }
-    interpreter = interpreter.with_shading_scale(clip_elision_scale.unwrap_or(scale));
-    interpreter = interpreter.with_mask_upsample_scale(clip_elision_scale.unwrap_or(scale));
-    if let Some(oc) = &oc_config {
-        interpreter = interpreter.with_optional_content(oc);
-    }
-    if let Some(profile) = oi_cmyk {
-        interpreter = interpreter.with_output_intent_cmyk(profile);
-    }
-    // Everything above is page setup; `InterpretStats::total_ns` starts here.
-    let setup_ns = setup_started.elapsed().as_nanos() as u64;
-    let (dl, stats) = interpreter.interpret_with_stats(&content_bytes);
+    let mut options = zpdf::PageInterpretOptions::for_cpu_raster(raster_scale, scale);
+    options.work_timing = work_timing;
+
+    let interpreted = zpdf::interpret_page(doc, page_index, options)
+        .map_err(|e| format!("interpret page {page_index}: {e}"))?;
+    let total_ns = started.elapsed().as_nanos() as u64;
+    let setup_ns = total_ns.saturating_sub(interpreted.stats.total_ns);
 
     Ok((
         PageSetup {
-            dl,
-            font_cache,
-            image_cache,
-            scale: dpi / 72.0,
+            dl: interpreted.display_list,
+            font_cache: interpreted.fonts,
+            image_cache: interpreted.images,
+            scale,
             setup_ns,
         },
-        stats,
+        interpreted.stats,
     ))
 }
 
@@ -254,7 +221,7 @@ pub fn load_page_for(
     let parsed = parse(path, page_index, dpi)?;
     interpret_page_for(
         &parsed.doc,
-        &parsed.page,
+        parsed.page_index,
         parsed.page_box,
         parsed.dpi,
         target,
@@ -337,7 +304,7 @@ pub fn encode_png(rgba: &Rgba) -> Result<Vec<u8>, String> {
 pub fn interpret_with_stats(
     parsed: &ParsedPage,
 ) -> Result<(PageSetup, zpdf::InterpretStats), String> {
-    interpret_page(&parsed.doc, &parsed.page, parsed.page_box, parsed.dpi)
+    interpret_page(&parsed.doc, parsed.page_index, parsed.page_box, parsed.dpi)
 }
 
 #[cfg(test)]
@@ -393,10 +360,10 @@ mod tests {
         );
         let doc = PdfDocument::open(pdf).expect("open pdf");
         let page = doc.page(0).expect("page 0");
-        let page_box = page.effective_box();
+        let page_box = page.effective_box_points();
 
         let (gpu_setup, _) =
-            interpret_page_for(&doc, &page, page_box, 72.0, InterpretTarget::Gpu).expect("gpu");
+            interpret_page_for(&doc, 0, page_box, 72.0, InterpretTarget::Gpu).expect("gpu");
         let gpu_clips = gpu_setup
             .dl
             .commands
@@ -411,7 +378,7 @@ mod tests {
         #[cfg(feature = "cpu-render")]
         {
             let (cpu_setup, _) =
-                interpret_page_for(&doc, &page, page_box, 72.0, InterpretTarget::Cpu).expect("cpu");
+                interpret_page_for(&doc, 0, page_box, 72.0, InterpretTarget::Cpu).expect("cpu");
             let cpu_clips = cpu_setup
                 .dl
                 .commands
@@ -423,5 +390,93 @@ mod tests {
                 "CPU bench display list elides covering nested rectangle"
             );
         }
+    }
+
+    #[cfg(feature = "cpu-render")]
+    #[test]
+    fn cpu_bench_matches_cli_image_downscale_and_user_unit() {
+        // 400x400 RGB image drawn into a 50x50 box on a 100x100 page at 72 DPI
+        // (scale 1.0): CPU rasterization pre-downscales the decoded image to
+        // match the CLI, using far fewer image-cache bytes than the unscaled
+        // default path.
+        let img_w = 400u32;
+        let img_h = 400u32;
+        let raw_rgb = vec![0x80u8; (img_w * img_h * 3) as usize];
+        let content = b"q 50 0 0 50 10 10 cm /Im0 Do Q";
+        let objs = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /UserUnit 2.0 \
+              /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>"
+                .to_vec(),
+            {
+                let mut v = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+                v.extend_from_slice(content);
+                v.extend_from_slice(b"\nendstream");
+                v
+            },
+            {
+                let mut v = format!(
+                    "<< /Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} \
+                     /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n",
+                    raw_rgb.len()
+                )
+                .into_bytes();
+                v.extend_from_slice(&raw_rgb);
+                v.extend_from_slice(b"\nendstream");
+                v
+            },
+        ];
+        let mut pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = Vec::with_capacity(objs.len());
+        for (i, body) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        let n = objs.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+
+        let doc = PdfDocument::open(pdf).expect("open image pdf");
+        let page = doc.page(0).expect("page 0");
+        let page_box = page.effective_box_points();
+        assert_eq!(page_box, Rect::new(0.0, 0.0, 200.0, 200.0));
+
+        let dpi = 72.0;
+        let scale = dpi / 72.0;
+        let raster_scale = zpdf::cpu::CpuRenderer::new()
+            .with_limits(doc.file().limits())
+            .raster_scale(page_box, scale);
+        let cli_options = zpdf::PageInterpretOptions::for_cpu_raster(raster_scale, scale);
+        let cli_page = zpdf::interpret_page(&doc, 0, cli_options).expect("cli interpret");
+        let (bench_setup, _) = interpret_page(&doc, 0, page_box, dpi).expect("bench interpret");
+        let unscaled =
+            zpdf::interpret_page(&doc, 0, zpdf::PageInterpretOptions::default()).expect("unscaled");
+
+        assert_eq!(
+            bench_setup.image_cache.bytes_used(),
+            cli_page.images.bytes_used(),
+            "bench CPU interpret must match CLI image cache footprint"
+        );
+        assert!(
+            bench_setup.image_cache.bytes_used() < unscaled.images.bytes_used(),
+            "CPU interpret should downscale the 400x400 image ({} vs unscaled {})",
+            bench_setup.image_cache.bytes_used(),
+            unscaled.images.bytes_used()
+        );
+        assert_eq!(bench_setup.dl.page_rect, cli_page.display_list.page_rect);
+        assert_eq!(
+            bench_setup.dl.page_rect,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            "bench display list must honour /UserUnit"
+        );
     }
 }

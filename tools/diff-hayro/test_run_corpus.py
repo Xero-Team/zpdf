@@ -139,8 +139,72 @@ class RunCorpusTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "RSS exceeded"):
                 run_corpus._run_darwin(cmd, 2, 1)
         with mock.patch.object(run_corpus, "_darwin_rss_kib", side_effect=OSError("lost monitor")):
-            with self.assertRaisesRegex(OSError, "lost monitor"):
+            with self.assertRaisesRegex(OSError, "memory monitor unavailable: lost monitor"):
                 run_corpus._run_darwin(cmd, 2, 1)
+
+    def test_darwin_slow_ps_does_not_cause_false_renderer_timeout(self):
+        self.assertEqual(run_corpus._DARWIN_RSS_POLL_SECS, 0.25)
+
+        # Transient ps TimeoutExpired must convert to OSError inside
+        # _darwin_rss_kib and be tolerated so a healthy renderer completes.
+        with mock.patch.object(
+            run_corpus.subprocess,
+            "check_output",
+            side_effect=run_corpus.subprocess.TimeoutExpired(["/bin/ps"], 2.0),
+        ):
+            with self.assertRaisesRegex(OSError, "cannot read RSS"):
+                run_corpus._darwin_rss_kib(1234, 2.0)
+
+        calls = 0
+
+        def transient_slow_ps(cmd, timeout=None, stderr=None):
+            nonlocal calls
+            calls += 1
+            if calls <= run_corpus._DARWIN_RSS_MAX_FAILURES - 1:
+                raise run_corpus.subprocess.TimeoutExpired(cmd, timeout)
+            return b"1024\n"
+
+        pdf = self.pdf("slow-ps.pdf")
+        out_png = self.root / "slow-ps.png"
+        # Fake renderer takes ~0.7s (more than two 250ms poll intervals).
+        slow_ok_script = self.root / "slow-ok-diff-hayro"
+        slow_ok_script.write_text(
+            """#!/usr/bin/env python3
+import pathlib, sys, time
+_, engine, pdf, out_png, dpi = sys.argv[1:6]
+page = sys.argv[sys.argv.index("--page") + 1]
+time.sleep(0.7)
+pathlib.Path(out_png).write_bytes(b"PNG")
+print(f"engine={engine} page={page} complete=true width=10 height=10 ms=700.0")
+""",
+            encoding="utf-8",
+        )
+        slow_ok_script.chmod(slow_ok_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        with mock.patch.object(run_corpus.sys, "platform", "darwin"), \
+                mock.patch.object(run_corpus.subprocess, "check_output", side_effect=transient_slow_ps):
+            res = run_corpus.run_engine(slow_ok_script, "zpdf", pdf, out_png, 72.0, 1, 10.0, 3072)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.complete, "true")
+        self.assertGreaterEqual(calls, 2)
+
+        # Persistent ps TimeoutExpired must report an error ("memory monitor
+        # unavailable"), never a false renderer timeout.
+        long_script = self.root / "long-diff-hayro"
+        long_script.write_text(
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5.0)\n",
+            encoding="utf-8",
+        )
+        long_script.chmod(long_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        with mock.patch.object(run_corpus.sys, "platform", "darwin"), \
+                mock.patch.object(
+                    run_corpus.subprocess,
+                    "check_output",
+                    side_effect=run_corpus.subprocess.TimeoutExpired(["/bin/ps"], 2.0),
+                ):
+            res = run_corpus.run_engine(long_script, "zpdf", pdf, out_png, 72.0, 1, 10.0, 3072)
+        self.assertEqual(res.status, "error")
+        self.assertIn("memory monitor unavailable", res.error)
 
     def test_equal_labels_have_distinct_parallel_renders_montages_and_cache(self):
         pdfs = [self.pdf(f"{sub}/diverge.pdf") for sub in ("one", "two")]

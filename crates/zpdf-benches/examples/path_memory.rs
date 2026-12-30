@@ -285,7 +285,8 @@ fn measure_page(label: &str, pdf: Vec<u8>, page_index: usize, dpi: f32, runs: us
     let mut counts = (0, 0, 0, 0);
     let mut raster = 0;
     for _ in 0..runs.max(1) {
-        let (setup, usage) = measure(|| interpret_page(&doc, &page, page.effective_box(), dpi));
+        let (setup, usage) =
+            measure(|| interpret_page(&doc, page_index, page.effective_box_points(), dpi));
         let setup: PageSetup = match setup {
             Ok((setup, _)) => setup,
             Err(error) => return eprintln!("{label}: {error}"),

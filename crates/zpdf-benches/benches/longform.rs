@@ -93,8 +93,8 @@ fn main() {
                     continue;
                 }
             };
-            let page_box = page.effective_box();
-            let setup = match pipeline::interpret_page(&pdf, &page, page_box, DPI as f32) {
+            let page_box = page.effective_box_points();
+            let setup = match pipeline::interpret_page(&pdf, index, page_box, DPI as f32) {
                 Ok((s, _)) => s,
                 Err(e) => {
                     if failed == 0 {

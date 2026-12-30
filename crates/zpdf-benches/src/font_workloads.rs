@@ -82,14 +82,14 @@ pub fn make_pdf(text: &str, composite: bool, pages: usize) -> Arc<[u8]> {
 
 pub fn setup(doc: &PdfDocument, dpi: f32) -> PageSetup {
     let page = doc.page(0).expect("fixture page");
-    interpret_page(doc, &page, page.effective_box(), dpi)
+    interpret_page(doc, 0, page.effective_box_points(), dpi)
         .expect("interpret fixture")
         .0
 }
 
 pub fn setup_for(doc: &PdfDocument, dpi: f32, target: InterpretTarget) -> PageSetup {
     let page = doc.page(0).expect("fixture page");
-    interpret_page_for(doc, &page, page.effective_box(), dpi, target)
+    interpret_page_for(doc, 0, page.effective_box_points(), dpi, target)
         .expect("interpret fixture")
         .0
 }

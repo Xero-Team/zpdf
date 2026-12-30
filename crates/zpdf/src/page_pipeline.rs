@@ -4,7 +4,7 @@ use crate::{
     Result,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct PageInterpretOptions {
     /// Include stored and synthesized annotation/form appearances.
@@ -25,6 +25,10 @@ pub struct PageInterpretOptions {
     /// draw's device-pixel size. This can change pixels near colour edges.
     /// `None` keeps full mask resolution even when `image_downscale` is set.
     pub mask_upsample_scale: Option<f32>,
+    /// Enable per-category interpreter work-timing clocks (`InterpretStats`).
+    /// Off by default so hot rendering and timed benchmarks do not pay the
+    /// per-operator clock overhead.
+    pub work_timing: bool,
 }
 impl Default for PageInterpretOptions {
     fn default() -> Self {
@@ -34,6 +38,28 @@ impl Default for PageInterpretOptions {
             clip_elision_scale: None,
             shading_scale: None,
             mask_upsample_scale: None,
+            work_timing: false,
+        }
+    }
+}
+
+impl PageInterpretOptions {
+    /// Build options matching the production CPU rasterization pipeline
+    /// (shared by `zpdf-cli`, `zpdf-wasm`, and `zpdf-benches`).
+    ///
+    /// Pass `raster_scale` from `CpuRenderer::raster_scale(page_box, scale)`
+    /// for CPU rasterization, or `None` when targeting a non-CPU backend
+    /// (such as wgpu) where image pre-downscaling and CPU clip elision are
+    /// disabled while DPI-aware shading and mask upsampling caps still track
+    /// `scale`.
+    pub fn for_cpu_raster(raster_scale: Option<f32>, scale: f32) -> Self {
+        Self {
+            include_annotations: true,
+            image_downscale: raster_scale,
+            clip_elision_scale: raster_scale,
+            shading_scale: raster_scale.or(Some(scale)),
+            mask_upsample_scale: raster_scale.or(Some(scale)),
+            work_timing: false,
         }
     }
 }
@@ -106,7 +132,8 @@ pub fn interpret_page_with_cache(
         .with_shared_fonts(doc)
         .with_images(&mut images)
         .with_colors(colors)
-        .with_annotations(&annotations);
+        .with_annotations(&annotations)
+        .with_work_timing(options.work_timing);
     if let Some(layers) = &layers {
         interpreter = interpreter.with_optional_content(layers);
     }
@@ -135,4 +162,31 @@ pub fn interpret_page_with_cache(
         stats,
         content_bytes: content.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn for_cpu_raster_with_raster_scale_matches_cli_and_wasm() {
+        let opts = PageInterpretOptions::for_cpu_raster(Some(1.5), 2.0);
+        assert!(opts.include_annotations);
+        assert_eq!(opts.image_downscale, Some(1.5));
+        assert_eq!(opts.clip_elision_scale, Some(1.5));
+        assert_eq!(opts.shading_scale, Some(1.5));
+        assert_eq!(opts.mask_upsample_scale, Some(1.5));
+        assert!(!opts.work_timing);
+    }
+
+    #[test]
+    fn for_cpu_raster_without_raster_scale_falls_back_to_scale_for_shading_and_masks() {
+        let opts = PageInterpretOptions::for_cpu_raster(None, 2.0);
+        assert!(opts.include_annotations);
+        assert_eq!(opts.image_downscale, None);
+        assert_eq!(opts.clip_elision_scale, None);
+        assert_eq!(opts.shading_scale, Some(2.0));
+        assert_eq!(opts.mask_upsample_scale, Some(2.0));
+        assert!(!opts.work_timing);
+    }
 }

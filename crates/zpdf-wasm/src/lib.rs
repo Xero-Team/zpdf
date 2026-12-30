@@ -174,14 +174,10 @@ impl Pdf {
             1.0
         };
         let page = self.doc.page(index).map_err(js_err)?;
-        let mut options = zpdf::PageInterpretOptions::default();
         let raster_scale = zpdf::cpu::CpuRenderer::new()
             .with_limits(self.doc.file().limits())
             .raster_scale(page.effective_box_points(), scale);
-        options.image_downscale = raster_scale;
-        options.clip_elision_scale = raster_scale;
-        options.shading_scale = raster_scale;
-        options.mask_upsample_scale = raster_scale;
+        let options = zpdf::PageInterpretOptions::for_cpu_raster(raster_scale, scale);
         let zpdf::InterpretedPage {
             stats,
             display_list: dl,
