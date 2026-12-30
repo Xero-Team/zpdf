@@ -227,6 +227,7 @@ fn empty_certificate_is_rejected() {
         .is_err());
 }
 
+#[cfg(feature = "encrypt")]
 #[test]
 fn encrypted_signing_keeps_private_metadata_encrypted_and_signature_readable() {
     use zpdf_writer::{rewrite_pdf, EncryptionConfig, RewriteOptions};

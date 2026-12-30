@@ -183,6 +183,7 @@ fn failed_decoding_leaves_the_edit_unchanged() {
     assert_eq!(save(&writer), before);
 }
 
+#[cfg(feature = "encrypt")]
 #[test]
 fn encrypted_original_contents_survive_current_stream_decoding() {
     for config in [

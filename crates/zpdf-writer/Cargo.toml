@@ -13,12 +13,7 @@ categories.workspace = true
 
 [dependencies]
 zpdf-font.workspace = true
-zpdf-color.workspace = true
 zpdf-core.workspace = true
-zpdf-parser.workspace = true
-zpdf-document.workspace = true
-# Content-stream tokenizer for redaction.
-zpdf-content.workspace = true
 # Standard PDF BlendMode enum for DocumentBuilder graphics state options.
 zpdf-display-list.workspace = true
 thiserror.workspace = true
@@ -32,25 +27,138 @@ subsetter.workspace = true
 rustybuzz.workspace = true
 unicode-bidi.workspace = true
 unicode-script.workspace = true
-# Pure-Rust signing (RustCrypto) for CMS/PKCS#7 signature creation:
-# RSA PKCS#1 v1.5 and ECDSA P-256, SHA-256 digests.
+
+# Optional: existing-PDF parsing/editing/rewriting (`rewrite` feature).
+zpdf-color = { workspace = true, optional = true }
+zpdf-parser = { workspace = true, optional = true }
+zpdf-document = { workspace = true, optional = true }
+# Content-stream tokenizer for redaction and coarse retagging.
+zpdf-content = { workspace = true, optional = true }
+
+# Optional: pure-Rust crypto/signing (`encrypt`, `sign`, `rewrite` features).
 # Use RSA 0.10-compatible digests with DigestInfo OIDs.
-sha2 = { workspace = true, features = ["oid"] }
-rsa.workspace = true
-p256 = { workspace = true, features = ["pkcs8"] }
+sha2 = { workspace = true, features = ["oid"], optional = true }
+rsa = { workspace = true, optional = true }
+p256 = { workspace = true, features = ["pkcs8"], optional = true }
 # Encryption on save (Standard security handler, RC4 + AES-CBC).
-aes.workspace = true
-cbc = { workspace = true, features = ["alloc"] }
-getrandom = "0.2"
+aes = { workspace = true, optional = true }
+cbc = { workspace = true, features = ["alloc"], optional = true }
+getrandom = { version = "0.2", optional = true }
 # Optional RFC 3161 timestamp requester (pure-Rust HTTP via ureq + rustls).
 ureq = { workspace = true, optional = true }
 
 [features]
+# Default enables the full writer surface so existing consumers keep full
+# backward compatibility. Pure `DocumentBuilder` consumers can set
+# `default-features = false` to drop signing, encryption, parser, document,
+# content, and JPEG2000 transitive dependencies.
+default = ["rewrite", "encrypt", "sign"]
+
+# Existing-PDF incremental editing, full-document rewrite, merging, redaction,
+# linearization, tagging, and PDF/A conversion (`IncrementalWriter`,
+# `rewrite_pdf`, `redact_pdf`, `linearize_pdf`, `extract_pages`, etc.).
+rewrite = [
+    "dep:zpdf-parser",
+    "dep:zpdf-document",
+    "dep:zpdf-content",
+    "dep:zpdf-color",
+    "dep:sha2",
+]
+
+# Standard security handler encryption (RC4-128 / AES-256) via `encrypt` and
+# `RewriteOptions::encrypt`.
+encrypt = [
+    "dep:aes",
+    "dep:cbc",
+    "dep:sha2",
+    "dep:getrandom",
+]
+
+# CMS/PKCS#7 digital signature creation (RSA PKCS#1 v1.5, ECDSA P-256) on
+# `IncrementalWriter`.
+sign = [
+    "rewrite",
+    "dep:rsa",
+    "dep:p256",
+    "dep:sha2",
+    "dep:getrandom",
+]
+
 # Enables the built-in `UreqTimestampRequester` (pure-Rust HTTP to a TSA URL).
 # Without it, the signing API still accepts a caller-supplied
 # `TimestampRequester` — the library has no network dependency by default.
-timestamp = ["dep:ureq"]
+timestamp = ["sign", "dep:ureq"]
 
 [dev-dependencies]
 # Deterministic RSA keygen for the signing round-trip tests.
 rand_chacha = "0.10"
+# Pure-Rust PNG decoder for 16-bit PNG authoring round-trip tests.
+image.workspace = true
+
+[[test]]
+name = "annotate"
+required-features = ["rewrite"]
+
+[[test]]
+name = "builder"
+required-features = ["rewrite"]
+
+[[test]]
+name = "cjk"
+required-features = ["rewrite"]
+
+[[test]]
+name = "content_edits"
+required-features = ["rewrite"]
+
+[[test]]
+name = "encrypt"
+required-features = ["rewrite", "encrypt"]
+
+[[test]]
+name = "incremental"
+required-features = ["rewrite"]
+
+[[test]]
+name = "linearize"
+required-features = ["rewrite"]
+
+[[test]]
+name = "merge"
+required-features = ["rewrite"]
+
+[[test]]
+name = "pdfa_convert"
+required-features = ["rewrite"]
+
+[[test]]
+name = "redact"
+required-features = ["rewrite"]
+
+[[test]]
+name = "rewrite"
+required-features = ["rewrite"]
+
+[[test]]
+name = "shaped_text"
+required-features = ["rewrite"]
+
+[[test]]
+name = "shared_streams"
+required-features = ["rewrite", "encrypt"]
+
+[[test]]
+name = "sign"
+required-features = ["sign"]
+
+[[test]]
+name = "sign_production"
+required-features = ["sign"]
+
+[[test]]
+name = "tagged"
+required-features = ["rewrite", "encrypt"]
+
+[[test]]
+name = "unicode_edits"
+required-features = ["rewrite"]

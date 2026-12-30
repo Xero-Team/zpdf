@@ -964,7 +964,8 @@ fn remove_ref_from(
 /// The output is **not encrypted**: the rewrite drops `/Encrypt`, and the
 /// original owner password and permissions cannot be reconstructed from the
 /// one password supplied here. Re-encrypt the result with
-/// [`crate::rewrite_pdf`] and [`RewriteOptions::encrypt`] if required.
+/// [`crate::rewrite_pdf`] and `RewriteOptions::encrypt` (requires the
+/// `encrypt` feature) if required.
 ///
 /// Only the page's region content is removed. Document-level text that is not
 /// tied to a region — `/Info` and XMP metadata, bookmarks, attachments, other

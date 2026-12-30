@@ -4,7 +4,7 @@
 
 use zpdf::{ContentInterpreter, ImageCache, PdfDocument, RenderBackend};
 use zpdf_writer::{
-    BlendMode, DocumentBuilder, ImageData, PathPaintOptions, PathSegment, PathStyle,
+    BlendMode, DocumentBuilder, ImageData, ImageOptions, PathPaintOptions, PathSegment, PathStyle,
 };
 
 const SCALE: f32 = 1.0;
@@ -754,4 +754,77 @@ fn independent_poppler_renderer_matches_opacity_multiply_and_isolation() {
             &format!("zpdf vs poppler ({label})"),
         );
     }
+}
+
+#[test]
+fn image_16bit_icc_and_interpolate_render_round_trip() {
+    let srgb = include_bytes!("../../zpdf-writer/src/srgb.icc").to_vec();
+
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 120.0);
+
+    // 1. Solid blue backdrop under the right half so semi-transparent Rgba16 blends visibly.
+    builder
+        .add_path(
+            page,
+            vec![PathSegment::Rect {
+                x: 100.0,
+                y: 10.0,
+                width: 90.0,
+                height: 100.0,
+            }],
+            PathStyle {
+                fill: Some((0.0, 0.0, 1.0)),
+                stroke: None,
+                line_width: 1.0,
+            },
+        )
+        .unwrap();
+
+    // 2. 16-bit RGB image with sRGB ICC profile on the left (pure red).
+    builder
+        .add_image_with_options(
+            page,
+            ImageData::Rgb16 {
+                width: 1,
+                height: 1,
+                pixels: vec![0xFFFF, 0x0000, 0x0000],
+            },
+            10.0,
+            10.0,
+            80.0,
+            100.0,
+            ImageOptions::new().with_icc_profile(srgb.clone()),
+        )
+        .unwrap();
+
+    // 3. 16-bit RGBA image (50% green over blue backdrop) with `/Interpolate true` + sRGB ICC.
+    let rgba16 = builder
+        .embed_image_with_options(
+            ImageData::Rgba16 {
+                width: 1,
+                height: 1,
+                pixels: vec![0x0000, 0xFFFF, 0x0000, 0x8000],
+            },
+            ImageOptions::new()
+                .with_interpolate(true)
+                .with_icc_profile(srgb),
+        )
+        .unwrap();
+    builder
+        .add_image_handle(page, rgba16, 100.0, 10.0, 90.0, 100.0)
+        .unwrap();
+
+    let pdf = builder.build().unwrap();
+    let img = render_page(pdf, 0);
+
+    // Left patch: 16-bit RGB + sRGB ICC renders pure red.
+    assert_rgb_near(px(&img, 50, 60), [255, 0, 0], 3, "16-bit RGB + ICC red");
+    // Right patch: 50% green over blue -> (0, ~128, ~128).
+    assert_rgb_near(
+        px(&img, 145, 60),
+        [0, 128, 127],
+        4,
+        "16-bit RGBA + SMask blended over blue",
+    );
 }

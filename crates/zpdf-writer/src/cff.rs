@@ -26,6 +26,8 @@ use std::collections::{HashMap, HashSet};
 
 mod preflight;
 
+pub(crate) use preflight::DEFAULT_MAX_EXPANDED_BYTES;
+
 /// Output of true CFF / CFF2 subsetting via the `subsetter` crate.
 pub(crate) struct RemappedCffSubset {
     /// Subsetted OpenType bytes (`OTTO` CFF1 with `Adobe-Identity-0` CID
@@ -50,7 +52,11 @@ pub(crate) struct RemappedCffSubset {
 ///   emits a compact TrueType `glyf`/`loca` font (`FontProgram::TrueType`).
 /// - Returns `None` if the input lacks `CFF `/`CFF2` tables or `subsetter`
 ///   cannot subset it (callers fall back to [`subset_cff`] or the full font).
-pub(crate) fn subset_cff_remapped(font: &[u8], keep: &HashSet<u16>) -> Option<RemappedCffSubset> {
+pub(crate) fn subset_cff_remapped(
+    font: &[u8],
+    keep: &HashSet<u16>,
+    cff1_budget: usize,
+) -> Option<RemappedCffSubset> {
     // The preflight and subsetter must see the same sfnt tables. Subsetter
     // uses binary search, and would prefer a competing glyf table over CFF.
     let face = zpdf_font::parse_raw_face_safe(font, 0).ok()?;
@@ -79,7 +85,7 @@ pub(crate) fn subset_cff_remapped(font: &[u8], keep: &HashSet<u16>) -> Option<Re
 
     let (data, output_program) = match version {
         CffVersion::Cff1 => (
-            preflight::subset_cff1(font, &remapper, preflight::MAX_EXPANDED_BYTES)?,
+            preflight::subset_cff1(font, &remapper, cff1_budget)?,
             crate::builder::FontProgram::OpenTypeCff,
         ),
         CffVersion::Cff2 => (
