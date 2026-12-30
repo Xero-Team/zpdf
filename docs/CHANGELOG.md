@@ -25,6 +25,12 @@
   - Write stdout results through a locked, buffered stdout writer that propagates `io::Error` and exits cleanly (`0`) on `ErrorKind::BrokenPipe` instead of panicking (exit `101`).
   - Send progress/status lines (including per-file progress in `split` and `export-svg`) to stderr ignoring broken-pipe errors so closing stdout never aborts multi-file writes partway through.
 
+### Export (`zpdf-svg-export`)
+
+- Fix a panic in `display_list_to_svg` when a display list ends with an unclosed
+  non-isolated `PushBlendGroup` and the SVG filter path is refused (for example
+  on pages above 16M sq pt or with an exhausted filter budget). (#246)
+
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
 Released 2026-12-20.
