@@ -34,10 +34,11 @@ fn estimated_map_bytes<K, V>(map: &HashMap<K, V>) -> u64 {
 
 pub use pack::{FontPack, FontPackFormat, FontPackLimits};
 pub use provider::{
-    FontCharacter, FontProvider, FontProviderLimits, RegisteredFontId, RegisteredFontPackId,
-    RegisteredGlyph,
+    FontCharacter, FontProvider, FontProviderLimits, PlatformFontResolver, RegisteredFontId,
+    RegisteredFontPackId, RegisteredGlyph,
 };
 pub use resolution::{is_visible_text, BlankGlyphTable, DrawingGlyph};
+pub use system::{SubstituteHints, SystemFontMatch};
 
 /// Glyph outline as a series of path commands.
 #[derive(Debug, Clone)]
@@ -1837,6 +1838,40 @@ impl LoadedFont {
         }
     }
 
+    /// Whether this font uses ZapfDingbats glyph-name semantics (ISO 32000-1
+    /// §9.10.2), either by `/BaseFont` name or by canonical ZapfDingbats
+    /// `/Encoding`.
+    pub(crate) fn is_zapf_dingbats(&self) -> bool {
+        let base = crate::system::strip_subset_prefix(&self.base_font);
+        base.contains("ZapfDingbats")
+            || base.contains("Dingbats")
+            || base == "ZaDb"
+            || self
+                .encoding
+                .as_ref()
+                .is_some_and(encoding::Encoding::is_zapf_dingbats)
+    }
+
+    /// Resolve a glyph name to Unicode text using ZDGL + AGL for ZapfDingbats
+    /// fonts and standard AGL for all other fonts.
+    pub(crate) fn glyph_name_to_string(&self, name: &str) -> Option<String> {
+        if self.is_zapf_dingbats() {
+            glyph_list::zapf_dingbats_glyph_name_to_string(name)
+        } else {
+            glyph_list::glyph_name_to_string(name)
+        }
+    }
+
+    /// Resolve a glyph name to its first Unicode scalar using ZDGL + AGL for
+    /// ZapfDingbats fonts and standard AGL for all other fonts.
+    pub(crate) fn glyph_name_to_char(&self, name: &str) -> Option<char> {
+        if self.is_zapf_dingbats() {
+            glyph_list::zapf_dingbats_glyph_name_to_char(name)
+        } else {
+            glyph_list::glyph_name_to_char(name)
+        }
+    }
+
     /// Effective glyph name for a 1-byte simple-font character code, following
     /// the same PDF `/Encoding` → Type 1 built-in `/Encoding` precedence as
     /// [`Self::code_to_gid`].
@@ -1844,8 +1879,7 @@ impl LoadedFont {
         if let Some(t1) = &self.type1 {
             if let Some(enc) = &self.encoding {
                 if let Some(name) = enc.glyph_name(code) {
-                    if t1.gid_for_name(name).is_some()
-                        || glyph_list::glyph_name_to_string(name).is_some()
+                    if t1.gid_for_name(name).is_some() || self.glyph_name_to_string(name).is_some()
                     {
                         return Some(name);
                     }
@@ -1898,7 +1932,7 @@ impl LoadedFont {
                     // A missing named character must not become the built-in
                     // glyph of another letter; a name without character meaning
                     // (`/g3`) still falls back to the program's own encoding.
-                    if glyph_list::glyph_name_to_char(name).is_some() {
+                    if self.glyph_name_to_char(name).is_some() {
                         return None;
                     }
                 }
@@ -1921,7 +1955,7 @@ impl LoadedFont {
                 if let Some(g) = face.glyph_index_by_name(name) {
                     return Some(g.0);
                 }
-                if let Some(ch) = glyph_list::glyph_name_to_char(name) {
+                if let Some(ch) = self.glyph_name_to_char(name) {
                     if let Some(g) = face.glyph_index(ch) {
                         return Some(g.0);
                     }
@@ -1973,13 +2007,15 @@ impl LoadedFont {
         let canonical_symbol_code = self.encoding.as_ref().is_some_and(|enc| {
             enc.is_canonical_symbol_code(code8) || {
                 let base = self.base_font.rsplit('+').next().unwrap_or(&self.base_font);
-                let table = if base.contains("ZapfDingbats") || base.contains("Dingbats") {
-                    Some(&encoding::ZAPF_DINGBATS_ENCODING)
-                } else if base.contains("Symbol") {
-                    Some(&encoding::SYMBOL_ENCODING)
-                } else {
-                    None
-                };
+                let table =
+                    if base.contains("ZapfDingbats") || base.contains("Dingbats") || base == "ZaDb"
+                    {
+                        Some(&encoding::ZAPF_DINGBATS_ENCODING)
+                    } else if base.contains("Symbol") {
+                        Some(&encoding::SYMBOL_ENCODING)
+                    } else {
+                        None
+                    };
                 table.is_some_and(|t| {
                     let expected = t[code8 as usize];
                     expected.is_some() && enc.glyph_name(code8) == expected
@@ -2193,7 +2229,7 @@ impl LoadedFont {
         } else if let Ok(b) = u8::try_from(code) {
             if let Some(s) = self
                 .simple_glyph_name(b)
-                .and_then(glyph_list::glyph_name_to_string)
+                .and_then(|name| self.glyph_name_to_string(name))
             {
                 out.push_str(&s);
             } else if b >= 0x20 && b != 0x7f {
@@ -2285,7 +2321,7 @@ impl LoadedFont {
         }
         if let Ok(b) = u8::try_from(code) {
             if let Some(name) = self.simple_glyph_name(b) {
-                return glyph_list::glyph_name_to_string(name).is_some();
+                return self.glyph_name_to_string(name).is_some();
             }
             return !self.symbolic && b >= 0x20 && b != 0x7f;
         }
@@ -2369,7 +2405,7 @@ impl LoadedFont {
                     .filter(|name| !name.is_empty() && *name != ".notdef"),
                 _ => self.simple_glyph_name(byte),
             };
-            if let Some(s) = glyph_name.and_then(glyph_list::glyph_name_to_string) {
+            if let Some(s) = glyph_name.and_then(|name| self.glyph_name_to_string(name)) {
                 if !s.is_empty() {
                     out.push_str(&s);
                     return true;

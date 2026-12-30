@@ -346,7 +346,7 @@ impl LoadedFont {
         }
         if let Ok(b) = u8::try_from(code) {
             if let Some(name) = self.simple_glyph_name(b) {
-                if let Some(s) = crate::glyph_list::glyph_name_to_string(name) {
+                if let Some(s) = self.glyph_name_to_string(name) {
                     if !s.is_empty() {
                         return Some(is_visible_text(&s));
                     }
@@ -391,7 +391,7 @@ impl LoadedFont {
             let cmap = self.cid_cmap.as_ref()?;
             cmap.decode_text(code, length)?.font_character()?
         } else if let Some(name) = self.simple_glyph_name(code as u8) {
-            FontCharacter::from_text(&crate::glyph_list::glyph_name_to_string(name)?)?
+            FontCharacter::from_text(&self.glyph_name_to_string(name)?)?
         } else if text.is_none()
             && !self.symbolic
             && self.encoding.is_none()

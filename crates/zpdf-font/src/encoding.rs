@@ -1187,6 +1187,11 @@ impl Encoding {
         self.table[code as usize].as_deref()
     }
 
+    /// Whether this encoding was built from the canonical ZapfDingbats table.
+    pub(crate) fn is_zapf_dingbats(&self) -> bool {
+        self.canonical_symbol == CanonicalSymbolBase::ZapfDingbats
+    }
+
     /// Whether `code` still maps to its canonical Symbol or ZapfDingbats glyph
     /// name in an encoding derived from that standard symbolic table.
     pub(crate) fn is_canonical_symbol_code(&self, code: u8) -> bool {

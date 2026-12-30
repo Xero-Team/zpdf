@@ -68,6 +68,44 @@
   - Added a per-page total ink points cap (`MAX_INK_POINTS_PER_PAGE`) alongside
     `MAX_INK_POINTS_PER_STROKE`.
 
+### Reader, fonts, and document (`zpdf-font`, `zpdf-document`, `zpdf-content`, `zpdf-core`, `zpdf`)
+
+- **iOS system font discovery, platform font lookup hook, and non-embedded
+  missing-outline diagnostics (#256):**
+  - Added Apple mobile (`ios`, `tvos`, `watchos`, `visionos`) system font
+    directory discovery (`/System/Library/Fonts/Core`, `CoreAddition`, `CoreUI`,
+    `AppFonts`, `Supplemental`, `Cache`, `/System/Library/Fonts`,
+    `/Library/Fonts`, and `$HOME/Library/Fonts`) in `zpdf-font` instead of
+    falling through to Linux `/usr/share/fonts`, and added Apple system fallback
+    families (`PingFangSC`, `PingFangTC`, `HiraginoSans`, `AppleSDGothicNeo`,
+    `Menlo`, `HelveticaNeue`).
+  - Added `FontProvider::with_platform_resolver` (`PlatformFontResolver`,
+    `SubstituteHints`, `SystemFontMatch` re-exported from `zpdf`) so hosts can
+    plug in on-demand platform font lookup (such as CoreText on iOS) without
+    introducing C/Objective-C dependencies.
+  - Added `ProcessingDiagnostics::non_embedded_missing_outlines` so visible
+    glyph runs for non-embedded fonts that lack renderable outlines are reported
+    explicitly (without false positives on `Tr 3` invisible text or whitespace
+    and without failing `is_complete()` in environments lacking optional system
+    fonts).
+- **Complete Adobe ZapfDingbats Glyph List (ZDGL) Unicode mapping (#256):**
+  - Added all 201 official Adobe ZapfDingbats glyph-name-to-Unicode mappings
+    (`a1`..`a206`) scoped to ZapfDingbats fonts (and bundled Standard-14
+    ZapfDingbats CFF wrapping) while preserving explicit `/ToUnicode` at highest
+    priority and avoiding collisions with custom `a<N>` glyph names in
+    non-ZapfDingbats fonts.
+- **`/Pages` tree recovery diagnostics (#256):**
+  - Added `PageTreeDiagnostics` and `PdfDocument::page_tree_diagnostics()`
+    reporting `declared_count`, `recovered_count`, `skipped_page_nodes`,
+    `used_fallback_scan`, `truncated_at_limit`, and `has_issues()` when `/Pages`
+    recovery skips missing, corrupt, cyclic, or over-deep nodes.
+- **Bounded breadth-first outline traversal (`PdfDocument::outline_with_limits`,
+  #256):**
+  - Added `OutlineLimits` (`max_depth`, `max_items`, `max_siblings`) and
+    `PdfDocument::outline_with_limits(limits)` backed by iterative breadth-first
+    traversal so a bloated subtree under an earlier bookmark cannot exhaust the
+    item budget before later top-level bookmarks are collected.
+
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
 Released 2026-12-20.

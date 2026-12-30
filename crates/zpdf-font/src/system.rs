@@ -14,7 +14,7 @@
 //! partial reads (TTC collections enumerate every face); full file bytes are
 //! loaded — and cached per path — only when a face is actually substituted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -210,6 +210,7 @@ fn alias_for(family_norm: &str) -> Option<&'static str> {
         "helvetica" | "helveticaneue" | "arialmt" => "arial",
         "times" | "timesroman" | "timesnewromanps" => "timesnewroman",
         "courier" | "couriernewps" => "couriernew",
+        "zadb" => "zapfdingbats",
         // Common CJK PostScript families → Windows faces.
         "stsong" | "stsongstd" | "songti" | "songtisc" => "simsun",
         "stheiti" | "heiti" | "heitisc" => "simhei",
@@ -285,16 +286,36 @@ pub fn canonical_cid_ordering(ordering: &str) -> Option<&'static str> {
 /// Default CJK families for a composite font's CID ordering.
 fn ordering_defaults(ordering: Option<&str>) -> &'static [&'static str] {
     match ordering {
-        Some("GB1") => &["microsoftyahei", "simsun", "simhei", "notosanscjksc"],
-        Some("CNS1") => &["microsoftjhenghei", "mingliu", "pmingliu", "notosanscjktc"],
+        Some("GB1") => &[
+            "microsoftyahei",
+            "simsun",
+            "simhei",
+            "pingfangsc",
+            "stheiti",
+            "notosanscjksc",
+        ],
+        Some("CNS1") => &[
+            "microsoftjhenghei",
+            "mingliu",
+            "pmingliu",
+            "pingfangtc",
+            "notosanscjktc",
+        ],
         Some("Japan1") => &[
             "yugothic",
             "msgothic",
             "meiryo",
             "msmincho",
+            "hiraginosans",
             "notosanscjkjp",
         ],
-        Some("Korea1" | "KR") => &["malgungothic", "batang", "gulim", "notosanscjkkr"],
+        Some("Korea1" | "KR") => &[
+            "malgungothic",
+            "batang",
+            "gulim",
+            "applesdgothicneo",
+            "notosanscjkkr",
+        ],
         _ => &[],
     }
 }
@@ -302,11 +323,19 @@ fn ordering_defaults(ordering: Option<&str>) -> &'static [&'static str] {
 /// Last-resort families by descriptor hints.
 fn generic_defaults(hints: SubstituteHints) -> &'static [&'static str] {
     if hints.fixed_pitch {
-        &["couriernew", "consolas", "dejavusansmono", "liberationmono"]
+        &[
+            "couriernew",
+            "consolas",
+            "menlo",
+            "courier",
+            "dejavusansmono",
+            "liberationmono",
+        ]
     } else if hints.serif {
         &[
             "timesnewroman",
             "georgia",
+            "times",
             "dejavuserif",
             "liberationserif",
             "notoserif",
@@ -316,6 +345,7 @@ fn generic_defaults(hints: SubstituteHints) -> &'static [&'static str] {
             "arial",
             "segoeui",
             "helvetica",
+            "helveticaneue",
             "dejavusans",
             "liberationsans",
             "notosans",
@@ -363,11 +393,36 @@ fn load_font_bytes(path: &Path) -> Option<Arc<[u8]>> {
 
 fn build_font_index() -> FontIndex {
     let mut faces = HashMap::new();
+    let mut visited = HashSet::new();
     for dir in font_dirs() {
-        scan_dir(&dir, 0, &mut faces);
+        scan_dir(&dir, 0, &mut visited, &mut faces);
     }
     tracing::debug!("system font index: {} keys", faces.len());
     FontIndex { faces }
+}
+
+#[cfg(any(
+    test,
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "visionos"
+))]
+fn apple_mobile_font_dirs(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/System/Library/Fonts/Core"),
+        PathBuf::from("/System/Library/Fonts/CoreAddition"),
+        PathBuf::from("/System/Library/Fonts/CoreUI"),
+        PathBuf::from("/System/Library/Fonts/AppFonts"),
+        PathBuf::from("/System/Library/Fonts/Supplemental"),
+        PathBuf::from("/System/Library/Fonts/Cache"),
+        PathBuf::from("/System/Library/Fonts"),
+        PathBuf::from("/Library/Fonts"),
+    ];
+    if let Some(home) = home {
+        dirs.push(PathBuf::from(home).join("Library/Fonts"));
+    }
+    dirs
 }
 
 fn font_dirs() -> Vec<PathBuf> {
@@ -397,7 +452,26 @@ fn font_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(home).join("Library/Fonts"));
         }
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        let home = std::env::var_os("HOME");
+        dirs.extend(apple_mobile_font_dirs(home.as_deref()));
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        ))
+    ))]
     {
         dirs.push(PathBuf::from("/usr/share/fonts"));
         dirs.push(PathBuf::from("/usr/local/share/fonts"));
@@ -411,8 +485,26 @@ fn font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn scan_dir(dir: &Path, depth: usize, faces: &mut HashMap<String, (PathBuf, u32)>) {
+fn scan_dir(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    faces: &mut HashMap<String, (PathBuf, u32)>,
+) {
+    scan_dir_with(dir, depth, visited, &mut |path| scan_font_file(path, faces));
+}
+
+fn scan_dir_with(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    on_font: &mut impl FnMut(&Path),
+) {
     if depth > 4 {
+        return;
+    }
+    let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(key) {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -421,7 +513,7 @@ fn scan_dir(dir: &Path, depth: usize, faces: &mut HashMap<String, (PathBuf, u32)
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            scan_dir(&path, depth + 1, faces);
+            scan_dir_with(&path, depth + 1, visited, on_font);
             continue;
         }
         let is_font = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -431,7 +523,7 @@ fn scan_dir(dir: &Path, depth: usize, faces: &mut HashMap<String, (PathBuf, u32)
             )
         });
         if is_font {
-            scan_font_file(&path, faces);
+            on_font(&path);
         }
     }
 }
@@ -725,6 +817,85 @@ mod tests {
 
         let names = parse_name_table(&table);
         assert_eq!(names.ps_name.as_deref(), Some("WinName"));
+    }
+
+    #[test]
+    fn apple_mobile_font_dirs_cover_ios_system_paths() {
+        let dirs = apple_mobile_font_dirs(Some(std::ffi::OsStr::new("/var/mobile")));
+        assert!(dirs.contains(&PathBuf::from("/System/Library/Fonts/Core")));
+        assert!(dirs.contains(&PathBuf::from("/System/Library/Fonts/CoreAddition")));
+        assert!(dirs.contains(&PathBuf::from("/System/Library/Fonts/CoreUI")));
+        assert!(dirs.contains(&PathBuf::from("/System/Library/Fonts")));
+        assert!(dirs.contains(&PathBuf::from("/Library/Fonts")));
+        assert!(dirs.contains(&PathBuf::from("/var/mobile/Library/Fonts")));
+        assert!(!dirs.contains(&PathBuf::from("/usr/share/fonts")));
+
+        let no_home = apple_mobile_font_dirs(None);
+        assert_eq!(no_home.len() + 1, dirs.len());
+    }
+
+    #[test]
+    fn scan_dir_deduplicates_overlapping_roots_preserving_priority() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "zpdf-system-scan-dedup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+
+        let core = root.join("Core");
+        let nested = core.join("Nested");
+        let extra = root.join("Extra");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+
+        let priority_font = core.join("priority.ttf");
+        let nested_font = nested.join("nested.otf");
+        let extra_font = extra.join("extra.ttc");
+        let top_font = root.join("top.ttf");
+        for path in [&priority_font, &nested_font, &extra_font, &top_font] {
+            fs::write(path, b"").unwrap();
+        }
+
+        // Mirror Apple mobile root ordering: priority subdir before its parent.
+        let mut visited_dirs = HashSet::new();
+        let mut seen_fonts = Vec::new();
+        for dir in [&core, &root, &core] {
+            scan_dir_with(dir, 0, &mut visited_dirs, &mut |path| {
+                seen_fonts.push(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+            });
+        }
+
+        assert_eq!(
+            seen_fonts.len(),
+            4,
+            "every font file should be scanned exactly once: {seen_fonts:?}"
+        );
+        let unique_fonts: HashSet<_> = seen_fonts.iter().collect();
+        assert_eq!(unique_fonts.len(), 4);
+
+        let canon_priority = fs::canonicalize(&priority_font).unwrap();
+        let canon_nested = fs::canonicalize(&nested_font).unwrap();
+        let canon_top = fs::canonicalize(&top_font).unwrap();
+        let canon_extra = fs::canonicalize(&extra_font).unwrap();
+
+        // Priority subdir and its children must be visited before parent/sibling fonts.
+        let first_two: HashSet<_> = seen_fonts[..2].iter().collect();
+        assert!(first_two.contains(&canon_priority));
+        assert!(first_two.contains(&canon_nested));
+        let last_two: HashSet<_> = seen_fonts[2..].iter().collect();
+        assert!(last_two.contains(&canon_top));
+        assert!(last_two.contains(&canon_extra));
     }
 
     #[test]

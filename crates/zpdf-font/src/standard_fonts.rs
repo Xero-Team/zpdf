@@ -170,6 +170,7 @@ fn normalize_name(name: &str) -> &str {
         "CourierNew,BoldItalic" | "CourierNew-BoldItalic" | "CourierNewPS-BoldItalicMT" => {
             "Courier-BoldOblique"
         }
+        "ZaDb" => "ZapfDingbats",
         other => other,
     }
 }
@@ -192,7 +193,7 @@ pub(crate) struct BundledOtf {
 /// charstring widths are in 1000-unit design space, independent of PDF
 /// /Widths and of any /Differences applied by a particular document.
 #[cfg(feature = "embed-standard-14-fonts")]
-fn wrap_bundled_cff(data: &[u8]) -> Option<Vec<u8>> {
+fn wrap_bundled_cff(data: &[u8], is_zapf: bool) -> Option<Vec<u8>> {
     let cff = ttf_parser::cff::Table::parse(data)?;
     let mut hmtx = Vec::with_capacity(usize::from(cff.number_of_glyphs()) * 4);
     let mut unicode = std::collections::BTreeMap::new();
@@ -200,10 +201,13 @@ fn wrap_bundled_cff(data: &[u8]) -> Option<Vec<u8>> {
         let id = ttf_parser::GlyphId(gid);
         hmtx.extend_from_slice(&cff.glyph_width(id)?.to_be_bytes());
         hmtx.extend_from_slice(&0i16.to_be_bytes()); // CFF positions the outline.
-        let Some(text) = cff
-            .glyph_name(id)
-            .and_then(crate::glyph_list::glyph_name_to_string)
-        else {
+        let Some(text) = cff.glyph_name(id).and_then(|name| {
+            if is_zapf {
+                crate::glyph_list::zapf_dingbats_glyph_name_to_string(name)
+            } else {
+                crate::glyph_list::glyph_name_to_string(name)
+            }
+        }) else {
             continue;
         };
         // A ligature such as fi must not claim the Unicode slot for f.
@@ -243,9 +247,10 @@ pub(crate) fn bundled_otf(name: &str) -> Option<&'static BundledOtf> {
     static WRAPPED: [OnceLock<Option<BundledOtf>>; 14] = [const { OnceLock::new() }; 14];
 
     let slot = bundled_slot(name)?;
+    let is_zapf = normalize_name(name) == "ZapfDingbats";
     WRAPPED[slot]
         .get_or_init(|| {
-            let otf = wrap_bundled_cff(BUNDLED_CFFS[slot])?;
+            let otf = wrap_bundled_cff(BUNDLED_CFFS[slot], is_zapf)?;
             let face = ttf_parser::Face::parse(&otf, 0).ok()?;
             let units_per_em = f64::from(face.units_per_em());
             let builtin_encoding_gids = crate::build_cff_encoding_map(&otf);
@@ -784,6 +789,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zadb_alias_resolves_to_zapf_dingbats_metrics_and_widths() {
+        let zadb = lookup("ZaDb").expect("ZaDb must resolve to ZapfDingbats metrics");
+        let zapf = lookup("ZapfDingbats").unwrap();
+        assert_eq!(zadb.widths, zapf.widths);
+        assert_eq!(zadb.ascent, zapf.ascent);
+        assert_eq!(zadb.descent, zapf.descent);
+        let widths = encoded_widths("ZaDb", None, 1000.0).unwrap();
+        assert_eq!(widths.get_opt(33), Some(974.0));
+        assert_eq!(widths.get_opt(51), Some(f64::from(zapf.widths[51])));
+    }
+
     #[cfg(feature = "embed-standard-14-fonts")]
     #[test]
     fn bundled_horizontal_metrics_match_the_cff_glyph_order() {
@@ -847,8 +864,8 @@ mod tests {
                 );
             }
         }
-        // Common PostScript aliases resolve to the same bundled faces.
-        for alias in ["ArialMT", "TimesNewRomanPSMT", "CourierNewPSMT"] {
+        // Common PostScript/Acrobat aliases resolve to the same bundled faces.
+        for alias in ["ArialMT", "TimesNewRomanPSMT", "CourierNewPSMT", "ZaDb"] {
             assert!(bundled_cff(alias).is_some(), "alias {alias} must resolve");
             let loaded = crate::LoadedFont::new_standard_bundled(alias.to_string()).expect("alias");
             assert!(loaded.has_font_data(), "{alias} must have bundled outlines");

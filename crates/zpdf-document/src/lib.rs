@@ -23,7 +23,7 @@ pub mod trust;
 pub mod xmp;
 
 pub use annotation::Annotation;
-pub use catalog::Catalog;
+pub use catalog::{Catalog, PageTreeDiagnostics};
 pub use destinations::{DestView, Destination};
 pub use doc_info::DocInfo;
 pub use embedded_files::{EmbeddedFile, EmbeddedSource};
@@ -35,7 +35,7 @@ pub use forms::{
 pub use ink::{InkAnnotDict, InkAnnotationBuilder};
 pub use measure::{GeographicCoordinateSystem, Measure};
 pub use optional_content::OcConfig;
-pub use outline::OutlineItem;
+pub use outline::{OutlineItem, OutlineLimits};
 pub use output_intents::OutputIntent;
 pub use page::{PdfPage, ResourceDict};
 pub use page_labels::{PageLabelStyle, PageLabels};
@@ -227,6 +227,15 @@ impl PdfDocument {
 
     pub fn page_count(&self) -> usize {
         self.catalog.page_count
+    }
+
+    /// Diagnostics collected while traversing or recovering the document's
+    /// `/Pages` tree during [`Self::open`]. Callers can check
+    /// [`PageTreeDiagnostics::has_issues`] or
+    /// [`PageTreeDiagnostics::skipped_page_nodes`] to detect dropped page nodes
+    /// or shifted page indices.
+    pub fn page_tree_diagnostics(&self) -> PageTreeDiagnostics {
+        self.catalog.diagnostics()
     }
 
     pub fn page(&self, index: usize) -> Result<PdfPage> {
@@ -464,6 +473,18 @@ impl PdfDocument {
     /// strings. Empty when the document has no outline.
     pub fn outline(&self) -> Vec<OutlineItem> {
         outline::parse_outlines(&self.file, &self.catalog)
+    }
+
+    /// Like [`Self::outline`], but enforces caller-supplied depth, sibling, and
+    /// total-item caps ([`OutlineLimits`]) during breadth-first traversal so a
+    /// bloated subtree under an earlier bookmark cannot starve later top-level
+    /// bookmarks.
+    pub fn outline_with_limits(&self, limits: OutlineLimits) -> Result<Vec<OutlineItem>> {
+        Ok(outline::parse_outlines_with_limits(
+            &self.file,
+            &self.catalog,
+            limits,
+        ))
     }
 
     /// Resolve a *named* destination (from a named-destination string/name) to a

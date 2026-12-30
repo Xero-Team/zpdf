@@ -30,13 +30,14 @@ pub use zpdf_document::trust;
 pub use zpdf_document::{
     AcroForm, Annotation, ByteRangeCoverage, CryptoStatus, DestView, Destination, DigestStatus,
     DocInfo, EmbeddedFile, EmbeddedSource, FieldKind, FieldValue, FormField,
-    GeographicCoordinateSystem, Measure, OcConfig, OutlineItem, OutputIntent, PageLabelStyle,
-    PageLabels, PdfDocument, PdfPage, ResourceDict, RevocationStatus, Signature, StructElem,
-    StructKid, StructRole, StructTree, XmpMetadata,
+    GeographicCoordinateSystem, Measure, OcConfig, OutlineItem, OutlineLimits, OutputIntent,
+    PageLabelStyle, PageLabels, PageTreeDiagnostics, PdfDocument, PdfPage, ResourceDict,
+    RevocationStatus, Signature, StructElem, StructKid, StructRole, StructTree, XmpMetadata,
 };
 pub use zpdf_font::{
     DrawingGlyph, FontCache, FontCharacter, FontPack, FontPackFormat, FontPackLimits, FontProvider,
-    FontProviderLimits, RegisteredFontId, RegisteredFontPackId, RegisteredGlyph,
+    FontProviderLimits, PlatformFontResolver, RegisteredFontId, RegisteredFontPackId,
+    RegisteredGlyph, SubstituteHints, SystemFontMatch,
 };
 pub use zpdf_image::{DecodedImage, ImageCache};
 pub use zpdf_parser::{DecodedStreamData, PdfFile};

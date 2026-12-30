@@ -4592,6 +4592,13 @@ impl<'a> CpuRenderer<'a> {
             None => return,
         };
         if !font.has_font_data() {
+            if !run.glyphs.is_empty() {
+                tracing::debug!(
+                    "skipping glyph run ({} glyphs) for font '{}' with no font program",
+                    run.glyphs.len(),
+                    font.base_font
+                );
+            }
             return;
         }
 

@@ -228,16 +228,38 @@ struct Registry {
     coverage: CoverageCache,
 }
 
+/// Optional host-supplied resolver for platform font lookup (for example,
+/// CoreText on iOS/macOS, DirectWrite on Windows, or Fontconfig on Linux) when
+/// neither explicitly registered faces nor packs match a PDF `/BaseFont`.
+///
+/// Checked after registered faces/packs and before built-in filesystem
+/// discovery (`system_fonts`).
+///
+/// # Caching
+///
+/// Because [`crate::FontCache`] is created per page during page interpretation,
+/// [`FontProvider::find_font`] may invoke this resolver on every page that
+/// references an unregistered non-embedded font. Implementations should
+/// memoize platform lookups and share loaded font bytes via `Arc<[u8]>`
+/// internally across pages (and cache negative misses when OS queries are
+/// expensive) to avoid repeated platform queries or disk reads.
+pub type PlatformFontResolver =
+    Arc<dyn Fn(&str, SubstituteHints, Option<&str>) -> Option<SystemFontMatch> + Send + Sync>;
+
 /// A thread-safe registry with optional installed-font lookup.
 ///
 /// The default permits system substitution after registered candidates. Use
 /// [`Self::memory_only`] for deterministic/headless or browser deployments.
-/// Documents without an explicit provider retain their existing loading path.
+/// Call [`Self::with_platform_resolver`] to supply a custom platform lookup
+/// hook (such as CoreText on iOS) without adding C/Objective-C dependencies to
+/// `zpdf-font`. Documents without an explicit provider retain their existing
+/// loading path.
 pub struct FontProvider {
     system_fonts: bool,
     bundled_standard_14: bool,
     limits: FontProviderLimits,
     registry: RwLock<Registry>,
+    platform_resolver: Option<PlatformFontResolver>,
     /// Original-glyph checks have their own locks, sharded by font identity:
     /// concurrent renders read them together, renders of different fonts touch
     /// different cache lines, and none blocks registration or name lookups.
@@ -367,6 +389,7 @@ impl FontProvider {
             bundled_standard_14: system_fonts,
             limits,
             registry: RwLock::new(Registry::default()),
+            platform_resolver: None,
             glyph_checks: (0..GLYPH_CHECK_SHARDS)
                 .map(|_| GlyphCheckShard::default())
                 .collect(),
@@ -376,6 +399,28 @@ impl FontProvider {
 
     pub fn memory_only() -> Self {
         Self::new(false, FontProviderLimits::default())
+    }
+
+    /// Attach a custom platform font resolver invoked by [`Self::find_font`]
+    /// when no explicitly registered face or pack matches the requested PDF
+    /// `/BaseFont`. Runs before built-in filesystem discovery (`system_fonts`),
+    /// and also works on [`Self::memory_only`] providers.
+    ///
+    /// # Caching
+    ///
+    /// [`crate::FontCache`] is scoped per page, so this callback may be invoked
+    /// again on each page for the same `/BaseFont`. Implementations should
+    /// memoize lookups and reuse shared `Arc<[u8]>` font buffers internally
+    /// across pages to avoid redundant platform queries and allocations.
+    pub fn with_platform_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&str, SubstituteHints, Option<&str>) -> Option<SystemFontMatch>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.platform_resolver = Some(Arc::new(resolver));
+        self
     }
 
     /// Control whether built-in Standard-14 fallback outlines (when compiled
@@ -586,6 +631,11 @@ impl FontProvider {
                         registry = self.registry.read().ok()?;
                     }
                 }
+            }
+        }
+        if let Some(resolver) = &self.platform_resolver {
+            if let Some(matched) = resolver(base_font, hints, ordering) {
+                return Some(matched);
             }
         }
         if self.system_fonts {
@@ -809,6 +859,38 @@ mod tests {
             let key = normalize_name(alias);
             assert!(keys.contains(&key) && keys.iter().any(|k| k.starts_with(&key) && k != &key));
         }
+    }
+
+    #[test]
+    fn platform_resolver_runs_after_registered_faces_and_on_memory_only() {
+        let primary: Arc<[u8]> =
+            Arc::from(include_bytes!("../tests/fixtures/coverage-primary.ttf").as_slice());
+        let fallback: Arc<[u8]> =
+            Arc::from(include_bytes!("../tests/fixtures/coverage-cmap.ttf").as_slice());
+        let fallback_ref = Arc::clone(&fallback);
+        let provider = FontProvider::memory_only().with_platform_resolver(move |name, _, _| {
+            (name == "ArialHebrew").then(|| SystemFontMatch {
+                data: Arc::clone(&fallback_ref),
+                face_index: 0,
+            })
+        });
+
+        let resolved = provider
+            .find_font("ArialHebrew", SubstituteHints::default(), None)
+            .expect("platform resolver should supply ArialHebrew");
+        assert_eq!(resolved.data.as_ref(), fallback.as_ref());
+        assert!(provider
+            .find_font("UnknownFont", SubstituteHints::default(), None)
+            .is_none());
+
+        // An explicit registration takes priority over the platform resolver.
+        provider
+            .register_with_aliases(Arc::clone(&primary), 0, &["ArialHebrew"])
+            .unwrap();
+        let overridden = provider
+            .find_font("ArialHebrew", SubstituteHints::default(), None)
+            .expect("registered face should override platform resolver");
+        assert_eq!(overridden.data.as_ref(), primary.as_ref());
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! item's target through [`crate::destinations`]. Bounded by depth, a visited
 //! set, and a global item cap so a malformed/cyclic tree cannot loop.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use zpdf_core::{ObjectId, PdfDict, PdfObject};
 use zpdf_parser::PdfFile;
@@ -17,10 +17,41 @@ use crate::destinations::{collect_named_dests, resolve_link_target, Destination}
 use crate::obj_util::{catalog_dict, resolve_dict, resolve_number, text};
 use crate::Catalog;
 
-/// Maximum nesting depth of the outline tree before a subtree is pruned.
+/// Default maximum nesting depth of the outline tree before a subtree is pruned
+/// (0 = top-level bookmarks only).
 const MAX_OUTLINE_DEPTH: usize = 64;
-/// Global cap on outline items collected from one document.
+/// Default global cap on outline items collected from one document.
 const MAX_OUTLINE_ITEMS: usize = 65_536;
+/// Default cap on siblings collected at any single level.
+const MAX_OUTLINE_SIBLINGS: usize = 65_536;
+
+/// Traversal bounds for [`crate::PdfDocument::outline_with_limits`].
+///
+/// Outline items are visited in breadth-first (level-by-level) order so a
+/// pathological subtree under an earlier bookmark cannot exhaust `max_items`
+/// before later top-level siblings are reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutlineLimits {
+    /// Maximum nesting depth to descend (0 = top-level bookmarks only;
+    /// default: 64).
+    pub max_depth: usize,
+    /// Maximum total outline items collected across the entire tree
+    /// (default: 65,536).
+    pub max_items: usize,
+    /// Maximum siblings collected at any single parent level, including the
+    /// top level (default: 65,536).
+    pub max_siblings: usize,
+}
+
+impl Default for OutlineLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_OUTLINE_DEPTH,
+            max_items: MAX_OUTLINE_ITEMS,
+            max_siblings: MAX_OUTLINE_SIBLINGS,
+        }
+    }
+}
 
 /// One bookmark: a title, an optional navigation target, and nested children.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,12 +70,33 @@ pub struct OutlineItem {
     pub children: Vec<OutlineItem>,
 }
 
-/// Parse the document outline (bookmarks). Empty when the document has none.
+/// Parse the document outline (bookmarks) using [`OutlineLimits::default`].
+/// Empty when the document has none.
 pub fn parse_outlines(file: &PdfFile, catalog: &Catalog) -> Vec<OutlineItem> {
+    parse_outlines_with_limits(file, catalog, OutlineLimits::default())
+}
+
+/// Parse the document outline (bookmarks) subject to explicit depth, sibling,
+/// and global item limits.
+///
+/// Uses an iterative breadth-first traversal so top-level bookmarks (and each
+/// shallower level) are collected before descending into deeper subtrees,
+/// preventing a bloated earlier subtree from starving later siblings.
+pub fn parse_outlines_with_limits(
+    file: &PdfFile,
+    catalog: &Catalog,
+    limits: OutlineLimits,
+) -> Vec<OutlineItem> {
+    if limits.max_items == 0 || limits.max_siblings == 0 {
+        return Vec::new();
+    }
     let Some(root) = catalog_dict(file) else {
         return Vec::new();
     };
     let Some(outlines) = resolve_dict(file, root.get("Outlines")) else {
+        return Vec::new();
+    };
+    let Some(first_ref) = outlines.get("First").and_then(as_ref) else {
         return Vec::new();
     };
 
@@ -64,20 +116,27 @@ pub fn parse_outlines(file: &PdfFile, catalog: &Catalog) -> Vec<OutlineItem> {
         catalog,
         named: &named,
         visited,
+        limits,
         count: 0,
+        nodes: Vec::new(),
+        roots: Vec::new(),
     };
 
-    // The outline root's /First begins the top-level sibling chain.
-    let mut out = Vec::new();
-    if let Some(first_ref) = outlines.get("First").and_then(as_ref) {
-        walk.walk_siblings(first_ref, &mut out, 0);
-    }
-    out
+    walk.traverse_bfs(first_ref);
+    walk.into_tree()
 }
 
-/// Shared state for one outline traversal: the ambient object graph plus the
-/// cross-tree cycle guard and item budget. Collected into a context so the
-/// recursive walk methods stay legible (and avoid a long argument list).
+struct ArenaNode {
+    title: String,
+    dest: Option<Destination>,
+    uri: Option<String>,
+    open: bool,
+    children: Vec<usize>,
+}
+
+/// Shared state for one breadth-first outline traversal: the ambient object
+/// graph, cycle guard, limits, and flat node arena (reconstructed bottom-up
+/// into nested [`OutlineItem`] trees without recursion).
 struct OutlineWalk<'a> {
     file: &'a PdfFile,
     catalog: &'a Catalog,
@@ -86,45 +145,63 @@ struct OutlineWalk<'a> {
     /// Every outline item reference seen so far — a `/Next`/`/First` back-edge
     /// to any of them terminates that chain.
     visited: HashSet<ObjectId>,
-    /// Total items collected, capped at [`MAX_OUTLINE_ITEMS`].
+    limits: OutlineLimits,
+    /// Total items visited/collected, capped at `limits.max_items`.
     count: usize,
+    nodes: Vec<ArenaNode>,
+    roots: Vec<usize>,
 }
 
 impl OutlineWalk<'_> {
-    /// Walk a sibling chain (`item` → `/Next` → …), appending each item.
-    fn walk_siblings(&mut self, mut item_ref: ObjectId, out: &mut Vec<OutlineItem>, depth: usize) {
-        loop {
-            if depth > MAX_OUTLINE_DEPTH || self.count >= MAX_OUTLINE_ITEMS {
-                return;
+    /// Breadth-first walk over sibling chains queued as `(parent_idx, first_ref, depth)`.
+    fn traverse_bfs(&mut self, root_first: ObjectId) {
+        let mut queue: VecDeque<(Option<usize>, ObjectId, usize)> = VecDeque::new();
+        queue.push_back((None, root_first, 0));
+
+        while let Some((parent_idx, mut item_ref, depth)) = queue.pop_front() {
+            if self.count >= self.limits.max_items {
+                break;
             }
-            // Cycle guard: a /Next or /First that points back to a seen item stops.
-            if !self.visited.insert(item_ref) {
-                return;
+            if depth > self.limits.max_depth {
+                continue;
             }
-            self.count += 1;
+            let mut siblings = 0usize;
+            while siblings < self.limits.max_siblings && self.count < self.limits.max_items {
+                // Cycle guard: a /Next or /First that points back to a seen item stops.
+                if !self.visited.insert(item_ref) {
+                    break;
+                }
+                self.count += 1;
 
-            let Some(dict) = self
-                .file
-                .resolve(item_ref)
-                .ok()
-                .and_then(|o| o.as_dict().ok().cloned())
-            else {
-                return;
-            };
+                let Some(dict) = self
+                    .file
+                    .resolve(item_ref)
+                    .ok()
+                    .and_then(|o| o.as_dict().ok().cloned())
+                else {
+                    break;
+                };
 
-            let item = self.build_item(&dict, depth);
-            out.push(item);
+                let node_idx = self.push_node(parent_idx, &dict);
+                siblings += 1;
 
-            match dict.get("Next").and_then(as_ref) {
-                Some(next) => item_ref = next,
-                None => return,
+                if depth < self.limits.max_depth {
+                    if let Some(first_child) = dict.get("First").and_then(as_ref) {
+                        queue.push_back((Some(node_idx), first_child, depth + 1));
+                    }
+                }
+
+                match dict.get("Next").and_then(as_ref) {
+                    Some(next) => item_ref = next,
+                    None => break,
+                }
             }
         }
     }
 
-    /// Build one [`OutlineItem`] from its dictionary, recursing into `/First` for
-    /// children and resolving its `/Dest` or `/A` target.
-    fn build_item(&mut self, dict: &PdfDict, depth: usize) -> OutlineItem {
+    /// Build one arena node from its dictionary and attach it to `parent_idx`
+    /// (or top-level `roots` when `parent_idx` is `None`).
+    fn push_node(&mut self, parent_idx: Option<usize>, dict: &PdfDict) -> usize {
         let title = text(self.file, dict, "Title").unwrap_or_default();
         let (dest, uri) = self.resolve_target(dict);
 
@@ -134,18 +211,46 @@ impl OutlineWalk<'_> {
         // /Count is honoured (matching the module's other numeric reads).
         let open = resolve_number(self.file, dict.get("Count")).is_some_and(|c| c > 0.0);
 
-        let mut children = Vec::new();
-        if let Some(first) = dict.get("First").and_then(as_ref) {
-            self.walk_siblings(first, &mut children, depth + 1);
-        }
-
-        OutlineItem {
+        let idx = self.nodes.len();
+        self.nodes.push(ArenaNode {
             title,
             dest,
             uri,
             open,
-            children,
+            children: Vec::new(),
+        });
+        match parent_idx {
+            Some(parent) => self.nodes[parent].children.push(idx),
+            None => self.roots.push(idx),
         }
+        idx
+    }
+
+    /// Reconstruct the nested [`OutlineItem`] tree iteratively in reverse arena
+    /// order (every child index is strictly greater than its parent index in
+    /// BFS order, so this runs in O(N) with zero recursion).
+    fn into_tree(mut self) -> Vec<OutlineItem> {
+        let mut built: Vec<Option<OutlineItem>> = vec![None; self.nodes.len()];
+        for idx in (0..self.nodes.len()).rev() {
+            let node = &mut self.nodes[idx];
+            let mut children = Vec::with_capacity(node.children.len());
+            for &child_idx in &node.children {
+                if let Some(child) = built[child_idx].take() {
+                    children.push(child);
+                }
+            }
+            built[idx] = Some(OutlineItem {
+                title: std::mem::take(&mut node.title),
+                dest: node.dest.take(),
+                uri: node.uri.take(),
+                open: node.open,
+                children,
+            });
+        }
+        self.roots
+            .into_iter()
+            .filter_map(|idx| built[idx].take())
+            .collect()
     }
 
     /// Resolve an outline item's navigation target (`/Dest` or `/A`) through the
@@ -465,5 +570,128 @@ mod tests {
             outline[0].children.is_empty(),
             "self-child cut by visited set"
         );
+    }
+
+    #[test]
+    fn outline_with_limits_prevents_bloated_first_subtree_from_starving_siblings() {
+        // Repro from issue #256: bookmark 1 has a pathological subtree of 500
+        // destinationless children (wide + nested), followed by valid top-level
+        // bookmark 2 pointing to page 1.
+        let mut objects: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>".into(),
+            PAGES2.into(),
+            PAGE_A.into(),
+            PAGE_B.into(),
+            "<< /Type /Outlines /First 6 0 R /Last 7 0 R /Count 2 >>".into(),
+            // 6: Bookmark 1 with a huge child list starting at 8 0 R
+            "<< /Title (Bloated) /Parent 5 0 R /Next 7 0 R /First 8 0 R /Count 500 >>".into(),
+            // 7: Bookmark 2 with valid destination on page 1 and 1 child at 508 0 R
+            "<< /Title (Valid Chapter 2) /Parent 5 0 R /Prev 6 0 R /Dest [4 0 R /Fit] /First 508 0 R /Count 1 >>".into(),
+        ];
+        // Objects 8..=507: 500 destinationless children under Bookmark 1.
+        // Child 0 (obj 8) also has a deep nested chain starting at obj 509..=518.
+        for i in 0..500usize {
+            let obj_num = 8 + i;
+            let next = if i + 1 < 500 {
+                format!(" /Next {} 0 R", obj_num + 1)
+            } else {
+                String::new()
+            };
+            let first = if i == 0 {
+                " /First 509 0 R /Count 10"
+            } else {
+                ""
+            };
+            objects.push(format!(
+                "<< /Title (Noise {i}) /Parent 6 0 R{next}{first} >>"
+            ));
+        }
+        // 508: child of Bookmark 2
+        objects.push("<< /Title (Section 2.1) /Parent 7 0 R /Dest [3 0 R /Fit] >>".into());
+        // 509..=518: 10-level deep chain under Noise 0
+        for level in 0..10usize {
+            let obj_num = 509 + level;
+            let parent = if level == 0 { 8 } else { obj_num - 1 };
+            let first = if level + 1 < 10 {
+                format!(" /First {} 0 R /Count 1", obj_num + 1)
+            } else {
+                String::new()
+            };
+            objects.push(format!(
+                "<< /Title (Deep {level}) /Parent {parent} 0 R{first} >>"
+            ));
+        }
+        let refs: Vec<&str> = objects.iter().map(String::as_str).collect();
+        let doc = open(&refs);
+
+        // Tight limits: max_depth 2, max_items 20, max_siblings 5.
+        let bounded = doc
+            .outline_with_limits(super::OutlineLimits {
+                max_depth: 2,
+                max_items: 20,
+                max_siblings: 5,
+            })
+            .expect("outline_with_limits");
+        assert_eq!(bounded.len(), 2);
+        assert_eq!(bounded[0].title, "Bloated");
+        assert_eq!(bounded[0].children.len(), 5, "capped by max_siblings");
+        // Depth 2 is allowed (Deep 0 is depth 2); depth 3 (Deep 1) is pruned.
+        assert_eq!(bounded[0].children[0].children.len(), 1);
+        assert_eq!(bounded[0].children[0].children[0].title, "Deep 0");
+        assert!(bounded[0].children[0].children[0].children.is_empty());
+
+        // Bookmark 2 and its child survived despite Bookmark 1's 500 children!
+        assert_eq!(bounded[1].title, "Valid Chapter 2");
+        assert_eq!(bounded[1].dest.as_ref().unwrap().page, Some(1));
+        assert_eq!(bounded[1].children.len(), 1);
+        assert_eq!(bounded[1].children[0].title, "Section 2.1");
+
+        // Top-level only (max_depth: 0)
+        let top_only = doc
+            .outline_with_limits(super::OutlineLimits {
+                max_depth: 0,
+                max_items: 100,
+                max_siblings: 100,
+            })
+            .expect("top_only");
+        assert_eq!(top_only.len(), 2);
+        assert!(top_only[0].children.is_empty());
+        assert!(top_only[1].children.is_empty());
+
+        // Even when max_items == 2, BFS returns BOTH top-level siblings!
+        let two_items = doc
+            .outline_with_limits(super::OutlineLimits {
+                max_depth: 5,
+                max_items: 2,
+                max_siblings: 100,
+            })
+            .expect("two_items");
+        assert_eq!(
+            two_items
+                .iter()
+                .map(|i| i.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Bloated", "Valid Chapter 2"]
+        );
+        assert!(two_items[0].children.is_empty());
+        assert!(two_items[1].children.is_empty());
+
+        // Zero item or sibling cap returns empty immediately.
+        assert!(doc
+            .outline_with_limits(super::OutlineLimits {
+                max_depth: 5,
+                max_items: 0,
+                max_siblings: 10,
+            })
+            .unwrap()
+            .is_empty());
+        assert!(doc
+            .outline_with_limits(super::OutlineLimits {
+                max_depth: 5,
+                max_items: 10,
+                max_siblings: 0,
+            })
+            .unwrap()
+            .is_empty());
     }
 }
