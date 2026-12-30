@@ -646,7 +646,8 @@ fn attach_text_mappings(
 fn builtin_symbol_encoding(base_font: &str) -> Option<zpdf_font::encoding::Encoding> {
     use zpdf_font::encoding::{base_encoding_by_name, Encoding};
     let name = base_font.rsplit('+').next().unwrap_or(base_font);
-    let canonical = if name.contains("ZapfDingbats") || name.contains("Dingbats") {
+    let canonical = if name.contains("ZapfDingbats") || name.contains("Dingbats") || name == "ZaDb"
+    {
         "ZapfDingbats"
     } else if name.contains("Symbol") {
         "Symbol"
@@ -763,7 +764,11 @@ fn parse_encoding(
                     .get_name("BaseFont")
                     .ok()
                     .and_then(|font| font.rsplit('+').next())
-                    .filter(|&name| matches!(name, "Symbol" | "ZapfDingbats"))
+                    .and_then(|name| match name {
+                        "Symbol" => Some("Symbol"),
+                        "ZapfDingbats" | "ZaDb" => Some("ZapfDingbats"),
+                        _ => None,
+                    })
                     .and_then(base_encoding_by_name),
                 _ => None,
             }
@@ -2954,6 +2959,41 @@ mod tests {
         assert_eq!(explicit_widths.simple_glyph_advance(65, 0), 350.0);
         assert_eq!(explicit_widths.simple_glyph_advance(66, 0), 475.0);
         assert_eq!(load(7).encoding.unwrap().glyph_name(66), Some("B"));
+    }
+
+    #[test]
+    fn zadb_basefont_uses_builtin_zapf_dingbats_encoding_and_widths() {
+        let file = PdfFile::parse(crate::test_util::build_pdf(&[
+            "<< /Type /Catalog >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ZaDb >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+ZaDb >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ZaDb /Encoding << /Differences [33 /a2] >> >>",
+        ]))
+        .unwrap();
+        let provider = FontProvider::memory_only();
+        let load =
+            |id| load_single_font_with_provider(&file, ObjectId(id, 0), Some(&provider)).unwrap();
+
+        for id in [2, 3] {
+            let font = load(id);
+            let enc = font
+                .encoding
+                .as_ref()
+                .expect("ZaDb must get ZapfDingbats encoding");
+            assert_eq!(enc.glyph_name(0x33), Some("a19"));
+            assert_eq!(enc.glyph_name(0x61), Some("a60"));
+            assert_eq!(enc.glyph_name(0xAC), Some("a120"));
+            if id == 2 {
+                assert_eq!(font.cid_widths.get_opt(33), Some(974.0));
+            }
+        }
+
+        let diff_font = load(4);
+        let diff_enc = diff_font.encoding.as_ref().unwrap();
+        assert_eq!(diff_enc.glyph_name(33), Some("a2"));
+        assert_eq!(diff_enc.glyph_name(34), Some("a2"));
+        assert_eq!(diff_enc.glyph_name(0x33), Some("a19"));
+        assert_eq!(diff_font.simple_glyph_advance(33, 0), 961.0);
     }
 
     #[test]

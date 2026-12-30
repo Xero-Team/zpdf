@@ -170,6 +170,7 @@ fn normalize_name(name: &str) -> &str {
         "CourierNew,BoldItalic" | "CourierNew-BoldItalic" | "CourierNewPS-BoldItalicMT" => {
             "Courier-BoldOblique"
         }
+        "ZaDb" => "ZapfDingbats",
         other => other,
     }
 }
@@ -788,6 +789,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zadb_alias_resolves_to_zapf_dingbats_metrics_and_widths() {
+        let zadb = lookup("ZaDb").expect("ZaDb must resolve to ZapfDingbats metrics");
+        let zapf = lookup("ZapfDingbats").unwrap();
+        assert_eq!(zadb.widths, zapf.widths);
+        assert_eq!(zadb.ascent, zapf.ascent);
+        assert_eq!(zadb.descent, zapf.descent);
+        let widths = encoded_widths("ZaDb", None, 1000.0).unwrap();
+        assert_eq!(widths.get_opt(33), Some(974.0));
+        assert_eq!(widths.get_opt(51), Some(f64::from(zapf.widths[51])));
+    }
+
     #[cfg(feature = "embed-standard-14-fonts")]
     #[test]
     fn bundled_horizontal_metrics_match_the_cff_glyph_order() {
@@ -851,8 +864,8 @@ mod tests {
                 );
             }
         }
-        // Common PostScript aliases resolve to the same bundled faces.
-        for alias in ["ArialMT", "TimesNewRomanPSMT", "CourierNewPSMT"] {
+        // Common PostScript/Acrobat aliases resolve to the same bundled faces.
+        for alias in ["ArialMT", "TimesNewRomanPSMT", "CourierNewPSMT", "ZaDb"] {
             assert!(bundled_cff(alias).is_some(), "alias {alias} must resolve");
             let loaded = crate::LoadedFont::new_standard_bundled(alias.to_string()).expect("alias");
             assert!(loaded.has_font_data(), "{alias} must have bundled outlines");

@@ -2007,13 +2007,15 @@ impl LoadedFont {
         let canonical_symbol_code = self.encoding.as_ref().is_some_and(|enc| {
             enc.is_canonical_symbol_code(code8) || {
                 let base = self.base_font.rsplit('+').next().unwrap_or(&self.base_font);
-                let table = if base.contains("ZapfDingbats") || base.contains("Dingbats") {
-                    Some(&encoding::ZAPF_DINGBATS_ENCODING)
-                } else if base.contains("Symbol") {
-                    Some(&encoding::SYMBOL_ENCODING)
-                } else {
-                    None
-                };
+                let table =
+                    if base.contains("ZapfDingbats") || base.contains("Dingbats") || base == "ZaDb"
+                    {
+                        Some(&encoding::ZAPF_DINGBATS_ENCODING)
+                    } else if base.contains("Symbol") {
+                        Some(&encoding::SYMBOL_ENCODING)
+                    } else {
+                        None
+                    };
                 table.is_some_and(|t| {
                     let expected = t[code8 as usize];
                     expected.is_some() && enc.glyph_name(code8) == expected

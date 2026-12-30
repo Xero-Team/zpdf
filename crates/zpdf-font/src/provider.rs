@@ -234,6 +234,15 @@ struct Registry {
 ///
 /// Checked after registered faces/packs and before built-in filesystem
 /// discovery (`system_fonts`).
+///
+/// # Caching
+///
+/// Because [`crate::FontCache`] is created per page during page interpretation,
+/// [`FontProvider::find_font`] may invoke this resolver on every page that
+/// references an unregistered non-embedded font. Implementations should
+/// memoize platform lookups and share loaded font bytes via `Arc<[u8]>`
+/// internally across pages (and cache negative misses when OS queries are
+/// expensive) to avoid repeated platform queries or disk reads.
 pub type PlatformFontResolver =
     Arc<dyn Fn(&str, SubstituteHints, Option<&str>) -> Option<SystemFontMatch> + Send + Sync>;
 
@@ -396,6 +405,13 @@ impl FontProvider {
     /// when no explicitly registered face or pack matches the requested PDF
     /// `/BaseFont`. Runs before built-in filesystem discovery (`system_fonts`),
     /// and also works on [`Self::memory_only`] providers.
+    ///
+    /// # Caching
+    ///
+    /// [`crate::FontCache`] is scoped per page, so this callback may be invoked
+    /// again on each page for the same `/BaseFont`. Implementations should
+    /// memoize lookups and reuse shared `Arc<[u8]>` font buffers internally
+    /// across pages to avoid redundant platform queries and allocations.
     pub fn with_platform_resolver<F>(mut self, resolver: F) -> Self
     where
         F: Fn(&str, SubstituteHints, Option<&str>) -> Option<SystemFontMatch>

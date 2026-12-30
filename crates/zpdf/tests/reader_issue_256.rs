@@ -291,6 +291,40 @@ end end";
     );
 }
 
+#[test]
+fn zadb_alias_without_encoding_extracts_zapf_dingbats_unicode() {
+    // Acrobat's short standard name `/BaseFont /ZaDb` without explicit `/Encoding`
+    // must receive `ZAPF_DINGBATS_ENCODING` and ZDGL Unicode extraction.
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] \
+          /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream(
+            "",
+            b"BT /F1 24 Tf 10 55 Td <333435> Tj 80 0 Td <616263> Tj 80 0 Td <ACADAEAF> Tj ET",
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /ZaDb >>".to_vec(),
+    ]);
+    let doc = PdfDocument::open(pdf)
+        .unwrap()
+        .with_font_provider(Arc::new(FontProvider::memory_only()));
+    let extracted = extract_page_text(&doc, 0);
+    assert!(
+        extracted.contains("\u{2713}\u{2714}\u{2715}"),
+        "expected ✓✔✕ for /ZaDb in {extracted:?}"
+    );
+    assert!(
+        extracted.contains("\u{2741}\u{2742}\u{2743}"),
+        "expected ❁❂❃ for /ZaDb in {extracted:?}"
+    );
+    assert!(
+        extracted.contains("\u{2460}\u{2461}\u{2462}\u{2463}"),
+        "expected ①②③④ for /ZaDb in {extracted:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 3. `/Pages` tree recovery diagnostics (facade re-export)
 // ---------------------------------------------------------------------------
