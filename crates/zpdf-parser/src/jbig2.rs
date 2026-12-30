@@ -66,6 +66,37 @@ fn mq_iteration_budget(payload_bytes: usize) -> usize {
         .clamp(1024, 64 * 1024 * 1024)
 }
 
+/// Cap on past-EOF / post-marker synthetic `0xFF00` byte-ins in `MqDecoder`.
+/// Even a 100M-pixel all-white image with every trailing `0xFF 0x7F` pair
+/// trimmed needs at most ~382 synthetic bytes at state 45 (`Qe = 1`); 4,096
+/// leaves >10× headroom while aborting state-0 EOF spins quickly.
+const MQ_MAX_EOF_BYTE_INS: u32 = 4096;
+
+/// Effective byte length of an MQ codestream up to the first marker code
+/// (`0xFF` followed by a byte `> 0x8F`, such as `0xFF 0xAC`). Per T.88 E.3.4
+/// (`BYTEIN`), `bp` never advances past a marker code, so trailing bytes after
+/// it are unreachable and must not inflate the scalar operation budget.
+fn mq_effective_len(data: &[u8]) -> usize {
+    for i in 0..data.len() {
+        if data[i] == 0xFF && data.get(i + 1).copied().unwrap_or(0xFF) > 0x8F {
+            return i.saturating_add(2).min(data.len());
+        }
+    }
+    data.len()
+}
+
+/// Budget for scalar (non-MPS-run) `MqDecoder::decode()` calls derived from
+/// the reachable payload size. Uniform runs handled by O(1) `decode_mps_run()`
+/// do not spend this budget, so valid sparse 300-dpi pages succeed in
+/// milliseconds while adversarial tiny payloads that defeat uniform runs
+/// (custom causal AT pixels, alternating MPS contexts, noisy refinement) abort
+/// fast instead of burning tens of seconds on tens of millions of scalar calls.
+fn mq_scalar_budget(effective_bytes: usize) -> usize {
+    effective_bytes
+        .saturating_mul(8 * 1024)
+        .clamp(16 * 1024, MAX_BITMAP_PIXELS)
+}
+
 /// Budget for one immediate generic or refinement region: never less than one
 /// MQ decision per pixel plus one typical-prediction decision per row. A
 /// sparse 300-dpi page (one signature on a 2550x3300 region) codes to a few
@@ -411,6 +442,36 @@ impl Bitmap {
         }
     }
 
+    /// Load 64 MSB-first pixels starting at signed coordinate `(x, y)`; bits
+    /// outside the bitmap are 0 (trailing padding past `width` is always 0).
+    #[inline(always)]
+    fn load_word_signed(&self, x: i64, y: i64) -> u64 {
+        if y < 0
+            || y >= self.height as i64
+            || x >= self.width as i64
+            || x <= -64
+            || self.stride == 0
+        {
+            return 0;
+        }
+        let row = &self.words[(y as usize) * self.stride..(y as usize + 1) * self.stride];
+        if x >= 0 {
+            let xu = x as usize;
+            let widx = xu >> 6;
+            let bit = xu & 63;
+            let hi = row.get(widx).copied().unwrap_or(0);
+            if bit == 0 {
+                hi
+            } else {
+                let lo = row.get(widx + 1).copied().unwrap_or(0);
+                (hi << bit) | (lo >> (64 - bit))
+            }
+        } else {
+            let shift = (-x) as u32;
+            row[0] >> shift
+        }
+    }
+
     #[inline(always)]
     fn set(&mut self, x: usize, y: usize, v: u8) {
         let idx = y * self.stride + (x >> 6);
@@ -639,15 +700,22 @@ struct MqDecoder<'a> {
     clow: u32,
     ct: i32,
     a: u32,
-    /// Total decode operations performed (incremented on each decode() call).
-    /// Checked against a budget to prevent infinite loops on malformed streams.
+    /// Total symbols decoded (incremented by 1 on scalar `decode()` and by
+    /// `count` on O(1) `decode_mps_run()`).
     decode_count: usize,
     decode_budget: usize,
+    /// Scalar (per-symbol) `decode()` calls only, bounded by reachable payload
+    /// size so tiny adversarial streams cannot burn millions of scalar steps.
+    scalar_count: usize,
+    scalar_budget: usize,
+    /// Number of synthetic `0xFF00` byte-ins triggered at EOF or after a marker.
+    eof_byte_ins: u32,
 }
 
 impl<'a> MqDecoder<'a> {
     fn new(data: &'a [u8], budget: usize) -> Self {
         // INITDEC (T.88 E.3.5).
+        let scalar_budget = mq_scalar_budget(mq_effective_len(data));
         let mut d = MqDecoder {
             data,
             bp: 0,
@@ -657,6 +725,9 @@ impl<'a> MqDecoder<'a> {
             a: 0,
             decode_count: 0,
             decode_budget: budget,
+            scalar_count: 0,
+            scalar_budget,
+            eof_byte_ins: 0,
         };
         d.chigh = d.byte_at(0) as u32;
         d.byte_in();
@@ -679,6 +750,7 @@ impl<'a> MqDecoder<'a> {
             if self.byte_at(self.bp + 1) > 0x8F {
                 self.clow += 0xFF00;
                 self.ct = 8;
+                self.eof_byte_ins = self.eof_byte_ins.saturating_add(1);
             } else {
                 self.bp += 1;
                 self.clow += (self.byte_at(self.bp) as u32) << 9;
@@ -701,6 +773,13 @@ impl<'a> MqDecoder<'a> {
         self.decode_count += 1;
         if self.decode_count > self.decode_budget {
             return Err(err("MQ decoder exceeded operation budget"));
+        }
+        self.scalar_count += 1;
+        if self.scalar_count > self.scalar_budget {
+            return Err(err("MQ decoder exceeded scalar operation budget"));
+        }
+        if self.eof_byte_ins > MQ_MAX_EOF_BYTE_INS {
+            return Err(err("MQ decoder exceeded end-of-stream padding limit"));
         }
 
         let state = cx[idx];
@@ -1268,6 +1347,20 @@ macro_rules! decode_default_template_fast_loop {
 
             val_prev2 <<= BYTE_BITS;
             val_prev1 <<= BYTE_BITS;
+            if iterations + last_byte_bits <= $budget {
+                let prev2_mask = ($params).prev2_next_mask * 0xFF;
+                let prev1_mask = ($params).prev1_next_mask * 0xFF;
+                if context == 0
+                    && (val_prev2 & prev2_mask) == 0
+                    && ((val_prev1 >> ($params).prev1_shift) & prev1_mask) == 0
+                {
+                    let state = $cx[0];
+                    if (state & 1) == 0 && $mq.decode_mps_run(state, last_byte_bits as u32) {
+                        iterations += last_byte_bits;
+                        continue;
+                    }
+                }
+            }
             let mut byte = 0u8;
             for k in 0..last_byte_bits {
                 iterations += 1;
@@ -1357,6 +1450,30 @@ fn decode_generic_with_skip(
     let mut ltp = false;
     let mut iterations = 0usize;
 
+    // When every active AT pixel is causal and there is no SKIP map, any row
+    // preceded by at least `max_lookback_y` all-white rows has `ctx == 0`
+    // while the current row remains white, enabling O(1) 64-pixel MPS runs.
+    let active_at: &[(i8, i8)] = if let Some(ext_at) = &p.ext_at {
+        ext_at
+    } else if p.template == 0 {
+        &p.at[..4]
+    } else {
+        &p.at[..1]
+    };
+    let all_causal = active_at
+        .iter()
+        .all(|&(ax, ay)| ay < 0 || (ay == 0 && ax < 0));
+    let mut max_lookback_y: usize = if p.template == 3 { 1 } else { 2 };
+    if all_causal {
+        for &(_, ay) in active_at {
+            if ay < 0 {
+                max_lookback_y = max_lookback_y.max((-ay as i32) as usize);
+            }
+        }
+    }
+    let can_white_run = skip.is_none() && all_causal;
+    let mut white_row_streak: usize = usize::MAX;
+
     for y in 0..height {
         if p.tpgdon {
             // Typical prediction: SLTP toggles LTP; an LTP row repeats the
@@ -1368,11 +1485,28 @@ fn decode_generic_with_skip(
             ltp ^= mq.decode(cx, tpgd_cx)? == 1;
             if ltp {
                 bm.copy_row_above(y);
+                if white_row_streak > 0 {
+                    white_row_streak = white_row_streak.saturating_add(1);
+                }
                 continue;
             }
         }
-        for x in 0..width {
+        let mut row_all_zero = true;
+        let mut x = 0usize;
+        while x < width {
+            if can_white_run && row_all_zero && white_row_streak >= max_lookback_y {
+                let run = (width - x).min(64);
+                if iterations + run <= budget {
+                    let state = cx[0];
+                    if (state & 1) == 0 && mq.decode_mps_run(state, run as u32) {
+                        iterations += run;
+                        x += run;
+                        continue;
+                    }
+                }
+            }
             if skip.is_some_and(|s| s.get(x as i64, y as i64) != 0) {
+                x += 1;
                 continue;
             }
             iterations += 1;
@@ -1387,7 +1521,14 @@ fn decode_generic_with_skip(
             let pixel = mq.decode(cx, ctx)?;
             if pixel == 1 {
                 bm.set(x, y, 1);
+                row_all_zero = false;
             }
+            x += 1;
+        }
+        if row_all_zero {
+            white_row_streak = white_row_streak.saturating_add(1);
+        } else {
+            white_row_streak = 0;
         }
     }
     Ok(bm)
@@ -1467,6 +1608,29 @@ fn refine_context(
     ctx
 }
 
+/// Compute 64-bit typical-prediction uniformity masks for 64 consecutive
+/// pixels starting at `(rx, ry)` in `refr`: bit `63 - b` is 1 in
+/// `all_zero` (resp. `all_one`) iff the 3×3 neighborhood centered at
+/// `(rx + b, ry)` is all 0s (resp. all 1s).
+#[inline(always)]
+fn tpgr_word_masks(refr: &Bitmap, rx: i64, ry: i64) -> (u64, u64) {
+    let m1_c = refr.load_word_signed(rx, ry - 1);
+    let m1_l = (m1_c >> 1) | ((refr.get(rx - 1, ry - 1) as u64) << 63);
+    let m1_r = (m1_c << 1) | (refr.get(rx + 64, ry - 1) as u64);
+
+    let c_c = refr.load_word_signed(rx, ry);
+    let c_l = (c_c >> 1) | ((refr.get(rx - 1, ry) as u64) << 63);
+    let c_r = (c_c << 1) | (refr.get(rx + 64, ry) as u64);
+
+    let p1_c = refr.load_word_signed(rx, ry + 1);
+    let p1_l = (p1_c >> 1) | ((refr.get(rx - 1, ry + 1) as u64) << 63);
+    let p1_r = (p1_c << 1) | (refr.get(rx + 64, ry + 1) as u64);
+
+    let any_one = m1_l | m1_c | m1_r | c_l | c_c | c_r | p1_l | p1_c | p1_r;
+    let all_one = m1_l & m1_c & m1_r & c_l & c_c & c_r & p1_l & p1_c & p1_r;
+    (!any_one, all_one)
+}
+
 /// Decode a generic refinement region (T.88 6.3.5). The caller owns the
 /// template-sized context array and may retain it across dictionaries.
 fn decode_refinement(
@@ -1479,8 +1643,16 @@ fn decode_refinement(
     budget: usize,
 ) -> Result<Bitmap> {
     let mut bm = Bitmap::new(width, height, 0)?;
+    if width == 0 || height == 0 {
+        return Ok(bm);
+    }
+    let stride = bm.stride;
+    let use_word_mps = p.template == 1 || (p.template == 0 && p.at == [(-1, -1), (-1, -1)]);
+    let full_ctx: usize = if p.template == 0 { 0x1FFF } else { 0x03FF };
+    let sltp_cx = if p.template == 0 { 0x0020 } else { 0x0008 };
     let mut ltp = false;
     let mut iterations = 0usize;
+
     for y in 0..height as i64 {
         if p.tpgron {
             // SLTP reused context (T.88 6.3.5.6): the pseudo-pixel context for
@@ -1490,37 +1662,131 @@ fn decode_refinement(
             if iterations > budget {
                 return Err(err("refinement region MQ decode exceeded iteration budget"));
             }
-            let sltp_cx = if p.template == 0 { 0x0020 } else { 0x0008 };
             ltp ^= mq.decode(cx, sltp_cx)? == 1;
         }
-        for x in 0..width as i64 {
-            let rx = x - p.dx as i64;
-            let ry = y - p.dy as i64;
-            if ltp {
-                // Typical prediction: a uniform 3x3 reference neighbourhood
-                // makes the output pixel equal the reference pixel without
-                // coding it (T.88 6.3.5.6).
-                let mut sum = 0i32;
-                for ddy in -1..=1 {
-                    for ddx in -1..=1 {
-                        sum += refr.get(rx + ddx, ry + ddy) as i32;
-                    }
-                }
-                if sum == 0 {
-                    continue; // all-white neighbourhood → pixel stays 0
-                }
-                if sum == 9 {
-                    bm.set(x as usize, y as usize, 1);
+        let ry = y - p.dy as i64;
+        if ltp {
+            // If all three reference rows (ry-1..=ry+1) fall outside `refr`,
+            // every pixel in this row has an all-white 3x3 neighbourhood and
+            // predicts 0 without touching the MQ decoder.
+            if ry < -1 || ry > refr.height as i64 {
+                continue;
+            }
+            let mut x = 0usize;
+            while x < width {
+                let rx = x as i64 - p.dx as i64;
+                let (all_zero, all_one) = tpgr_word_masks(refr, rx, ry);
+                let chunk = (width - x).min(64);
+                let chunk_mask = if chunk == 64 {
+                    u64::MAX
+                } else {
+                    u64::MAX << (64 - chunk)
+                };
+                if (all_zero & chunk_mask) == chunk_mask {
+                    x += chunk;
                     continue;
                 }
+                if (all_one & chunk_mask) == chunk_mask && (x & 63) == 0 {
+                    bm.words[(y as usize) * stride + (x >> 6)] = chunk_mask;
+                    x += chunk;
+                    continue;
+                }
+                for b in 0..chunk {
+                    let bit = 1u64 << (63 - b);
+                    if (all_zero & bit) != 0 {
+                        continue;
+                    }
+                    let px = x + b;
+                    if (all_one & bit) != 0 {
+                        bm.set(px, y as usize, 1);
+                        continue;
+                    }
+                    iterations += 1;
+                    if iterations > budget {
+                        return Err(err("refinement region MQ decode exceeded iteration budget"));
+                    }
+                    let ctx = refine_context(
+                        p.template,
+                        &bm,
+                        refr,
+                        px as i64,
+                        y,
+                        rx + b as i64,
+                        ry,
+                        &p.at,
+                    );
+                    if mq.decode(cx, ctx)? == 1 {
+                        bm.set(px, y as usize, 1);
+                    }
+                }
+                x += chunk;
             }
-            iterations += 1;
-            if iterations > budget {
-                return Err(err("refinement region MQ decode exceeded iteration budget"));
+            continue;
+        }
+
+        let mut x = 0usize;
+        while x < width {
+            if use_word_mps && (x & 63) == 0 {
+                let chunk = (width - x).min(64);
+                if iterations + chunk <= budget {
+                    let xi = x as i64;
+                    let rx = xi - p.dx as i64;
+                    let chunk_mask = if chunk == 64 {
+                        u64::MAX
+                    } else {
+                        u64::MAX << (64 - chunk)
+                    };
+                    let prev_y_w = bm.load_word_signed(xi, y - 1);
+                    let prev_y_l = bm.get(xi - 1, y - 1);
+                    let prev_y_r = bm.get(xi + chunk as i64, y - 1);
+                    let cur_l = bm.get(xi - 1, y);
+                    let (ref_all_zero, ref_all_one) = tpgr_word_masks(refr, rx, ry);
+
+                    if prev_y_l == 0
+                        && (prev_y_w & chunk_mask) == 0
+                        && prev_y_r == 0
+                        && cur_l == 0
+                        && (ref_all_zero & chunk_mask) == chunk_mask
+                    {
+                        let state = cx[0];
+                        if (state & 1) == 0 && mq.decode_mps_run(state, chunk as u32) {
+                            iterations += chunk;
+                            x += chunk;
+                            continue;
+                        }
+                    } else if chunk == 64
+                        && prev_y_l == 1
+                        && prev_y_w == u64::MAX
+                        && prev_y_r == 1
+                        && cur_l == 1
+                        && ref_all_one == u64::MAX
+                    {
+                        let state = cx[full_ctx];
+                        if (state & 1) == 1 && mq.decode_mps_run(state, 64) {
+                            bm.words[(y as usize) * stride + (x >> 6)] = u64::MAX;
+                            iterations += 64;
+                            x += 64;
+                            continue;
+                        }
+                    }
+                }
             }
-            let ctx = refine_context(p.template, &bm, refr, x, y, rx, ry, &p.at);
-            if mq.decode(cx, ctx)? == 1 {
-                bm.set(x as usize, y as usize, 1);
+            let chunk_end = if use_word_mps {
+                ((x | 63) + 1).min(width)
+            } else {
+                width
+            };
+            while x < chunk_end {
+                iterations += 1;
+                if iterations > budget {
+                    return Err(err("refinement region MQ decode exceeded iteration budget"));
+                }
+                let rx = x as i64 - p.dx as i64;
+                let ctx = refine_context(p.template, &bm, refr, x as i64, y, rx, ry, &p.at);
+                if mq.decode(cx, ctx)? == 1 {
+                    bm.set(x, y as usize, 1);
+                }
+                x += 1;
             }
         }
     }
@@ -3047,7 +3313,7 @@ impl<'a> Decoder<'a> {
         } else {
             let n_at = if template == 0 { 4 } else { 1 };
             for slot in at.iter_mut().take(n_at) {
-                *slot = (r.i8()?, r.i8()?);
+                *slot = validate_at_pixel((r.i8()?, r.i8()?))?;
             }
             None
         };
@@ -3089,32 +3355,42 @@ impl<'a> Decoder<'a> {
 
         let mut at = [(0i8, 0i8); 2];
         if template == 0 {
-            at[0] = (r.i8()?, r.i8()?);
+            at[0] = validate_at_pixel((r.i8()?, r.i8()?))?;
             at[1] = (r.i8()?, r.i8()?);
         }
 
         // Locate the reference: a referred region segment, else the page.
         // Per T.88 7.4.7.5 and Table 38, standalone generic refinement region
         // segments share their referred region's origin and use zero offsets.
-        let refr: Bitmap =
+        let owned_refr: Option<Bitmap>;
+        let refr: &Bitmap =
             if let Some(num) = h.referred.iter().find(|n| self.regions.contains_key(n)) {
-                let (_rinfo, rbm) = &self.regions[num];
-                rbm.clone()
+                &self.regions[num].1
             } else {
                 let page = self
                     .page
                     .as_ref()
                     .ok_or_else(|| err("refinement region with no page reference"))?;
                 let mut refr = Bitmap::new(info.width, info.height, 0)?;
-                for y in 0..info.height {
-                    for x in 0..info.width {
-                        let v = page.get((info.x + x) as i64, (info.y + y) as i64);
-                        if v != 0 {
-                            refr.set(x, y, 1);
-                        }
+                if info.x < page.width && info.y < page.height {
+                    let copy_w = info.width.min(page.width - info.x);
+                    let copy_h = info.height.min(page.height - info.y);
+                    let ds = refr.stride;
+                    let ss = page.stride;
+                    for y in 0..copy_h {
+                        let py = info.y + y;
+                        combine_row_bits(
+                            &mut refr.words[y * ds..(y + 1) * ds],
+                            0,
+                            &page.words[py * ss..(py + 1) * ss],
+                            info.x,
+                            copy_w,
+                            4, // REPLACE
+                        );
                     }
                 }
-                refr
+                owned_refr = Some(refr);
+                owned_refr.as_ref().expect("just assigned Some")
             };
 
         let payload = r.rest();
@@ -3126,7 +3402,7 @@ impl<'a> Decoder<'a> {
             &mut cx,
             info.width,
             info.height,
-            &refr,
+            refr,
             &RefinementParams {
                 template,
                 tpgron,
@@ -3238,13 +3514,13 @@ impl<'a> Decoder<'a> {
         if !sd_huff {
             let n_at = if template == 0 { 4 } else { 1 };
             for slot in at.iter_mut().take(n_at) {
-                *slot = (r.i8()?, r.i8()?);
+                *slot = validate_at_pixel((r.i8()?, r.i8()?))?;
             }
         }
         // Refinement AT pixels (only when refinement is used and r_template 0).
         let mut r_at = [(0i8, 0i8); 2];
         if sd_refagg && r_template == 0 {
-            r_at[0] = (r.i8()?, r.i8()?);
+            r_at[0] = validate_at_pixel((r.i8()?, r.i8()?))?;
             r_at[1] = (r.i8()?, r.i8()?);
         }
 
@@ -3811,7 +4087,7 @@ impl<'a> Decoder<'a> {
 
         let mut r_at = [(0i8, 0i8); 2];
         if sb_refine && r_template == 0 {
-            r_at[0] = (r.i8()?, r.i8()?);
+            r_at[0] = validate_at_pixel((r.i8()?, r.i8()?))?;
             r_at[1] = (r.i8()?, r.i8()?);
         }
         let num_instances = r.u32()? as usize;
@@ -3915,6 +4191,10 @@ impl<'a> Decoder<'a> {
         let custom = self.referred_huff_tables(h);
         let mut br = BitReader::new(payload);
         let ids = HuffSymbolIds::Table(read_symbol_id_huff_table(&mut br, symbols.len())?);
+        let bits_left = br.data.len().saturating_mul(8).saturating_sub(br.pos);
+        if num_instances > bits_left.saturating_add(8) {
+            return Err(err("truncated Huffman text region"));
+        }
         let tables = HuffTextTables::select(ids, huff_flags, &custom)?;
         // T.88 6.4.11: refinement arithmetic contexts persist across all
         // refined instances in the same Huffman text region.
@@ -4670,8 +4950,7 @@ mod tests {
     }
 
     /// Encoder mirror of [`decode_refinement`]: encodes `bm` as a refinement of
-    /// `refr`. With TPGRON off (used by the tests) the loop matches the decoder
-    /// pixel-for-pixel.
+    /// `refr` using the scalar 3x3 TPGRON definition (T.88 6.3.5.6).
     fn encode_refinement(
         enc: &mut MqEncoder,
         cx: &mut [u8],
@@ -4679,11 +4958,43 @@ mod tests {
         refr: &Bitmap,
         p: &RefinementParams,
     ) {
-        assert!(!p.tpgron, "test encoder only covers TPGRON off");
+        let sltp_cx = if p.template == 0 { 0x0020 } else { 0x0008 };
+        let mut ltp = false;
         for y in 0..bm.height as i64 {
+            if p.tpgron {
+                let mut can_tpgr = true;
+                for x in 0..bm.width as i64 {
+                    let rx = x - p.dx as i64;
+                    let ry = y - p.dy as i64;
+                    let mut sum = 0i32;
+                    for ddy in -1..=1 {
+                        for ddx in -1..=1 {
+                            sum += refr.get(rx + ddx, ry + ddy) as i32;
+                        }
+                    }
+                    if (sum == 0 && bm.get(x, y) != 0) || (sum == 9 && bm.get(x, y) != 1) {
+                        can_tpgr = false;
+                        break;
+                    }
+                }
+                let sltp = u8::from(can_tpgr != ltp);
+                enc.encode(cx, sltp_cx, sltp);
+                ltp = can_tpgr;
+            }
             for x in 0..bm.width as i64 {
                 let rx = x - p.dx as i64;
                 let ry = y - p.dy as i64;
+                if ltp {
+                    let mut sum = 0i32;
+                    for ddy in -1..=1 {
+                        for ddx in -1..=1 {
+                            sum += refr.get(rx + ddx, ry + ddy) as i32;
+                        }
+                    }
+                    if sum == 0 || sum == 9 {
+                        continue;
+                    }
+                }
                 let ctx = refine_context(p.template, bm, refr, x, y, rx, ry, &p.at);
                 enc.encode(cx, ctx, bm.get(x, y));
             }
@@ -8442,6 +8753,198 @@ mod tests {
                     let mut got_c = dst.clone();
                     compose_bitmap(&mut got_c, &src, x0 as usize, 2, op);
                     assert_eq!(got_c, want, "compose_bitmap x0={x0} op={op}");
+                }
+            }
+        }
+    }
+
+    /// Regression test for GitHub Actions `fuzz (filters)` timeouts on tiny
+    /// adversarial JBIG2 payloads (run 52716056154 `timeout-fef0ded4...` and
+    /// historical Dec 22-26 slow units). All must finish well within <500ms
+    /// under `ParseLimits::default()`.
+    #[test]
+    fn fuzz_filters_jbig2_timeout_regressions_finish_fast() {
+        use std::time::{Duration, Instant};
+        use zpdf_core::{ParseLimits, PdfDict, PdfName, PdfObject};
+
+        // Exact 116-byte input from run 52716056154 (first 2 bytes [12, 0] were
+        // the old fuzz harness selector for JBIG2Decode with no DecodeParms).
+        const TIMEOUT_52716056154: &[u8] = &[
+            12, 0, 0, 0, 0, 0, 48, 0, 247, 0, 0, 0, 19, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 64, 58, 0, 0, 0, 0, 0, 0, 45, 0, 0, 0, 40, 0, 1, 0, 0, 1, 0, 0,
+            0, 1, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 1, 255, 255, 128, 67, 66, 0, 255, 255,
+            48, 113, 214, 70, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 45, 230, 230,
+            230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230, 230,
+            230, 4,
+        ];
+        // Dec 26 slow units (run 51934084699).
+        const SLOW_DEC26_1: &[u8] = &[
+            12, 0, 0, 0, 8, 0, 38, 0, 0, 2, 0, 0, 0, 0, 0, 1, 1, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0, 0,
+            1, 0, 0, 0, 0, 17, 1, 0, 0, 99, 0, 35, 8, 35, 0, 1, 220, 254, 220, 220, 220, 220, 220,
+            220, 220, 220, 220, 220, 0, 0, 0, 1, 186, 254, 0, 24, 60, 255, 64, 0, 0, 0, 2, 6, 32,
+            1, 0, 0, 184,
+        ];
+        const SLOW_DEC26_2: &[u8] = &[
+            12, 0, 0, 0, 0, 0, 48, 0, 1, 0, 0, 0, 19, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 1, 38, 33, 1, 0, 0, 0, 20, 0, 0, 0, 248, 253, 0, 0, 2, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 48, 248,
+        ];
+        const SLOW_DEC26_3: &[u8] = &[
+            12, 0, 0, 0, 0, 0, 1, 0, 48, 0, 0, 0, 19, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 1, 38, 0, 65, 72, 120, 1, 0, 0, 0, 20, 0, 0, 0, 8, 0, 0, 0, 2, 0,
+            0, 0, 249, 0, 0, 0, 1, 54, 2, 0, 0, 0, 0, 0, 0, 0, 248,
+        ];
+        // Dec 25 / Dec 24 / Dec 22 slow units (runs 51773356184, 51568125403, 51034825409).
+        const SLOW_DEC25_3: &[u8] = &[
+            12, 0, 0, 0, 8, 0, 38, 0, 0, 2, 0, 0, 0, 0, 0, 5, 0, 0, 1, 0, 1, 0, 9, 0, 0, 0, 0, 0,
+            0, 0, 92, 0, 8, 65, 0, 0, 0, 254, 220, 220, 220, 220, 220, 220, 220, 220, 220, 220,
+            220, 220, 220, 220, 220, 220, 220, 247, 220, 220, 220, 220, 220, 58, 1, 0, 0, 184,
+        ];
+        const SLOW_DEC24_3: &[u8] = &[
+            12, 0, 0, 0, 0, 0, 48, 0, 1, 0, 0, 0, 19, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 1, 38, 33, 1, 0, 0, 0, 20, 1, 0, 0, 213, 108, 0, 0, 2, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 53, 248,
+        ];
+        const SLOW_DEC22_1: &[u8] = &[
+            12, 0, 0, 0, 0, 0, 48, 0, 1, 0, 0, 0, 19, 0, 0, 0, 8, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 1, 38, 0, 76, 90, 87, 1, 0, 0, 0, 20, 0, 0, 0, 65, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 74, 19, 0, 0, 56, 106, 113, 30, 30, 30, 30, 1, 52, 248,
+        ];
+        const SLOW_DEC22_2: &[u8] = &[
+            12, 0, 0, 0, 0, 0, 48, 0, 1, 0, 0, 0, 19, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 1, 38, 0, 76, 90, 87, 1, 0, 0, 0, 20, 0, 0, 0, 8, 0, 0, 0, 2, 0,
+            0, 0, 1, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 49, 248,
+        ];
+
+        let mut dict = PdfDict::new();
+        dict.insert(
+            PdfName::new("Filter"),
+            PdfObject::Name(PdfName::new("JBIG2Decode")),
+        );
+        let limits = ParseLimits::default();
+
+        for (label, raw) in [
+            ("timeout-52716056154", TIMEOUT_52716056154),
+            ("slow-dec26-1", SLOW_DEC26_1),
+            ("slow-dec26-2", SLOW_DEC26_2),
+            ("slow-dec26-3", SLOW_DEC26_3),
+            ("slow-dec25-3", SLOW_DEC25_3),
+            ("slow-dec24-3", SLOW_DEC24_3),
+            ("slow-dec22-1", SLOW_DEC22_1),
+            ("slow-dec22-2", SLOW_DEC22_2),
+        ] {
+            let start = Instant::now();
+            let _ = crate::filters::decode_stream_with_limits(&raw[2..], &dict, &limits);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{label} took {elapsed:?} (limit 500ms)"
+            );
+        }
+
+        // Red-team adversarial variants that pass causal AT validation and use
+        // huge (~84M pixel) regions with tiny payloads:
+        // 1. Refinement region over a non-empty 256x327680 page with custom
+        //    causal AT1 (template 0, tpgron=0) and tiny payload + post-marker
+        //    padding.
+        let mut ref_custom_at = segment(0, 48, &[], 1, &page_info_payload(256, 327_680, 0));
+        let mut ref_body = region_info(256, 327_680, 0, 0, 0);
+        ref_body.push(0x00); // template 0, tpgron=0
+        ref_body.extend_from_slice(&[(-2i8) as u8, (-1i8) as u8, (-1i8) as u8, (-1i8) as u8]);
+        ref_body.extend_from_slice(&[0x55, 0xAA, 0xFF, 0xAC]);
+        ref_body.extend(std::iter::repeat_n(0x42u8, 8192)); // unreachable post-marker padding
+        ref_custom_at.extend_from_slice(&segment(1, 40, &[], 1, &ref_body));
+
+        // 2. Refinement region over a 256x327680 all-black page with tpgron=1.
+        let mut ref_tpgron_black = segment(0, 48, &[], 1, &page_info_payload(256, 327_680, 1));
+        let mut ref_body2 = region_info(256, 327_680, 0, 0, 0);
+        ref_body2.push(0x03); // template 1, tpgron=1
+        ref_body2.extend_from_slice(&[0x80, 0x43, 0x42, 0x00, 0xFF, 0xAC]);
+        ref_tpgron_black.extend_from_slice(&segment(1, 40, &[], 1, &ref_body2));
+
+        // 3. Generic region 63741x512 with valid causal non-default AT and
+        //    1-byte noisy MQ payload.
+        let mut gen_causal_custom = segment(0, 48, &[], 1, &page_info_payload(8, 2, 0));
+        let mut gen_body = region_info(63_741, 512, 0, 0, 0);
+        gen_body.push(0x00); // template 0, tpgdon=0, mmr=0
+        gen_body.extend_from_slice(&[
+            (-1i8) as u8,
+            (-1i8) as u8,
+            (-2i8) as u8,
+            (-1i8) as u8,
+            (-3i8) as u8,
+            (-1i8) as u8,
+            (-4i8) as u8,
+            (-1i8) as u8,
+        ]);
+        gen_body.push(0x00); // causes non-zero pixels so white-row fast path cannot run
+        gen_causal_custom.extend_from_slice(&segment(1, 38, &[], 1, &gen_body));
+
+        for (label, payload) in [
+            ("ref-custom-at-post-marker", ref_custom_at.as_slice()),
+            ("ref-tpgron-black", ref_tpgron_black.as_slice()),
+            ("gen-causal-custom-at", gen_causal_custom.as_slice()),
+        ] {
+            let start = Instant::now();
+            let _ = crate::filters::decode_stream_with_limits(payload, &dict, &limits);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{label} took {elapsed:?} (limit 500ms)"
+            );
+        }
+    }
+
+    #[test]
+    fn refinement_fast_path_matches_across_word_boundaries_offsets_and_tpgron() {
+        for width in [63usize, 64, 65, 127, 128, 129, 200] {
+            let height = 12usize;
+            let mut refr = Bitmap::new(width, height, 0).unwrap();
+            let mut target = Bitmap::new(width, height, 0).unwrap();
+            for y in 0..height {
+                for x in 0..width {
+                    let r = match y {
+                        0..=2 => false, // all-white 3x3 region
+                        3..=6 => true,  // all-black 3x3 region
+                        7 => (x % 2) == 0,
+                        8 => (60..=132).contains(&x),
+                        _ => (x % 19) < 4,
+                    };
+                    if r {
+                        refr.set(x, y, 1);
+                    }
+                    let t = if y == 8 && x == 64 { !r } else { r };
+                    if t {
+                        target.set(x, y, 1);
+                    }
+                }
+            }
+            for template in [0u8, 1] {
+                for tpgron in [false, true] {
+                    for (dx, dy) in [(0, 0), (1, -1), (-3, 2)] {
+                        let p = RefinementParams {
+                            template,
+                            tpgron,
+                            at: nominal_refine_at(),
+                            dx,
+                            dy,
+                        };
+                        let mut enc = MqEncoder::new();
+                        let mut cx = vec![0u8; 1 << gr_context_bits(template)];
+                        encode_refinement(&mut enc, &mut cx, &target, &refr, &p);
+                        let data = enc.finish();
+                        let mut dec = MqDecoder::new(&data, 1_000_000);
+                        let mut cx = vec![0u8; 1 << gr_context_bits(template)];
+                        let out = decode_refinement(
+                            &mut dec, &mut cx, width, height, &refr, &p, 1_000_000,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            out, target,
+                            "refinement mismatch width={width} template={template} tpgron={tpgron} d=({dx},{dy})"
+                        );
+                    }
                 }
             }
         }
