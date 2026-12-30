@@ -59,7 +59,7 @@ zpdf = { path = "crates/zpdf", version = "0.25.0", default-features = false }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-smallvec = "1"
+smallvec = "2"
 bitflags = "2"
 bytemuck = { version = "1", features = ["derive"] }
 winnow = "1.0"
