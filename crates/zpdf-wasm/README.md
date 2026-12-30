@@ -12,15 +12,15 @@ Pure Rust with zero C dependencies — no pdfium, no MuPDF, no `poppler` — mak
 
 ## Build
 
-Requires the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` matching the pinned `wasm-bindgen` dependency (`0.2.130`) in `crates/zpdf-wasm/Cargo.toml`:
+Requires the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` matching the pinned `wasm-bindgen` dependency (`0.2.131`) in `crates/zpdf-wasm/Cargo.toml`:
 
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.130 --locked
+cargo install wasm-bindgen-cli --version 0.2.131 --locked
 bash crates/zpdf-wasm/build-web.sh
 ```
 
-`crates/zpdf-wasm/Cargo.toml` pins `wasm-bindgen = "=0.2.130"`, matching the
+`crates/zpdf-wasm/Cargo.toml` pins `wasm-bindgen = "=0.2.131"`, matching the
 checked-in `www/pkg/build.json`. When bumping that pinned version, install the
 matching `wasm-bindgen-cli` release before rebuilding the bindings.
 

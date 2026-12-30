@@ -234,6 +234,12 @@
     `default-features = false` drop signing, encryption, parser, document,
     content, and JPEG2000 transitive dependencies.
 
+### Dependencies
+
+- Upgrade `quick-xml` (`0.42` → `0.43`, `zpdf-pptx-export`) and pin
+  `wasm-bindgen` (`=0.2.130` → `=0.2.131`, `zpdf-wasm`), rebuilding the shipped
+  browser WASM package and bindings. (#252, #254)
+
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
 Released 2026-12-20.
