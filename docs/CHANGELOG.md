@@ -106,6 +106,39 @@
     traversal so a bloated subtree under an earlier bookmark cannot exhaust the
     item budget before later top-level bookmarks are collected.
 
+### CI, fuzzing, benchmarks, and tooling
+
+- **Harden fuzz harness, perf gate, benchmark parity, baseline comparison, and
+  macOS differential harness (#243):**
+  - `fuzz/`: panic instead of silently breaking on no-progress or over-budget
+    livelocks in `lexer` and `content_tokenizer`; replace the `/JPXDecode`
+    no-op in `filters` with multi-stage `/Filter` chains, `/JBIG2Globals`,
+    varied CCITT `/Columns`, and tight `ParseLimits` via
+    `decode_stream_with_limits`; add seven new fuzz targets (`image` incl.
+    JPX, `interpret_page`, `cmap`, `font`, `function`, `signature`, `rewrite`);
+    extend `.github/workflows/fuzz.yml` path triggers, matrix, and lower
+    `-timeout` to `10`s.
+  - `zpdf-benches` (`perf_gate.rs`) & GitHub Actions: time parse + interpret +
+    render together, disable the 8s render cutoff (`.with_render_budget(None)`),
+    assert `!renderer.is_over_budget()` and `stats.diagnostics.is_complete()`,
+    run each fixture inside a `recv_timeout` worker thread, and add explicit
+    `timeout-minutes` to every job in `ci.yml`, `fuzz.yml`, `publish.yml`, and
+    `release.yml`.
+  - `zpdf` (`PageInterpretOptions::for_cpu_raster`), `zpdf-cli`, `zpdf-wasm`,
+    and `zpdf-benches`: share one CPU rasterization option helper and route
+    `zpdf-benches::pipeline` through `zpdf::interpret_page` so stage benchmarks
+    apply image downscaling, shared fonts, and `/UserUnit` identically to the
+    CLI.
+  - `zpdf-benches` (`baseline` CLI): honour `CARGO_TARGET_DIR`, reject invalid
+    `--threshold` values, detect stale estimates older than `--since` or the
+    newest bench binary mtime, record `dirty_tree` in baseline metadata, and
+    exit non-zero on missing baseline cases unless `--allow-missing` is passed.
+  - `tools/diff-hayro/run_corpus.py`: catch `subprocess.TimeoutExpired` in
+    `_darwin_rss_kib`, sample every 250 ms instead of 50 ms, and tolerate
+    transient failed RSS samples before failing with
+    `OSError("memory monitor unavailable: ...")` so slow `ps` on macOS never
+    masquerades as a renderer timeout.
+
 ## 0.25.0 — Bundled Standard-14 outlines, nearest-neighbour magnification, CFF/CFF2 subsetting, and shaped BiDi authoring
 
 Released 2026-12-20.

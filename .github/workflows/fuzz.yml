@@ -18,6 +18,12 @@ on:
       - "crates/zpdf-core/**"
       - "crates/zpdf-parser/**"
       - "crates/zpdf-content/**"
+      - "crates/zpdf-color/**"
+      - "crates/zpdf-font/**"
+      - "crates/zpdf-image/**"
+      - "crates/zpdf-document/**"
+      - "crates/zpdf-writer/**"
+      - "crates/zpdf/**"
       - ".github/workflows/fuzz.yml"
 
 concurrency:
@@ -34,10 +40,23 @@ jobs:
   fuzz:
     name: fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        target: [lexer, object_parser, filters, content_tokenizer, parse_pdf]
+        target:
+          - lexer
+          - object_parser
+          - filters
+          - content_tokenizer
+          - parse_pdf
+          - image
+          - interpret_page
+          - cmap
+          - font
+          - function
+          - signature
+          - rewrite
     steps:
       - uses: actions/checkout@v7
 
@@ -80,7 +99,7 @@ jobs:
             --target x86_64-unknown-linux-gnu \
             -- \
             -max_total_time="$SECS" \
-            -timeout=30 \
+            -timeout=10 \
             -rss_limit_mb=4096
 
       - name: Upload crash artifacts

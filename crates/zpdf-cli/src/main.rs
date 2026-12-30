@@ -1648,11 +1648,7 @@ fn cmd_render(args: &[String]) -> zpdf::Result<()> {
             None
         }
     };
-    let mut options = zpdf::PageInterpretOptions::default();
-    options.image_downscale = image_downscale;
-    options.clip_elision_scale = image_downscale;
-    options.shading_scale = image_downscale.or(Some(scale));
-    options.mask_upsample_scale = image_downscale.or(Some(scale));
+    let options = zpdf::PageInterpretOptions::for_cpu_raster(image_downscale, scale);
     let zpdf::InterpretedPage {
         stats: interpretation_stats,
         display_list,

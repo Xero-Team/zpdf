@@ -180,13 +180,17 @@ def _cached_hayro(directory: Path, slug: str, pdf: Path, identity: dict) -> Path
     return None
 
 
+_DARWIN_RSS_POLL_SECS = 0.25
+_DARWIN_RSS_MAX_FAILURES = 3
+
+
 def _darwin_rss_kib(pid: int, timeout: float) -> int:
     try:
         return int(subprocess.check_output(
             ["/bin/ps", "-p", str(pid), "-o", "rss="], timeout=timeout,
             stderr=subprocess.PIPE,
         ))
-    except (ValueError, subprocess.CalledProcessError) as exc:
+    except (ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise OSError(f"cannot read RSS for process {pid}") from exc
 
 
@@ -194,6 +198,7 @@ def _run_darwin(cmd: list[str], timeout_secs: float, mem_limit_mib: int) -> subp
     # Darwin rejects practical RLIMIT_AS values. Sample this single-process
     # renderer's resident memory while communicate() drains both output pipes.
     deadline = time.monotonic() + timeout_secs
+    consecutive_rss_failures = 0
     with subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
     ) as child:
@@ -203,7 +208,7 @@ def _run_darwin(cmd: list[str], timeout_secs: float, mem_limit_mib: int) -> subp
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(cmd, timeout_secs)
                 try:
-                    out, err = child.communicate(timeout=min(0.05, remaining))
+                    out, err = child.communicate(timeout=min(_DARWIN_RSS_POLL_SECS, remaining))
                     return subprocess.CompletedProcess(cmd, child.returncode, out, err)
                 except subprocess.TimeoutExpired:
                     remaining = deadline - time.monotonic()
@@ -211,10 +216,14 @@ def _run_darwin(cmd: list[str], timeout_secs: float, mem_limit_mib: int) -> subp
                         raise subprocess.TimeoutExpired(cmd, timeout_secs) from None
                 try:
                     rss = _darwin_rss_kib(child.pid, min(remaining, 2.0))
-                except OSError:
-                    if child.poll() is None:
-                        raise
-                    continue  # The child exited between communicate() and ps.
+                except OSError as exc:
+                    if child.poll() is not None:
+                        continue  # The child exited between communicate() and ps.
+                    consecutive_rss_failures += 1
+                    if consecutive_rss_failures >= _DARWIN_RSS_MAX_FAILURES:
+                        raise OSError(f"memory monitor unavailable: {exc}") from exc
+                    continue
+                consecutive_rss_failures = 0
                 if rss > mem_limit_mib * 1024:
                     raise OSError(f"RSS exceeded {mem_limit_mib} MiB")
         finally:

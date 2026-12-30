@@ -20,6 +20,7 @@
 //! When a counter here changes, the question is not "how do I update the
 //! constant" but "did I intend to change what this page draws?".
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use zpdf::RenderBackend;
@@ -45,93 +46,159 @@ const EXPECTED: &[(&str, u64, u64, u64, u64, u64, u64)] = &[
     ("text_type3", 3, 3, 0, 0, 0, 0),
 ];
 
-/// Generous: ~100x the real cost of these tiny fixtures. Catches a hang, not a
-/// regression.
+/// Per-fixture wall-clock ceiling covering parse + interpret + CPU render.
+/// Tight in release (the fixtures are tiny); relaxed in debug because CI's
+/// `cargo test --workspace` builds unoptimized.
+#[cfg(not(debug_assertions))]
+const WALL_CAP: Duration = Duration::from_secs(2);
+#[cfg(debug_assertions)]
 const WALL_CAP: Duration = Duration::from_secs(10);
+
+/// Hard timeout for whole-test hang protection so a real hang fails promptly
+/// instead of burning the CI job timeout.
+const TEST_HANG_TIMEOUT: Duration = Duration::from_secs(60);
 
 const DPI: f32 = 150.0;
 
+fn run_with_timeout<T: Send + 'static>(
+    label: &str,
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let out = f();
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(val) => {
+            let _ = handle.join();
+            val
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{label}: timed out after {timeout:?} (possible hang)");
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+            Ok(()) => panic!("{label}: worker exited without returning a result"),
+            Err(payload) => std::panic::resume_unwind(payload),
+        },
+    }
+}
+
 #[test]
 fn synthetic_corpus_composition_is_stable() {
-    let pages = synthetic_corpus();
-    assert_eq!(
-        pages.len(),
-        EXPECTED.len(),
-        "synthetic corpus size changed — update EXPECTED (was it intended?)"
-    );
+    run_with_timeout(
+        "synthetic_corpus_composition_is_stable",
+        TEST_HANG_TIMEOUT,
+        || {
+            let pages = synthetic_corpus();
+            assert_eq!(
+                pages.len(),
+                EXPECTED.len(),
+                "synthetic corpus size changed — update EXPECTED (was it intended?)"
+            );
 
-    let mut mismatches: Vec<String> = Vec::new();
-    for page_ref in &pages {
-        let setup = zpdf_benches::load_page(&page_ref.path, page_ref.page, DPI)
-            .unwrap_or_else(|e| panic!("{}: {e}", page_ref.path.display()));
-        let comp = Composition::of(&setup.dl, setup.scale);
+            let mut mismatches: Vec<String> = Vec::new();
+            for page_ref in &pages {
+                let parsed = zpdf_benches::parse(&page_ref.path, page_ref.page, DPI)
+                    .unwrap_or_else(|e| panic!("{}: {e}", page_ref.path.display()));
+                let (setup, stats) = zpdf_benches::interpret_with_stats(&parsed)
+                    .unwrap_or_else(|e| panic!("{}: {e}", page_ref.path.display()));
+                assert!(
+                    stats.diagnostics.is_complete(),
+                    "{}: interpretation was incomplete: {:?}",
+                    page_ref.label,
+                    stats.diagnostics
+                );
+                let comp = Composition::of(&setup.dl, setup.scale);
 
-        let Some((_, cmds, fills, strokes, glyphs, images, clips)) =
-            EXPECTED.iter().find(|(name, ..)| *name == page_ref.label)
-        else {
-            mismatches.push(format!(
-                "{}: fixture not in EXPECTED (add it) — {}",
-                page_ref.label,
-                comp.summary()
-            ));
-            continue;
-        };
-        let actual = (
-            comp.commands,
-            comp.fills,
-            comp.strokes,
-            comp.glyphs,
-            comp.images,
-            comp.clips,
-        );
-        let expected = (*cmds, *fills, *strokes, *glyphs, *images, *clips);
-        if actual != expected {
-            mismatches.push(format!(
-                "{}: expected {expected:?} (cmds, fills, strokes, glyphs, images, clips), got {actual:?}\n    {}",
-                page_ref.label,
-                comp.summary()
-            ));
-        }
-    }
+                let Some((_, cmds, fills, strokes, glyphs, images, clips)) =
+                    EXPECTED.iter().find(|(name, ..)| *name == page_ref.label)
+                else {
+                    mismatches.push(format!(
+                        "{}: fixture not in EXPECTED (add it) — {}",
+                        page_ref.label,
+                        comp.summary()
+                    ));
+                    continue;
+                };
+                let actual = (
+                    comp.commands,
+                    comp.fills,
+                    comp.strokes,
+                    comp.glyphs,
+                    comp.images,
+                    comp.clips,
+                );
+                let expected = (*cmds, *fills, *strokes, *glyphs, *images, *clips);
+                if actual != expected {
+                    mismatches.push(format!(
+                        "{}: expected {expected:?} (cmds, fills, strokes, glyphs, images, clips), got {actual:?}\n    {}",
+                        page_ref.label,
+                        comp.summary()
+                    ));
+                }
+            }
 
-    assert!(
-        mismatches.is_empty(),
-        "synthetic corpus composition changed:\n  {}",
-        mismatches.join("\n  ")
+            assert!(
+                mismatches.is_empty(),
+                "synthetic corpus composition changed:\n  {}",
+                mismatches.join("\n  ")
+            );
+        },
     );
 }
 
-/// Rendering must complete, and complete promptly. The point is a hang or a
-/// pathological blow-up, not a performance threshold.
+/// Parsing, interpretation, and rendering must all complete without hitting
+/// budgets or dropping work, and must finish promptly. Running each fixture in
+/// a timed worker thread ensures a real hang fails immediately instead of
+/// hanging the CI runner.
 #[test]
 fn synthetic_corpus_renders_within_a_loose_budget() {
     for page_ref in synthetic_corpus() {
-        let setup = zpdf_benches::load_page(&page_ref.path, page_ref.page, DPI)
-            .unwrap_or_else(|e| panic!("{}: {e}", page_ref.path.display()));
-        let started = Instant::now();
-        let mut renderer = zpdf::cpu::CpuRenderer::new()
-            .with_fonts(&setup.font_cache)
-            .with_images(&setup.image_cache);
-        let rendered = renderer
-            .render_display_list(&setup.dl, setup.scale)
-            .unwrap_or_else(|e| panic!("{}: render failed: {e}", page_ref.path.display()));
-        let elapsed = started.elapsed();
+        let label = page_ref.label.clone();
+        run_with_timeout(&label, WALL_CAP + Duration::from_secs(2), move || {
+            let started = Instant::now();
+            let parsed = zpdf_benches::parse(&page_ref.path, page_ref.page, DPI)
+                .unwrap_or_else(|e| panic!("{}: {e}", page_ref.path.display()));
+            let (setup, stats) = zpdf_benches::interpret_with_stats(&parsed)
+                .unwrap_or_else(|e| panic!("{}: {e}", page_ref.path.display()));
+            assert!(
+                stats.diagnostics.is_complete(),
+                "{}: interpretation was incomplete: {:?}",
+                page_ref.label,
+                stats.diagnostics
+            );
+            let mut renderer = zpdf::cpu::CpuRenderer::new()
+                .with_render_budget(None)
+                .with_fonts(&setup.font_cache)
+                .with_images(&setup.image_cache);
+            let rendered = renderer
+                .render_display_list(&setup.dl, setup.scale)
+                .unwrap_or_else(|e| panic!("{}: render failed: {e}", page_ref.path.display()));
+            let elapsed = started.elapsed();
 
-        assert!(
-            rendered.width > 0 && rendered.height > 0,
-            "{}: empty raster",
-            page_ref.label
-        );
-        assert!(
-            rendered.data.len() == (rendered.width as usize) * (rendered.height as usize) * 4,
-            "{}: raster buffer is not tight RGBA8",
-            page_ref.label
-        );
-        assert!(
-            elapsed < WALL_CAP,
-            "{}: {elapsed:?} exceeds the {WALL_CAP:?} ceiling",
-            page_ref.label
-        );
+            assert!(
+                !renderer.is_over_budget(),
+                "{}: render exceeded budget and returned a partial raster",
+                page_ref.label
+            );
+            assert!(
+                rendered.width > 0 && rendered.height > 0,
+                "{}: empty raster",
+                page_ref.label
+            );
+            assert!(
+                rendered.data.len() == (rendered.width as usize) * (rendered.height as usize) * 4,
+                "{}: raster buffer is not tight RGBA8",
+                page_ref.label
+            );
+            assert!(
+                elapsed < WALL_CAP,
+                "{}: {elapsed:?} exceeds the {WALL_CAP:?} ceiling",
+                page_ref.label
+            );
+        });
     }
 }
 
@@ -140,28 +207,53 @@ fn synthetic_corpus_renders_within_a_loose_budget() {
 /// pages (clip stacks, blend groups, mask caches) would show up here.
 #[test]
 fn synthetic_corpus_is_stable_across_two_renders() {
-    let mut renderer = zpdf::cpu::CpuRenderer::new();
-    for page_ref in synthetic_corpus() {
-        let setup = zpdf_benches::load_page(&page_ref.path, page_ref.page, DPI)
-            .unwrap_or_else(|e| panic!("{}: {e}", page_ref.path.display()));
-        let mut r = zpdf::cpu::CpuRenderer::new()
-            .with_fonts(&setup.font_cache)
-            .with_images(&setup.image_cache);
-        let first = r
-            .render_display_list(&setup.dl, setup.scale)
-            .expect("first render");
-        let second = r
-            .render_display_list(&setup.dl, setup.scale)
-            .expect("second render");
-        assert_eq!(
-            first.data, second.data,
-            "{}: two renders of the same page differ",
-            page_ref.label
-        );
-        // Keep the outer renderer in play so the test also covers a renderer that
-        // was never used for this page.
-        renderer.render_display_list(&setup.dl, setup.scale).ok();
-    }
+    run_with_timeout(
+        "synthetic_corpus_is_stable_across_two_renders",
+        TEST_HANG_TIMEOUT,
+        || {
+            let mut renderer = zpdf::cpu::CpuRenderer::new().with_render_budget(None);
+            for page_ref in synthetic_corpus() {
+                let parsed = zpdf_benches::parse(&page_ref.path, page_ref.page, DPI)
+                    .unwrap_or_else(|e| panic!("{}: {e}", page_ref.path.display()));
+                let (setup, stats) = zpdf_benches::interpret_with_stats(&parsed)
+                    .unwrap_or_else(|e| panic!("{}: {e}", page_ref.path.display()));
+                assert!(
+                    stats.diagnostics.is_complete(),
+                    "{}: interpretation was incomplete: {:?}",
+                    page_ref.label,
+                    stats.diagnostics
+                );
+                let mut r = zpdf::cpu::CpuRenderer::new()
+                    .with_render_budget(None)
+                    .with_fonts(&setup.font_cache)
+                    .with_images(&setup.image_cache);
+                let first = r
+                    .render_display_list(&setup.dl, setup.scale)
+                    .expect("first render");
+                assert!(
+                    !r.is_over_budget(),
+                    "{}: first render over budget",
+                    page_ref.label
+                );
+                let second = r
+                    .render_display_list(&setup.dl, setup.scale)
+                    .expect("second render");
+                assert!(
+                    !r.is_over_budget(),
+                    "{}: second render over budget",
+                    page_ref.label
+                );
+                assert_eq!(
+                    first.data, second.data,
+                    "{}: two renders of the same page differ",
+                    page_ref.label
+                );
+                // Keep the outer renderer in play so the test also covers a renderer that
+                // was never used for this page.
+                renderer.render_display_list(&setup.dl, setup.scale).ok();
+            }
+        },
+    );
 }
 
 fn assemble_pdf(objs: &[Vec<u8>]) -> Vec<u8> {

@@ -10,14 +10,16 @@ use zpdf_content::tokenizer::ContentTokenizer;
 fuzz_target!(|data: &[u8]| {
     let mut tok = ContentTokenizer::new(data);
 
-    // The tokenizer returns None at end-of-stream. Bound the loop as a hang
-    // backstop: an inline-image scan consumes many bytes per token, so allow a
-    // generous multiple of the input length.
+    // The tokenizer returns None at end-of-stream. Panic if the token budget is
+    // exhausted so a tokenizer livelock fails the fuzz target instead of hiding.
     let mut budget = data.len().saturating_mul(4) + 16;
     while tok.next_token().is_some() {
         budget = match budget.checked_sub(1) {
             Some(b) => b,
-            None => break,
+            None => panic!(
+                "content tokenizer exceeded token budget for input len {}",
+                data.len()
+            ),
         };
     }
 });

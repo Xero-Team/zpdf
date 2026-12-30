@@ -6,11 +6,18 @@
 # Usage (nightly required — libFuzzer needs `-Z` flags):
 #   cargo +nightly fuzz list
 #   cargo +nightly fuzz build
-#   cargo +nightly fuzz run lexer          -- -max_total_time=60
-#   cargo +nightly fuzz run object_parser  -- -max_total_time=60
-#   cargo +nightly fuzz run filters        -- -max_total_time=60
+#   cargo +nightly fuzz run lexer             -- -max_total_time=60
+#   cargo +nightly fuzz run object_parser     -- -max_total_time=60
+#   cargo +nightly fuzz run filters           -- -max_total_time=60
 #   cargo +nightly fuzz run content_tokenizer -- -max_total_time=60
-#   cargo +nightly fuzz run parse_pdf      -- -max_total_time=60
+#   cargo +nightly fuzz run parse_pdf         -- -max_total_time=60
+#   cargo +nightly fuzz run image             -- -max_total_time=60
+#   cargo +nightly fuzz run interpret_page    -- -max_total_time=60
+#   cargo +nightly fuzz run cmap              -- -max_total_time=60
+#   cargo +nightly fuzz run font              -- -max_total_time=60
+#   cargo +nightly fuzz run function          -- -max_total_time=60
+#   cargo +nightly fuzz run signature         -- -max_total_time=60
+#   cargo +nightly fuzz run rewrite           -- -max_total_time=60
 #
 # On platforms without a working AddressSanitizer (e.g. some Windows setups),
 # add `-s none` to disable the sanitizer: `cargo +nightly fuzz run -s none lexer`.
@@ -29,6 +36,12 @@ libfuzzer-sys = "0.4"
 zpdf-core = { path = "../crates/zpdf-core" }
 zpdf-parser = { path = "../crates/zpdf-parser" }
 zpdf-content = { path = "../crates/zpdf-content" }
+zpdf-color = { path = "../crates/zpdf-color" }
+zpdf-font = { path = "../crates/zpdf-font" }
+zpdf-image = { path = "../crates/zpdf-image" }
+zpdf-document = { path = "../crates/zpdf-document" }
+zpdf-writer = { path = "../crates/zpdf-writer" }
+zpdf = { path = "../crates/zpdf", default-features = false }
 
 # Detach from the parent workspace: this makes `fuzz/` its own workspace root.
 [workspace]
@@ -71,6 +84,55 @@ bench = false
 [[bin]]
 name = "parse_pdf"
 path = "fuzz_targets/parse_pdf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image"
+path = "fuzz_targets/image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "interpret_page"
+path = "fuzz_targets/interpret_page.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cmap"
+path = "fuzz_targets/cmap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "font"
+path = "fuzz_targets/font.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "function"
+path = "fuzz_targets/function.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signature"
+path = "fuzz_targets/signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rewrite"
+path = "fuzz_targets/rewrite.rs"
 test = false
 doc = false
 bench = false
