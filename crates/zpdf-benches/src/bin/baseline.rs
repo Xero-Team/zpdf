@@ -40,19 +40,45 @@ const SCHEMA: u32 = 1;
 
 const DEFAULT_THRESHOLD_PCT: f64 = 5.0;
 
-/// Known bench binary prefixes produced under `<target>/release/deps/`.
-const BENCH_BINARY_PREFIXES: &[&str] = &[
-    "stages-",
-    "backend-",
-    "batch-",
-    "fonts-",
-    "font_fallback-",
-    "font_gpu-",
-    "longform-",
-    "tiling_pattern-",
-    "shading_dpi-",
-    "jpx_decode-",
-    "jbig2_generic-",
+/// Known `zpdf-benches` bench target names (matching `[[bench]]` in
+/// `Cargo.toml`). Compiled binaries appear under
+/// `<target>/release/deps/<target>-<hash>[.exe]`.
+const BENCH_TARGETS: &[&str] = &[
+    "stages",
+    "backend",
+    "batch",
+    "fonts",
+    "font_fallback",
+    "font_gpu",
+    "longform",
+    "tiling_pattern",
+    "shading_dpi",
+    "jpx_decode",
+    "jbig2_generic",
+];
+
+/// Mapping from Criterion top-level group prefix (after Criterion's `/` -> `_`
+/// sanitisation) to the owning `[[bench]]` target name in `Cargo.toml`.
+///
+/// A case's top-level directory matches a prefix when it equals the prefix or
+/// starts with `<prefix>_`.
+const GROUP_TO_BENCH_TARGET: &[(&str, &str)] = &[
+    ("stages", "stages"),
+    ("backend", "backend"),
+    ("batch", "batch"),
+    ("fonts", "fonts"),
+    ("font_cmaps", "fonts"),
+    ("font_coverage", "fonts"),
+    ("font_provider", "fonts"),
+    ("font_fallback", "font_fallback"),
+    ("font_packs", "font_fallback"),
+    ("font_writer_fallback", "font_fallback"),
+    ("font_gpu", "font_gpu"),
+    ("longform", "longform"),
+    ("tiling_pattern", "tiling_pattern"),
+    ("shading_dpi", "shading_dpi"),
+    ("jpx_decode", "jpx_decode"),
+    ("jbig2_generic", "jbig2_generic"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -319,13 +345,34 @@ fn git_dirty_tree(root: &Path) -> Option<bool> {
     Some(!output.stdout.is_empty())
 }
 
-/// Find the newest modification time among compiled `zpdf-benches` binaries in
-/// `<target>/release/deps/`. Estimates written earlier than a rebuilt bench
-/// binary are stale.
-fn newest_bench_binary_mtime(target_dir: &Path) -> Option<SystemTime> {
+/// Map a Criterion case id (relative to `<target>/criterion/`, e.g.
+/// `stages_interpret/test8-text@96` or `font_cmaps_lookup_...`) to its owning
+/// `[[bench]]` target name, or `None` if the group is not recognised.
+fn bench_target_for_case(case_id: &str) -> Option<&'static str> {
+    let group = case_id.split('/').next().unwrap_or(case_id);
+    for &(prefix, target) in GROUP_TO_BENCH_TARGET {
+        if group == prefix
+            || group
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('_'))
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
+/// Find the newest modification time per compiled `zpdf-benches` target in
+/// `<target>/release/deps/`. Estimates written earlier than their own rebuilt
+/// bench binary are stale, while sequential single-bench runs (e.g.
+/// `cargo bench --bench stages && cargo bench --bench backend`) do not
+/// invalidate each other.
+fn bench_binary_mtimes(target_dir: &Path) -> BTreeMap<&'static str, SystemTime> {
+    let mut mtimes: BTreeMap<&'static str, SystemTime> = BTreeMap::new();
     let deps_dir = target_dir.join("release/deps");
-    let rd = std::fs::read_dir(&deps_dir).ok()?;
-    let mut newest: Option<SystemTime> = None;
+    let Ok(rd) = std::fs::read_dir(&deps_dir) else {
+        return mtimes;
+    };
     for entry in rd.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
@@ -337,38 +384,64 @@ fn newest_bench_binary_mtime(target_dir: &Path) -> Option<SystemTime> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !BENCH_BINARY_PREFIXES.iter().any(|p| name.starts_with(p)) {
-            continue;
-        }
         let ext = path.extension().and_then(|e| e.to_str());
         if ext.is_some() && ext != Some("exe") {
             continue;
         }
+        let Some(&target) = BENCH_TARGETS.iter().find(|&&t| {
+            name.strip_prefix(t)
+                .is_some_and(|rest| rest.starts_with('-'))
+        }) else {
+            continue;
+        };
         if let Ok(mtime) = meta.modified() {
-            newest = Some(match newest {
-                Some(prev) => prev.max(mtime),
-                None => mtime,
-            });
+            mtimes
+                .entry(target)
+                .and_modify(|prev| *prev = (*prev).max(mtime))
+                .or_insert(mtime);
         }
     }
-    newest
+    mtimes
 }
 
-fn effective_cutoff(target_dir: &Path, since_unix: Option<u64>) -> Option<SystemTime> {
-    let since = since_unix.map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
-    let bench = newest_bench_binary_mtime(target_dir);
-    match (since, bench) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
+#[derive(Debug, Clone, Default)]
+struct FreshnessCutoffs {
+    since: Option<SystemTime>,
+    per_target: BTreeMap<&'static str, SystemTime>,
+    fallback_newest: Option<SystemTime>,
+}
+
+impl FreshnessCutoffs {
+    fn from_target_dir(target_dir: &Path, since_unix: Option<u64>) -> Self {
+        let since = since_unix.map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
+        let per_target = bench_binary_mtimes(target_dir);
+        let fallback_newest = per_target.values().copied().max();
+        Self {
+            since,
+            per_target,
+            fallback_newest,
+        }
+    }
+
+    /// Effective minimum mtime for `case_id`:
+    /// - For a known bench target, `max(--since, owning_bench_binary_mtime)`.
+    /// - For an unrecognised group, fall back to `max(--since, newest_bench_binary_mtime)`
+    ///   so future unmapped benches still get staleness protection.
+    fn cutoff_for(&self, case_id: &str) -> Option<SystemTime> {
+        let bench_mtime = match bench_target_for_case(case_id) {
+            Some(target) => self.per_target.get(target).copied(),
+            None => self.fallback_newest,
+        };
+        match (self.since, bench_mtime) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
 /// Collect every `*/new/estimates.json` under criterion's output directory,
-/// skipping estimates whose mtime precedes `min_mtime`.
-fn collect_cases(
-    target_dir: &Path,
-    min_mtime: Option<SystemTime>,
-) -> Result<CollectedCases, String> {
+/// skipping estimates whose mtime precedes their effective freshness cutoff.
+fn collect_cases(target_dir: &Path, cutoffs: &FreshnessCutoffs) -> Result<CollectedCases, String> {
     let dir = target_dir.join("criterion");
     if !dir.is_dir() {
         return Err(format!(
@@ -378,7 +451,8 @@ fn collect_cases(
         ));
     }
     let mut out = CollectedCases::default();
-    walk_estimates(&dir, &dir, min_mtime, &mut out)?;
+    walk_estimates(&dir, &dir, cutoffs, &mut out)?;
+    out.stale.sort();
     if out.fresh.is_empty() && !out.stale.is_empty() {
         return Err(format!(
             "all {} criterion result(s) under {} are stale (older than cutoff) — re-run the benches",
@@ -398,7 +472,7 @@ fn collect_cases(
 fn walk_estimates(
     dir: &Path,
     base: &Path,
-    min_mtime: Option<SystemTime>,
+    cutoffs: &FreshnessCutoffs,
     out: &mut CollectedCases,
 ) -> Result<(), String> {
     let rd = std::fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
@@ -406,7 +480,7 @@ fn walk_estimates(
         let item = item.map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
         let path = item.path();
         if path.is_dir() {
-            walk_estimates(&path, base, min_mtime, out)?;
+            walk_estimates(&path, base, cutoffs, out)?;
             continue;
         }
         if path.file_name().and_then(|n| n.to_str()) != Some("estimates.json") {
@@ -434,7 +508,7 @@ fn walk_estimates(
         // surprised by the leading underscore form.
         let id = rel.to_string_lossy().replace('\\', "/");
 
-        if let Some(cutoff) = min_mtime {
+        if let Some(cutoff) = cutoffs.cutoff_for(&id) {
             let mtime = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .map_err(|e| format!("stat {}: {e}", path.display()))?;
@@ -464,8 +538,8 @@ fn walk_estimates(
 }
 
 fn record(root: &Path, target_dir: &Path, since_unix: Option<u64>) -> Result<(), String> {
-    let cutoff = effective_cutoff(target_dir, since_unix);
-    let collected = collect_cases(target_dir, cutoff)?;
+    let cutoffs = FreshnessCutoffs::from_target_dir(target_dir, since_unix);
+    let collected = collect_cases(target_dir, &cutoffs)?;
     if !collected.stale.is_empty() {
         return Err(format!(
             "refusing to record baseline: {} stale criterion result(s) are older than cutoff (first: {}) — re-run benches or remove stale results",
@@ -550,8 +624,8 @@ fn compare(
         ));
     }
 
-    let cutoff = effective_cutoff(target_dir, since_unix);
-    let collected = collect_cases(target_dir, cutoff)?;
+    let cutoffs = FreshnessCutoffs::from_target_dir(target_dir, since_unix);
+    let collected = collect_cases(target_dir, &cutoffs)?;
     let current = collected.fresh;
     let mut baseline_cases: BTreeMap<String, f64> = BTreeMap::new();
     if let Some(map) = doc["cases"].as_object() {
@@ -962,6 +1036,159 @@ mod tests {
             "dirty_tree field must be recorded in baseline environment"
         );
         assert!(doc["cases"].get("stages_parse/case1").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_bench_binary(target_dir: &Path, filename: &str, mtime: SystemTime) {
+        let bench_bin = target_dir.join("release/deps").join(filename);
+        std::fs::create_dir_all(bench_bin.parent().unwrap()).expect("create deps dir");
+        std::fs::write(&bench_bin, b"binary").expect("write bench binary");
+        std::fs::File::options()
+            .write(true)
+            .open(&bench_bin)
+            .expect("open bench binary")
+            .set_modified(mtime)
+            .expect("set bench binary mtime");
+    }
+
+    #[test]
+    fn bench_target_for_case_maps_all_known_groups_and_rejects_unknown() {
+        for &(_, target) in GROUP_TO_BENCH_TARGET {
+            assert!(
+                BENCH_TARGETS.contains(&target),
+                "mapped target {target:?} missing from BENCH_TARGETS"
+            );
+        }
+
+        let expected = [
+            ("stages_parse/test1-text@96", Some("stages")),
+            ("stages_total/test1-text@150", Some("stages")),
+            ("backend_cpu_fresh/test1-text", Some("backend")),
+            ("backend_gpu_submit_only/test1-text", Some("backend")),
+            ("batch_sequential/10_pages", Some("batch")),
+            ("batch_parallel/4", Some("batch")),
+            ("fonts_load/truetype", Some("fonts")),
+            ("fonts_pipeline/extract/latin", Some("fonts")),
+            ("font_cmaps_lookup_identity", Some("fonts")),
+            ("font_coverage_resolve/cold_hit", Some("fonts")),
+            ("font_provider_registration/cold", Some("fonts")),
+            (
+                "font_fallback_pipeline/document_cold",
+                Some("font_fallback"),
+            ),
+            ("font_packs_decode/zlib_cold", Some("font_fallback")),
+            ("font_writer_fallback/mixed_64", Some("font_fallback")),
+            ("font_gpu_render_readback/latin", Some("font_gpu")),
+            ("tiling_pattern_30k_tiles/interpret", Some("tiling_pattern")),
+            ("shading_dpi/thumbnail_18dpi_dpi_aware", Some("shading_dpi")),
+            ("jpx_decode_72dpi/full_resolution", Some("jpx_decode")),
+            ("jbig2_generic/sparse_2550x3300_t0", Some("jbig2_generic")),
+            ("unknown_bench_group/case1", None),
+        ];
+        for (case_id, target) in expected {
+            assert_eq!(
+                bench_target_for_case(case_id),
+                target,
+                "case_id={case_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_bench_binary_freshness_allows_sequential_single_bench_runs() {
+        let root = temp_workspace("per-bench-freshness");
+        let target_dir = root.join("target");
+        let t_stages_bin = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t_stages_est = t_stages_bin + Duration::from_secs(10);
+        // `backend` is compiled and run *after* `stages` finished.
+        let t_backend_bin = t_stages_bin + Duration::from_secs(100);
+        let t_backend_est = t_backend_bin + Duration::from_secs(10);
+
+        write_bench_binary(&target_dir, "stages-deadbeef", t_stages_bin);
+        write_estimate(
+            &target_dir,
+            "stages_parse/case1",
+            10_000_000.0,
+            t_stages_est,
+        );
+        write_bench_binary(&target_dir, "backend-cafebabe", t_backend_bin);
+        write_estimate(
+            &target_dir,
+            "backend_cpu_fresh/case1",
+            20_000_000.0,
+            t_backend_est,
+        );
+        write_baseline(
+            &root,
+            &[
+                ("stages_parse/case1", 10_000_000.0),
+                ("backend_cpu_fresh/case1", 20_000_000.0),
+            ],
+        );
+
+        // Both estimates are fresh relative to their own bench binaries.
+        compare(&root, &target_dir, 5.0, None, false)
+            .expect("sequential runs should both be fresh");
+        record(&root, &target_dir, None).expect("record should accept sequential fresh runs");
+
+        // An estimate older than its *own* bench binary is still rejected as stale,
+        // while the other bench's fresh estimate remains fresh.
+        write_estimate(
+            &target_dir,
+            "stages_parse/case1",
+            10_000_000.0,
+            t_stages_bin - Duration::from_secs(5),
+        );
+        let cutoffs = FreshnessCutoffs::from_target_dir(&target_dir, None);
+        let collected = collect_cases(&target_dir, &cutoffs).expect("backend case still fresh");
+        assert_eq!(collected.stale, vec!["stages_parse/case1".to_string()]);
+        assert!(collected.fresh.contains_key("backend_cpu_fresh/case1"));
+        assert!(!collected.fresh.contains_key("stages_parse/case1"));
+
+        let rec_err = record(&root, &target_dir, None).unwrap_err();
+        assert!(rec_err.contains("stale"), "unexpected error: {rec_err}");
+        let cmp_err = compare(&root, &target_dir, 5.0, None, false).unwrap_err();
+        assert!(
+            cmp_err.contains("not measured"),
+            "stale baseline case should be omitted and fail compare: {cmp_err}"
+        );
+
+        // Restore fresh `stages` estimate and verify --since still applies on top
+        // of per-bench binary mtimes.
+        write_estimate(
+            &target_dir,
+            "stages_parse/case1",
+            10_000_000.0,
+            t_stages_est,
+        );
+        let since_after_stages = 1_700_000_050;
+        let since_err = record(&root, &target_dir, Some(since_after_stages)).unwrap_err();
+        assert!(
+            since_err.contains("stale") && since_err.contains("stages_parse/case1"),
+            "unexpected --since error: {since_err}"
+        );
+
+        // Unmapped group falls back to the newest bench binary mtime (`backend`).
+        write_estimate(
+            &target_dir,
+            "custom_experiment/case1",
+            5_000_000.0,
+            t_stages_bin + Duration::from_secs(50),
+        );
+        let cutoffs = FreshnessCutoffs::from_target_dir(&target_dir, None);
+        let collected = collect_cases(&target_dir, &cutoffs).expect("known cases fresh");
+        assert_eq!(collected.stale, vec!["custom_experiment/case1".to_string()]);
+
+        write_estimate(
+            &target_dir,
+            "custom_experiment/case1",
+            5_000_000.0,
+            t_backend_est,
+        );
+        let collected = collect_cases(&target_dir, &cutoffs).expect("all cases fresh");
+        assert!(collected.stale.is_empty());
+        assert!(collected.fresh.contains_key("custom_experiment/case1"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
