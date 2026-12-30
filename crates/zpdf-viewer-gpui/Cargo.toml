@@ -13,6 +13,7 @@ zpdf-document.workspace = true
 zpdf-writer.workspace = true
 tracing.workspace = true
 image.workspace = true
+sha2.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 

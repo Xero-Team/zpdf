@@ -774,6 +774,9 @@ impl IncrementalWriter {
     /// Delete an annotation from a page's `/Annots` array. The annotation object
     /// itself remains in the file (orphaned), but will no longer be rendered.
     ///
+    /// Returns [`zpdf_core::Error::ObjectNotFound`] if the page has no `/Annots`
+    /// array or `annot_id` is not present in it.
+    ///
     /// # Arguments
     /// * `page_index` - 0-based page index
     /// * `annot_id` - Object ID of the annotation to remove
@@ -797,22 +800,26 @@ impl IncrementalWriter {
 
         // Get the existing /Annots array
         let annots = match page_dict.get("Annots") {
-            Some(PdfObject::Ref(r)) => match self.resolve_current(*r) {
-                Ok(obj) => obj.as_array().ok().map(|a| a.to_vec()).unwrap_or_default(),
-                Err(_) => Vec::new(),
+            None | Some(PdfObject::Null) => {
+                return Err(zpdf_core::Error::ObjectNotFound(annot_id));
+            }
+            Some(PdfObject::Ref(r)) => match self.resolve_current(*r)? {
+                PdfObject::Null => return Err(zpdf_core::Error::ObjectNotFound(annot_id)),
+                obj => obj.as_array()?.to_vec(),
             },
-            Some(PdfObject::Array(arr)) => arr.to_vec(),
-            _ => return Ok(()), // No annotations to delete
+            Some(obj) => obj.as_array()?.to_vec(),
         };
 
         // Filter out the annotation to delete
+        let original_len = annots.len();
         let filtered: Vec<PdfObject> = annots
             .into_iter()
-            .filter(|obj| match obj {
-                PdfObject::Ref(r) => *r != annot_id,
-                _ => true,
-            })
+            .filter(|obj| !matches!(obj, PdfObject::Ref(r) if *r == annot_id))
             .collect();
+
+        if filtered.len() == original_len {
+            return Err(zpdf_core::Error::ObjectNotFound(annot_id));
+        }
 
         page_dict.insert(PdfName::new("Annots"), PdfObject::Array(filtered));
         self.overwrite_object(page_id, PdfObject::Dict(page_dict));
@@ -1124,6 +1131,12 @@ mod tests {
         // Delete annotation 4 0 R from page 0
         writer.delete_annotation(0, ObjectId(4, 0)).unwrap();
 
+        // Deleting the same annotation a second time reports not found
+        assert!(matches!(
+            writer.delete_annotation(0, ObjectId(4, 0)),
+            Err(zpdf_core::Error::ObjectNotFound(ObjectId(4, 0)))
+        ));
+
         // Write to output
         let mut output = Cursor::new(Vec::new());
         writer.write(&mut output).unwrap();
@@ -1135,6 +1148,39 @@ mod tests {
         // Page should have no annotations (or empty array)
         let annots = page.annots.len();
         assert_eq!(annots, 0, "Annotation should be deleted");
+    }
+
+    #[test]
+    fn test_delete_annotation_missing_id_returns_error() {
+        let pdf = create_test_pdf_with_annotation();
+        let mut writer = IncrementalWriter::new(pdf).unwrap();
+
+        let missing = ObjectId(99, 0);
+        assert!(matches!(
+            writer.delete_annotation(0, missing),
+            Err(zpdf_core::Error::ObjectNotFound(id)) if id == missing
+        ));
+
+        // Existing annotation must remain intact after failed delete
+        let mut output = Cursor::new(Vec::new());
+        writer.write(&mut output).unwrap();
+        let doc = PdfDocument::open(output.into_inner()).unwrap();
+        let page = doc.page(0).unwrap();
+        assert_eq!(page.annots, vec![ObjectId(4, 0)]);
+    }
+
+    #[test]
+    fn test_delete_annotation_without_annots_returns_error() {
+        let mut builder = DocumentBuilder::new();
+        builder.add_page(612.0, 792.0);
+        let pdf = builder.build().unwrap();
+        let mut writer = IncrementalWriter::new(pdf).unwrap();
+
+        let missing = ObjectId(4, 0);
+        assert!(matches!(
+            writer.delete_annotation(0, missing),
+            Err(zpdf_core::Error::ObjectNotFound(id)) if id == missing
+        ));
     }
 
     #[test]

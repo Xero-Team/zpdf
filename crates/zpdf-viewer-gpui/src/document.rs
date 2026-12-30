@@ -1,16 +1,34 @@
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
+use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 use thiserror::Error;
 use zpdf::gpu::{GpuContext, WgpuRenderError, WgpuRenderer};
 use zpdf::{InterpretedPage, PdfDocument, RenderBackend};
+use zpdf_writer::IncrementalWriter;
+
+use crate::save_temp::{CommitError, SaveTemp};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSnapshot {
+    len: u64,
+    sha256: [u8; 32],
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
 
 pub struct LoadedDocument {
     pub summary: DocumentSummary,
     pdf: PdfDocument,
+    bytes: Arc<[u8]>,
+    snapshot: FileSnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -84,12 +102,85 @@ pub enum DocumentError {
     BuildPageImage { path: PathBuf, page: usize },
 }
 
+#[derive(Debug, Error)]
+pub enum SaveError {
+    #[error("File changed on disk; reload before saving")]
+    FileChangedOnDisk,
+    #[error("failed to read {path}: {source}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to prepare PDF update: {0}")]
+    Pdf(#[from] zpdf::Error),
+    #[error("failed to write {path}: {source}")]
+    WriteFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+#[cfg(unix)]
+fn open_regular_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // O_NONBLOCK avoids hanging if the path was replaced by a FIFO.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_regular_file(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn read_file_with_snapshot(path: &Path) -> io::Result<(Arc<[u8]>, FileSnapshot)> {
+    let mut file = open_regular_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    let sha256 = sha256_bytes(&data);
+    let snapshot = FileSnapshot {
+        len: data.len() as u64,
+        sha256,
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        },
+    };
+    Ok((Arc::from(data), snapshot))
+}
+
 pub fn load_document(path: PathBuf) -> Result<LoadedDocument, DocumentError> {
-    let data = std::fs::read(&path).map_err(|source| DocumentError::ReadFile {
-        path: path.clone(),
-        source,
-    })?;
-    let pdf = PdfDocument::open(data).map_err(|source| DocumentError::OpenPdf {
+    let (bytes, snapshot) =
+        read_file_with_snapshot(&path).map_err(|source| DocumentError::ReadFile {
+            path: path.clone(),
+            source,
+        })?;
+    let pdf = PdfDocument::open(Arc::clone(&bytes)).map_err(|source| DocumentError::OpenPdf {
         path: path.clone(),
         source,
     })?;
@@ -124,12 +215,128 @@ pub fn load_document(path: PathBuf) -> Result<LoadedDocument, DocumentError> {
             pages,
         },
         pdf,
+        bytes,
+        snapshot,
     })
 }
 
 impl LoadedDocument {
     pub fn document(&self) -> &PdfDocument {
         &self.pdf
+    }
+
+    pub fn shared_bytes(&self) -> Arc<[u8]> {
+        Arc::clone(&self.bytes)
+    }
+
+    pub fn content_sha256(&self) -> [u8; 32] {
+        self.snapshot.sha256
+    }
+
+    /// Re-reads the destination file on disk and confirms its identity, length,
+    /// and SHA-256 digest still match the version loaded in memory.
+    pub fn verify_unchanged_on_disk(&self) -> Result<(), SaveError> {
+        let mut file = match open_regular_file(&self.summary.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(SaveError::FileChangedOnDisk);
+            }
+            Err(source) => {
+                return Err(SaveError::ReadFile {
+                    path: self.summary.path.clone(),
+                    source,
+                });
+            }
+        };
+
+        let metadata = file.metadata().map_err(|source| SaveError::ReadFile {
+            path: self.summary.path.clone(),
+            source,
+        })?;
+        if !metadata.is_file() {
+            return Err(SaveError::FileChangedOnDisk);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.dev() != self.snapshot.dev || metadata.ino() != self.snapshot.ino {
+                return Err(SaveError::FileChangedOnDisk);
+            }
+        }
+
+        if metadata.len() != self.snapshot.len {
+            return Err(SaveError::FileChangedOnDisk);
+        }
+
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 8192];
+        let mut total_read = 0u64;
+        loop {
+            let n = file.read(&mut buf).map_err(|source| SaveError::ReadFile {
+                path: self.summary.path.clone(),
+                source,
+            })?;
+            if n == 0 {
+                break;
+            }
+            total_read = total_read.saturating_add(n as u64);
+            if total_read > self.snapshot.len {
+                return Err(SaveError::FileChangedOnDisk);
+            }
+            hasher.update(&buf[..n]);
+        }
+
+        let digest: [u8; 32] = hasher.finalize().into();
+        if total_read != self.snapshot.len || digest != self.snapshot.sha256 {
+            return Err(SaveError::FileChangedOnDisk);
+        }
+
+        Ok(())
+    }
+
+    /// Builds an incremental update from the loaded bytes in memory (never from
+    /// arbitrary changed bytes on disk) and commits it atomically only if the
+    /// destination file still matches the loaded snapshot immediately before
+    /// replacing it.
+    pub fn save_incremental_update(
+        &self,
+        apply: impl FnOnce(&mut IncrementalWriter) -> zpdf::Result<()>,
+    ) -> Result<(), SaveError> {
+        self.verify_unchanged_on_disk()?;
+
+        let mut writer = IncrementalWriter::from_shared(self.shared_bytes())?;
+        apply(&mut writer)?;
+
+        let mut temp_file =
+            SaveTemp::new(&self.summary.path).map_err(|source| SaveError::WriteFile {
+                path: self.summary.path.clone(),
+                source,
+            })?;
+        writer
+            .write(temp_file.file_mut())
+            .map_err(|source| SaveError::WriteFile {
+                path: self.summary.path.clone(),
+                source,
+            })?;
+        temp_file
+            .file_mut()
+            .sync_all()
+            .map_err(|source| SaveError::WriteFile {
+                path: self.summary.path.clone(),
+                source,
+            })?;
+        temp_file
+            .commit_if(|| self.verify_unchanged_on_disk())
+            .map_err(|err| match err {
+                CommitError::Check(save_err) => save_err,
+                CommitError::Io(source) => SaveError::WriteFile {
+                    path: self.summary.path.clone(),
+                    source,
+                },
+            })?;
+
+        Ok(())
     }
 
     // Shared by preview rendering and headless tests. Reject known partial
@@ -341,5 +548,119 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "zpdf-doc-{label}-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn minimal_pdf(width: f64, height: f64) -> Vec<u8> {
+        let mut builder = DocumentBuilder::new();
+        builder.add_page(width, height);
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn save_incremental_update_rejects_file_modified_before_save() {
+        let dir = TempDir::new("conflict-before");
+        let path = dir.0.join("sample.pdf");
+        let version_a = minimal_pdf(200.0, 200.0);
+        let version_b = minimal_pdf(400.0, 300.0);
+        std::fs::write(&path, &version_a).unwrap();
+
+        let doc = load_document(path.clone()).unwrap();
+        std::fs::write(&path, &version_b).unwrap();
+
+        let err = doc
+            .save_incremental_update(|writer| {
+                writer.add_annotation(
+                    0,
+                    &AnnotationSpec::Square {
+                        rect: Rect::new(10.0, 10.0, 50.0, 50.0),
+                        color: (1.0, 0.0, 0.0),
+                        interior: None,
+                        width: 1.0,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, SaveError::FileChangedOnDisk));
+        assert_eq!(std::fs::read(&path).unwrap(), version_b);
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn save_incremental_update_rejects_file_modified_before_commit() {
+        let dir = TempDir::new("conflict-pre-commit");
+        let path = dir.0.join("sample.pdf");
+        let version_a = minimal_pdf(200.0, 200.0);
+        let version_b = minimal_pdf(500.0, 400.0);
+        std::fs::write(&path, &version_a).unwrap();
+
+        let doc = load_document(path.clone()).unwrap();
+        let path_for_race = path.clone();
+        let bytes_for_race = version_b.clone();
+
+        let err = doc
+            .save_incremental_update(|writer| {
+                writer.add_annotation(
+                    0,
+                    &AnnotationSpec::Square {
+                        rect: Rect::new(10.0, 10.0, 50.0, 50.0),
+                        color: (0.0, 0.5, 1.0),
+                        interior: None,
+                        width: 1.0,
+                    },
+                )?;
+                // Simulate another process rewriting the file after writer prep
+                // and before SaveTemp::commit_if renames the temp file.
+                std::fs::write(&path_for_race, &bytes_for_race).unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+
+        assert!(matches!(err, SaveError::FileChangedOnDisk));
+        assert_eq!(std::fs::read(&path).unwrap(), version_b);
+        assert_eq!(
+            std::fs::read_dir(&dir.0).unwrap().count(),
+            1,
+            "temporary save file should be cleaned up on conflict"
+        );
+    }
+
+    #[test]
+    fn save_incremental_update_rejects_deleted_file() {
+        let dir = TempDir::new("conflict-deleted");
+        let path = dir.0.join("sample.pdf");
+        std::fs::write(&path, minimal_pdf(200.0, 200.0)).unwrap();
+
+        let doc = load_document(path.clone()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let err = doc.save_incremental_update(|_| Ok(())).unwrap_err();
+        assert!(matches!(err, SaveError::FileChangedOnDisk));
+        assert!(!path.exists());
     }
 }

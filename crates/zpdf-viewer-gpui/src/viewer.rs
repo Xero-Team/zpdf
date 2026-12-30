@@ -1,9 +1,13 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    div, img, prelude::*, px, rgb, App, Context, FocusHandle, Focusable, FontWeight,
+    canvas, div, img, point, prelude::*, px, rgb, App, Context, FocusHandle, Focusable, FontWeight,
     InteractiveElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, Window,
+    Path, PathBuilder, Pixels, Point, Rgba, StatefulInteractiveElement, Styled, StyledImage,
+    Window,
 };
 use zpdf::gpu::GpuContext;
 use zpdf::{ObjectId, PdfObject, Rect};
@@ -15,8 +19,9 @@ use crate::actions::{
     DeleteSelected, FirstPage, FitWidth, LastPage, NextPage, PreviousPage, SaveAnnotation,
     SaveEdits, ToggleInkMode, ToggleSelectMode, ZoomIn, ZoomOut,
 };
-use crate::document::{load_document, DocumentError, LoadedDocument, PagePreview, PageSummary};
-use crate::save_temp::SaveTemp;
+use crate::document::{
+    load_document, DocumentError, LoadedDocument, PagePreview, PageSummary, SaveError,
+};
 
 const PREVIEW_DPI: f32 = 144.0;
 const MIN_ZOOM: f32 = 0.35;
@@ -25,8 +30,328 @@ const ZOOM_STEP: f32 = 1.2;
 const SIDEBAR_WIDTH: f32 = 264.0;
 const PAGE_VIEWPORT_CHROME: f32 = 220.0;
 const MAX_INK_POINTS_PER_STROKE: usize = 100_000;
+const MAX_INK_POINTS_PER_PAGE: usize = 200_000;
+const INK_STROKE_CHUNK_POINTS: usize = 512;
 const MAX_PREVIEW_CACHE_BYTES: u64 = 384 * 1024 * 1024;
 type ButtonPalette = (u32, u32, u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InkCanvasTransform {
+    zoom_bits: u32,
+    origin_x_bits: u32,
+    origin_y_bits: u32,
+    stroke_width_bits: u32,
+}
+
+impl InkCanvasTransform {
+    fn canonical_bits(value: f32) -> u32 {
+        if value == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            value.to_bits()
+        }
+    }
+
+    fn new(zoom: f32, origin: Point<Pixels>, stroke_width: f32) -> Self {
+        Self {
+            zoom_bits: Self::canonical_bits(zoom),
+            origin_x_bits: Self::canonical_bits(f32::from(origin.x)),
+            origin_y_bits: Self::canonical_bits(f32::from(origin.y)),
+            stroke_width_bits: Self::canonical_bits(stroke_width),
+        }
+    }
+
+    fn zoom(self) -> f32 {
+        f32::from_bits(self.zoom_bits)
+    }
+
+    fn origin_x(self) -> f32 {
+        f32::from_bits(self.origin_x_bits)
+    }
+
+    fn origin_y(self) -> f32 {
+        f32::from_bits(self.origin_y_bits)
+    }
+
+    fn stroke_width(self) -> f32 {
+        f32::from_bits(self.stroke_width_bits)
+    }
+
+    fn to_window_point(self, unzoomed: (f32, f32)) -> Point<Pixels> {
+        let zoom = self.zoom();
+        point(
+            px(self.origin_x() + unzoomed.0 * zoom),
+            px(self.origin_y() + unzoomed.1 * zoom),
+        )
+    }
+}
+
+fn build_stroke_chunk_path(
+    points: &[(f32, f32)],
+    transform: InkCanvasTransform,
+) -> Option<Path<Pixels>> {
+    match points {
+        [] => None,
+        [only] => {
+            let center = transform.to_window_point(*only);
+            let half = px((transform.stroke_width() * 0.5).max(2.0));
+            let mut builder = PathBuilder::fill();
+            builder.move_to(point(center.x - half, center.y - half));
+            builder.line_to(point(center.x + half, center.y - half));
+            builder.line_to(point(center.x + half, center.y + half));
+            builder.line_to(point(center.x - half, center.y + half));
+            builder.close();
+            builder.build().ok()
+        }
+        [first, rest @ ..] => {
+            let mut builder = PathBuilder::stroke(px(transform.stroke_width()));
+            builder.move_to(transform.to_window_point(*first));
+            for &pt in rest {
+                builder.line_to(transform.to_window_point(pt));
+            }
+            builder.build().ok()
+        }
+    }
+}
+
+fn build_stroke_paths(points: &[(f32, f32)], transform: InkCanvasTransform) -> Vec<Path<Pixels>> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    if points.len() == 1 {
+        return build_stroke_chunk_path(points, transform)
+            .into_iter()
+            .collect();
+    }
+
+    let step = INK_STROKE_CHUNK_POINTS - 1;
+    let mut paths = Vec::new();
+    let mut start = 0;
+    while start + 1 < points.len() {
+        let end = (start + INK_STROKE_CHUNK_POINTS).min(points.len());
+        if let Some(path) = build_stroke_chunk_path(&points[start..end], transform) {
+            paths.push(path);
+        }
+        if end == points.len() {
+            break;
+        }
+        start += step;
+    }
+    paths
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InkPointResult {
+    Added,
+    Ignored,
+    StrokeLimitReached,
+    PageLimitReached,
+}
+
+struct InkPaintBatch {
+    finished: Vec<Arc<[Path<Pixels>]>>,
+    active_chunks: Vec<Arc<Path<Pixels>>>,
+    active_tail: Option<Path<Pixels>>,
+}
+
+struct InkOverlayState {
+    finished_strokes: Vec<Vec<(f32, f32)>>,
+    current_stroke: Vec<(f32, f32)>,
+    completed_points: usize,
+    is_drawing: bool,
+    page_origin: Point<Pixels>,
+    max_points_per_stroke: usize,
+    max_points_per_page: usize,
+    revision: u64,
+    active_revision: u64,
+    cached_revision: u64,
+    cached_transform: Option<InkCanvasTransform>,
+    cached_finished_paths: Vec<Arc<[Path<Pixels>]>>,
+    cached_active_revision: u64,
+    cached_active_chunks: Vec<Arc<Path<Pixels>>>,
+    cached_active_len: usize,
+    cached_active_tail: Option<Path<Pixels>>,
+    finished_stroke_builds: usize,
+}
+
+impl InkOverlayState {
+    fn new() -> Self {
+        Self::with_limits(MAX_INK_POINTS_PER_STROKE, MAX_INK_POINTS_PER_PAGE)
+    }
+
+    fn with_limits(max_points_per_stroke: usize, max_points_per_page: usize) -> Self {
+        Self {
+            finished_strokes: Vec::new(),
+            current_stroke: Vec::new(),
+            completed_points: 0,
+            is_drawing: false,
+            page_origin: point(px(0.0), px(0.0)),
+            max_points_per_stroke,
+            max_points_per_page,
+            revision: 0,
+            active_revision: 0,
+            cached_revision: 0,
+            cached_transform: None,
+            cached_finished_paths: Vec::new(),
+            cached_active_revision: 0,
+            cached_active_chunks: Vec::new(),
+            cached_active_len: 0,
+            cached_active_tail: None,
+            finished_stroke_builds: 0,
+        }
+    }
+
+    fn total_points(&self) -> usize {
+        self.completed_points + self.current_stroke.len()
+    }
+
+    fn finished_stroke_count(&self) -> usize {
+        self.finished_strokes.len()
+    }
+
+    fn page_origin(&self) -> Point<Pixels> {
+        self.page_origin
+    }
+
+    fn set_page_origin(&mut self, origin: Point<Pixels>) {
+        self.page_origin = origin;
+    }
+
+    fn begin_stroke(&mut self, unzoomed_point: (f32, f32)) -> bool {
+        self.current_stroke.clear();
+        self.active_revision = self.active_revision.wrapping_add(1);
+        if self.completed_points >= self.max_points_per_page || self.max_points_per_stroke == 0 {
+            self.is_drawing = false;
+            return false;
+        }
+        self.is_drawing = true;
+        self.current_stroke.push(unzoomed_point);
+        true
+    }
+
+    fn push_point(&mut self, unzoomed_point: (f32, f32), zoom: f32) -> InkPointResult {
+        if !self.is_drawing {
+            return InkPointResult::Ignored;
+        }
+        if self.current_stroke.len() >= self.max_points_per_stroke {
+            return InkPointResult::StrokeLimitReached;
+        }
+        if self.total_points() >= self.max_points_per_page {
+            return InkPointResult::PageLimitReached;
+        }
+        if self.current_stroke.last().is_some_and(|last| {
+            let dx = (last.0 - unzoomed_point.0) * zoom;
+            let dy = (last.1 - unzoomed_point.1) * zoom;
+            dx * dx + dy * dy < 0.25
+        }) {
+            return InkPointResult::Ignored;
+        }
+        self.current_stroke.push(unzoomed_point);
+        InkPointResult::Added
+    }
+
+    fn finish_stroke(&mut self) -> bool {
+        if !self.is_drawing {
+            return false;
+        }
+        self.is_drawing = false;
+        self.active_revision = self.active_revision.wrapping_add(1);
+        if !self.current_stroke.is_empty() {
+            let stroke = std::mem::take(&mut self.current_stroke);
+            self.completed_points += stroke.len();
+            self.finished_strokes.push(stroke);
+            return true;
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        self.finished_strokes.clear();
+        self.current_stroke.clear();
+        self.completed_points = 0;
+        self.is_drawing = false;
+        self.revision = self.revision.wrapping_add(1);
+        self.active_revision = self.active_revision.wrapping_add(1);
+        self.cached_transform = None;
+        self.cached_finished_paths.clear();
+        self.cached_active_chunks.clear();
+        self.cached_active_len = 0;
+        self.cached_active_tail = None;
+    }
+
+    fn prepare_paint_paths(&mut self, transform: InkCanvasTransform) -> InkPaintBatch {
+        if self.cached_revision != self.revision || self.cached_transform != Some(transform) {
+            self.cached_finished_paths.clear();
+            self.cached_active_chunks.clear();
+            self.cached_active_tail = None;
+            self.cached_active_len = 0;
+            self.cached_revision = self.revision;
+            self.cached_transform = Some(transform);
+            self.cached_active_revision = self.active_revision;
+        }
+
+        if self.cached_finished_paths.len() > self.finished_strokes.len() {
+            self.cached_finished_paths.clear();
+        }
+        while self.cached_finished_paths.len() < self.finished_strokes.len() {
+            let idx = self.cached_finished_paths.len();
+            let paths = build_stroke_paths(&self.finished_strokes[idx], transform);
+            self.cached_finished_paths.push(Arc::from(paths));
+            self.finished_stroke_builds += 1;
+        }
+
+        if self.cached_active_revision != self.active_revision
+            || self.current_stroke.len() < self.cached_active_len
+        {
+            self.cached_active_chunks.clear();
+            self.cached_active_tail = None;
+            self.cached_active_len = 0;
+            self.cached_active_revision = self.active_revision;
+        }
+
+        if self.current_stroke.is_empty() {
+            self.cached_active_chunks.clear();
+            self.cached_active_tail = None;
+            self.cached_active_len = 0;
+        } else {
+            let step = INK_STROKE_CHUNK_POINTS - 1;
+            let num_full_chunks = if self.current_stroke.len() >= INK_STROKE_CHUNK_POINTS {
+                (self.current_stroke.len() - 1) / step
+            } else {
+                0
+            };
+
+            while self.cached_active_chunks.len() < num_full_chunks {
+                let chunk_idx = self.cached_active_chunks.len();
+                let start = chunk_idx * step;
+                let end = start + INK_STROKE_CHUNK_POINTS;
+                if let Some(path) =
+                    build_stroke_chunk_path(&self.current_stroke[start..end], transform)
+                {
+                    self.cached_active_chunks.push(Arc::new(path));
+                }
+            }
+
+            if self.cached_active_len != self.current_stroke.len() {
+                let tail_start = num_full_chunks * step;
+                let tail = &self.current_stroke[tail_start..];
+                self.cached_active_tail =
+                    if tail.len() >= 2 || (num_full_chunks == 0 && tail.len() == 1) {
+                        build_stroke_chunk_path(tail, transform)
+                    } else {
+                        None
+                    };
+                self.cached_active_len = self.current_stroke.len();
+            }
+        }
+
+        InkPaintBatch {
+            finished: self.cached_finished_paths.clone(),
+            active_chunks: self.cached_active_chunks.clone(),
+            active_tail: self.cached_active_tail.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AnnotationMode {
@@ -123,11 +448,9 @@ pub struct Viewer {
 
     // Ink annotation state
     annotation_mode: AnnotationMode,
-    current_stroke: Vec<(f32, f32)>,
-    ink_strokes: Vec<Vec<(f32, f32)>>,
+    ink: Rc<RefCell<InkOverlayState>>,
     ink_color: (f64, f64, f64),
     ink_width: f64,
-    is_drawing: bool,
 
     // Selection mode state
     page_annotations: Vec<EditableAnnotation>,
@@ -138,6 +461,60 @@ pub struct Viewer {
     // Current rendered image bounds (for coordinate conversion)
     current_image_width: f32,
     current_image_height: f32,
+}
+
+fn apply_edit_buffer(writer: &mut IncrementalWriter, edit_buffer: &EditBuffer) -> zpdf::Result<()> {
+    for op in edit_buffer.operations.values() {
+        match op {
+            EditOperation::Move {
+                object_id,
+                new_rect,
+                ..
+            } => writer.update_annotation_rect(*object_id, *new_rect)?,
+            EditOperation::Delete {
+                object_id,
+                page_index,
+            } => writer.delete_annotation(*page_index, *object_id)?,
+        }
+    }
+    Ok(())
+}
+
+fn commit_buffered_edits(
+    document: &LoadedDocument,
+    edit_buffer: &mut EditBuffer,
+) -> Result<usize, SaveError> {
+    document.save_incremental_update(|writer| apply_edit_buffer(writer, edit_buffer))?;
+    let num_edits = edit_buffer.operations.len();
+    edit_buffer.clear();
+    Ok(num_edits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reload_document_state(
+    document: &mut LoadedDocument,
+    current_page: &mut usize,
+    page_cache: &mut HashMap<usize, PagePreview>,
+    selected_annotation: &mut Option<ObjectId>,
+    drag_state: &mut Option<DragState>,
+    page_annotations: &mut Vec<EditableAnnotation>,
+    edit_buffer: &mut EditBuffer,
+    ink: &Rc<RefCell<InkOverlayState>>,
+) -> Result<bool, DocumentError> {
+    let path = document.summary.path.clone();
+    let reloaded = load_document(path)?;
+    let content_changed = reloaded.content_sha256() != document.content_sha256();
+    *document = reloaded;
+    *current_page = (*current_page).min(document.summary.page_count.saturating_sub(1));
+    page_cache.clear();
+    *selected_annotation = None;
+    *drag_state = None;
+    page_annotations.clear();
+    if content_changed {
+        edit_buffer.clear();
+        ink.borrow_mut().clear();
+    }
+    Ok(content_changed)
 }
 
 impl Viewer {
@@ -152,11 +529,9 @@ impl Viewer {
             gpu_context: None,
             last_error: None,
             annotation_mode: AnnotationMode::None,
-            current_stroke: Vec::new(),
-            ink_strokes: Vec::new(),
+            ink: Rc::new(RefCell::new(InkOverlayState::new())),
             ink_color: (0.0, 0.0, 0.0), // black
             ink_width: 2.0,
-            is_drawing: false,
             page_annotations: Vec::new(),
             selected_annotation: None,
             edit_buffer: EditBuffer::default(),
@@ -191,17 +566,17 @@ impl Viewer {
         )
     }
 
-    fn reload_document(&mut self) -> Result<(), DocumentError> {
-        let path = self.document.summary.path.clone();
-        self.document = load_document(path)?;
-        self.current_page = self
-            .current_page
-            .min(self.document.summary.page_count.saturating_sub(1));
-        self.page_cache.clear();
-        self.selected_annotation = None;
-        self.drag_state = None;
-        self.page_annotations.clear();
-        Ok(())
+    fn reload_document(&mut self) -> Result<bool, DocumentError> {
+        reload_document_state(
+            &mut self.document,
+            &mut self.current_page,
+            &mut self.page_cache,
+            &mut self.selected_annotation,
+            &mut self.drag_state,
+            &mut self.page_annotations,
+            &mut self.edit_buffer,
+            &self.ink,
+        )
     }
 
     fn set_page(&mut self, page: usize, cx: &mut Context<Self>) {
@@ -209,9 +584,7 @@ impl Viewer {
         if clamped != self.current_page {
             self.current_page = clamped;
             self.last_error = None;
-            self.is_drawing = false;
-            self.current_stroke.clear();
-            self.ink_strokes.clear();
+            self.ink.borrow_mut().clear();
             self.selected_annotation = None;
             self.drag_state = None;
             if self.annotation_mode == AnnotationMode::Select {
@@ -268,20 +641,17 @@ impl Viewer {
         match self.annotation_mode {
             AnnotationMode::None => {
                 self.annotation_mode = AnnotationMode::Ink;
-                self.current_stroke.clear();
-                self.ink_strokes.clear();
+                self.ink.borrow_mut().clear();
             }
             AnnotationMode::Ink => {
                 self.annotation_mode = AnnotationMode::None;
-                self.current_stroke.clear();
-                self.ink_strokes.clear();
+                self.ink.borrow_mut().clear();
             }
             AnnotationMode::Select => {
                 self.annotation_mode = AnnotationMode::Ink;
                 self.selected_annotation = None;
                 self.page_annotations.clear();
-                self.current_stroke.clear();
-                self.ink_strokes.clear();
+                self.ink.borrow_mut().clear();
             }
         }
         cx.notify();
@@ -289,43 +659,50 @@ impl Viewer {
 
     fn cancel_annotation(&mut self, _: &CancelAnnotation, _: &mut Window, cx: &mut Context<Self>) {
         self.annotation_mode = AnnotationMode::None;
-        self.current_stroke.clear();
-        self.ink_strokes.clear();
+        self.ink.borrow_mut().clear();
         cx.notify();
     }
 
-    fn save_annotation(&mut self, _: &SaveAnnotation, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_annotation(
+        &mut self,
+        _: &SaveAnnotation,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         tracing::warn!("=== SAVE ANNOTATION CALLED ===");
-        tracing::warn!("Number of strokes: {}", self.ink_strokes.len());
+        let strokes = {
+            let ink = self.ink.borrow();
+            if ink.finished_strokes.is_empty() {
+                tracing::warn!("No strokes to save!");
+                self.last_error = Some("No strokes to save".to_string());
+                cx.notify();
+                return;
+            }
+            ink.finished_strokes.clone()
+        };
 
-        if self.ink_strokes.is_empty() {
-            tracing::warn!("No strokes to save!");
-            self.last_error = Some("No strokes to save".to_string());
-            cx.notify();
-            return;
-        }
+        tracing::warn!("Number of strokes: {}", strokes.len());
 
         // Get the current page info
         let page = &self.document.summary.pages[self.current_page];
-        let zoom = self.effective_zoom(window);
-
         tracing::warn!("Page dimensions: {}x{}", page.width, page.height);
-        tracing::warn!("Zoom: {}", zoom);
 
-        // Convert screen coordinates to PDF coordinates
+        // Convert unzoomed page-local preview coordinates (zoom = 1.0) to PDF coordinates
         let mut builder = InkAnnotationBuilder::new();
         builder.set_color(self.ink_color.0, self.ink_color.1, self.ink_color.2);
         builder.set_width(self.ink_width);
 
-        for (stroke_idx, stroke) in self.ink_strokes.iter().enumerate() {
+        for (stroke_idx, stroke) in strokes.iter().enumerate() {
             tracing::warn!("Stroke {}: {} points", stroke_idx, stroke.len());
             if let Some(first) = stroke.first() {
-                tracing::warn!("  Screen coords - first: ({}, {})", first.0, first.1);
+                tracing::warn!("  Unzoomed coords - first: ({}, {})", first.0, first.1);
             }
 
             let pdf_stroke: Vec<(f64, f64)> = stroke
                 .iter()
-                .map(|&(screen_x, screen_y)| self.screen_to_pdf(screen_x, screen_y, page, zoom))
+                .map(|&(unzoomed_x, unzoomed_y)| {
+                    self.screen_to_pdf(unzoomed_x, unzoomed_y, page, 1.0)
+                })
                 .collect();
 
             if let Some(first) = pdf_stroke.first() {
@@ -351,8 +728,7 @@ impl Viewer {
                     tracing::warn!("Save successful!");
                     // Success - exit ink mode and reload
                     self.annotation_mode = AnnotationMode::None;
-                    self.current_stroke.clear();
-                    self.ink_strokes.clear();
+                    self.ink.borrow_mut().clear();
                     self.last_error = self
                         .reload_document()
                         .err()
@@ -412,27 +788,11 @@ impl Viewer {
         (pdf_x, pdf_y)
     }
 
-    fn save_to_file(
-        &self,
-        annot_dict: &InkAnnotDict,
-        appearance: &[u8],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        // Read the original PDF
-        let original_bytes = std::fs::read(&self.document.summary.path)?;
-
-        // Create incremental writer
-        let mut writer = IncrementalWriter::new(original_bytes)?;
-
-        // Add the annotation
-        writer.add_ink_annotation_to_page(self.current_page, annot_dict, appearance)?;
-
-        // Write to a fresh sibling file, then atomically replace the original.
-        let mut temp_file = SaveTemp::new(&self.document.summary.path)?;
-        writer.write(temp_file.file_mut())?;
-        temp_file.file_mut().sync_all()?;
-        temp_file.commit()?;
-
-        Ok(())
+    fn save_to_file(&self, annot_dict: &InkAnnotDict, appearance: &[u8]) -> Result<(), SaveError> {
+        let page_index = self.current_page;
+        self.document.save_incremental_update(|writer| {
+            writer.add_ink_annotation_to_page(page_index, annot_dict, appearance)
+        })
     }
 
     fn add_watermark(&mut self, _: &AddWatermark, _: &mut Window, cx: &mut Context<Self>) {
@@ -455,26 +815,6 @@ impl Viewer {
     fn add_stamp(&mut self, text: &str, size: f64, color: (f64, f64, f64), cx: &mut Context<Self>) {
         tracing::info!("Adding stamp '{}' to page {}", text, self.current_page);
 
-        // Read the original PDF
-        let original_bytes = match std::fs::read(&self.document.summary.path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.last_error = Some(format!("Failed to read PDF: {}", e));
-                cx.notify();
-                return;
-            }
-        };
-
-        // Create incremental writer
-        let mut writer = match IncrementalWriter::new(original_bytes) {
-            Ok(w) => w,
-            Err(e) => {
-                self.last_error = Some(format!("Failed to create writer: {}", e));
-                cx.notify();
-                return;
-            }
-        };
-
         // Get page dimensions
         let page = &self.document.summary.pages[self.current_page];
 
@@ -492,37 +832,12 @@ impl Viewer {
             color,
         };
 
-        // Apply stamp
-        if let Err(e) = writer.stamp_page(self.current_page, &[stamp]) {
+        let page_index = self.current_page;
+        if let Err(e) = self
+            .document
+            .save_incremental_update(|writer| writer.stamp_page(page_index, &[stamp]))
+        {
             self.last_error = Some(format!("Failed to stamp: {}", e));
-            cx.notify();
-            return;
-        }
-
-        // Write to temporary file
-        let mut temp_file = match SaveTemp::new(&self.document.summary.path) {
-            Ok(f) => f,
-            Err(e) => {
-                self.last_error = Some(format!("Failed to create temp file: {}", e));
-                cx.notify();
-                return;
-            }
-        };
-
-        if let Err(e) = writer.write(temp_file.file_mut()) {
-            self.last_error = Some(format!("Failed to write: {}", e));
-            cx.notify();
-            return;
-        }
-
-        if let Err(e) = temp_file.file_mut().sync_all() {
-            self.last_error = Some(format!("Failed to sync: {}", e));
-            cx.notify();
-            return;
-        }
-        // Atomic rename
-        if let Err(e) = temp_file.commit() {
-            self.last_error = Some(format!("Failed to rename: {}", e));
             cx.notify();
             return;
         }
@@ -541,59 +856,71 @@ impl Viewer {
         cx.notify();
     }
 
-    fn handle_ink_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn handle_ink_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.annotation_mode != AnnotationMode::Ink {
             return;
         }
-        tracing::warn!(
-            "=== Mouse DOWN at position: ({}, {}) ===",
-            event.position.x,
-            event.position.y
-        );
-        tracing::warn!(
-            "    Current image size: {} x {}",
-            self.current_image_width,
-            self.current_image_height
-        );
-
-        self.is_drawing = true;
-        self.current_stroke.clear();
-        self.current_stroke
-            .push((event.position.x.into(), event.position.y.into()));
+        let zoom = self.effective_zoom(window).max(MIN_ZOOM);
+        let started = {
+            let mut ink = self.ink.borrow_mut();
+            let origin = ink.page_origin();
+            let unzoomed = (
+                f32::from(event.position.x - origin.x) / zoom,
+                f32::from(event.position.y - origin.y) / zoom,
+            );
+            ink.begin_stroke(unzoomed)
+        };
+        if !started {
+            self.last_error = Some(format!(
+                "Ink point limit reached for this page ({MAX_INK_POINTS_PER_PAGE} points)"
+            ));
+        }
         cx.notify();
     }
 
-    fn handle_ink_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.annotation_mode != AnnotationMode::Ink || !self.is_drawing {
+    fn handle_ink_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.annotation_mode != AnnotationMode::Ink {
             return;
         }
-        if self.current_stroke.len() >= MAX_INK_POINTS_PER_STROKE {
-            return;
+        let zoom = self.effective_zoom(window).max(MIN_ZOOM);
+        let result = {
+            let mut ink = self.ink.borrow_mut();
+            let origin = ink.page_origin();
+            let unzoomed = (
+                f32::from(event.position.x - origin.x) / zoom,
+                f32::from(event.position.y - origin.y) / zoom,
+            );
+            ink.push_point(unzoomed, zoom)
+        };
+        match result {
+            InkPointResult::Added => cx.notify(),
+            InkPointResult::PageLimitReached => {
+                self.last_error = Some(format!(
+                    "Ink point limit reached for this page ({MAX_INK_POINTS_PER_PAGE} points)"
+                ));
+                cx.notify();
+            }
+            InkPointResult::StrokeLimitReached | InkPointResult::Ignored => {}
         }
-        let point = (event.position.x.into(), event.position.y.into());
-        if self.current_stroke.last().is_some_and(|last| {
-            let dx = last.0 - point.0;
-            let dy = last.1 - point.1;
-            dx * dx + dy * dy < 0.25
-        }) {
-            return;
-        }
-        self.current_stroke.push(point);
-        cx.notify();
     }
 
     fn handle_ink_mouse_up(&mut self, _event: &MouseUpEvent, cx: &mut Context<Self>) {
-        if self.annotation_mode != AnnotationMode::Ink || !self.is_drawing {
+        if self.annotation_mode != AnnotationMode::Ink {
             return;
         }
-        tracing::warn!("Mouse UP - stroke has {} points", self.current_stroke.len());
-        self.is_drawing = false;
-        if !self.current_stroke.is_empty() {
-            self.ink_strokes
-                .push(std::mem::take(&mut self.current_stroke));
-            tracing::warn!("Total strokes: {}", self.ink_strokes.len());
+        if self.ink.borrow_mut().finish_stroke() {
+            cx.notify();
         }
-        cx.notify();
     }
 
     // ========== Selection Mode Methods ==========
@@ -836,77 +1163,15 @@ impl Viewer {
             return;
         }
 
-        // Read original PDF bytes
-        let original_bytes = match std::fs::read(&self.document.summary.path) {
-            Ok(bytes) => bytes,
+        let num_edits = match commit_buffered_edits(&self.document, &mut self.edit_buffer) {
+            Ok(num_edits) => num_edits,
             Err(e) => {
-                self.last_error = Some(format!("Failed to read PDF: {}", e));
+                self.last_error = Some(format!("Failed to save edits: {}", e));
                 cx.notify();
                 return;
             }
         };
 
-        // Create writer
-        let mut writer = match IncrementalWriter::new(original_bytes) {
-            Ok(w) => w,
-            Err(e) => {
-                self.last_error = Some(format!("Failed to create writer: {}", e));
-                cx.notify();
-                return;
-            }
-        };
-
-        // Apply all buffered operations
-        for op in self.edit_buffer.operations.values() {
-            let result = match op {
-                EditOperation::Move {
-                    object_id,
-                    new_rect,
-                    ..
-                } => writer.update_annotation_rect(*object_id, *new_rect),
-                EditOperation::Delete {
-                    object_id,
-                    page_index,
-                } => writer.delete_annotation(*page_index, *object_id),
-            };
-
-            if let Err(e) = result {
-                self.last_error = Some(format!("Failed to apply edit: {}", e));
-                cx.notify();
-                return;
-            }
-        }
-
-        // Write to temp file
-        let mut temp_file = match SaveTemp::new(&self.document.summary.path) {
-            Ok(f) => f,
-            Err(e) => {
-                self.last_error = Some(format!("Failed to create temp file: {}", e));
-                cx.notify();
-                return;
-            }
-        };
-
-        if let Err(e) = writer.write(temp_file.file_mut()) {
-            self.last_error = Some(format!("Failed to write: {}", e));
-            cx.notify();
-            return;
-        }
-
-        if let Err(e) = temp_file.file_mut().sync_all() {
-            self.last_error = Some(format!("Failed to sync: {}", e));
-            cx.notify();
-            return;
-        }
-        // Atomic rename
-        if let Err(e) = temp_file.commit() {
-            self.last_error = Some(format!("Failed to rename: {}", e));
-            cx.notify();
-            return;
-        }
-
-        let num_edits = self.edit_buffer.operations.len();
-        self.edit_buffer.clear();
         let reload_error = self.reload_document().err();
 
         self.last_error = Some(format!("✓ Saved {} edit(s)", num_edits));
@@ -1174,62 +1439,41 @@ impl Render for Viewer {
 
                 // Add stroke overlay when in ink mode
                 let page_container = if self.annotation_mode == AnnotationMode::Ink {
-                    let mut container = page_container;
+                    let ink_overlay = Rc::clone(&self.ink);
+                    let stroke_width =
+                        (self.ink_width as f32 * (PREVIEW_DPI / 72.0) * zoom).max(1.0);
+                    let stroke_color = Rgba {
+                        r: self.ink_color.0 as f32,
+                        g: self.ink_color.1 as f32,
+                        b: self.ink_color.2 as f32,
+                        a: 1.0,
+                    };
+                    let ink_canvas = canvas(
+                        move |bounds, _window, _cx| {
+                            let mut overlay = ink_overlay.borrow_mut();
+                            overlay.set_page_origin(bounds.origin);
+                            let transform =
+                                InkCanvasTransform::new(zoom, bounds.origin, stroke_width);
+                            overlay.prepare_paint_paths(transform)
+                        },
+                        move |_bounds, batch, window, _cx| {
+                            for stroke_paths in batch.finished {
+                                for path in stroke_paths.iter() {
+                                    window.paint_path(path.clone(), stroke_color);
+                                }
+                            }
+                            for path in batch.active_chunks {
+                                window.paint_path((*path).clone(), stroke_color);
+                            }
+                            if let Some(path) = batch.active_tail {
+                                window.paint_path(path, stroke_color);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0();
 
-                    // Render completed strokes
-                    for stroke in &self.ink_strokes {
-                        for point in stroke {
-                            container = container.child(
-                                div()
-                                    .absolute()
-                                    .left(px(point.0 - 2.0))
-                                    .top(px(point.1 - 2.0))
-                                    .w(px(4.0))
-                                    .h(px(4.0))
-                                    .rounded(px(2.0))
-                                    .bg(rgb(0xff0000)), // Red
-                            );
-                        }
-                    }
-
-                    // Render current stroke being drawn
-                    for point in &self.current_stroke {
-                        container = container.child(
-                            div()
-                                .absolute()
-                                .left(px(point.0 - 2.0))
-                                .top(px(point.1 - 2.0))
-                                .w(px(4.0))
-                                .h(px(4.0))
-                                .rounded(px(2.0))
-                                .bg(rgb(0xff0000)), // Red
-                        );
-                    }
-
-                    // Add a crosshair at the last point for debugging
-                    if let Some(last_point) = self.current_stroke.last() {
-                        container = container
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(last_point.0 - 10.0))
-                                    .top(px(last_point.1 - 1.0))
-                                    .w(px(20.0))
-                                    .h(px(2.0))
-                                    .bg(rgb(0x00ff00)), // Green horizontal line
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(last_point.0 - 1.0))
-                                    .top(px(last_point.1 - 10.0))
-                                    .w(px(2.0))
-                                    .h(px(20.0))
-                                    .bg(rgb(0x00ff00)), // Green vertical line
-                            );
-                    }
-
-                    container
+                    page_container.child(ink_canvas)
                 } else if self.annotation_mode == AnnotationMode::Select {
                     let mut container = page_container;
 
@@ -1275,12 +1519,12 @@ impl Render for Viewer {
                     page_container
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, event, _, cx| {
-                                this.handle_ink_mouse_down(event, cx);
+                            cx.listener(|this, event, window, cx| {
+                                this.handle_ink_mouse_down(event, window, cx);
                             }),
                         )
-                        .on_mouse_move(cx.listener(|this, event, _, cx| {
-                            this.handle_ink_mouse_move(event, cx);
+                        .on_mouse_move(cx.listener(|this, event, window, cx| {
+                            this.handle_ink_mouse_move(event, window, cx);
                         }))
                         .on_mouse_up(
                             MouseButton::Left,
@@ -1724,7 +1968,9 @@ impl Render for Viewer {
                                                         .text_color(rgb(0xbfb5a5))
                                                         .child(format!(
                                                             "{} stroke(s)",
-                                                            self.ink_strokes.len()
+                                                            self.ink
+                                                                .borrow()
+                                                                .finished_stroke_count()
                                                         )),
                                                 )
                                                 .child(
@@ -1857,5 +2103,300 @@ impl Render for Viewer {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use zpdf_writer::{AnnotationSpec, DocumentBuilder};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "zpdf-viewer-{label}-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pdf_with_square_annot(width: f64, height: f64) -> (Vec<u8>, ObjectId) {
+        let mut builder = DocumentBuilder::new();
+        builder.add_page(width, height);
+        let mut writer = IncrementalWriter::new(builder.build().unwrap()).unwrap();
+        let annot_id = writer
+            .add_annotation(
+                0,
+                &AnnotationSpec::Square {
+                    rect: Rect::new(20.0, 20.0, 80.0, 80.0),
+                    color: (1.0, 0.0, 0.0),
+                    interior: None,
+                    width: 1.0,
+                },
+            )
+            .unwrap();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        writer.write(&mut bytes).unwrap();
+        (bytes.into_inner(), annot_id)
+    }
+
+    #[test]
+    fn commit_buffered_edits_refuses_on_disk_conflict_and_retains_edit_buffer() {
+        let dir = TempDir::new("save-conflict");
+        let path = dir.0.join("doc.pdf");
+        let (version_a, annot_id) = pdf_with_square_annot(300.0, 300.0);
+        let (version_b, _) = pdf_with_square_annot(500.0, 400.0);
+        std::fs::write(&path, &version_a).unwrap();
+
+        let doc = load_document(path.clone()).unwrap();
+        let mut edit_buffer = EditBuffer::default();
+        edit_buffer.add(EditOperation::Move {
+            object_id: annot_id,
+            page_index: 0,
+            new_rect: Rect::new(40.0, 40.0, 100.0, 100.0),
+        });
+
+        // External process rewrites the PDF on disk before the user saves.
+        std::fs::write(&path, &version_b).unwrap();
+
+        let err = commit_buffered_edits(&doc, &mut edit_buffer).unwrap_err();
+        assert!(matches!(err, SaveError::FileChangedOnDisk));
+        assert_eq!(
+            err.to_string(),
+            "File changed on disk; reload before saving"
+        );
+        // External file must remain intact and pending edits must not be lost.
+        assert_eq!(std::fs::read(&path).unwrap(), version_b);
+        assert_eq!(edit_buffer.operations.len(), 1);
+    }
+
+    #[test]
+    fn commit_buffered_edits_rejects_missing_annotation_delete_and_retains_buffer() {
+        let dir = TempDir::new("missing-delete");
+        let path = dir.0.join("doc.pdf");
+        let (version_a, _existing_id) = pdf_with_square_annot(300.0, 300.0);
+        std::fs::write(&path, &version_a).unwrap();
+
+        let doc = load_document(path.clone()).unwrap();
+        let missing_id = ObjectId(999, 0);
+        let mut edit_buffer = EditBuffer::default();
+        edit_buffer.add(EditOperation::Delete {
+            object_id: missing_id,
+            page_index: 0,
+        });
+
+        let err = commit_buffered_edits(&doc, &mut edit_buffer).unwrap_err();
+        assert!(matches!(
+            err,
+            SaveError::Pdf(zpdf::Error::ObjectNotFound(id)) if id == missing_id
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), version_a);
+        assert_eq!(edit_buffer.operations.len(), 1);
+    }
+
+    #[test]
+    fn commit_buffered_edits_saves_and_clears_buffer_when_unchanged() {
+        let dir = TempDir::new("save-ok");
+        let path = dir.0.join("doc.pdf");
+        let (version_a, annot_id) = pdf_with_square_annot(300.0, 300.0);
+        std::fs::write(&path, &version_a).unwrap();
+
+        let doc = load_document(path.clone()).unwrap();
+        let mut edit_buffer = EditBuffer::default();
+        edit_buffer.add(EditOperation::Delete {
+            object_id: annot_id,
+            page_index: 0,
+        });
+
+        let saved = commit_buffered_edits(&doc, &mut edit_buffer).unwrap();
+        assert_eq!(saved, 1);
+        assert!(edit_buffer.is_empty());
+
+        let reloaded = load_document(path).unwrap();
+        assert!(reloaded.document().page(0).unwrap().annots.is_empty());
+    }
+
+    #[test]
+    fn reload_document_clears_edit_buffer_only_when_content_changed() {
+        let dir = TempDir::new("reload-clears-edits");
+        let path = dir.0.join("doc.pdf");
+        let (version_a, annot_id) = pdf_with_square_annot(300.0, 300.0);
+        let (version_b, _) = pdf_with_square_annot(450.0, 350.0);
+        std::fs::write(&path, &version_a).unwrap();
+
+        let mut doc = load_document(path.clone()).unwrap();
+        let mut current_page = 0;
+        let mut page_cache = HashMap::new();
+        let mut selected = Some(annot_id);
+        let mut drag_state = None;
+        let mut page_annotations = Vec::new();
+        let mut edit_buffer = EditBuffer::default();
+        edit_buffer.add(EditOperation::Move {
+            object_id: annot_id,
+            page_index: 0,
+            new_rect: Rect::new(30.0, 30.0, 90.0, 90.0),
+        });
+        let ink = Rc::new(RefCell::new(InkOverlayState::new()));
+        assert!(ink.borrow_mut().begin_stroke((10.0, 10.0)));
+        assert!(ink.borrow_mut().finish_stroke());
+
+        // Reloading unchanged content preserves buffered edits.
+        let changed = reload_document_state(
+            &mut doc,
+            &mut current_page,
+            &mut page_cache,
+            &mut selected,
+            &mut drag_state,
+            &mut page_annotations,
+            &mut edit_buffer,
+            &ink,
+        )
+        .unwrap();
+        assert!(!changed);
+        assert_eq!(edit_buffer.operations.len(), 1);
+        assert_eq!(ink.borrow().finished_stroke_count(), 1);
+
+        // Once disk content changes (e.g. external rewrite or stamp save),
+        // reload_document clears stale edit_buffer and ink strokes.
+        std::fs::write(&path, &version_b).unwrap();
+        let changed = reload_document_state(
+            &mut doc,
+            &mut current_page,
+            &mut page_cache,
+            &mut selected,
+            &mut drag_state,
+            &mut page_annotations,
+            &mut edit_buffer,
+            &ink,
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(edit_buffer.is_empty());
+        assert_eq!(ink.borrow().finished_stroke_count(), 0);
+    }
+
+    #[test]
+    fn ink_overlay_enforces_per_page_and_per_stroke_point_caps() {
+        const { assert!(MAX_INK_POINTS_PER_PAGE >= MAX_INK_POINTS_PER_STROKE) };
+
+        let mut ink = InkOverlayState::with_limits(4, 6);
+
+        // First stroke takes 4 points (hits per-stroke limit).
+        assert!(ink.begin_stroke((0.0, 0.0)));
+        assert_eq!(ink.push_point((10.0, 0.0), 1.0), InkPointResult::Added);
+        assert_eq!(ink.push_point((20.0, 0.0), 1.0), InkPointResult::Added);
+        assert_eq!(ink.push_point((30.0, 0.0), 1.0), InkPointResult::Added);
+        assert_eq!(
+            ink.push_point((40.0, 0.0), 1.0),
+            InkPointResult::StrokeLimitReached
+        );
+        assert!(ink.finish_stroke());
+        assert_eq!(ink.total_points(), 4);
+
+        // Second stroke can only add 2 more points before hitting the 6-point page cap.
+        assert!(ink.begin_stroke((0.0, 20.0)));
+        assert_eq!(ink.push_point((10.0, 20.0), 1.0), InkPointResult::Added);
+        assert_eq!(
+            ink.push_point((20.0, 20.0), 1.0),
+            InkPointResult::PageLimitReached
+        );
+        assert!(ink.finish_stroke());
+        assert_eq!(ink.total_points(), 6);
+
+        // Starting another stroke after reaching the page cap is refused.
+        assert!(!ink.begin_stroke((0.0, 40.0)));
+        assert_eq!(ink.total_points(), 6);
+        assert_eq!(ink.finished_stroke_count(), 2);
+    }
+
+    #[test]
+    fn ink_overlay_caches_finished_strokes_and_invalidates_on_transform_change() {
+        let mut ink = InkOverlayState::new();
+        let t1 = InkCanvasTransform::new(1.0, point(px(10.0), px(20.0)), 4.0);
+
+        // Draw and finish stroke 1.
+        assert!(ink.begin_stroke((0.0, 0.0)));
+        assert_eq!(ink.push_point((15.0, 15.0), 1.0), InkPointResult::Added);
+        assert!(ink.finish_stroke());
+
+        let batch = ink.prepare_paint_paths(t1);
+        assert_eq!(batch.finished.len(), 1);
+        assert_eq!(batch.finished[0].len(), 1);
+        assert!(!batch.finished[0][0].vertices.is_empty());
+        assert!(batch.active_tail.is_none());
+        assert_eq!(ink.finished_stroke_builds, 1);
+
+        // While dragging stroke 2, finished stroke 1 must never be rebuilt.
+        assert!(ink.begin_stroke((5.0, 5.0)));
+        for i in 1..=10 {
+            assert_eq!(
+                ink.push_point((5.0 + i as f32 * 4.0, 10.0), 1.0),
+                InkPointResult::Added
+            );
+            let drag_batch = ink.prepare_paint_paths(t1);
+            assert_eq!(drag_batch.finished.len(), 1);
+            assert!(drag_batch.active_tail.is_some());
+            assert_eq!(ink.finished_stroke_builds, 1);
+        }
+
+        // Finishing stroke 2 builds only stroke 2.
+        assert!(ink.finish_stroke());
+        let batch = ink.prepare_paint_paths(t1);
+        assert_eq!(batch.finished.len(), 2);
+        assert_eq!(ink.finished_stroke_builds, 2);
+
+        // Zoom/origin change invalidates and rebuilds cached finished strokes once.
+        let t2 = InkCanvasTransform::new(1.5, point(px(25.0), px(30.0)), 6.0);
+        let zoomed_batch = ink.prepare_paint_paths(t2);
+        assert_eq!(zoomed_batch.finished.len(), 2);
+        assert_eq!(ink.finished_stroke_builds, 4);
+
+        // Subsequent frame at the same zoom reuses the rebuilt cache.
+        let _ = ink.prepare_paint_paths(t2);
+        assert_eq!(ink.finished_stroke_builds, 4);
+
+        // Clearing resets strokes and cached paths.
+        ink.clear();
+        let empty = ink.prepare_paint_paths(t2);
+        assert!(empty.finished.is_empty());
+        assert!(empty.active_chunks.is_empty());
+        assert!(empty.active_tail.is_none());
+    }
+
+    #[test]
+    fn ink_stroke_path_builder_handles_single_point_and_chunked_long_strokes() {
+        let transform = InkCanvasTransform::new(1.0, point(px(0.0), px(0.0)), 4.0);
+
+        // Single-point tap produces a visible filled dot path.
+        let dot_paths = build_stroke_paths(&[(50.0, 60.0)], transform);
+        assert_eq!(dot_paths.len(), 1);
+        assert!(!dot_paths[0].vertices.is_empty());
+
+        // Long stroke exceeding INK_STROKE_CHUNK_POINTS splits cleanly into chunks.
+        let long_stroke: Vec<(f32, f32)> = (0..(INK_STROKE_CHUNK_POINTS + 100))
+            .map(|i| (i as f32 * 2.0, (i % 10) as f32 * 3.0))
+            .collect();
+        let chunked_paths = build_stroke_paths(&long_stroke, transform);
+        assert_eq!(chunked_paths.len(), 2);
+        assert!(chunked_paths.iter().all(|p| !p.vertices.is_empty()));
     }
 }

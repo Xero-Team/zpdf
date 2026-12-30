@@ -23,6 +23,11 @@ pub(crate) struct SaveTemp {
     committed: bool,
 }
 
+pub(crate) enum CommitError<E> {
+    Check(E),
+    Io(io::Error),
+}
+
 impl SaveTemp {
     pub(crate) fn new(destination: &Path) -> io::Result<Self> {
         if destination.file_name().is_none() {
@@ -61,17 +66,34 @@ impl SaveTemp {
     }
 
     /// The caller must finish writing and sync the file before committing.
-    pub(crate) fn commit(mut self) -> io::Result<()> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn commit(self) -> io::Result<()> {
+        match self.commit_if(|| Ok::<(), std::convert::Infallible>(())) {
+            Ok(()) => Ok(()),
+            Err(CommitError::Check(never)) => match never {},
+            Err(CommitError::Io(err)) => Err(err),
+        }
+    }
+
+    /// Like [`Self::commit`], but runs `pre_rename_check` immediately before
+    /// replacing the destination. If the check fails, the temporary file is
+    /// removed on drop and the destination is left untouched.
+    pub(crate) fn commit_if<E>(
+        mut self,
+        pre_rename_check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), CommitError<E>> {
         // Keep incomplete output private, then restore the destination's whole
         // access policy before rename. Any failure leaves the original intact.
         #[cfg(unix)]
         preserve_destination_access(
             self.file.as_ref().expect("save file is open"),
             &self.destination,
-        )?;
+        )
+        .map_err(CommitError::Io)?;
         // Close before rename (and before error cleanup), including on Windows.
         drop(self.file.take());
-        fs::rename(&self.path, &self.destination)?;
+        pre_rename_check().map_err(CommitError::Check)?;
+        fs::rename(&self.path, &self.destination).map_err(CommitError::Io)?;
         self.committed = true;
         Ok(())
     }
