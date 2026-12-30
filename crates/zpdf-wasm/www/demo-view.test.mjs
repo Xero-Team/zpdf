@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as bindings from "./pkg/zpdf_wasm.js";
 import {
+  DEFAULT_TITLE,
+  createFileOpener,
   exportPageSvg,
   extractPageText,
   renderPageView,
@@ -24,7 +26,7 @@ class FakeImageData {
   }
 }
 
-function pdfBytes(objects) {
+function pdfBytes(objects, extraTrailer = "") {
   let out = "%PDF-1.7\n";
   const offsets = [];
   for (const [i, body] of objects.entries()) {
@@ -34,8 +36,36 @@ function pdfBytes(objects) {
   const xref = Buffer.byteLength(out);
   out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
   for (const offset of offsets) out += `${String(offset).padStart(10, "0")} 00000 n \n`;
-  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R${extraTrailer} >>\nstartxref\n${xref}\n%%EOF\n`;
   return Buffer.from(out);
+}
+
+function titledPdf(title, text = "GOOD", width = 120, height = 120) {
+  const content = `0 0 1 rg 10 10 40 40 re f BT /F1 12 Tf 10 90 Td (${text}) Tj ET`;
+  return pdfBytes(
+    [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>`,
+      `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+      `<< /Title (${title}) >>`,
+    ],
+    " /Info 6 0 R",
+  );
+}
+
+function toArrayBuffer(buf) {
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 function validPdf() {
@@ -268,4 +298,257 @@ test("resetView clears canvas, text, label, and disables controls on open failur
   assert.equal(dom.get("sidebar").classList.contains("open"), false);
   assert.equal(dom.get("status").textContent, "open failed: invalid header");
   for (const id of CONTROLS) assert.equal(dom.get(id).disabled, true);
+});
+
+test("createFileOpener frees previous PDF and resets view and title when file.arrayBuffer() rejects", async () => {
+  const dom = createDom();
+  const env = { devicePixelRatio: 1, ImageData: FakeImageData, now: () => 0 };
+  let pdf = null;
+  let pageIndex = 0;
+  let docTitle = DEFAULT_TITLE;
+  const events = [];
+
+  const openFile = createFileOpener({
+    Pdf: bindings.Pdf,
+    get: dom.get,
+    getPdf: () => pdf,
+    setPdf: (next) => {
+      pdf = next;
+      pageIndex = 0;
+    },
+    renderPage: () => renderPageView(pdf, pageIndex, 1.0, dom.get, env),
+    setTitle: (title) => {
+      docTitle = title;
+      events.push(`title:${title}`);
+    },
+  });
+
+  try {
+    // Open a valid document and populate sidebar text.
+    const ok = await openFile({
+      arrayBuffer: () => Promise.resolve(toArrayBuffer(titledPdf("First Doc", "FIRST"))),
+    });
+    assert.equal(ok, true);
+    assert.ok(pdf);
+    assert.equal(docTitle, `First Doc — ${DEFAULT_TITLE}`);
+    assert.equal(dom.get("page-canvas").width, 120);
+    assert.equal(dom.get("page-canvas").hidden, false);
+    assert.equal(dom.get("page-label").textContent, "1 / 1");
+    assert.equal(extractPageText(pdf, 0, dom.get, () => 0), true);
+    assert.equal(dom.get("sidebar").classList.contains("open"), true);
+    assert.match(dom.get("text-out").textContent, /FIRST/);
+    for (const id of CONTROLS) assert.equal(dom.get(id).disabled, false);
+
+    // Spy on free() and observe title reset before status update.
+    let freed = 0;
+    const prev = pdf;
+    const origFree = prev.free.bind(prev);
+    prev.free = () => {
+      freed++;
+      events.push("free");
+      origFree();
+    };
+    events.length = 0;
+    pageIndex = 3;
+
+    const failed = await openFile({
+      arrayBuffer: () => Promise.reject(new Error("permission denied")),
+    });
+    assert.equal(failed, false);
+    assert.equal(freed, 1);
+    assert.equal(pdf, null);
+    assert.equal(pageIndex, 0);
+    assert.equal(docTitle, DEFAULT_TITLE);
+    assert.deepEqual(events, ["free", `title:${DEFAULT_TITLE}`]);
+    assert.equal(dom.get("page-canvas").width, 0);
+    assert.equal(dom.get("page-canvas").height, 0);
+    assert.equal(dom.get("page-canvas").hidden, true);
+    assert.equal(dom.get("page-canvas").style.width, "");
+    assert.equal(dom.get("page-canvas").style.height, "");
+    assert.equal(dom.get("page-label").textContent, "–");
+    assert.equal(dom.get("text-out").textContent, "");
+    assert.equal(dom.get("sidebar").classList.contains("open"), false);
+    assert.equal(dom.get("status").textContent, "open failed: permission denied");
+    for (const id of CONTROLS) assert.equal(dom.get(id).disabled, true);
+  } finally {
+    if (pdf) pdf.free();
+  }
+});
+
+test("createFileOpener ignores a slow earlier file resolving after a newer file opens", async () => {
+  const dom = createDom();
+  const env = { devicePixelRatio: 1, ImageData: FakeImageData, now: () => 0 };
+  let pdf = null;
+  let pageIndex = 0;
+  let docTitle = DEFAULT_TITLE;
+  let openCalls = 0;
+  const SpyPdf = {
+    open(bytes) {
+      openCalls++;
+      return bindings.Pdf.open(bytes);
+    },
+    open_with_password(bytes, pw) {
+      return bindings.Pdf.open_with_password(bytes, pw);
+    },
+  };
+
+  const openFile = createFileOpener({
+    Pdf: SpyPdf,
+    get: dom.get,
+    getPdf: () => pdf,
+    setPdf: (next) => {
+      pdf = next;
+      pageIndex = 0;
+    },
+    renderPage: () => renderPageView(pdf, pageIndex, 1.0, dom.get, env),
+    setTitle: (title) => { docTitle = title; },
+  });
+
+  try {
+    // Seed with an already-open document to ensure it is freed exactly once by File 2.
+    assert.equal(
+      await openFile({ arrayBuffer: () => Promise.resolve(toArrayBuffer(titledPdf("Initial", "INIT", 100, 100))) }),
+      true,
+    );
+    let initialFreed = 0;
+    const initial = pdf;
+    const origInitialFree = initial.free.bind(initial);
+    initial.free = () => { initialFreed++; origInitialFree(); };
+
+    const slow1 = deferred();
+    const fast2 = deferred();
+    const p1 = openFile({ arrayBuffer: () => slow1.promise });
+    const p2 = openFile({ arrayBuffer: () => fast2.promise });
+
+    fast2.resolve(toArrayBuffer(titledPdf("Fast Two", "FAST2", 120, 120)));
+    assert.equal(await p2, true);
+    assert.equal(initialFreed, 1);
+    assert.equal(openCalls, 2);
+
+    const doc2 = pdf;
+    let doc2Freed = 0;
+    const origDoc2Free = doc2.free.bind(doc2);
+    doc2.free = () => { doc2Freed++; origDoc2Free(); };
+    const statusAfterDoc2 = dom.get("status").textContent;
+    assert.equal(docTitle, `Fast Two — ${DEFAULT_TITLE}`);
+    assert.equal(dom.get("page-canvas").width, 120);
+    assert.match(statusAfterDoc2, /^rendered 120×120px/);
+
+    // File 1 now resolves late: must be ignored completely.
+    slow1.resolve(toArrayBuffer(titledPdf("Slow One", "SLOW1", 200, 150)));
+    assert.equal(await p1, false);
+
+    assert.equal(openCalls, 2, "stale file must not be parsed");
+    assert.equal(doc2Freed, 0, "active newer document must not be freed");
+    assert.equal(pdf, doc2);
+    assert.match(pdf.page_text(0), /FAST2/);
+    assert.equal(docTitle, `Fast Two — ${DEFAULT_TITLE}`);
+    assert.equal(dom.get("page-canvas").width, 120);
+    assert.equal(dom.get("page-canvas").hidden, false);
+    assert.equal(dom.get("page-label").textContent, "1 / 1");
+    assert.equal(dom.get("status").textContent, statusAfterDoc2);
+    for (const id of CONTROLS) assert.equal(dom.get(id).disabled, false);
+  } finally {
+    if (pdf) pdf.free();
+  }
+});
+
+test("createFileOpener ignores a slow earlier file rejecting after a newer file opens", async () => {
+  const dom = createDom();
+  const env = { devicePixelRatio: 1, ImageData: FakeImageData, now: () => 0 };
+  let pdf = null;
+  let pageIndex = 0;
+  let docTitle = DEFAULT_TITLE;
+
+  const openFile = createFileOpener({
+    Pdf: bindings.Pdf,
+    get: dom.get,
+    getPdf: () => pdf,
+    setPdf: (next) => {
+      pdf = next;
+      pageIndex = 0;
+    },
+    renderPage: () => renderPageView(pdf, pageIndex, 1.0, dom.get, env),
+    setTitle: (title) => { docTitle = title; },
+  });
+
+  try {
+    const slow1 = deferred();
+    const fast2 = deferred();
+    const p1 = openFile({ arrayBuffer: () => slow1.promise });
+    const p2 = openFile({ arrayBuffer: () => fast2.promise });
+
+    fast2.resolve(toArrayBuffer(titledPdf("Fast Two", "FAST2", 120, 120)));
+    assert.equal(await p2, true);
+
+    const doc2 = pdf;
+    let doc2Freed = 0;
+    const origDoc2Free = doc2.free.bind(doc2);
+    doc2.free = () => { doc2Freed++; origDoc2Free(); };
+    const statusAfterDoc2 = dom.get("status").textContent;
+
+    // File 1 now rejects late: must NOT free File 2 or clobber its view/status/title.
+    slow1.reject(new Error("stale read failure"));
+    assert.equal(await p1, false);
+
+    assert.equal(doc2Freed, 0);
+    assert.equal(pdf, doc2);
+    assert.match(pdf.page_text(0), /FAST2/);
+    assert.equal(docTitle, `Fast Two — ${DEFAULT_TITLE}`);
+    assert.equal(dom.get("page-canvas").width, 120);
+    assert.equal(dom.get("page-canvas").hidden, false);
+    assert.equal(dom.get("page-label").textContent, "1 / 1");
+    assert.equal(dom.get("status").textContent, statusAfterDoc2);
+    for (const id of CONTROLS) assert.equal(dom.get(id).disabled, false);
+  } finally {
+    if (pdf) pdf.free();
+  }
+});
+
+test("createFileOpener ignores a slow earlier file resolving after a newer file fails", async () => {
+  const dom = createDom();
+  const env = { devicePixelRatio: 1, ImageData: FakeImageData, now: () => 0 };
+  let pdf = null;
+  let pageIndex = 0;
+  let docTitle = DEFAULT_TITLE;
+
+  const openFile = createFileOpener({
+    Pdf: bindings.Pdf,
+    get: dom.get,
+    getPdf: () => pdf,
+    setPdf: (next) => {
+      pdf = next;
+      pageIndex = 0;
+    },
+    renderPage: () => renderPageView(pdf, pageIndex, 1.0, dom.get, env),
+    setTitle: (title) => { docTitle = title; },
+  });
+
+  try {
+    assert.equal(
+      await openFile({ arrayBuffer: () => Promise.resolve(toArrayBuffer(titledPdf("Initial", "INIT"))) }),
+      true,
+    );
+    const slow1 = deferred();
+    const fast2 = deferred();
+    const p1 = openFile({ arrayBuffer: () => slow1.promise });
+    const p2 = openFile({ arrayBuffer: () => fast2.promise });
+
+    fast2.reject(new Error("disk read error"));
+    assert.equal(await p2, false);
+    assert.equal(pdf, null);
+    assert.equal(docTitle, DEFAULT_TITLE);
+    assert.equal(dom.get("status").textContent, "open failed: disk read error");
+    for (const id of CONTROLS) assert.equal(dom.get(id).disabled, true);
+
+    slow1.resolve(toArrayBuffer(titledPdf("Slow One", "SLOW1")));
+    assert.equal(await p1, false);
+    assert.equal(pdf, null);
+    assert.equal(docTitle, DEFAULT_TITLE);
+    assert.equal(dom.get("page-canvas").hidden, true);
+    assert.equal(dom.get("status").textContent, "open failed: disk read error");
+    for (const id of CONTROLS) assert.equal(dom.get(id).disabled, true);
+  } finally {
+    if (pdf) pdf.free();
+  }
 });

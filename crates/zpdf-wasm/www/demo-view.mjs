@@ -1,4 +1,5 @@
 const CONTROLS = ["prev", "next", "zoom-in", "zoom-out", "btn-text", "btn-svg"];
+export const DEFAULT_TITLE = "zpdf wasm demo";
 
 export function errorMessage(error) {
   if (error instanceof Error && error.message) return error.message;
@@ -131,4 +132,73 @@ export function exportPageSvg(pdf, pageIndex, get, downloadSvg, now = () => perf
     downloadSvg(svg, `page-${pageIndex + 1}.svg`);
     get("status").textContent = `exported SVG (${(svg.length / 1024).toFixed(1)} KiB) in ${(now() - t0).toFixed(0)} ms`;
   }).ok;
+}
+
+export function createFileOpener({
+  Pdf,
+  get,
+  getPdf,
+  setPdf,
+  renderPage,
+  promptPassword = (msg) => globalThis.prompt?.(msg) ?? null,
+  setTitle = (title) => {
+    if (globalThis.document) globalThis.document.title = title;
+  },
+  defaultTitle = DEFAULT_TITLE,
+}) {
+  let openSeq = 0;
+
+  function clearCurrent() {
+    const current = getPdf();
+    if (current) {
+      setPdf(null);
+      current.free();
+    }
+    resetView(get);
+    setTitle(defaultTitle);
+  }
+
+  return async function openFile(file) {
+    const seq = ++openSeq;
+    let bytes;
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } catch (e) {
+      if (seq !== openSeq) return false;
+      clearCurrent();
+      get("status").textContent = "open failed: " + errorMessage(e);
+      return false;
+    }
+    if (seq !== openSeq) return false;
+
+    clearCurrent();
+    let doc;
+    try {
+      doc = Pdf.open(bytes);
+    } catch (e) {
+      const msg = errorMessage(e);
+      if (/password/i.test(msg)) {
+        const pw = promptPassword("This PDF is encrypted. Password:");
+        if (seq !== openSeq) return false;
+        if (pw === null) {
+          get("status").textContent = "open cancelled";
+          return false;
+        }
+        try {
+          doc = Pdf.open_with_password(bytes, pw);
+        } catch (e2) {
+          get("status").textContent = "open failed: " + errorMessage(e2);
+          return false;
+        }
+      } else {
+        get("status").textContent = "open failed: " + msg;
+        return false;
+      }
+    }
+
+    setPdf(doc);
+    const title = doc.title;
+    setTitle((title ? title + " — " : "") + defaultTitle);
+    return showDocument(doc.page_count, get, renderPage);
+  };
 }
