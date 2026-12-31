@@ -264,11 +264,7 @@ fn check_fonts(file: &PdfFile, out: &mut Vec<Violation>) {
                 PdfObject::Dict(d) => Some(d),
                 _ => None,
             })
-            .is_some_and(|fd| {
-                fd.get("FontFile").is_some()
-                    || fd.get("FontFile2").is_some()
-                    || fd.get("FontFile3").is_some()
-            });
+            .is_some_and(|fd| crate::pdfa::has_font_file(file, &fd));
         if !embedded && reported.insert(base.clone()) {
             out.push(Violation {
                 rule: "font-not-embedded",

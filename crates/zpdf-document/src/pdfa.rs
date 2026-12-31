@@ -231,6 +231,16 @@ fn check_output_intent(file: &PdfFile, out: &mut Vec<Violation>) {
 // Fonts
 // ---------------------------------------------------------------------------
 
+/// ISO 32000-1 §§9.8–9.9: a font file must be a stream. Check the
+/// referenced object without decoding the font program, also for PDF/X.
+pub(super) fn has_font_file(file: &PdfFile, descriptor: &PdfDict) -> bool {
+    ["FontFile", "FontFile2", "FontFile3"].iter().any(|key| {
+        descriptor
+            .get_ref(key)
+            .is_ok_and(|id| matches!(file.resolve(id), Ok(PdfObject::Stream(_))))
+    })
+}
+
 fn check_fonts(file: &PdfFile, out: &mut Vec<Violation>) {
     // Walk every page's resource /Font entries and require an embedded font
     // file in the descriptor (FontFile / FontFile2 / FontFile3). Type0 fonts
@@ -264,11 +274,7 @@ fn check_fonts(file: &PdfFile, out: &mut Vec<Violation>) {
                 PdfObject::Dict(d) => Some(d),
                 _ => None,
             })
-            .is_some_and(|fd| {
-                fd.get("FontFile").is_some()
-                    || fd.get("FontFile2").is_some()
-                    || fd.get("FontFile3").is_some()
-            });
+            .is_some_and(|fd| has_font_file(file, &fd));
         if !embedded && reported.insert(base.clone()) {
             out.push(Violation {
                 rule: "font-not-embedded",
@@ -632,6 +638,45 @@ mod tests {
             rules.contains(&"output-intent"),
             "missing output intent flagged: {rules:?}"
         );
+    }
+
+    #[test]
+    fn font_embedding_requires_a_resolved_stream() {
+        use crate::pdfx;
+
+        for (entry, missing) in [
+            ("/FontFile2 6 0 R", true),  // ordinary dictionary
+            ("/FontFile2 99 0 R", true), // missing object
+            ("/FontFile 42", true),
+            ("/FontFile3 null", true),
+            ("/FontFile 7 0 R", false),
+            ("/FontFile2 7 0 R", false),
+            ("/FontFile3 7 0 R", false),
+        ] {
+            let descriptor = format!("<< /Type /FontDescriptor /FontName /Example {entry} >>");
+            let file = PdfFile::parse(build_pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 8 0 R \
+                 /Resources << /Font << /F1 4 0 R >> >> >>",
+                "<< /Type /Font /Subtype /TrueType /BaseFont /Example /FontDescriptor 5 0 R >>",
+                &descriptor,
+                "<< /Length 10 >>",
+                "<< /Length 4 >>\nstream\nfont\nendstream",
+                "<< /Length 22 >>\nstream\nBT /F1 12 Tf (A) Tj ET\nendstream",
+            ]))
+            .unwrap();
+            let a = validate(&file, Profile::A2b);
+            let x = pdfx::validate(&file, pdfx::Profile::X4);
+            assert_eq!(
+                [
+                    a.violations.iter().any(|v| v.rule == "font-not-embedded"),
+                    x.violations.iter().any(|v| v.rule == "font-not-embedded"),
+                ],
+                [missing; 2],
+                "PDF/A and PDF/X: {entry}"
+            );
+        }
     }
 
     #[test]
