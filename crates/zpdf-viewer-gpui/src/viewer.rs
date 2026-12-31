@@ -35,6 +35,19 @@ const INK_STROKE_CHUNK_POINTS: usize = 512;
 const MAX_PREVIEW_CACHE_BYTES: u64 = 384 * 1024 * 1024;
 type ButtonPalette = (u32, u32, u32);
 
+fn fit_width_scale(viewport_width: f32, preview_width: f32) -> f32 {
+    let usable_width = (viewport_width - SIDEBAR_WIDTH - PAGE_VIEWPORT_CHROME).max(320.0);
+    // A wide or rotated preview may need less than the usual manual minimum.
+    (usable_width / preview_width).min(MAX_ZOOM)
+}
+
+fn stepped_zoom(current: f32, fit: f32, factor: f32) -> f32 {
+    // Allow zooming back to fit. If a small manual zoom carried over from
+    // another page, zooming out must never enlarge the page.
+    let minimum = MIN_ZOOM.min(fit).min(current);
+    (current * factor).clamp(minimum, MAX_ZOOM)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InkCanvasTransform {
     zoom_bits: u32,
@@ -642,10 +655,15 @@ impl Viewer {
         }
     }
 
-    fn zoom_to(&mut self, zoom: f32, cx: &mut Context<Self>) {
-        self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        self.fit_width = false;
-        cx.notify();
+    fn zoom_by(&mut self, factor: f32, window: &Window, cx: &mut Context<Self>) {
+        let fit = self.fit_width_zoom(window);
+        let current = if self.fit_width { fit } else { self.zoom };
+        let zoom = stepped_zoom(current, fit, factor);
+        if zoom != current {
+            self.zoom = zoom;
+            self.fit_width = false;
+            cx.notify();
+        }
     }
 
     fn next_page(&mut self, _: &NextPage, _: &mut Window, cx: &mut Context<Self>) {
@@ -665,11 +683,11 @@ impl Viewer {
     }
 
     fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_to(self.effective_zoom(window) * ZOOM_STEP, cx);
+        self.zoom_by(ZOOM_STEP, window, cx);
     }
 
     fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_to(self.effective_zoom(window) / ZOOM_STEP, cx);
+        self.zoom_by(1.0 / ZOOM_STEP, window, cx);
     }
 
     fn actual_size(&mut self, _: &ActualSize, _: &mut Window, cx: &mut Context<Self>) {
@@ -913,7 +931,7 @@ impl Viewer {
         if self.annotation_mode != AnnotationMode::Ink {
             return;
         }
-        let zoom = self.effective_zoom(window).max(MIN_ZOOM);
+        let zoom = self.effective_zoom(window);
         let (started, report_limit) = {
             let mut ink = self.ink.borrow_mut();
             let origin = ink.page_origin();
@@ -950,7 +968,7 @@ impl Viewer {
         if self.annotation_mode != AnnotationMode::Ink {
             return;
         }
-        let zoom = self.effective_zoom(window).max(MIN_ZOOM);
+        let zoom = self.effective_zoom(window);
         let result = {
             let mut ink = self.ink.borrow_mut();
             let origin = ink.page_origin();
@@ -1255,9 +1273,7 @@ impl Viewer {
             return self.zoom;
         };
 
-        let viewport_width = f32::from(window.viewport_size().width);
-        let usable_width = (viewport_width - SIDEBAR_WIDTH - PAGE_VIEWPORT_CHROME).max(320.0);
-        (usable_width / preview.pixel_width).clamp(MIN_ZOOM, MAX_ZOOM)
+        fit_width_scale(window.viewport_size().width.into(), preview.pixel_width)
     }
 
     fn ensure_page_rendered(&mut self, index: usize) {
@@ -2354,6 +2370,37 @@ mod tests {
         assert!(changed);
         assert!(edit_buffer.is_empty());
         assert_eq!(ink.borrow().finished_stroke_count(), 0);
+    }
+
+    #[test]
+    fn fit_width_shrinks_wide_pages_below_the_manual_minimum() {
+        // A 1600 pt wide page at 144 dpi in the default 1220 px window.
+        let width = 3200.0;
+        let fit = fit_width_scale(1220.0, width);
+        let available = 1220.0 - SIDEBAR_WIDTH - PAGE_VIEWPORT_CHROME;
+        assert!(
+            (width * fit - available).abs() < 0.001,
+            "displayed width: {}",
+            width * fit
+        );
+        assert!(fit < MIN_ZOOM);
+        assert_eq!(fit_width_scale(1220.0, 100.0), MAX_ZOOM);
+    }
+
+    #[test]
+    fn fit_width_zoom_steps_start_from_the_displayed_scale() {
+        let fit = 736.0 / 3200.0;
+        let enlarged = stepped_zoom(fit, fit, ZOOM_STEP);
+        assert!(
+            (enlarged - fit * ZOOM_STEP).abs() < 0.0001,
+            "zoom in: {enlarged}"
+        );
+        assert!((stepped_zoom(enlarged, fit, 1.0 / ZOOM_STEP) - fit).abs() < 0.0001);
+        assert_eq!(stepped_zoom(fit, fit, 1.0 / ZOOM_STEP), fit);
+        // A page change can carry a small manual zoom to a narrower page.
+        assert_eq!(stepped_zoom(fit, 0.8, 1.0 / ZOOM_STEP), fit);
+        assert_eq!(stepped_zoom(MIN_ZOOM, 0.8, 1.0 / ZOOM_STEP), MIN_ZOOM);
+        assert_eq!(stepped_zoom(MAX_ZOOM, 0.8, ZOOM_STEP), MAX_ZOOM);
     }
 
     #[test]
