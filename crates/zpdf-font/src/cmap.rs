@@ -1305,13 +1305,20 @@ fn utf16_pair(bytes: &[u8]) -> Option<(u32, usize)> {
     })
 }
 
-/// The shortest declared codespace range containing the prefix value.
+/// Match the shortest code whose bytes each fall within their corresponding
+/// bounds (ISO 32000-1 §9.7.6.2). A packed integer comparison alone would
+/// accept e.g. <8230> in <8140>..<FEFE> and split a four-byte GBK2K code.
 fn codespace_code(spaces: &[(u8, u32, u32)], bytes: &[u8]) -> Option<(u32, usize)> {
     for want in 1..=4usize.min(bytes.len()) {
-        let v = bytes_to_code(&bytes[..want]);
+        let start = 4 - want;
         for &(len, lo, hi) in spaces {
-            if len as usize == want && v >= lo && v <= hi {
-                return Some((v, want));
+            if len as usize != want {
+                continue;
+            }
+            let lo = lo.to_be_bytes();
+            let hi = hi.to_be_bytes();
+            if (0..want).all(|i| (lo[start + i]..=hi[start + i]).contains(&bytes[i])) {
+                return Some((bytes_to_code(&bytes[..want]), want));
             }
         }
     }

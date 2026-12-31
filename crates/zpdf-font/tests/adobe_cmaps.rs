@@ -295,3 +295,26 @@ fn stream_dictionary_wmode_overrides_only_an_inherited_mode() {
     horizontal.apply_stream_wmode(1);
     assert_eq!(horizontal.wmode, 1);
 }
+
+#[test]
+fn gbk2k_matches_each_codespace_byte_before_selecting_a_width() {
+    // Adobe GBK2K-H maps <82308130> to CID 22690. Its second byte excludes
+    // <8230> from the two-byte codespace <8140>..<FEFE>.
+    let bytes = b"\x82\x30\x81\x30A";
+    for cmap in [
+        CidCMap::predefined("GBK2K-H").unwrap(),
+        CidCMap::parse(b"/GBK2K-V usecmap"),
+    ] {
+        assert_eq!(cmap.code_to_cid(0x82308130, 4), 22690);
+        assert_eq!(cmap.next_code(bytes), (0x82308130, 4));
+        assert_eq!(cmap.exact_code(bytes), Some((0x82308130, 4)));
+        assert_eq!(cmap.exact_code(&bytes[..2]), None);
+        assert!(!cmap.decodes_exactly(b"\x82\x30\x81\x40"));
+        assert_eq!(cmap.next_code(b"\x82\x40"), (0x8240, 2));
+
+        let mut font = LoadedFont::new_placeholder("GBK2K".into());
+        font.font_type = PdfFontType::Type0CidType2;
+        font.cid_cmap = Some(cmap);
+        assert_eq!(font.decode_to_string(bytes), "\u{34A3}A");
+    }
+}
