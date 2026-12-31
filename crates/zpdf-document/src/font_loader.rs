@@ -462,10 +462,13 @@ fn descriptor_hints(
 }
 
 fn resolve_f64(file: &PdfFile, dict: &zpdf_core::PdfDict, key: &str) -> Option<f64> {
-    match dict.get(key) {
-        Some(PdfObject::Ref(id)) => file.resolve_shared(*id).ok().and_then(|o| o.as_f64().ok()),
-        Some(other) => other.as_f64().ok(),
-        None => None,
+    resolve_number(file, dict.get(key)?)
+}
+
+fn resolve_number(file: &PdfFile, obj: &PdfObject) -> Option<f64> {
+    match obj {
+        PdfObject::Ref(id) => file.resolve_shared(*id).ok()?.as_f64().ok(),
+        other => other.as_f64().ok(),
     }
     .filter(|v| v.is_finite())
 }
@@ -1461,17 +1464,12 @@ fn load_type3_font(
     });
 
     // Widths
-    let first_char = dict
-        .get_i64("FirstChar")
-        .ok()
-        .and_then(|n| u8::try_from(n).ok())
-        .map(u16::from)
-        .unwrap_or(0);
+    let first_char = simple_first_char(file, dict);
     let widths: Vec<f64> = resolve_array(file, dict, "Widths")
         .unwrap_or_default()
         .iter()
         .take(256)
-        .map(|o| o.as_f64().unwrap_or(0.0))
+        .map(|o| resolve_number(file, o).unwrap_or(0.0))
         .collect();
     // Codes outside /Widths advance by /MissingWidth (0 by default), in glyph
     // space like /Widths. Without a /Widths array at all, keep the 1000
@@ -2697,13 +2695,22 @@ fn apply_w2_array(w2_array: &[PdfObject], widths: &mut CidWidths) {
     }
 }
 
-fn parse_simple_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
-    let first_char = dict
-        .get_i64("FirstChar")
-        .ok()
+/// Simple fonts (including Type 3) index /Widths from the 8-bit /FirstChar
+/// code, which may itself be indirect (ISO 32000-1 Tables 111–112).
+fn simple_first_char(file: &PdfFile, dict: &zpdf_core::PdfDict) -> u16 {
+    let first = match dict.get("FirstChar") {
+        Some(PdfObject::Ref(id)) => file.resolve_shared(*id).ok().and_then(|o| o.as_i64().ok()),
+        Some(other) => other.as_i64().ok(),
+        None => None,
+    };
+    first
         .and_then(|v| u8::try_from(v).ok())
         .map(u16::from)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn parse_simple_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
+    let first_char = simple_first_char(file, dict);
     let widths_array = resolve_array(file, dict, "Widths");
     // Codes the /Widths array does not cover take the descriptor's
     // /MissingWidth, which defaults to 0 (Table 122). Fonts without /Widths or
@@ -2726,7 +2733,7 @@ fn parse_simple_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
             else {
                 break;
             };
-            if let Ok(w) = obj.as_f64() {
+            if let Some(w) = resolve_number(file, obj) {
                 widths.set(code, w);
             }
         }
@@ -2738,13 +2745,7 @@ fn parse_simple_widths(file: &PdfFile, dict: &zpdf_core::PdfDict) -> CidWidths {
 /// A font descriptor's `/MissingWidth`: the advance of codes `/Widths` does
 /// not cover, 0 when absent (Table 122).
 fn missing_width(file: &PdfFile, descriptor: &zpdf_core::PdfDict) -> f64 {
-    match descriptor.get("MissingWidth") {
-        Some(PdfObject::Ref(id)) => file.resolve_shared(*id).ok().and_then(|o| o.as_f64().ok()),
-        Some(other) => other.as_f64().ok(),
-        None => None,
-    }
-    .filter(|w| w.is_finite())
-    .unwrap_or(0.0)
+    resolve_f64(file, descriptor, "MissingWidth").unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -3015,6 +3016,43 @@ mod tests {
             decoded, "B",
             "indirect /Differences array must remap extraction encoding from WinAnsi /A to /B"
         );
+    }
+
+    #[test]
+    fn indirect_simple_metrics_keep_character_codes() {
+        let file = PdfFile::parse(crate::test_util::build_pdf(&[
+            "<< /Type /Catalog >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 3 0 R \
+             /LastChar 66 /Widths [4 0 R 600] /FontDescriptor 5 0 R >>",
+            "65",
+            "500",
+            "<< /Type /FontDescriptor /FontName /Helvetica /MissingWidth 0 >>",
+        ]))
+        .expect("parse");
+        let provider = FontProvider::memory_only();
+        let font = load_single_font_with_provider(&file, ObjectId(2, 0), Some(&provider))
+            .expect("simple font");
+        let widths = &font.cid_widths;
+        assert_eq!((widths.get(65), widths.get(66)), (500.0, 600.0));
+        assert_eq!(widths.get_opt(1), None);
+    }
+
+    #[test]
+    fn indirect_simple_metrics_in_type3_keep_width_slots() {
+        let file = PdfFile::parse(crate::test_util::build_pdf(&[
+            "<< /Type /Catalog >>",
+            "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] \
+             /FontBBox [0 0 1000 1000] /CharProcs << >> /FirstChar 3 0 R \
+             /LastChar 255 /Widths 4 0 R >>",
+            "253",
+            "[5 0 R null 600]",
+            "500.5",
+        ]))
+        .expect("parse");
+        let font = load_single_font(&file, ObjectId(2, 0)).expect("type3 font");
+        assert_eq!(font.type3_glyph_width(253), 500.5);
+        assert_eq!(font.type3_glyph_width(254), 0.0);
+        assert_eq!(font.type3_glyph_width(255), 600.0);
     }
 
     /// Type 3 codes outside /Widths advance by /MissingWidth (0 by default),
