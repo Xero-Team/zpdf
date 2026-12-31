@@ -101,6 +101,16 @@ pub fn parse_xmp(file: &PdfFile) -> Option<XmpMetadata> {
     }
 }
 
+/// Read PDF/A identification using the same packet, field and entity bounds
+/// as document metadata. Preserve a partial claim for diagnostic reporting.
+pub(super) fn pdfa_claim(bytes: &[u8]) -> Option<(String, String)> {
+    let xml = decode_text(bytes);
+    let text = strip_comments(&xml);
+    let part = simple_property(&text, "pdfaid:part")?;
+    let level = simple_property(&text, "pdfaid:conformance").unwrap_or_default();
+    Some((part.trim().to_owned(), level.trim().to_owned()))
+}
+
 /// Decode the XMP packet bytes to text. XMP is UTF-8 by convention but may carry
 /// a UTF-8 or UTF-16 byte-order mark; honour the BOM, else assume UTF-8. The
 /// input is capped to [`MAX_XMP_BYTES`] first.

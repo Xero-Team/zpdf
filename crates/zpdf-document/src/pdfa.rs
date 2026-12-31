@@ -78,8 +78,7 @@ pub fn validate(file: &PdfFile, profile: Profile) -> ValidationReport {
     let mut v: Vec<Violation> = Vec::new();
 
     check_structure(file, profile, &mut v);
-    check_xmp(file, &mut v);
-    let claimed = xmp_claim(file);
+    let claimed = check_xmp(file, profile, &mut v);
     check_output_intent(file, &mut v);
     check_fonts(file, &mut v);
     check_forbidden_features(file, profile, &mut v);
@@ -159,47 +158,41 @@ fn check_structure(file: &PdfFile, profile: Profile, out: &mut Vec<Violation>) {
 // XMP metadata
 // ---------------------------------------------------------------------------
 
-fn check_xmp(file: &PdfFile, out: &mut Vec<Violation>) {
+fn check_xmp(
+    file: &PdfFile,
+    profile: Profile,
+    out: &mut Vec<Violation>,
+) -> Option<(String, String)> {
     let Some(xml) = crate::xmp::metadata_bytes(file) else {
         out.push(Violation {
             rule: "xmp-missing",
-            message: "catalog has no /Metadata XMP stream; PDF/A requires XMP metadata".into(),
+            message: "catalog has no readable /Metadata XMP stream; PDF/A requires XMP metadata"
+                .into(),
         });
-        return;
+        return None;
     };
-    let text = String::from_utf8_lossy(&xml);
-    if !text.contains("pdfaid:part") && !text.contains("http://www.aiim.org/pdfa/ns/id/") {
+    // ISO 19005-1 §6.7.11 and 19005-2/-3 §6.6.4. Level B also
+    // admits A and, from part 2 onward, U within the same part.
+    let expected_part = match profile {
+        Profile::A1b => 1,
+        Profile::A2b => 2,
+        Profile::A3b => 3,
+    };
+    let claimed = crate::xmp::pdfa_claim(&xml);
+    let matches_profile = claimed.as_ref().is_some_and(|(part, level)| {
+        part.parse::<u32>() == Ok(expected_part)
+            && (matches!(level.as_str(), "A" | "B") || (expected_part != 1 && level == "U"))
+    });
+    if !matches_profile {
         out.push(Violation {
             rule: "xmp-pdfaid",
-            message: "XMP metadata carries no PDF/A identification (pdfaid:part)".into(),
+            message: format!(
+                "XMP pdfaid:part and pdfaid:conformance are missing or incompatible with {}",
+                profile.as_str()
+            ),
         });
     }
-}
-
-/// The (part, conformance) the XMP claims, when parseable.
-fn xmp_claim(file: &PdfFile) -> Option<(String, String)> {
-    let xml = crate::xmp::metadata_bytes(file)?;
-    let text = String::from_utf8_lossy(&xml);
-    let part = extract_xmp_value(&text, "pdfaid:part")?;
-    let conf = extract_xmp_value(&text, "pdfaid:conformance").unwrap_or_default();
-    Some((part, conf))
-}
-
-/// Pull `name`'s value out of XMP in either element (`<name>v</name>`) or
-/// attribute (`name="v"`) form.
-fn extract_xmp_value(text: &str, name: &str) -> Option<String> {
-    if let Some(start) = text.find(&format!("<{name}>")) {
-        let vstart = start + name.len() + 2;
-        let vend = text[vstart..].find('<')? + vstart;
-        return Some(text[vstart..vend].trim().to_string());
-    }
-    let attr = format!("{name}=\"");
-    if let Some(start) = text.find(&attr) {
-        let vstart = start + attr.len();
-        let vend = text[vstart..].find('"')? + vstart;
-        return Some(text[vstart..vend].trim().to_string());
-    }
-    None
+    claimed
 }
 
 // ---------------------------------------------------------------------------
@@ -634,17 +627,76 @@ mod tests {
         );
     }
 
+    fn xmp_report(profile: Profile, attributes: &str, properties: &str) -> ValidationReport {
+        let xml = format!(
+            r##"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"
+                    {attributes}>{properties}</rdf:Description></rdf:RDF>"##
+        );
+        let stream = format!(
+            "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{xml}\nendstream",
+            xml.len()
+        );
+        let file = PdfFile::parse(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /Metadata 3 0 R >>",
+            "<< /Type /Pages /Kids [] /Count 0 >>",
+            &stream,
+        ]))
+        .unwrap();
+        validate(&file, profile)
+    }
+
     #[test]
-    fn claim_extraction_from_attribute_and_element_forms() {
-        assert_eq!(
-            extract_xmp_value(r#"<x pdfaid:part="2"/>"#, "pdfaid:part").as_deref(),
-            Some("2")
+    fn pdfa_identification_requires_both_properties() {
+        for (attrs, content) in [
+            ("", ""),
+            (
+                "",
+                "<!-- <pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance> -->",
+            ),
+            (r#"pdfaid:part="2""#, ""),
+            (r#"pdfaid:conformance="B""#, ""),
+            (r#"pdfaid:part="2" pdfaid:conformance="X""#, ""),
+        ] {
+            let report = xmp_report(Profile::A2b, attrs, content);
+            assert!(
+                report.violations.iter().any(|v| v.rule == "xmp-pdfaid"),
+                "expected xmp-pdfaid for attributes {attrs:?} and content {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdfa_identification_checks_part_and_level() {
+        for (profile, part, level, valid) in [
+            (Profile::A2b, "3", "B", false),
+            (Profile::A1b, "1", "A", true),
+            (Profile::A1b, "1", "U", false),
+            (Profile::A2b, "2", "U", true),
+            (Profile::A3b, "3", "B", true),
+            (Profile::A3b, "3", "U", true),
+        ] {
+            let attrs = format!(r#"pdfaid:conformance="{level}""#);
+            let content = format!("<pdfaid:part>{part}</pdfaid:part>");
+            let report = xmp_report(profile, &attrs, &content);
+            assert_eq!(report.claimed, Some((part.into(), level.into())));
+            assert_eq!(
+                report.violations.iter().any(|v| v.rule == "xmp-pdfaid"),
+                !valid,
+                "{profile:?} {part}{level}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdfa_identification_reads_rdf_shorthand_after_comments() {
+        let report = xmp_report(
+            Profile::A2b,
+            "pdfaid:part = '2' pdfaid:conformance='B'",
+            "<!-- <pdfaid:part>1</pdfaid:part> -->",
         );
-        assert_eq!(
-            extract_xmp_value("<pdfaid:part>1</pdfaid:part>", "pdfaid:part").as_deref(),
-            Some("1")
-        );
-        assert_eq!(extract_xmp_value("<nothing/>", "pdfaid:part"), None);
+        assert_eq!(report.claimed, Some(("2".into(), "B".into())));
+        assert!(!report.violations.iter().any(|v| v.rule == "xmp-pdfaid"));
     }
 
     /// Build a PDF with a page carrying the given `/Annots` object bodies (each
