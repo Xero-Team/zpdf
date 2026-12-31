@@ -7,6 +7,7 @@
 //! (inside the intersection of all active clips).
 
 use crate::glyph_atlas::GlyphAtlas;
+use crate::image::ImageQuad;
 use crate::path::{fill_mesh, fill_mesh_transformed, stroke_mesh, stroke_mesh_transformed, Mesh};
 use crate::transform::{PageMap, SolidVertex, TexturedVertex};
 use zpdf_core::{time::Instant, ParseLimits};
@@ -61,6 +62,14 @@ pub enum ImageKey {
     Inline(u32),
 }
 
+/// Draws of the same bitmap at different device footprints need distinct
+/// uploads. Opacity, position and sampler choice do not change the texels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageTexture {
+    pub source: ImageKey,
+    pub size: (u32, u32),
+}
+
 /// One recorded operation, replayed in order into the page pass(es).
 pub enum PageOp {
     /// Draw solid geometry, testing `stencil == clip_ref`.
@@ -72,7 +81,7 @@ pub enum PageOp {
     /// Draw an image quad (from the textured arena), testing `stencil == clip_ref`.
     Image {
         range: MeshRange,
-        image_id: ImageKey,
+        texture: ImageTexture,
         clip_ref: u32,
         interpolate: bool,
     },
@@ -338,7 +347,7 @@ pub struct PageRecorder {
     pub inline_images: Vec<std::sync::Arc<zpdf_display_list::InlineImage>>,
     inline_image_ids: std::collections::HashMap<usize, u32>,
     gradient_images: std::collections::HashMap<GradientRasterKey, u32>,
-    page_image_ids: std::collections::HashSet<u32>,
+    page_image_textures: std::collections::HashSet<ImageTexture>,
     /// Page attachments and readback, plus unique page and inline images.
     page_texture_bytes: u64,
     sample_count: u32,
@@ -533,14 +542,15 @@ impl PageRecorder {
         }
     }
 
+    pub fn deadline_expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     /// Check at command/glyph boundaries and before appends. All nested work
     /// observes the same deadline and the first failure remains authoritative.
     pub fn can_record(&mut self) -> bool {
-        if self.recording_error.is_none()
-            && self
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if self.recording_error.is_none() && self.deadline_expired() {
             self.recording_error = Some("GPU page recording exceeded time budget");
         }
         self.recording_error.is_none()
@@ -564,7 +574,7 @@ impl PageRecorder {
     pub fn add_type3_image_cached_filtered(
         &mut self,
         key: Option<Type3ImageKey>,
-        quad: [TexturedVertex; 4],
+        quad: ImageQuad,
         interpolate: bool,
         make_img: impl FnOnce() -> zpdf_image::DecodedImage,
     ) {
@@ -790,22 +800,18 @@ impl PageRecorder {
 
     #[cfg(test)]
     pub fn add_image(&mut self, quad: [TexturedVertex; 4], image_id: u32) {
-        self.add_image_with_key_filtered(quad, ImageKey::Cache(image_id), true);
+        self.add_image_with_key_filtered(
+            ImageQuad {
+                vertices: quad,
+                size: (1, 1),
+            },
+            ImageKey::Cache(image_id),
+            true,
+        );
     }
 
-    pub fn add_page_image_filtered(
-        &mut self,
-        quad: [TexturedVertex; 4],
-        image_id: u32,
-        image: &zpdf_image::DecodedImage,
-        interpolate: bool,
-    ) {
-        if self.page_image_ids.insert(image_id) {
-            self.page_texture_bytes = self
-                .page_texture_bytes
-                .saturating_add((image.width as u64 * image.height as u64).saturating_mul(4));
-        }
-        self.add_image_with_key_filtered(quad, ImageKey::Cache(image_id), interpolate);
+    pub fn add_page_image_filtered(&mut self, quad: ImageQuad, image_id: u32, interpolate: bool) {
+        self.add_bitmap(quad, ImageKey::Cache(image_id), interpolate);
     }
 
     /// Only allocate pixels on a cache miss with room in the page budget.
@@ -832,6 +838,7 @@ impl PageRecorder {
             return None;
         }
         let idx = self.store_inline_image(std::sync::Arc::new(render()?))?;
+        self.page_texture_bytes = self.page_texture_bytes.saturating_add(bytes);
         self.gradient_images.insert(key, idx);
         Some(ImageKey::Inline(idx))
     }
@@ -844,16 +851,13 @@ impl PageRecorder {
             self.set_recording_error("GPU inline image count exceeds u32 indexing");
             return None;
         };
-        self.page_texture_bytes = self
-            .page_texture_bytes
-            .saturating_add((image.width as u64 * image.height as u64).saturating_mul(4));
         self.inline_images.push(image);
         Some(idx)
     }
 
     pub fn add_inline_image_filtered(
         &mut self,
-        quad: [TexturedVertex; 4],
+        quad: ImageQuad,
         image: std::sync::Arc<zpdf_display_list::InlineImage>,
         interpolate: bool,
     ) {
@@ -870,16 +874,29 @@ impl PageRecorder {
             self.inline_image_ids.insert(ptr, idx);
             idx
         };
-        self.add_image_with_key_filtered(quad, ImageKey::Inline(idx), interpolate);
+        self.add_bitmap(quad, ImageKey::Inline(idx), interpolate);
     }
 
-    pub fn add_image_with_key(&mut self, quad: [TexturedVertex; 4], image_id: ImageKey) {
+    fn add_bitmap(&mut self, quad: ImageQuad, source: ImageKey, interpolate: bool) {
+        if self.page_image_textures.insert(ImageTexture {
+            source,
+            size: quad.size,
+        }) {
+            let (w, h) = quad.size;
+            self.page_texture_bytes = self
+                .page_texture_bytes
+                .saturating_add((u64::from(w) * u64::from(h)).saturating_mul(4));
+        }
+        self.add_image_with_key_filtered(quad, source, interpolate);
+    }
+
+    pub fn add_image_with_key(&mut self, quad: ImageQuad, image_id: ImageKey) {
         self.add_image_with_key_filtered(quad, image_id, true);
     }
 
     pub fn add_image_with_key_filtered(
         &mut self,
-        quad: [TexturedVertex; 4],
+        quad: ImageQuad,
         image_id: ImageKey,
         interpolate: bool,
     ) {
@@ -893,7 +910,7 @@ impl PageRecorder {
         }
         let base_vertex = self.tex_vertices.len() as u32;
         let first_index = self.tex_indices.len() as u32;
-        self.tex_vertices.extend_from_slice(&quad);
+        self.tex_vertices.extend_from_slice(&quad.vertices);
         self.tex_indices.extend_from_slice(&[
             base_vertex,
             base_vertex + 1,
@@ -908,7 +925,10 @@ impl PageRecorder {
                 index_count: 6,
                 base_vertex: 0,
             },
-            image_id,
+            texture: ImageTexture {
+                source: image_id,
+                size: quad.size,
+            },
             clip_ref: self.clip_depth,
             interpolate,
         });
@@ -2181,6 +2201,25 @@ mod tests {
                 assert_eq!(range.index_count, total_indices, "covers every index");
             }
             _ => panic!("expected a merged Draw op"),
+        }
+    }
+
+    #[test]
+    fn image_textures_are_batched_and_charged_per_footprint() {
+        let mut rec = PageRecorder::default();
+        for width in [8.0, 8.0, 16.0, 32.0] {
+            let tm = zpdf_core::Matrix::scale(width, 8.0);
+            let quad = crate::image::image_quad(32, 8, &tm, &map(), 1.0);
+            rec.add_page_image_filtered(quad, 7, false);
+        }
+        assert_eq!(rec.page_texture_bytes, (8 + 16 + 32) * 8 * 4);
+        let batched = crate::batch::batch_ops(rec.ops);
+        assert_eq!(batched.len(), 3);
+        let textures = crate::referenced_image_textures(&batched, &[]);
+        assert_eq!(textures.len(), 3);
+        for (texture, width) in textures.iter().zip([8, 16, 32]) {
+            assert_eq!(texture.source, ImageKey::Cache(7));
+            assert_eq!(texture.size, (width, 8));
         }
     }
 

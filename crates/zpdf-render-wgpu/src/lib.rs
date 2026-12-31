@@ -98,7 +98,10 @@ fn estimate_page_target_bytes(width: u32, height: u32, sample_count: u32) -> u64
 /// Unique image textures referenced by a page, including images nested in any
 /// soft-mask op list or rasterized dense tiling cell. Preserve first-use order
 /// for deterministic upload traces.
-fn referenced_image_ids(ops: &[PageOp], tiles: &[record::SyntheticTile]) -> Vec<record::ImageKey> {
+fn referenced_image_textures(
+    ops: &[PageOp],
+    tiles: &[record::SyntheticTile],
+) -> Vec<record::ImageTexture> {
     let mut ids = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![ops];
@@ -111,7 +114,7 @@ fn referenced_image_ids(ops: &[PageOp], tiles: &[record::SyntheticTile]) -> Vec<
     while let Some(ops) = stack.pop() {
         for op in ops {
             match op {
-                PageOp::Image { image_id, .. } if seen.insert(*image_id) => ids.push(*image_id),
+                PageOp::Image { texture, .. } if seen.insert(*texture) => ids.push(*texture),
                 PageOp::PushBlend {
                     mask: Some(mask), ..
                 } => stack.push(mask.ops.as_slice()),
@@ -626,17 +629,16 @@ impl<'a> RenderBackend for WgpuRenderer<'a> {
                             return Ok(());
                         }
                         let quad = image::image_quad(
-                            img.width as f32,
-                            img.height as f32,
+                            img.width,
+                            img.height,
                             &draw.transform,
                             &page.map,
                             draw.alpha,
                         );
-                        if image::is_safe_quad(&quad) {
+                        if image::is_safe_quad(&quad.vertices) {
                             page.recorder.add_page_image_filtered(
                                 quad,
                                 draw.image_id,
-                                img,
                                 draw.interpolate,
                             );
                         } else {
@@ -660,13 +662,13 @@ impl<'a> RenderBackend for WgpuRenderer<'a> {
                     return Ok(());
                 }
                 let quad = image::image_quad(
-                    img.width as f32,
-                    img.height as f32,
+                    img.width,
+                    img.height,
                     &draw.transform,
                     &page.map,
                     draw.alpha,
                 );
-                if image::is_safe_quad(&quad) {
+                if image::is_safe_quad(&quad.vertices) {
                     page.recorder.add_inline_image_filtered(
                         quad,
                         std::sync::Arc::clone(img),
@@ -810,7 +812,7 @@ impl<'a> WgpuRenderer<'a> {
         // layered pages own only readback here and receive the remainder as their
         // dynamically enforced transparency-layer pool budget.
         let rec = &page.recorder;
-        let referenced_images = referenced_image_ids(&batched_ops, &synthetic_tiles);
+        let referenced_images = referenced_image_textures(&batched_ops, &synthetic_tiles);
         let lookup_image = |image_id: u32| -> Option<&zpdf_image::DecodedImage> {
             rec.get_type3_image(image_id)
                 .or_else(|| self.image_cache.and_then(|images| images.get(image_id)))
@@ -818,26 +820,38 @@ impl<'a> WgpuRenderer<'a> {
         let mut uploadable_images = Vec::new();
         let mut image_texture_bytes = 0u64;
         for image_key in referenced_images {
-            let dims = match image_key {
+            let source = match image_key.source {
                 record::ImageKey::Cache(image_id) => lookup_image(image_id)
                     .filter(|img| image::is_valid_decoded_image(img))
-                    .map(|img| (img.width, img.height)),
+                    // Cache pixels are already in the CPU renderer's working format.
+                    .map(|img| (img.width, img.height, img.data.as_slice(), true)),
                 record::ImageKey::Inline(idx) => rec
                     .inline_images
                     .get(idx as usize)
                     .filter(|img| image::is_valid_rgba_image(img.width, img.height, img.data.len()))
-                    .map(|img| (img.width, img.height)),
+                    .map(|img| {
+                        (
+                            img.width,
+                            img.height,
+                            img.data.as_slice(),
+                            img.premultiplied,
+                        )
+                    }),
             };
-            let Some((width, height)) = dims else {
+            let Some((sw, sh, data, premultiplied)) = source else {
                 continue;
             };
+            let (width, height) = image_key.size;
+            if width == 0 || height == 0 || width > sw || height > sh {
+                continue;
+            }
             if width > ctx.max_texture_dim || height > ctx.max_texture_dim {
                 tracing::warn!("image {image_key:?} {width}x{height} skipped (exceeds limits)");
                 continue;
             }
             image_texture_bytes =
                 image_texture_bytes.saturating_add(width as u64 * height as u64 * 4);
-            uploadable_images.push(image_key);
+            uploadable_images.push((image_key, (sw, sh), data, premultiplied));
         }
         let mut tile_texture_bytes = 0u64;
         for tile in &synthetic_tiles {
@@ -962,25 +976,20 @@ impl<'a> WgpuRenderer<'a> {
             Some(glyph_atlas::upload_atlas_bind_group(ctx, &rec.glyph_atlas))
         };
 
-        let mut tex_bgs: std::collections::HashMap<(record::ImageKey, bool), wgpu::BindGroup> =
+        let mut tex_bgs: std::collections::HashMap<(record::ImageTexture, bool), wgpu::BindGroup> =
             std::collections::HashMap::new();
-        for image_key in uploadable_images {
-            let view = match image_key {
-                record::ImageKey::Cache(image_id) => lookup_image(image_id).map(|img| {
-                    image::upload_rgba_texture_view(ctx, img.width, img.height, &img.data)
-                }),
-                record::ImageKey::Inline(idx) => rec.inline_images.get(idx as usize).map(|img| {
-                    let pixels = image::premultiply_rgba_if_needed(&img.data, img.premultiplied);
-                    image::upload_rgba_texture_view(ctx, img.width, img.height, &pixels)
-                }),
-            };
-            if let Some(view) = view {
-                tex_bgs.insert(
-                    (image_key, false),
-                    image::image_bind_group(ctx, &view, false),
-                );
-                tex_bgs.insert((image_key, true), image::image_bind_group(ctx, &view, true));
+        for (key, source_size, data, premultiplied) in uploadable_images {
+            // Each distinct footprint can require a full source scan. Bound
+            // repeated filtering by the same cooperative deadline as recording.
+            if source_size != key.size && rec.deadline_expired() {
+                return Err(WgpuRenderError::Unsupported(
+                    "GPU image filtering exceeded time budget".into(),
+                ));
             }
+            let pixels = image::premultiply_rgba_if_needed(data, premultiplied);
+            let view = image::upload_rgba_texture_view(ctx, source_size, key.size, &pixels);
+            tex_bgs.insert((key, false), image::image_bind_group(ctx, &view, false));
+            tex_bgs.insert((key, true), image::image_bind_group(ctx, &view, true));
         }
 
         let timer = timing::GpuTimer::new(ctx, self.gpu_timing_enabled);
@@ -1238,7 +1247,7 @@ struct ReplayRes<'a> {
     bind_group: &'a wgpu::BindGroup,
     solid: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
     tex: Option<(&'a wgpu::Buffer, &'a wgpu::Buffer)>,
-    tex_bgs: &'a std::collections::HashMap<(record::ImageKey, bool), wgpu::BindGroup>,
+    tex_bgs: &'a std::collections::HashMap<(record::ImageTexture, bool), wgpu::BindGroup>,
     tile_bgs: &'a std::collections::HashMap<u32, wgpu::BindGroup>,
     tile_outputs: &'a [TileOutput],
     /// Glyph-atlas quad buffers, present iff any glyph took the atlas path.
@@ -1258,12 +1267,12 @@ fn replay_ops(pass: &mut wgpu::RenderPass, ops: &[PageOp], res: &ReplayRes) {
         match op {
             PageOp::Image {
                 range,
-                image_id,
+                texture,
                 clip_ref,
                 interpolate,
             } => {
                 let (Some((tvb, tib)), Some(bg1)) =
-                    (res.tex, res.tex_bgs.get(&(*image_id, *interpolate)))
+                    (res.tex, res.tex_bgs.get(&(*texture, *interpolate)))
                 else {
                     continue; // image skipped (too large) or no textured buffers
                 };
@@ -1498,14 +1507,9 @@ fn record_dl_commands_at(
                     } else {
                         ctm.concat(&draw.transform)
                     };
-                    let quad = image::image_quad(
-                        img.width as f32,
-                        img.height as f32,
-                        &transform,
-                        map,
-                        draw.alpha,
-                    );
-                    if image::is_safe_quad(&quad) {
+                    let quad =
+                        image::image_quad(img.width, img.height, &transform, map, draw.alpha);
+                    if image::is_safe_quad(&quad.vertices) {
                         if let Some(key) = type3_key {
                             rec.add_type3_image_cached_filtered(
                                 key,
@@ -1514,7 +1518,7 @@ fn record_dl_commands_at(
                                 || img.clone(),
                             );
                         } else {
-                            rec.add_page_image_filtered(quad, draw.image_id, img, draw.interpolate);
+                            rec.add_page_image_filtered(quad, draw.image_id, draw.interpolate);
                         }
                     }
                 }
@@ -1527,14 +1531,9 @@ fn record_dl_commands_at(
                     } else {
                         ctm.concat(&draw.transform)
                     };
-                    let quad = image::image_quad(
-                        img.width as f32,
-                        img.height as f32,
-                        &transform,
-                        map,
-                        draw.alpha,
-                    );
-                    if image::is_safe_quad(&quad) {
+                    let quad =
+                        image::image_quad(img.width, img.height, &transform, map, draw.alpha);
+                    if image::is_safe_quad(&quad.vertices) {
                         rec.add_inline_image_filtered(
                             quad,
                             std::sync::Arc::clone(img),
@@ -2631,7 +2630,7 @@ fn gradient_image_quad(
     bounds: zpdf_core::Rect,
     map: &PageMap,
     opacity: f32,
-) -> Option<([transform::TexturedVertex; 4], record::ImageKey)> {
+) -> Option<(image::ImageQuad, record::ImageKey)> {
     const MAX_GRAD_DIM: u32 = 2048;
     const MAX_GRAD_PIXELS: u64 = 4_000_000;
 
@@ -2676,8 +2675,8 @@ fn gradient_image_quad(
         return None;
     }
     let img_xform = zpdf_core::Matrix::new(rect.width(), 0.0, 0.0, rect.height(), rect.x0, rect.y0);
-    let quad = image::image_quad(rw as f32, rh as f32, &img_xform, map, opacity);
-    if !image::is_safe_quad(&quad) {
+    let quad = image::image_quad(rw, rh, &img_xform, map, opacity);
+    if !image::is_safe_quad(&quad.vertices) {
         return None;
     }
     let key = record::GradientRasterKey::new(gradient, transform, rw, rh);
@@ -4288,15 +4287,18 @@ mod resource_tests {
         assert_eq!(rec.tex_vertices.len(), 68 * 4);
         assert_eq!(rec.tex_vertices[4].color[3], 0.5);
         assert_eq!(
-            referenced_image_ids(&rec.ops, &[]),
-            vec![record::ImageKey::Inline(0)]
+            referenced_image_textures(&rec.ops, &[]),
+            vec![record::ImageTexture {
+                source: record::ImageKey::Inline(0),
+                size: (2000, 2000)
+            }]
         );
     }
 
     #[test]
     fn gradient_cache_checks_remaining_bytes_before_rasterization() {
         let map = PageMap::new(Rect::new(0.0, 0.0, 100.0, 100.0), 1.0);
-        let quad = image::image_quad(1.0, 1.0, &zpdf_core::Matrix::identity(), &map, 1.0);
+        let quad = image::image_quad(1, 1, &zpdf_core::Matrix::identity(), &map, 1.0);
         let target = estimate_page_target_bytes(100, 100, 1);
         let limits = ParseLimits {
             max_gpu_texture_bytes: target + 4 + 2 * 16,
@@ -5350,9 +5352,12 @@ mod resource_tests {
         // Top half painted white (alpha=255), bottom half transparent (alpha=0).
         assert_eq!(&img.data[0..4], &[255, 255, 255, 255]);
         assert_eq!(&img.data[img.data.len() - 4..], &[0, 0, 0, 0]);
-        let ref_ids = referenced_image_ids(&rec.ops, &rec.synthetic_tiles);
+        let ref_ids = referenced_image_textures(&rec.ops, &rec.synthetic_tiles);
         assert!(
-            ref_ids.contains(&record::ImageKey::Cache(record::TYPE3_IMAGE_ID_BASE)),
+            ref_ids.contains(&record::ImageTexture {
+                source: record::ImageKey::Cache(record::TYPE3_IMAGE_ID_BASE),
+                size: (8, 8)
+            }),
             "mask ops must reference the recorded Type 3 stencil image id, got {ref_ids:?}"
         );
     }
@@ -5429,7 +5434,7 @@ mod resource_tests {
             .ops
             .iter()
             .filter_map(|op| match op {
-                record::PageOp::Image { image_id, .. } => Some(*image_id),
+                record::PageOp::Image { texture, .. } => Some(texture.source),
                 _ => None,
             })
             .collect();
@@ -5643,7 +5648,7 @@ mod resource_tests {
             .ops
             .iter()
             .filter_map(|op| match op {
-                record::PageOp::Image { image_id, .. } => Some(*image_id),
+                record::PageOp::Image { texture, .. } => Some(texture.source),
                 _ => None,
             })
             .collect();
@@ -5764,8 +5769,8 @@ mod resource_tests {
         assert!(
             rec.ops.iter().any(|op| matches!(
                 op,
-                record::PageOp::Image { image_id, .. }
-                    if *image_id == record::ImageKey::Cache(record::TYPE3_IMAGE_ID_BASE)
+                record::PageOp::Image { texture, .. }
+                    if texture.source == record::ImageKey::Cache(record::TYPE3_IMAGE_ID_BASE)
             )),
             "d0 colored image must emit a direct PageOp::Image"
         );

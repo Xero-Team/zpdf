@@ -643,13 +643,13 @@ fn render_type3(
                             continue;
                         }
                         let quad = crate::image::image_quad(
-                            src_img.width as f32,
-                            src_img.height as f32,
+                            src_img.width,
+                            src_img.height,
                             &img_to_page,
                             map,
                             eff_alpha,
                         );
-                        if crate::image::is_safe_quad(&quad) {
+                        if crate::image::is_safe_quad(&quad.vertices) {
                             let key = glyph_images.type3_image_slot(draw.image_id).map(
                                 |(is_dep, slot)| Type3ImageKey {
                                     font_id: run.font_id,
@@ -692,13 +692,13 @@ fn render_type3(
                             continue;
                         }
                         let quad = crate::image::image_quad(
-                            src_img.width as f32,
-                            src_img.height as f32,
+                            src_img.width,
+                            src_img.height,
                             &img_to_page,
                             map,
                             eff_alpha,
                         );
-                        if crate::image::is_safe_quad(&quad) {
+                        if crate::image::is_safe_quad(&quad.vertices) {
                             let key = glyph_images.type3_image_slot(draw.image_id).map(
                                 |(is_dep, slot)| Type3ImageKey {
                                     font_id: run.font_id,
@@ -1072,14 +1072,14 @@ pub fn render_type3_tiling_transformed(
                             continue;
                         }
                         let quad = crate::image::image_quad(
-                            src_img.width as f32,
-                            src_img.height as f32,
+                            src_img.width,
+                            src_img.height,
                             &img_to_page,
                             map,
                             eff_alpha,
                         );
-                        if crate::image::is_safe_quad(&quad) {
-                            for v in &quad {
+                        if crate::image::is_safe_quad(&quad.vertices) {
+                            for v in &quad.vertices {
                                 min_px = min_px.min(v.pos[0]);
                                 min_py = min_py.min(v.pos[1]);
                                 max_px = max_px.max(v.pos[0]);
@@ -1127,13 +1127,13 @@ pub fn render_type3_tiling_transformed(
                             continue;
                         }
                         let quad = crate::image::image_quad(
-                            src_img.width as f32,
-                            src_img.height as f32,
+                            src_img.width,
+                            src_img.height,
                             &img_to_page,
                             map,
                             eff_alpha,
                         );
-                        if crate::image::is_safe_quad(&quad) {
+                        if crate::image::is_safe_quad(&quad.vertices) {
                             let key = glyph_images.type3_image_slot(draw.image_id).map(
                                 |(is_dep, slot)| Type3ImageKey {
                                     font_id: run.font_id,

@@ -7,6 +7,13 @@ use zpdf_image::DecodedImage;
 use crate::context::GpuContext;
 use crate::transform::{PageMap, TexturedVertex};
 
+/// The texture footprint is per placement, independent of the image cache ID.
+#[derive(Clone, Copy)]
+pub struct ImageQuad {
+    pub vertices: [TexturedVertex; 4],
+    pub size: (u32, u32),
+}
+
 /// Build the four quad corners (device pixels) + UVs for an image, reproducing the
 /// affine in `render_image`. Coefficients are computed in f32, matching the CPU.
 /// `alpha` is the per-draw opacity (`PixmapPaint::opacity`).
@@ -15,7 +22,10 @@ use crate::transform::{PageMap, TexturedVertex};
 /// is correct for every CTM (a negative `d` is just ordinary geometry, honored via
 /// the fixed page Y-flip relative to the page rect's top/left edges). See
 /// `CpuRenderer::render_image` for the derivation.
-pub fn image_quad(iw: f32, ih: f32, tm: &Matrix, map: &PageMap, alpha: f32) -> [TexturedVertex; 4] {
+pub fn image_quad(width: u32, height: u32, tm: &Matrix, map: &PageMap, alpha: f32) -> ImageQuad {
+    // Match the CPU oracle before constructing the image-to-device transform.
+    let size = zpdf_image::box_filter_size(tm, map.scale, width, height).unwrap_or((width, height));
+    let (iw, ih) = (size.0 as f32, size.1 as f32);
     let s = map.scale;
     let (a, b, c, d, e, f) = (
         tm.a as f32,
@@ -43,7 +53,7 @@ pub fn image_quad(iw: f32, ih: f32, tm: &Matrix, map: &PageMap, alpha: f32) -> [
         0.0
     };
     let color = [1.0, 1.0, 1.0, alpha];
-    [
+    let vertices = [
         TexturedVertex {
             pos: pt(0.0, 0.0),
             uv: [0.0, 0.0],
@@ -64,7 +74,8 @@ pub fn image_quad(iw: f32, ih: f32, tm: &Matrix, map: &PageMap, alpha: f32) -> [
             uv: [0.0, 1.0],
             color,
         },
-    ]
+    ];
+    ImageQuad { vertices, size }
 }
 
 pub fn is_valid_rgba_image(width: u32, height: u32, data_len: usize) -> bool {
@@ -117,10 +128,19 @@ pub fn premultiply_rgba_if_needed(data: &[u8], premultiplied: bool) -> std::borr
 /// GPU texture without duplicating VRAM.
 pub fn upload_rgba_texture_view(
     ctx: &GpuContext,
-    width: u32,
-    height: u32,
+    source: (u32, u32),
+    (width, height): (u32, u32),
     data: &[u8],
 ) -> wgpu::TextureView {
+    // Average premultiplied pixels before sampling. A single bilinear lookup
+    // can miss whole rows or columns when an image is reduced.
+    let filtered;
+    let data = if source == (width, height) {
+        data
+    } else {
+        filtered = zpdf_image::box_downscale_rgba(data, source.0, source.1, width, height);
+        &filtered
+    };
     let size = wgpu::Extent3d {
         width,
         height,
