@@ -609,10 +609,16 @@ fn collect_images_recursive(
                 }
             }
             RenderCommand::DrawImage(draw) => {
-                if depth > 0 && active_clip.is_none() {
+                let Some(clip) = active_clip else {
+                    continue;
+                };
+                let transform = ctm.concat(&draw.transform);
+                // Images occupy the unit square (ISO 32000-1 §8.9.4). A
+                // partially visible tile can contain a fully clipped image.
+                let bounds = transform_rect(Rect::new(0.0, 0.0, 1.0, 1.0), &transform);
+                if bounds.is_some_and(|b| intersect_rect(b, clip).is_none()) {
                     continue;
                 }
-                let transform = ctm.concat(&draw.transform);
                 let alpha = if draw.alpha.is_finite() {
                     (outer_alpha * draw.alpha).clamp(0.0, 1.0)
                 } else {
