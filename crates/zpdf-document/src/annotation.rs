@@ -12,6 +12,7 @@ use zpdf_parser::PdfFile;
 use crate::destinations::{resolve_link_target, Destination};
 use crate::forms::{AcroForm, GeneratedAppearance};
 use crate::measure::{parse_measure, Measure};
+use crate::obj_util::name_value;
 use crate::page::PdfPage;
 use crate::Catalog;
 
@@ -245,12 +246,9 @@ fn select_state(
 ) -> Option<ObjectId> {
     // Prefer /AS; for a checkbox/radio whose /AS is absent, the on/off state is
     // named by /V (present on the merged field+widget dict).
-    let state = annot.get_name("AS").ok().or_else(|| match annot.get("V") {
-        Some(PdfObject::Name(n)) => Some(n.as_str()),
-        _ => None,
-    });
+    let state = name_value(file, annot, "AS").or_else(|| name_value(file, annot, "V"));
     if let Some(state) = state {
-        if let Some(PdfObject::Ref(r)) = states.get(state) {
+        if let Some(PdfObject::Ref(r)) = states.get(&state) {
             return Some(*r);
         }
     }
@@ -260,7 +258,6 @@ fn select_state(
             return Some(*r);
         }
     }
-    let _ = file;
     None
 }
 
@@ -345,6 +342,53 @@ mod tests {
         assert!(annotations[0].generated.is_none());
         assert_eq!(annotations[0].appearance, Some(zpdf_core::ObjectId(5, 0)));
         assert!(annotations[0].is_viewable());
+    }
+
+    #[test]
+    fn indirect_appearance_state_selects_a_separate_checkbox_widget() {
+        let doc = PdfDocument::open(build_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [5 0 R] >>",
+            "<< /FT /Btn /T (agree) /V /Yes /Kids [5 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [10 10 30 30] \
+             /AS 6 0 R /AP << /N << /Off 7 0 R /Yes 8 0 R >> >> >>",
+            "/Yes",
+            "<< /Subtype /Form /BBox [0 0 20 20] /Length 0 >>\nstream\n\nendstream",
+            "<< /Subtype /Form /BBox [0 0 20 20] /Length 14 >>\nstream\n1 1 18 18 re f\nendstream",
+        ]))
+        .expect("open");
+        let widget = &doc.page_annotations(&doc.page(0).unwrap())[0];
+        assert_eq!(widget.appearance, Some(zpdf_core::ObjectId(8, 0)));
+        assert!(widget.is_viewable());
+    }
+
+    #[test]
+    fn indirect_appearance_state_precedes_the_merged_field_value() {
+        for (entries, expected) in [
+            ("/AS 6 0 R /V /Off", 8),
+            ("/V 6 0 R", 8),
+            ("/AS /Off /V 6 0 R", 7),
+        ] {
+            let doc = doc_with_annots(
+                "5 0 R",
+                &[
+                    &format!(
+                        "<< /Subtype /Widget /FT /Btn /Rect [0 0 20 20] {entries} \
+                               /AP << /N << /Off 7 0 R /Yes 8 0 R >> >> >>"
+                    ),
+                    "/Yes",
+                    "<< /Length 0 >>\nstream\n\nendstream",
+                    "<< /Length 0 >>\nstream\n\nendstream",
+                ],
+            );
+            let widget = &doc.page_annotations(&doc.page(0).unwrap())[0];
+            assert_eq!(
+                widget.appearance,
+                Some(zpdf_core::ObjectId(expected, 0)),
+                "{entries}"
+            );
+        }
     }
 
     #[test]
