@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -195,7 +195,6 @@ struct InkOverlayState {
     completed_points: usize,
     is_drawing: bool,
     page_limit_reported: bool,
-    page_origin: Point<Pixels>,
     max_points_per_stroke: usize,
     max_points_per_page: usize,
     revision: u64,
@@ -222,7 +221,6 @@ impl InkOverlayState {
             completed_points: 0,
             is_drawing: false,
             page_limit_reported: false,
-            page_origin: point(px(0.0), px(0.0)),
             max_points_per_stroke,
             max_points_per_page,
             revision: 0,
@@ -244,14 +242,6 @@ impl InkOverlayState {
 
     fn finished_stroke_count(&self) -> usize {
         self.finished_strokes.len()
-    }
-
-    fn page_origin(&self) -> Point<Pixels> {
-        self.page_origin
-    }
-
-    fn set_page_origin(&mut self, origin: Point<Pixels>) {
-        self.page_origin = origin;
     }
 
     fn begin_stroke(&mut self, unzoomed_point: (f32, f32)) -> bool {
@@ -459,7 +449,7 @@ impl EditBuffer {
 enum DragState {
     MovingAnnotation {
         annotation_id: ObjectId,
-        start_screen_pos: (f32, f32),
+        start_pdf_pos: (f64, f64),
         start_pdf_rect: Rect,
     },
 }
@@ -480,6 +470,71 @@ enum ResizeHandle {
 enum HitTestResult {
     None,
     AnnotationBody { annotation_id: ObjectId },
+}
+
+/// Map default PDF user space to the top-left preview used by interpret_page.
+/// The renderer rotates clockwise before applying UserUnit and the raster scale.
+#[derive(Clone, Copy)]
+struct PageTransform {
+    bounds: Rect,
+    rotation: i32,
+    user_unit: f64,
+}
+
+impl PageTransform {
+    fn new(page: &zpdf::PdfPage) -> Self {
+        Self {
+            bounds: page.effective_box(),
+            rotation: page.rotate.rem_euclid(360),
+            user_unit: page.user_unit,
+        }
+    }
+
+    fn scale(self, zoom: f32) -> f64 {
+        f64::from(PREVIEW_DPI / 72.0 * zoom) * self.user_unit
+    }
+
+    fn preview_to_pdf(self, x: f32, y: f32, zoom: f32) -> (f64, f64) {
+        let scale = self.scale(zoom);
+        let (u, v) = (f64::from(x) / scale, f64::from(y) / scale);
+        let b = self.bounds;
+        match self.rotation {
+            90 => (b.x0 + v, b.y0 + u),
+            180 => (b.x1 - u, b.y0 + v),
+            270 => (b.x1 - v, b.y1 - u),
+            _ => (b.x0 + u, b.y1 - v),
+        }
+    }
+
+    fn window_to_pdf(
+        self,
+        position: Point<Pixels>,
+        origin: Point<Pixels>,
+        zoom: f32,
+    ) -> (f64, f64) {
+        self.preview_to_pdf(
+            (position.x - origin.x).into(),
+            (position.y - origin.y).into(),
+            zoom,
+        )
+    }
+
+    fn screen_rect(self, rect: Rect, zoom: f32) -> Rect {
+        let b = self.bounds;
+        let scale = self.scale(zoom);
+        let project = |x, y| {
+            let (u, v) = match self.rotation {
+                90 => (y - b.y0, x - b.x0),
+                180 => (b.x1 - x, y - b.y0),
+                270 => (b.y1 - y, b.x1 - x),
+                _ => (x - b.x0, b.y1 - y),
+            };
+            (u * scale, v * scale)
+        };
+        let (x0, y0) = project(rect.x0, rect.y0);
+        let (x1, y1) = project(rect.x1, rect.y1);
+        Rect::new(x0, y0, x1, y1).normalize()
+    }
 }
 
 pub struct Viewer {
@@ -504,9 +559,9 @@ pub struct Viewer {
     edit_buffer: EditBuffer,
     drag_state: Option<DragState>,
 
-    // Current rendered image bounds (for coordinate conversion)
-    current_image_width: f32,
-    current_image_height: f32,
+    // Measured during prepaint so scrolling and layout changes are included.
+    page_origin: Rc<Cell<Point<Pixels>>>,
+    selection_transform: Option<PageTransform>,
 }
 
 fn apply_edit_buffer(writer: &mut IncrementalWriter, edit_buffer: &EditBuffer) -> zpdf::Result<()> {
@@ -582,8 +637,8 @@ impl Viewer {
             selected_annotation: None,
             edit_buffer: EditBuffer::default(),
             drag_state: None,
-            current_image_width: 0.0,
-            current_image_height: 0.0,
+            page_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
+            selection_transform: None,
         }
     }
 
@@ -729,14 +784,20 @@ impl Viewer {
 
         tracing::warn!("Number of strokes: {}", strokes.len());
 
-        // Get the current page info
-        let page = &self.document.summary.pages[self.current_page];
-        tracing::warn!("Page dimensions: {}x{}", page.width, page.height);
+        let page = match self.document.document().page(self.current_page) {
+            Ok(page) => page,
+            Err(e) => {
+                self.last_error = Some(format!("Failed to read page for ink: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let transform = PageTransform::new(&page);
 
         // Convert unzoomed page-local preview coordinates (zoom = 1.0) to PDF coordinates
         let mut builder = InkAnnotationBuilder::new();
         builder.set_color(self.ink_color.0, self.ink_color.1, self.ink_color.2);
-        builder.set_width(self.ink_width);
+        builder.set_width(self.ink_width / page.user_unit);
 
         for (stroke_idx, stroke) in strokes.iter().enumerate() {
             tracing::warn!("Stroke {}: {} points", stroke_idx, stroke.len());
@@ -747,7 +808,7 @@ impl Viewer {
             let pdf_stroke: Vec<(f64, f64)> = stroke
                 .iter()
                 .map(|&(unzoomed_x, unzoomed_y)| {
-                    self.screen_to_pdf(unzoomed_x, unzoomed_y, page, 1.0)
+                    transform.preview_to_pdf(unzoomed_x, unzoomed_y, 1.0)
                 })
                 .collect();
 
@@ -787,51 +848,6 @@ impl Viewer {
             }
         }
         cx.notify();
-    }
-
-    fn screen_to_pdf(
-        &self,
-        screen_x: f32,
-        screen_y: f32,
-        page: &crate::document::PageSummary,
-        zoom: f32,
-    ) -> (f64, f64) {
-        // Screen coordinates should be relative to the page_container div
-        // The image fills the container, so coords should map directly
-        // Scale factor: DPI / 72.0 * zoom
-        let scale = PREVIEW_DPI / 72.0 * zoom;
-
-        tracing::warn!(
-            "  screen_to_pdf: screen=({}, {}), scale={}, page_size=({}, {})",
-            screen_x,
-            screen_y,
-            scale,
-            page.width,
-            page.height
-        );
-        tracing::warn!(
-            "  image_size=({}, {})",
-            self.current_image_width,
-            self.current_image_height
-        );
-
-        // Check if click is within image bounds
-        if screen_x < 0.0
-            || screen_x > self.current_image_width
-            || screen_y < 0.0
-            || screen_y > self.current_image_height
-        {
-            tracing::warn!("  WARNING: Click outside image bounds!");
-        }
-
-        // Convert to PDF coordinates
-        // PDF origin is bottom-left, screen origin is top-left
-        let pdf_x = (screen_x / scale) as f64;
-        let pdf_y = ((page.height as f32) - (screen_y / scale)) as f64;
-
-        tracing::warn!("  -> pdf=({}, {})", pdf_x, pdf_y);
-
-        (pdf_x, pdf_y)
     }
 
     fn save_to_file(&self, annot_dict: &InkAnnotDict, appearance: &[u8]) -> Result<(), SaveError> {
@@ -916,7 +932,7 @@ impl Viewer {
         let zoom = self.effective_zoom(window).max(MIN_ZOOM);
         let (started, report_limit) = {
             let mut ink = self.ink.borrow_mut();
-            let origin = ink.page_origin();
+            let origin = self.page_origin.get();
             let unzoomed = (
                 f32::from(event.position.x - origin.x) / zoom,
                 f32::from(event.position.y - origin.y) / zoom,
@@ -953,7 +969,7 @@ impl Viewer {
         let zoom = self.effective_zoom(window).max(MIN_ZOOM);
         let result = {
             let mut ink = self.ink.borrow_mut();
-            let origin = ink.page_origin();
+            let origin = self.page_origin.get();
             let unzoomed = (
                 f32::from(event.position.x - origin.x) / zoom,
                 f32::from(event.position.y - origin.y) / zoom,
@@ -1003,6 +1019,7 @@ impl Viewer {
 
         // Parse annotations from current page
         let page_result = self.document.document().page(self.current_page);
+        self.selection_transform = page_result.as_ref().ok().map(PageTransform::new);
         if let Ok(page) = page_result {
             let file = self.document.document().file();
 
@@ -1063,16 +1080,7 @@ impl Viewer {
         );
     }
 
-    fn hit_test(
-        &self,
-        screen_x: f32,
-        screen_y: f32,
-        page: &PageSummary,
-        zoom: f32,
-    ) -> HitTestResult {
-        // Convert screen to PDF coordinates
-        let (pdf_x, pdf_y) = self.screen_to_pdf(screen_x, screen_y, page, zoom);
-
+    fn hit_test(&self, (pdf_x, pdf_y): (f64, f64)) -> HitTestResult {
         // Test annotation bodies (rect contains point)
         for annot in &self.page_annotations {
             let rect = &annot.current_rect;
@@ -1096,10 +1104,15 @@ impl Viewer {
             return;
         }
 
-        let page = &self.document.summary.pages[self.current_page];
-        let zoom = self.effective_zoom(window);
-
-        match self.hit_test(event.position.x.into(), event.position.y.into(), page, zoom) {
+        let Some(transform) = self.selection_transform else {
+            return;
+        };
+        let start_pdf_pos = transform.window_to_pdf(
+            event.position,
+            self.page_origin.get(),
+            self.effective_zoom(window),
+        );
+        match self.hit_test(start_pdf_pos) {
             HitTestResult::AnnotationBody { annotation_id } => {
                 self.selected_annotation = Some(annotation_id);
 
@@ -1111,7 +1124,7 @@ impl Viewer {
                 {
                     self.drag_state = Some(DragState::MovingAnnotation {
                         annotation_id,
-                        start_screen_pos: (event.position.x.into(), event.position.y.into()),
+                        start_pdf_pos,
                         start_pdf_rect: annot.current_rect,
                     });
                 }
@@ -1137,21 +1150,20 @@ impl Viewer {
 
         if let Some(DragState::MovingAnnotation {
             annotation_id,
-            start_screen_pos,
+            start_pdf_pos,
             start_pdf_rect,
         }) = &self.drag_state
         {
-            let _page = &self.document.summary.pages[self.current_page];
-            let zoom = self.effective_zoom(window);
-            let scale = (PREVIEW_DPI / 72.0) * zoom;
-
-            // Calculate screen delta (Pixels to f32)
-            let screen_dx: f32 = (event.position.x - px(start_screen_pos.0)).into();
-            let screen_dy: f32 = (event.position.y - px(start_screen_pos.1)).into();
-
-            // Convert to PDF delta
-            let pdf_dx = (screen_dx / scale) as f64;
-            let pdf_dy = -((screen_dy / scale) as f64); // Negative because PDF Y increases upward
+            let Some(transform) = self.selection_transform else {
+                return;
+            };
+            let (x, y) = transform.window_to_pdf(
+                event.position,
+                self.page_origin.get(),
+                self.effective_zoom(window),
+            );
+            let pdf_dx = x - start_pdf_pos.0;
+            let pdf_dy = y - start_pdf_pos.1;
 
             // Update annotation's current rect
             if let Some(annot) = self
@@ -1478,10 +1490,6 @@ impl Render for Viewer {
                 let width = preview.pixel_width * zoom;
                 let height = preview.pixel_height * zoom;
 
-                // Track current image dimensions for coordinate conversion
-                self.current_image_width = width;
-                self.current_image_height = height;
-
                 let page_container = div()
                     .bg(rgb(0xffffff))
                     .border_1()
@@ -1495,6 +1503,7 @@ impl Render for Viewer {
                             .object_fit(gpui::ObjectFit::Fill),
                     );
 
+                let page_origin = Rc::clone(&self.page_origin);
                 // Add stroke overlay when in ink mode
                 let page_container = if self.annotation_mode == AnnotationMode::Ink {
                     let ink_overlay = Rc::clone(&self.ink);
@@ -1509,7 +1518,7 @@ impl Render for Viewer {
                     let ink_canvas = canvas(
                         move |bounds, _window, _cx| {
                             let mut overlay = ink_overlay.borrow_mut();
-                            overlay.set_page_origin(bounds.origin);
+                            page_origin.set(bounds.origin);
                             let transform =
                                 InkCanvasTransform::new(zoom, bounds.origin, stroke_width);
                             overlay.prepare_paint_paths(transform)
@@ -1537,34 +1546,34 @@ impl Render for Viewer {
 
                     page_container.child(ink_canvas)
                 } else if self.annotation_mode == AnnotationMode::Select {
-                    let mut container = page_container;
+                    let mut container = page_container.child(
+                        canvas(
+                            move |bounds, _, _| page_origin.set(bounds.origin),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    );
 
                     // Render selection highlight for selected annotation
-                    if let Some(selected_id) = self.selected_annotation {
+                    if let (Some(selected_id), Some(transform)) =
+                        (self.selected_annotation, self.selection_transform)
+                    {
                         if let Some(annot) = self
                             .page_annotations
                             .iter()
                             .find(|a| a.object_id == selected_id)
                         {
-                            let scale = (PREVIEW_DPI / 72.0) * zoom;
-                            let screen_x0 = (annot.current_rect.x0 * scale as f64) as f32;
-                            let screen_y0 =
-                                ((page.height - annot.current_rect.y1) * scale as f64) as f32;
-                            let screen_width = ((annot.current_rect.x1 - annot.current_rect.x0)
-                                * scale as f64)
-                                as f32;
-                            let screen_height = ((annot.current_rect.y1 - annot.current_rect.y0)
-                                * scale as f64)
-                                as f32;
+                            let rect = transform.screen_rect(annot.current_rect, zoom);
 
                             // Blue selection border
                             container = container.child(
                                 div()
                                     .absolute()
-                                    .left(px(screen_x0))
-                                    .top(px(screen_y0))
-                                    .w(px(screen_width))
-                                    .h(px(screen_height))
+                                    .left(px(rect.x0 as f32))
+                                    .top(px(rect.y0 as f32))
+                                    .w(px(rect.width() as f32))
+                                    .h(px(rect.height() as f32))
                                     .border_2()
                                     .border_color(rgb(0x4A90E2)),
                             );
@@ -2219,6 +2228,62 @@ mod tests {
         let mut bytes = std::io::Cursor::new(Vec::new());
         writer.write(&mut bytes).unwrap();
         (bytes.into_inner(), annot_id)
+    }
+
+    #[test]
+    fn annotation_coordinates_follow_window_origin_and_scroll() {
+        let (bytes, _) = pdf_with_square_annot(300.0, 300.0);
+        let document = zpdf::PdfDocument::open(bytes).unwrap();
+        let page = document.page(0).unwrap();
+        let transform = PageTransform::new(&page);
+        let origin = point(px(310.0), px(-120.0));
+        // At 75% zoom the center of the square is 75 px right and 375 px down.
+        let click = point(px(385.0), px(255.0));
+        assert_eq!(transform.window_to_pdf(click, origin, 0.75), (50.0, 50.0));
+    }
+
+    #[test]
+    fn annotation_coordinates_follow_crop_rotation_and_user_unit() {
+        let (bytes, _) = pdf_with_square_annot(300.0, 300.0);
+        let document = zpdf::PdfDocument::open(bytes).unwrap();
+        let mut page = document.page(0).unwrap();
+        page.crop_box = Rect::new(10.0, 20.0, 210.0, 140.0);
+        page.user_unit = 2.0;
+        let rect = Rect::new(30.0, 50.0, 70.0, 70.0);
+
+        // At 50% zoom, each default user-space unit spans two screen pixels.
+        for (rotation, expected) in [
+            (0, Rect::new(40.0, 140.0, 120.0, 180.0)),
+            (90, Rect::new(60.0, 40.0, 100.0, 120.0)),
+            (180, Rect::new(280.0, 60.0, 360.0, 100.0)),
+            (-90, Rect::new(140.0, 280.0, 180.0, 360.0)),
+        ] {
+            page.rotate = rotation;
+            let transform = PageTransform::new(&page);
+            assert_eq!(transform.screen_rect(rect, 0.5), expected, "{rotation}");
+            // Ink points are stored in unzoomed preview pixels.
+            let center_x = (expected.x0 + expected.x1) as f32;
+            let center_y = (expected.y0 + expected.y1) as f32;
+            assert_eq!(
+                transform.preview_to_pdf(center_x, center_y, 1.0),
+                (50.0, 60.0)
+            );
+        }
+    }
+
+    #[test]
+    fn annotation_coordinates_invert_rotated_ink_and_drag() {
+        let (bytes, _) = pdf_with_square_annot(300.0, 300.0);
+        let document = zpdf::PdfDocument::open(bytes).unwrap();
+        let mut page = document.page(0).unwrap();
+        page.rotate = 90;
+        page.user_unit = 2.0;
+        page.crop_box = Rect::new(10.0, 20.0, 210.0, 140.0);
+        let transform = PageTransform::new(&page);
+
+        // Ink is stored at zoom 1. A rightward drag here increases PDF y.
+        assert_eq!(transform.preview_to_pdf(160.0, 160.0, 1.0), (50.0, 60.0));
+        assert_eq!(transform.preview_to_pdf(200.0, 160.0, 1.0), (50.0, 70.0));
     }
 
     #[test]
