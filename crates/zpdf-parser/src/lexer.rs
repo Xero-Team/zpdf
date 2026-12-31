@@ -181,6 +181,14 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
+                // ISO 32000-1 §7.3.4.2: an unescaped CR or CRLF represents
+                // one LF. Escapes above, including octal bytes, stay literal.
+                b'\r' => {
+                    if self.peek() == Some(b'\n') {
+                        self.pos += 1;
+                    }
+                    buf.push(b'\n');
+                }
                 _ => buf.push(b),
             }
             // Each iteration pushes at most one byte, so a single post-match
@@ -538,6 +546,29 @@ mod tests {
             obj,
             PdfObject::String(PdfString::new(b"hello world".to_vec()))
         );
+    }
+
+    #[test]
+    fn literal_string_normalizes_only_unescaped_line_endings() {
+        let l = lim();
+        let mut lex = Lexer::new(b"(a\rb\r\nc\nd(\r\r\n)\\r\\015\\\r\\\r\n\\\nZ) 42", 0, &l);
+        assert_eq!(
+            lex.next_token().unwrap(),
+            PdfObject::String(PdfString::new(b"a\nb\nc\nd(\n\n)\r\rZ".to_vec()))
+        );
+        assert_eq!(lex.next_token().unwrap(), PdfObject::Integer(42));
+    }
+
+    #[test]
+    fn literal_string_limit_counts_normalized_bytes() {
+        let mut l = lim();
+        l.max_string_length = 1;
+        let mut lex = Lexer::new(b"(\r\n) (\r\nx)", 0, &l);
+        assert_eq!(
+            lex.next_token().unwrap(),
+            PdfObject::String(PdfString::new(vec![b'\n']))
+        );
+        assert!(matches!(lex.next_token(), Err(Error::StringLengthLimit(1))));
     }
 
     #[test]
