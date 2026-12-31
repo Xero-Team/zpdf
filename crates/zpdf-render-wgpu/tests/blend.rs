@@ -307,3 +307,40 @@ fn blend_groups_match_cpu_oracle() {
         assert!(pct < 1.0, "mode {mode:?}: GPU vs CPU {pct:.3}% differing");
     }
 }
+
+#[test]
+fn many_blend_passes_preserve_pixels_and_device_reuse() {
+    let bounds = Rect::new(0.0, 0.0, 16.0, 16.0);
+    let mut dl = DisplayList::new(bounds);
+    // A long sequence of shallow groups reuses only a few small layers.
+    for i in 0..2048 {
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Multiply,
+            isolated: true,
+            knockout: false,
+            bounds,
+            alpha: 1.0,
+            mask: None,
+        });
+        let color = match i {
+            0 => Color::rgb(0.0, 1.0, 1.0),
+            2047 => Color::rgb(1.0, 1.0, 0.0),
+            _ => Color::white(),
+        };
+        dl.push(fill(color, (0.0, 0.0, 16.0, 16.0)));
+        dl.push(RenderCommand::PopBlendGroup);
+    }
+    let mut gpu = WgpuRenderer::new();
+    let page = match gpu.render_display_list(&dl, 1.0) {
+        Ok(page) => page,
+        Err(zpdf_render_wgpu::WgpuRenderError::NoAdapter) => return,
+        Err(err) => panic!("long blend sequence failed: {err}"),
+    };
+    let cpu = CpuRenderer::new().render_display_list(&dl, 1.0).unwrap();
+    assert_eq!(px(&page.data, page.width, 8, 8), [0, 255, 0, 255]);
+    assert_eq!(page.data, cpu.data);
+    let blank = gpu
+        .render_display_list(&DisplayList::new(bounds), 1.0)
+        .expect("next page");
+    assert_eq!(px(&blank.data, blank.width, 8, 8), [255; 4]);
+}

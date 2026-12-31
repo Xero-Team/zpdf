@@ -992,6 +992,11 @@ impl<'a> WgpuRenderer<'a> {
             }),
         });
         timer.write_begin(&mut encoder);
+        let mut layers = LayerEncoder {
+            encoder: &mut encoder,
+            ctx,
+            passes: 0,
+        };
 
         // Render dense tiling-pattern cells once into repeat-sampled textures
         // before the main page pass. Ordered bottom-up so nested dense tiles
@@ -1057,7 +1062,7 @@ impl<'a> WgpuRenderer<'a> {
                     encode_budget.charge_pass(1)?;
                     {
                         let pass = begin_layer_pass(
-                            &mut encoder,
+                            &mut layers,
                             pool.get(base),
                             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             wgpu::LoadOp::Clear(0),
@@ -1066,7 +1071,7 @@ impl<'a> WgpuRenderer<'a> {
                     }
                     let final_layer = composite_into(
                         ctx,
-                        &mut encoder,
+                        &mut layers,
                         &mut pool,
                         base,
                         &tile.ops,
@@ -1085,7 +1090,7 @@ impl<'a> WgpuRenderer<'a> {
                         blend::RenderLayer::new(device, tile.width, tile.height, ctx.sample_count);
                     {
                         let mut pass = begin_layer_pass(
-                            &mut encoder,
+                            &mut layers,
                             &layer,
                             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             wgpu::LoadOp::Clear(0),
@@ -1141,7 +1146,7 @@ impl<'a> WgpuRenderer<'a> {
             encode_budget.charge_pass(1)?;
             {
                 let pass = begin_layer_pass(
-                    &mut encoder,
+                    &mut layers,
                     pool.get(base),
                     wgpu::LoadOp::Clear(page.clear),
                     wgpu::LoadOp::Clear(0),
@@ -1150,7 +1155,7 @@ impl<'a> WgpuRenderer<'a> {
             }
             let final_layer = composite_into(
                 ctx,
-                &mut encoder,
+                &mut layers,
                 &mut pool,
                 base,
                 &batched_ops,
@@ -1171,14 +1176,16 @@ impl<'a> WgpuRenderer<'a> {
             {
                 let color_att = target.color_attachment(page.clear);
                 let ds_att = target.stencil_attachment();
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("zpdf-page-pass"),
-                    color_attachments: &[Some(color_att)],
-                    depth_stencil_attachment: Some(ds_att),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass = layers
+                    .next_pass()
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("zpdf-page-pass"),
+                        color_attachments: &[Some(color_att)],
+                        depth_stencil_attachment: Some(ds_att),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
                 replay_ops(&mut pass, &batched_ops, &res);
             }
             timer.write_end(&mut encoder);
@@ -3112,25 +3119,59 @@ fn stamp_clips(pass: &mut wgpu::RenderPass, clips: &[record::ClipStamp], res: &R
     }
 }
 
+/// Bound the number of render passes in each Metal command buffer. Large
+/// blend sequences can lose the device even when the layer pool stays tiny.
+/// Submissions on the same queue preserve attachment contents and draw order.
+/// The page-wide EncodeBudget is independent of these submission boundaries.
+struct LayerEncoder<'a> {
+    encoder: &'a mut wgpu::CommandEncoder,
+    ctx: &'a GpuContext,
+    passes: usize,
+}
+
+impl LayerEncoder<'_> {
+    fn next_pass(&mut self) -> &mut wgpu::CommandEncoder {
+        const METAL_PASSES_PER_BUFFER: usize = 256;
+        // Only query the backend on pages that reach the batch boundary.
+        if self.passes == METAL_PASSES_PER_BUFFER
+            && self.ctx.adapter.get_info().backend == wgpu::Backend::Metal
+        {
+            let next = self
+                .ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("zpdf-layered"),
+                });
+            let previous = std::mem::replace(self.encoder, next);
+            self.ctx.queue.submit(Some(previous.finish()));
+            self.passes = 0;
+        }
+        self.passes += 1;
+        self.encoder
+    }
+}
+
 fn begin_layer_pass<'e>(
-    encoder: &'e mut wgpu::CommandEncoder,
+    encoder: &'e mut LayerEncoder<'_>,
     layer: &'e blend::RenderLayer,
     color_load: wgpu::LoadOp<wgpu::Color>,
     stencil_load: wgpu::LoadOp<u32>,
 ) -> wgpu::RenderPass<'e> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("zpdf-layer-pass"),
-        color_attachments: &[Some(layer.color_attachment(color_load))],
-        depth_stencil_attachment: Some(layer.stencil_attachment(stencil_load)),
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    })
+    encoder
+        .next_pass()
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("zpdf-layer-pass"),
+            color_attachments: &[Some(layer.color_attachment(color_load))],
+            depth_stencil_attachment: Some(layer.stencil_attachment(stencil_load)),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
 }
 
 /// Initialize a layer: clear color + stencil, then re-stamp any inherited clips.
 fn init_layer(
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut LayerEncoder<'_>,
     layer: &blend::RenderLayer,
     clear: wgpu::Color,
     clips: &[record::ClipStamp],
@@ -3154,7 +3195,7 @@ fn init_layer(
 #[allow(clippy::too_many_arguments)]
 fn init_layer_from_base(
     ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut LayerEncoder<'_>,
     layer: &blend::RenderLayer,
     parent: &blend::RenderLayer,
     clips: &[record::ClipStamp],
@@ -3213,7 +3254,7 @@ fn init_layer_from_base(
 #[allow(clippy::too_many_arguments)]
 fn composite_layer(
     ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut LayerEncoder<'_>,
     pool: &mut blend::LayerPool,
     dst: usize,
     src: usize,
@@ -3333,7 +3374,7 @@ type BlendFrame<'a> = (
 #[allow(clippy::too_many_arguments)]
 fn composite_into(
     ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut LayerEncoder<'_>,
     pool: &mut blend::LayerPool,
     base: usize,
     ops: &[PageOp],
@@ -3351,7 +3392,7 @@ fn composite_into(
     let mut active: Vec<(usize, Option<usize>, bool, bool)> = vec![(base, None, false, false)];
     let mut blend_info: Vec<BlendFrame> = Vec::new();
 
-    let flush_clear = |encoder: &mut wgpu::CommandEncoder,
+    let flush_clear = |encoder: &mut LayerEncoder<'_>,
                        layer: &blend::RenderLayer,
                        flag: &mut bool,
                        budget: &mut EncodeBudget|
@@ -3951,7 +3992,7 @@ fn pack_transfer_lut(transfer: Option<&std::sync::Arc<[u8; 256]>>) -> [u32; 64] 
 #[allow(clippy::too_many_arguments)]
 fn remove_non_isolated_backdrop(
     ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut LayerEncoder<'_>,
     pool: &mut blend::LayerPool,
     g_color: usize,
     g_alpha: usize,
@@ -4036,7 +4077,7 @@ fn remove_non_isolated_backdrop(
 #[allow(clippy::too_many_arguments)]
 fn render_soft_mask_layer(
     ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut LayerEncoder<'_>,
     pool: &mut blend::LayerPool,
     mask: &record::MaskOps,
     res: &ReplayRes,
@@ -4073,7 +4114,7 @@ fn render_soft_mask_layer(
 #[allow(clippy::too_many_arguments)]
 fn apply_rendered_soft_mask(
     ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut LayerEncoder<'_>,
     pool: &mut blend::LayerPool,
     group: usize,
     mask_layer: usize,
@@ -4178,7 +4219,7 @@ fn apply_rendered_soft_mask(
 #[allow(clippy::too_many_arguments)]
 fn apply_soft_mask(
     ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut LayerEncoder<'_>,
     pool: &mut blend::LayerPool,
     group: usize,
     mask: &record::MaskOps,
