@@ -8805,6 +8805,64 @@ mod export_tests {
     }
 
     #[test]
+    fn slides_reference_a_shared_blank_layout_master_and_theme() {
+        let presentation = PptxPresentation {
+            slides: (0..2)
+                .map(|page_index| PptxSlide {
+                    page_index,
+                    elements: Vec::new(),
+                })
+                .collect(),
+            width_emu: 9_144_000,
+            height_emu: 6_858_000,
+        };
+        let bytes = PptxWriter::new(presentation).write_to_bytes().unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut part = |name: &str| {
+            let xml = String::from_utf8(zip_entry(&mut archive, name)).unwrap();
+            let mut reader = quick_xml::Reader::from_str(&xml);
+            while !matches!(reader.read_event().unwrap(), quick_xml::events::Event::Eof) {}
+            xml
+        };
+
+        for slide in 1..=2 {
+            let rels = part(&format!("ppt/slides/_rels/slide{slide}.xml.rels"));
+            assert_eq!(
+                rels.matches("/relationships/slideLayout\"").count(),
+                1,
+                "{rels}"
+            );
+            assert!(rels.contains(r#"Target="../slideLayouts/slideLayout1.xml""#));
+        }
+        let presentation = part("ppt/presentation.xml");
+        assert!(presentation.contains(r#"<p:sldMasterId id="2147483648" r:id="rIdMaster""#));
+        let rels = part("ppt/_rels/presentation.xml.rels");
+        assert!(rels.contains(r#"Id="rIdMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml""#));
+
+        let layout = part("ppt/slideLayouts/slideLayout1.xml");
+        assert!(layout.contains(r#"type="blank""#));
+        let layout_rels = part("ppt/slideLayouts/_rels/slideLayout1.xml.rels");
+        assert!(layout_rels.contains(r#"/slideMaster" Target="../slideMasters/slideMaster1.xml""#));
+        let master = part("ppt/slideMasters/slideMaster1.xml");
+        assert!(master.contains(r#"<p:sldLayoutId id="2147483649" r:id="rIdLayout""#));
+        let master_rels = part("ppt/slideMasters/_rels/slideMaster1.xml.rels");
+        assert!(master_rels.contains(r#"Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml""#));
+        assert!(master_rels.contains(r#"/theme" Target="../theme/theme1.xml""#));
+        assert!(part("ppt/theme/theme1.xml").contains("<a:themeElements>"));
+
+        let types = part("[Content_Types].xml");
+        for (name, kind) in [
+            ("slideLayouts/slideLayout1", "presentationml.slideLayout"),
+            ("slideMasters/slideMaster1", "presentationml.slideMaster"),
+            ("theme/theme1", "theme"),
+        ] {
+            assert!(types.contains(&format!(
+                r#"PartName="/ppt/{name}.xml" ContentType="application/vnd.openxmlformats-officedocument.{kind}+xml""#
+            )));
+        }
+    }
+
+    #[test]
     fn image_ids_are_renumbered_across_slides() {
         // Both slides number their picture "image1"; each carries different
         // bytes so a slide pointing at the other's media part is caught.
