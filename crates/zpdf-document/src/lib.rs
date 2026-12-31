@@ -251,8 +251,10 @@ impl PdfDocument {
         &self.file
     }
 
+    /// Effective PDF version, including a later catalog `/Version` from an
+    /// incremental update. The original header is available via `file().header`.
     pub fn version(&self) -> (u8, u8) {
-        (self.file.header.major, self.file.header.minor)
+        self.catalog.version
     }
 
     /// Get decoded content stream bytes for a page. Returns an error rather
@@ -580,6 +582,33 @@ impl PdfDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_version_honors_catalog_upgrades() {
+        for (entry, expected) in [
+            ("/Version /1.7", (1, 7)),
+            ("/Version 4 0 R", (2, 0)),
+            ("/Version /1.3", (1, 4)),
+            ("/Version /1.7extra", (1, 4)),
+            ("/Version 1.7", (1, 4)),
+            ("/Version 99 0 R", (1, 4)),
+            ("", (1, 4)),
+        ] {
+            let doc = PdfDocument::open(test_util::build_pdf_with_version(
+                1,
+                4,
+                &[
+                    &format!("<< /Type /Catalog /Pages 2 0 R {entry} >>"),
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+                    "/2.0",
+                ],
+            ))
+            .expect("open");
+            assert_eq!(doc.version(), expected, "{entry}");
+            assert_eq!((doc.file().header.major, doc.file().header.minor), (1, 4));
+        }
+    }
 
     #[test]
     fn document_cache_charges_mappings_while_sharing_programs() {

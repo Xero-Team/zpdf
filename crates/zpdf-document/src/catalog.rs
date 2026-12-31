@@ -54,6 +54,7 @@ impl PageTreeDiagnostics {
 pub struct Catalog {
     pub pages_ref: ObjectId,
     pub page_count: usize,
+    pub(crate) version: (u8, u8),
     page_refs: Vec<ObjectId>,
     /// Reverse index page-object id → 0-based page index, for resolving a
     /// destination's target page reference to a page number. Built once at open.
@@ -65,7 +66,7 @@ impl Catalog {
     pub fn from_trailer(file: &PdfFile) -> Result<Self> {
         // /Count is advisory only; the guarded kid walk determines the real
         // page list (broken kids are skipped, cycles and over-deep chains pruned).
-        let pages_ref = Self::resolve_pages_ref(file);
+        let (pages_ref, version) = Self::resolve_root_entries(file);
         let mut diagnostics = PageTreeDiagnostics {
             declared_count: pages_ref.and_then(|id| Self::declared_page_count(file, id)),
             ..PageTreeDiagnostics::default()
@@ -123,6 +124,7 @@ impl Catalog {
         Ok(Self {
             pages_ref: pages_ref.unwrap_or(ObjectId(0, 0)),
             page_count: page_refs.len(),
+            version,
             page_refs,
             page_index,
             diagnostics,
@@ -169,13 +171,27 @@ impl Catalog {
         })
     }
 
-    /// Resolve `/Root` → `/Pages`, tolerating an absent/null/non-dict Root or a
-    /// missing /Pages by returning `None` (the caller then falls back to a
-    /// whole-document page scan instead of failing the open).
-    fn resolve_pages_ref(file: &PdfFile) -> Option<ObjectId> {
-        let root_ref = file.trailer.get_ref("Root").ok()?;
-        let root = file.resolve(root_ref).ok()?;
-        root.as_dict().ok()?.get_ref("Pages").ok()
+    /// Read the page-tree reference and effective version together. A missing
+    /// catalog still allows page recovery using the original header version.
+    fn resolve_root_entries(file: &PdfFile) -> (Option<ObjectId>, (u8, u8)) {
+        let header = (file.header.major, file.header.minor);
+        let root = file
+            .trailer
+            .get_ref("Root")
+            .ok()
+            .and_then(|id| file.resolve_shared(id).ok());
+        let Some(dict) = root.as_deref().and_then(|obj| obj.as_dict().ok()) else {
+            return (None, header);
+        };
+        // ISO 32000-1 Table 28: /Version is a name and can only raise
+        // the version, e.g. after an incremental update.
+        let name = crate::obj_util::name_value(file, dict, "Version");
+        let version = match name.as_deref().map(str::as_bytes) {
+            Some([b'1', b'.', minor @ b'0'..=b'7']) => (1, minor - b'0'),
+            Some(b"2.0") => (2, 0),
+            _ => header,
+        };
+        (dict.get_ref("Pages").ok(), header.max(version))
     }
 
     /// Return `true` when `/Root` is a valid `/Catalog` pointing to a well-formed
