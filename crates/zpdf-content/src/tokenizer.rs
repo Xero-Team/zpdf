@@ -459,6 +459,13 @@ impl<'a> ContentTokenizer<'a> {
                         }
                     }
                 }
+                // ISO 32000-1 §7.3.4.2: a raw CR or CRLF represents one LF.
+                b'\r' => {
+                    if self.peek() == Some(b'\n') {
+                        self.pos += 1;
+                    }
+                    push_string_byte(&mut buf, &mut self.diagnostics, b'\n');
+                }
                 _ => push_string_byte(&mut buf, &mut self.diagnostics, b),
             }
         }
@@ -1276,6 +1283,32 @@ mod tests {
             ContentToken::Operand(PdfObject::Integer(42))
         ));
         assert!(matches!(&tokens[3], ContentToken::Operator(s) if s == "m"));
+    }
+
+    #[test]
+    fn literal_string_normalizes_unescaped_line_endings() {
+        // Each string must yield the same three two-byte character codes.
+        let mut tokenizer =
+            ContentTokenizer::new(b"[(A\r\nBCDE)(A\rBCDE)(A\nBCDE)<410A42434445>] TJ");
+        let Some(ContentToken::Operand(PdfObject::Array(strings))) = tokenizer.next_token() else {
+            panic!("expected a text array");
+        };
+        assert_eq!(strings.len(), 4);
+        for string in strings {
+            assert_eq!(string.as_str().unwrap().as_bytes(), b"A\nBCDE");
+        }
+        assert!(matches!(tokenizer.next_token(), Some(ContentToken::Operator(op)) if op == "TJ"));
+        assert_eq!(tokenizer.diagnostics().malformed_content, 0);
+    }
+
+    #[test]
+    fn literal_string_keeps_escaped_bytes_and_elides_continuations() {
+        let data = b"(\\r\\n\\015\\012A\\\r\nB\\\rC\\\nD) Tj";
+        let mut tokenizer = ContentTokenizer::new(data);
+        let Some(ContentToken::Operand(PdfObject::String(s))) = tokenizer.next_token() else {
+            panic!("expected a literal string");
+        };
+        assert_eq!(s.as_bytes(), b"\r\n\r\nABCD");
     }
 
     #[test]
