@@ -24,7 +24,8 @@ use crate::copier::ObjectIdMap;
 use crate::{invalid_data, unsupported, IncrementalWriter};
 
 /// Inheritable page attributes (ISO 32000-1 Table 30), materialized before
-/// the leaf is detached from its source tree.
+/// the leaf is detached from its source tree. Resolve MediaBox before
+/// CropBox so the latter can default to the effective source MediaBox.
 const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
 
 /// A minimal one-page PDF (catalog + /Pages root + one empty placeholder
@@ -178,6 +179,7 @@ impl IncrementalWriter {
         }
 
         let root = self.root_pages_id_pub()?;
+        let mut root_dict = self.resolve_current(root)?.as_dict()?.clone();
         // One id-map per source document: pages sharing fonts/images copy the
         // shared objects once.
         let mut new_kids: Vec<ObjectId> = Vec::with_capacity(page_indices.len());
@@ -189,10 +191,19 @@ impl IncrementalWriter {
             // copying, since the copy severs /Parent.
             let mut leaf = source.resolve(src_page)?.as_dict()?.clone();
             for attr in INHERITABLE {
-                if leaf.get(attr).is_none() {
-                    if let Some(v) = find_inherited_in_source(source, src_page, attr)? {
-                        leaf.insert(PdfName::new(attr), v);
-                    }
+                if source_page_attr(source, &leaf, attr)?.is_some() {
+                    continue;
+                }
+                // After re-parenting, destination values would override the
+                // source defaults (ISO 32000-1 §7.7.3.4 and Table 30).
+                let value =
+                    find_inherited_in_source(source, src_page, attr)?.or_else(|| match attr {
+                        "CropBox" if root_dict.get(attr).is_some() => leaf.get("MediaBox").cloned(),
+                        "Rotate" if root_dict.get(attr).is_some() => Some(PdfObject::Integer(0)),
+                        _ => None,
+                    });
+                if let Some(value) = value {
+                    leaf.insert(PdfName::new(attr), value);
                 }
             }
             prune_excluded_page_links(source, &mut leaf, &mut id_map)?;
@@ -211,7 +222,6 @@ impl IncrementalWriter {
             dict.insert(PdfName::new("Parent"), PdfObject::Ref(root));
             self.overwrite_object(kid, PdfObject::Dict(dict));
         }
-        let mut root_dict = self.resolve_current(root)?.as_dict()?.clone();
         let mut kids = match root_dict.get("Kids") {
             Some(PdfObject::Array(a)) => a.clone(),
             Some(PdfObject::Ref(r)) => match self.resolve_current(*r)? {
@@ -667,6 +677,24 @@ fn copy_patched_page(
     Ok(dest)
 }
 
+/// Null dictionary entries count as absent (§7.3.7). Keep non-null
+/// references intact so the copier can share and remap their targets.
+fn source_page_attr<'a>(
+    source: &PdfFile,
+    dict: &'a PdfDict,
+    attr: &str,
+) -> Result<Option<&'a PdfObject>> {
+    match dict.get(attr) {
+        Some(PdfObject::Null) => Ok(None),
+        Some(PdfObject::Ref(id))
+            if matches!(source.resolve_shared(*id)?.as_ref(), PdfObject::Null) =>
+        {
+            Ok(None)
+        }
+        value => Ok(value),
+    }
+}
+
 /// Walk the source page tree upward for an inheritable attribute.
 fn find_inherited_in_source(
     source: &PdfFile,
@@ -685,7 +713,7 @@ fn find_inherited_in_source(
             return Ok(None); // cycle: give up on inheritance, not the copy
         }
         let dict = source.resolve(node)?.as_dict()?.clone();
-        if let Some(v) = dict.get(attr) {
+        if let Some(v) = source_page_attr(source, &dict, attr)? {
             return Ok(Some(v.clone()));
         }
         match dict.get("Parent") {

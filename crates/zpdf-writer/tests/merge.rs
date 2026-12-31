@@ -208,6 +208,55 @@ fn append_out_of_range_page_is_an_error() {
 }
 
 #[test]
+fn appended_pages_keep_their_default_crop_and_rotation() {
+    use zpdf_core::Rect;
+
+    let base = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (
+            2,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources <<>> \
+             /MediaBox [0 0 500 500] /CropBox [50 60 150 160] /Rotate 90 >>"
+                .into(),
+        ),
+        (3, "<< /Type /Page /Parent 2 0 R >>".into()),
+    ]);
+    // The source MediaBox is inherited and indirect. Both missing and null
+    // optional entries default to that box and zero rotation.
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+        (
+            2,
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 \
+             /Resources <<>> /MediaBox 6 0 R >>"
+                .into(),
+        ),
+        (3, "<< /Type /Page /Parent 2 0 R >>".into()),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /CropBox null /Rotate 7 0 R >>".into(),
+        ),
+        (
+            5,
+            "<< /Type /Page /Parent 2 0 R /CropBox [20 30 400 500] /Rotate 180 >>".into(),
+        ),
+        (6, "[10 20 610 820]".into()),
+        (7, "null".into()),
+    ]);
+
+    let doc = PdfDocument::open(merge(base, &[source])).unwrap();
+    let geometry = |index| {
+        let page = doc.page(index).unwrap();
+        (page.crop_box, page.rotate)
+    };
+    assert_eq!(geometry(0), (Rect::new(50.0, 60.0, 150.0, 160.0), 90));
+    let defaults = (Rect::new(10.0, 20.0, 610.0, 820.0), 0);
+    assert_eq!(geometry(1), defaults);
+    assert_eq!(geometry(2), defaults);
+    assert_eq!(geometry(3), (Rect::new(20.0, 30.0, 400.0, 500.0), 180));
+}
+
+#[test]
 fn inherited_attributes_are_materialized() {
     // Source: MediaBox on the Pages node (inherited), not on the leaf.
     let mut data = b"%PDF-1.4\n".to_vec();
