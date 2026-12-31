@@ -510,7 +510,9 @@ impl PdfFunction {
                 };
                 functions[k].eval(&[t])?
             }
-            FunctionKind::PostScript { program } => eval_postscript(program, &clamped)?,
+            FunctionKind::PostScript { program } => {
+                eval_postscript(program, clamped, self.range.as_ref()?.len())?
+            }
         };
 
         // `/Range` is optional for Type 2/3 functions, but their arithmetic can
@@ -522,18 +524,10 @@ impl PdfFunction {
         }
 
         if let Some(range) = &self.range {
-            if out.len() > range.len() {
-                if matches!(self.kind, FunctionKind::PostScript { .. }) {
-                    // PLRM: the results are the TOP n values of the stack.
-                    let excess = out.len() - range.len();
-                    out.drain(0..excess);
-                } else {
-                    out.truncate(range.len());
-                }
-            }
             if out.len() < range.len() {
                 return None;
             }
+            out.truncate(range.len());
             for (v, r) in out.iter_mut().zip(range) {
                 *v = v.clamp(r[0].min(r[1]), r[0].max(r[1]));
             }
@@ -1096,18 +1090,41 @@ fn parse_ps_word(w: &str) -> Option<PsOp> {
     })
 }
 
-fn eval_postscript(program: &[PsOp], inputs: &[f64]) -> Option<Vec<f64>> {
+/// Calculator logical operators distinguish booleans from integer operands,
+/// even when the integer is 0 or 1 (ISO 32000-1 §7.10.5).
+#[derive(Clone, Copy, PartialEq)]
+enum PsValue {
+    Number(f64),
+    Boolean(bool),
+}
+
+impl PsValue {
+    fn number(self) -> Option<f64> {
+        match self {
+            Self::Number(n) => Some(n),
+            Self::Boolean(_) => None,
+        }
+    }
+}
+
+fn eval_postscript(program: &[PsOp], mut inputs: Vec<f64>, outputs: usize) -> Option<Vec<f64>> {
     if inputs.len() > 256 || inputs.iter().any(|v| !v.is_finite()) {
         return None;
     }
-    let mut stack: Vec<f64> = inputs.to_vec();
+    let mut stack: Vec<_> = inputs.iter().copied().map(PsValue::Number).collect();
     let mut steps = 0u32;
     exec_ps(program, &mut stack, &mut steps)?;
-    Some(stack)
+    // Only the top n values are results. Reuse the clamped input buffer.
+    inputs.clear();
+    for value in &stack[stack.len().checked_sub(outputs)?..] {
+        inputs.push(value.number()?);
+    }
+    Some(inputs)
 }
 
-fn exec_ps(ops: &[PsOp], stack: &mut Vec<f64>, steps: &mut u32) -> Option<()> {
+fn exec_ps(ops: &[PsOp], stack: &mut Vec<PsValue>, steps: &mut u32) -> Option<()> {
     use PsOp::*;
+    use PsValue::{Boolean, Number};
     for op in ops {
         *steps += 1;
         if *steps > MAX_PS_STEPS || stack.len() > 256 {
@@ -1118,19 +1135,30 @@ fn exec_ps(ops: &[PsOp], stack: &mut Vec<f64>, steps: &mut u32) -> Option<()> {
         // each computed result instead of rescanning the whole stack per op.
         macro_rules! un {
             (|$a:ident| $e:expr) => {{
-                let $a = stack.pop()?;
-                stack.push(finite($e)?);
+                let $a = stack.pop()?.number()?;
+                stack.push(Number(finite($e)?));
             }};
         }
         macro_rules! bin {
             (|$a:ident, $b:ident| $e:expr) => {{
-                let $b = stack.pop()?;
-                let $a = stack.pop()?;
-                stack.push(finite($e)?);
+                let $b = stack.pop()?.number()?;
+                let $a = stack.pop()?.number()?;
+                stack.push(Number(finite($e)?));
+            }};
+        }
+        macro_rules! logical {
+            ($op:tt) => {{
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(match (a, b) {
+                    (Boolean(a), Boolean(b)) => Boolean(a $op b),
+                    (Number(a), Number(b)) => Number((ps_i64(a)? $op ps_i64(b)?) as f64),
+                    _ => return None,
+                });
             }};
         }
         match op {
-            Num(n) => stack.push(*n),
+            Num(n) => stack.push(Number(*n)),
             Abs => un!(|a| a.abs()),
             Add => bin!(|a, b| a + b),
             // atan: PostScript wants degrees in 0..360 from num/den.
@@ -1174,7 +1202,7 @@ fn exec_ps(ops: &[PsOp], stack: &mut Vec<f64>, steps: &mut u32) -> Option<()> {
             Sqrt => un!(|a| if a >= 0.0 { a.sqrt() } else { 0.0 }),
             Sub => bin!(|a, b| a - b),
             Truncate => un!(|a| a.trunc()),
-            And => bin!(|a, b| (ps_i64(a)? & ps_i64(b)?) as f64),
+            And => logical!(&),
             Bitshift => bin!(|a, b| {
                 let (ai, bi) = (ps_i64(a)?, ps_i64(b)?);
                 (if bi >= 0 {
@@ -1183,23 +1211,34 @@ fn exec_ps(ops: &[PsOp], stack: &mut Vec<f64>, steps: &mut u32) -> Option<()> {
                     ai >> bi.unsigned_abs().min(63)
                 }) as f64
             }),
-            Eq => bin!(|a, b| (a == b) as i64 as f64),
-            Ne => bin!(|a, b| (a != b) as i64 as f64),
-            False => stack.push(0.0),
-            Ge => bin!(|a, b| (a >= b) as i64 as f64),
-            Gt => bin!(|a, b| (a > b) as i64 as f64),
-            Le => bin!(|a, b| (a <= b) as i64 as f64),
-            Lt => bin!(|a, b| (a < b) as i64 as f64),
-            Not => un!(|a| if a == 0.0 || a == 1.0 {
-                (a == 0.0) as i64 as f64
-            } else {
-                !ps_i64(a)? as f64
-            }),
-            Or => bin!(|a, b| (ps_i64(a)? | ps_i64(b)?) as f64),
-            True => stack.push(1.0),
-            Xor => bin!(|a, b| (ps_i64(a)? ^ ps_i64(b)?) as f64),
+            Eq | Ne => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(Boolean(if matches!(op, Eq) { a == b } else { a != b }));
+            }
+            False => stack.push(Boolean(false)),
+            Ge | Gt | Le | Lt => {
+                let b = stack.pop()?.number()?;
+                let a = stack.pop()?.number()?;
+                stack.push(Boolean(match op {
+                    Ge => a >= b,
+                    Gt => a > b,
+                    Le => a <= b,
+                    _ => a < b,
+                }));
+            }
+            Not => {
+                let a = stack.pop()?;
+                stack.push(match a {
+                    Boolean(b) => Boolean(!b),
+                    Number(n) => Number(!ps_i64(n)? as f64),
+                });
+            }
+            Or => logical!(|),
+            True => stack.push(Boolean(true)),
+            Xor => logical!(^),
             Copy => {
-                let n = ps_count(stack.pop()?)?;
+                let n = ps_count(stack.pop()?.number()?)?;
                 if n > 0 {
                     let len = stack.len();
                     if n > len || len.checked_add(n)? > 256 {
@@ -1219,7 +1258,7 @@ fn exec_ps(ops: &[PsOp], stack: &mut Vec<f64>, steps: &mut u32) -> Option<()> {
                 stack.push(a);
             }
             Index => {
-                let n = ps_count(stack.pop()?)?;
+                let n = ps_count(stack.pop()?.number()?)?;
                 if n >= stack.len() {
                     return None;
                 }
@@ -1230,8 +1269,8 @@ fn exec_ps(ops: &[PsOp], stack: &mut Vec<f64>, steps: &mut u32) -> Option<()> {
                 stack.pop()?;
             }
             Roll => {
-                let j = ps_i64(stack.pop()?)?;
-                let n = ps_count(stack.pop()?)?;
+                let j = ps_i64(stack.pop()?.number()?)?;
+                let n = ps_count(stack.pop()?.number()?)?;
                 if n > stack.len() || n == 0 {
                     if n == 0 {
                         continue;
@@ -1244,14 +1283,18 @@ fn exec_ps(ops: &[PsOp], stack: &mut Vec<f64>, steps: &mut u32) -> Option<()> {
                 slice.rotate_right(j);
             }
             If(body) => {
-                let cond = stack.pop()?;
-                if cond != 0.0 {
+                let Boolean(cond) = stack.pop()? else {
+                    return None;
+                };
+                if cond {
                     exec_ps(body, stack, steps)?;
                 }
             }
             IfElse(then_b, else_b) => {
-                let cond = stack.pop()?;
-                if cond != 0.0 {
+                let Boolean(cond) = stack.pop()? else {
+                    return None;
+                };
+                if cond {
                     exec_ps(then_b, stack, steps)?;
                 } else {
                     exec_ps(else_b, stack, steps)?;
@@ -1683,6 +1726,56 @@ mod tests {
         assert!(f.eval(&[0.5]).is_none());
         let ok = PdfFunction::parse(&d, Some(b"{ 2 exp }"), &mut r).unwrap();
         assert_eq!(ok.eval(&[0.5]).unwrap(), vec![0.25]);
+    }
+
+    #[test]
+    fn postscript_integer_not_inverts_every_tint_byte() {
+        let d = dict(vec![
+            ("FunctionType", PdfObject::Integer(4)),
+            ("Domain", arr(&[0.0, 1.0])),
+            ("Range", arr(&[0.0, 1.0])),
+        ]);
+        let src = b"{ 255 mul cvi not 255 and 255 div }";
+        let f = PdfFunction::parse(&d, Some(src), &mut no_resolve()).unwrap();
+        for byte in 0..=255u8 {
+            let tint = f64::from(byte) / 255.0;
+            assert_eq!(f.eval(&[tint]), Some(vec![f64::from(!byte) / 255.0]));
+        }
+    }
+
+    #[test]
+    fn postscript_boolean_and_numeric_values_stay_distinct() {
+        let d = dict(vec![
+            ("FunctionType", PdfObject::Integer(4)),
+            ("Domain", arr(&[0.0, 1.0])),
+            ("Range", arr(&[0.0, 1.0])),
+        ]);
+        let run = |src: &[u8]| {
+            let f = PdfFunction::parse(&d, Some(src), &mut no_resolve()).unwrap();
+            f.eval(&[0.25])
+        };
+        // Booleans and numbers are distinct operands for eq and ne.
+        assert_eq!(
+            run(b"{ pop true 1 eq { 0 } { 1 } ifelse }"),
+            Some(vec![1.0])
+        );
+        assert_eq!(
+            run(b"{ pop false 0 ne { 1 } { 0 } ifelse }"),
+            Some(vec![1.0])
+        );
+        // A comparison produces a boolean. Preserve that type through stack
+        // manipulation and logical operators, including a nested procedure.
+        assert_eq!(
+            run(b"{ 0.5 lt dup and false or true xor { 0 } { true not { 0 } { 1 } ifelse } ifelse }"),
+            Some(vec![1.0])
+        );
+        assert_eq!(run(b"{ pop 1 1 xor not 255 and 255 div }"), Some(vec![1.0]));
+        // Only the required results at the top of the stack must be numeric.
+        assert_eq!(run(b"{ pop false 1 }"), Some(vec![1.0]));
+        assert_eq!(run(b"{ pop false }"), None);
+        assert_eq!(run(b"{ pop }"), None);
+        assert_eq!(run(b"{ pop true 1 and }"), None);
+        assert_eq!(run(b"{ 1 { pop 0 } if }"), None);
     }
 
     #[test]
