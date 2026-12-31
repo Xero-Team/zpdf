@@ -96,8 +96,10 @@ export function renderPageView(pdf, pageIndex, zoom, get, env = {}) {
     canvas.width = w;
     canvas.height = h;
     if (canvas.style) {
-      canvas.style.width = (w / dpr) + "px";
-      canvas.style.height = (h / dpr) + "px";
+      // The raster can be capped or rounded independently of the display size.
+      const [pageWidth, pageHeight] = pdf.page_size(pageIndex);
+      canvas.style.width = (pageWidth * zoom) + "px";
+      canvas.style.height = (pageHeight * zoom) + "px";
     }
     canvas.getContext("2d").putImageData(image, 0, 0);
     canvas.hidden = false;

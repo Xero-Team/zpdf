@@ -19,10 +19,14 @@
   header .muted { opacity: .65; font-size: 12px; }
   main { flex: 1; display: flex; min-height: 0; }
   #viewer {
-    flex: 1; overflow: auto; display: flex; align-items: flex-start; justify-content: center;
+    flex: 1; overflow: auto; display: flex; align-items: flex-start;
     padding: 16px; background: color-mix(in srgb, currentColor 6%, transparent);
   }
-  #page-canvas { box-shadow: 0 2px 12px rgba(0,0,0,.35); background: white; }
+  #page-canvas {
+    /* Center pages that fit and keep the left edge reachable at larger zooms. */
+    flex: none; margin-inline: auto;
+    box-shadow: 0 2px 12px rgba(0,0,0,.35); background: white;
+  }
   #sidebar {
     width: 34%; min-width: 260px; max-width: 560px; border-left: 1px solid
     color-mix(in srgb, currentColor 20%, transparent); display: none; flex-direction: column;

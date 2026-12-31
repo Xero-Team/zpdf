@@ -39,6 +39,10 @@ node --test crates/zpdf-wasm/www/package.test.mjs
 
 The `www/` directory is a fully client-side PDF viewer: drop a file, it parses and renders in wasm. Nothing leaves your machine.
 
+Zoom controls the displayed page size. At high zoom or display density the
+viewer may enlarge a capped raster, so further zoom can soften the image.
+Scroll horizontally to reach either edge of a wide page.
+
 ```bash
 python -m http.server -d crates/zpdf-wasm/www 8080
 # or any static server: npx serve www, etc.

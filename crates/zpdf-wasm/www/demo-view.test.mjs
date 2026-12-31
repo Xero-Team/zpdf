@@ -141,6 +141,40 @@ function createDom() {
   };
 }
 
+test("high-density zoom keeps enlarging the page after the raster reaches its cap", () => {
+  const pdf = bindings.Pdf.open(titledPdf("Zoom", "GOOD", 200, 120));
+  const dom = createDom();
+  const canvas = dom.get("page-canvas");
+  try {
+    for (const [dpr, zoom] of [[2, 4], [2, 5], [2, 6], [3, 6], [1, 6], [2, 1]]) {
+      const env = { devicePixelRatio: dpr, ImageData: FakeImageData };
+      assert.equal(renderPageView(pdf, 0, zoom, dom.get, env), true);
+      const scale = Math.min(8, zoom * dpr);
+      assert.deepEqual([canvas.width, canvas.height], [200 * scale, 120 * scale]);
+      assert.equal(dom.getLastImageData().data.length, canvas.width * canvas.height * 4);
+      assert.equal(canvas.style.width, `${200 * zoom}px`);
+      assert.equal(canvas.style.height, `${120 * zoom}px`);
+      assert.equal(dom.get("zoom-label").textContent, `${100 * zoom}%`);
+    }
+  } finally { pdf.free(); }
+});
+
+test("high-density zoom uses the rotated crop box independently of rounded pixels", () => {
+  const pdf = bindings.Pdf.open(pdfBytes([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 150 90] /CropBox [5 10 106 71] /Rotate 90 >>",
+  ]));
+  const dom = createDom();
+  try {
+    const env = { devicePixelRatio: 1.5, ImageData: FakeImageData };
+    assert.equal(renderPageView(pdf, 0, 1.25, dom.get, env), true);
+    const canvas = dom.get("page-canvas");
+    assert.deepEqual([canvas.width, canvas.height], [115, 190]);
+    assert.deepEqual(canvas.style, { width: "76.25px", height: "126.25px" });
+  } finally { pdf.free(); }
+});
+
 test("switching from a valid rendered PDF to one whose render_page throws clears canvas, label, text, and reports status", () => {
   const dom = createDom();
   const good = bindings.Pdf.open(validPdf());
