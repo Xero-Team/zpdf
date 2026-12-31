@@ -5241,10 +5241,10 @@ impl<'a> CpuRenderer<'a> {
             Some(clamped)
         });
 
-        // An isolated group applies its inherited clip once at composite
-        // time, in parent coordinates. Only clips used during local painting
-        // need a slice of their mask.
-        let defer_clip = isolated && !knockout;
+        // Apply an isolated group's inherited clip once at composite time.
+        // In a knockout group, clipping each element's shape would leave
+        // earlier colours visible through an opaque foreground (§11.4.6).
+        let defer_clip = isolated;
         let mut prepared_subrect: Option<(u32, u32, u32, u32, Option<tiny_skia::Mask>)> = None;
         if let Some(region) = subrect_region {
             let rw = region.x1 - region.x0;
@@ -18687,6 +18687,39 @@ mod tests {
         assert_eq!(edge, [edge[0], 255, edge[0], 255]);
         assert_eq!(px(&page, 83, 110), [0, 255, 0, 255]);
         assert_eq!(px(&page, 4, 124), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn isolated_knockout_applies_inherited_clip_once() {
+        let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+        let mut dl = DisplayList::new(rect);
+        dl.push(RenderCommand::PushClip {
+            path: rect_path(4.5, 0.0, 12.5, 16.0),
+            rule: FillRule::NonZero,
+        });
+        dl.push(RenderCommand::PushBlendGroup {
+            blend_mode: BlendMode::Normal,
+            isolated: true,
+            knockout: true,
+            bounds: rect,
+            alpha: 1.0,
+            mask: None,
+        });
+        dl.push(solid_rect(Color::rgb(1.0, 0.0, 0.0), 2.0, 2.0, 14.0, 14.0));
+        dl.push(solid_rect(Color::rgb(0.0, 1.0, 0.0), 2.0, 2.0, 14.0, 14.0));
+        dl.push(RenderCommand::PopBlendGroup);
+        dl.push(RenderCommand::PopClip);
+
+        let (page, _, peak) = render_optimized_with_metrics(&dl, 1.0, None, None);
+        let (full, full_peak) = render_unoptimized_reference(&dl, 1.0, None, None);
+        assert!(peak < full_peak);
+        assert_eq!(max_channel_diff(&page, &full), 0);
+        // Green completely knocks out red. Only green and white can
+        // contribute at either edge of the parent's half-pixel clip.
+        assert_eq!(px(&page, 3, 8), [255; 4]);
+        assert_eq!(px(&page, 4, 8), [127, 255, 127, 255]);
+        assert_eq!(px(&page, 5, 8), [0, 255, 0, 255]);
+        assert_eq!(px(&page, 12, 8), [127, 255, 127, 255]);
     }
 
     #[test]
