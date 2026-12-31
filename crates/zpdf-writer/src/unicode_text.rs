@@ -76,7 +76,9 @@ impl IncrementalWriter {
                 .unwrap_or("/Helv 0 Tf 0 g"),
         );
         let font = preferred_font.or(da.font.as_deref()).unwrap_or("Helvetica");
-        let provider = self.text_fonts();
+        // An installed provider opts later fields into embedded-font authoring.
+        // Probing for a fallback must not change that policy on a failed batch.
+        let provider = self.doc.font_provider().cloned().unwrap_or_default();
         let hints = style_hints(font);
         let text = text
             .replace("\r\n", "\n")

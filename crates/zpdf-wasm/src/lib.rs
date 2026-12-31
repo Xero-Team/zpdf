@@ -337,7 +337,7 @@ pub(crate) fn rects_from_flat(flat: &[f64]) -> Result<Vec<zpdf::Rect>, String> {
         .collect())
 }
 
-/// Host-testable core: run a `FormFiller` session (new → set each → finish).
+/// Host-testable core: submit both arrays as one atomic form update.
 /// `String` error so the no-AcroForm path is unit-testable on a non-wasm host.
 pub(crate) fn fill_fields_core(
     writer: &mut zpdf_writer::IncrementalWriter,
@@ -347,11 +347,9 @@ pub(crate) fn fill_fields_core(
     if names.len() != values.len() {
         return Err("fill_fields: names and values must be the same length".into());
     }
-    let mut filler = zpdf_writer::FormFiller::new(writer).map_err(|e| e.to_string())?;
-    for (n, v) in names.into_iter().zip(values) {
-        filler.set(&n, &v).map_err(|e| e.to_string())?;
-    }
-    filler.finish().map_err(|e| e.to_string())
+    writer
+        .fill_fields(names.into_iter().zip(values))
+        .map_err(|e| e.to_string())
 }
 
 /// Build a 3-component colour from three optional channels: `Some` only when
@@ -822,7 +820,7 @@ impl PdfEditor {
 
     /// Fill AcroForm fields by fully-qualified name. `names` and `values` are
     /// parallel arrays (wasm-bindgen has no `Vec<(String,String)>` without
-    /// serde). Errors if the document has no AcroForm, or on a signature field.
+    /// serde). On error the entire batch is discarded, preserving earlier edits.
     pub fn fill_fields(&mut self, names: Vec<String>, values: Vec<String>) -> Result<(), JsError> {
         fill_fields_core(&mut self.writer, names, values).map_err(|e| JsError::new(&e))
     }
