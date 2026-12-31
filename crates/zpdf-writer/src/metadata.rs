@@ -39,8 +39,12 @@ impl IncrementalWriter {
     /// Apply an [`InfoUpdate`] to the document information dictionary.
     /// `/ModDate` is set to the current UTC time.
     pub fn set_info(&mut self, update: &InfoUpdate) -> Result<()> {
-        // Resolve the current /Info: indirect ref (common), direct dict, or absent.
-        let info_entry = self.doc.file().trailer.get("Info").cloned();
+        // A previous edit may have promoted a direct or missing /Info to an
+        // indirect dictionary. Follow the same reference the new trailer uses.
+        let info_entry = self
+            .info_ref_override
+            .map(PdfObject::Ref)
+            .or_else(|| self.doc.file().trailer.get("Info").cloned());
         let (existing_id, mut dict) = match &info_entry {
             Some(PdfObject::Ref(r)) => {
                 let dict = self

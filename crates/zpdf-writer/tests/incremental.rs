@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use zpdf_core::PdfObject;
 use zpdf_document::{InkAnnotationBuilder, PdfDocument};
-use zpdf_writer::IncrementalWriter;
+use zpdf_writer::{DocumentBuilder, IncrementalWriter, InfoUpdate};
 
 /// Create a minimal single-page PDF in memory for testing.
 fn minimal_pdf() -> Vec<u8> {
@@ -97,4 +97,55 @@ fn writer_assigns_sequential_object_numbers() {
     let (num2, gen2) = writer.add_object(&PdfObject::Integer(99));
     assert_eq!(num2, 5);
     assert_eq!(gen2, 0);
+}
+
+#[test]
+fn repeated_info_updates_compose_without_an_original_info_reference() {
+    for direct in [false, true] {
+        let mut builder = DocumentBuilder::new();
+        builder.add_page(100.0, 100.0);
+        let mut bytes = builder.build().unwrap();
+        if direct {
+            // The writer also accepts a direct /Info from nonconforming producers.
+            // Editing the trailer leaves all object and xref offsets intact.
+            let marker = b"trailer\n<<";
+            let pos = bytes
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .unwrap()
+                + marker.len();
+            bytes.splice(
+                pos..pos,
+                b" /Info << /Creator (App) /Subject (old) >> "
+                    .iter()
+                    .copied(),
+            );
+        }
+        let mut writer = IncrementalWriter::new(bytes).unwrap();
+        let size = writer.document().file().trailer.get_i64("Size").unwrap();
+        writer
+            .set_info(&InfoUpdate {
+                title: Some(Some("Résumé".into())),
+                subject: Some(None),
+                ..Default::default()
+            })
+            .unwrap();
+        writer
+            .set_info(&InfoUpdate {
+                author: Some(Some("李".into())),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut out = Cursor::new(Vec::new());
+        writer.write(&mut out).unwrap();
+        let doc = PdfDocument::open(out.into_inner()).unwrap();
+        let info = doc.info().unwrap();
+        assert_eq!(info.subject, None);
+        assert_eq!(info.title.as_deref(), Some("Résumé"));
+        assert_eq!(info.author.as_deref(), Some("李"));
+        assert_eq!(info.creator.as_deref(), direct.then_some("App"));
+        assert!(info.mod_date.is_some());
+        assert_eq!(doc.file().trailer.get_i64("Size").unwrap(), size + 1);
+    }
 }
