@@ -4,12 +4,47 @@
 //! regenerates widget `/AP` appearance streams by reusing the existing
 //! appearance engine from [`zpdf_document::forms`].
 
+use std::collections::BTreeMap;
 use tracing::warn;
 use zpdf_core::{ObjectId, PdfDict, PdfName, PdfObject, Rect, Result};
 use zpdf_document::{generate_widget_appearance, FieldKind, FieldValue, FormField, FF_READONLY};
 
 use crate::metadata::encode_text_string;
-use crate::{invalid_data, IncrementalWriter};
+use crate::{invalid_data, IncrementalWriter, PendingObject};
+
+// None means the dictionary came from the original PDF.
+type PreviousObjects = BTreeMap<u32, Option<(u16, PendingObject)>>;
+
+impl IncrementalWriter {
+    /// Fill a batch of (fully-qualified name, value) pairs in order. If a
+    /// field or its appearance fails, restore the edits pending before the call.
+    pub fn fill_fields<K: AsRef<str>, V: AsRef<str>>(
+        &mut self,
+        fields: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<()> {
+        let first_new = self.next_obj_num;
+        let mut previous = PreviousObjects::new();
+        let mut filler = FormFiller::new(self)?;
+        filler.previous = Some(&mut previous);
+        let result = fields
+            .into_iter()
+            .try_for_each(|(name, value)| filler.set(name.as_ref(), value.as_ref()))
+            .and_then(|()| filler.finish());
+        if result.is_err() {
+            // Appearance streams and imported font objects use fresh numbers.
+            self.pending.split_off(&first_new);
+            self.next_obj_num = first_new;
+            for (number, old) in previous {
+                if let Some(entry) = old {
+                    self.pending.insert(number, entry);
+                } else {
+                    self.pending.remove(&number);
+                }
+            }
+        }
+        result
+    }
+}
 
 /// A form-filling session. Call [`FormFiller::set`] for each field to fill,
 /// then [`FormFiller::finish`] to flush the `/NeedAppearances` flag if needed.
@@ -20,6 +55,7 @@ pub struct FormFiller<'w> {
     need_appearances: bool,
     dr_fonts: Option<PdfDict>,
     changed_widgets: std::collections::HashSet<ObjectId>,
+    previous: Option<&'w mut PreviousObjects>,
 }
 
 impl<'w> FormFiller<'w> {
@@ -37,7 +73,19 @@ impl<'w> FormFiller<'w> {
             need_appearances: false,
             dr_fonts,
             changed_widgets: Default::default(),
+            previous: None,
         })
+    }
+
+    fn overwrite_dict(&mut self, id: ObjectId, dict: PdfDict) {
+        if let Some(previous) = &mut self.previous {
+            // Keep only the first version, including when a field is its own
+            // widget or the same field occurs more than once in the batch.
+            previous
+                .entry(id.0)
+                .or_insert_with(|| self.writer.pending.remove(&id.0));
+        }
+        self.writer.overwrite_object(id, PdfObject::Dict(dict));
     }
 
     /// Set a field's value by its fully-qualified name (the `/T` path joined
@@ -72,7 +120,7 @@ impl<'w> FormFiller<'w> {
     }
 
     /// Flush the `/NeedAppearances` flag if any widget could not be regenerated.
-    pub fn finish(self) -> Result<()> {
+    pub fn finish(mut self) -> Result<()> {
         if self.changed_widgets.is_empty() {
             return Ok(());
         }
@@ -94,7 +142,7 @@ impl<'w> FormFiller<'w> {
                     PdfName::new("NeedAppearances"),
                     PdfObject::Bool(self.need_appearances),
                 );
-                self.writer.overwrite_object(r, PdfObject::Dict(af_dict));
+                self.overwrite_dict(r, af_dict);
             }
             PdfObject::Dict(mut d) => {
                 d.insert(
@@ -103,8 +151,7 @@ impl<'w> FormFiller<'w> {
                 );
                 let mut new_catalog = catalog_dict.clone();
                 new_catalog.insert(PdfName::new("AcroForm"), PdfObject::Dict(d));
-                self.writer
-                    .overwrite_object(catalog_ref, PdfObject::Dict(new_catalog));
+                self.overwrite_dict(catalog_ref, new_catalog);
             }
             _ => {}
         }
@@ -229,11 +276,9 @@ impl<'w> FormFiller<'w> {
             widget_updates.push((widget_id, widget_dict));
         }
 
-        self.writer
-            .overwrite_object(field.field_id, PdfObject::Dict(field_dict));
+        self.overwrite_dict(field.field_id, field_dict);
         for (widget_id, widget_dict) in widget_updates {
-            self.writer
-                .overwrite_object(widget_id, PdfObject::Dict(widget_dict));
+            self.overwrite_dict(widget_id, widget_dict);
         }
         self.need_appearances |= need_appearances;
         Ok(())
@@ -296,8 +341,7 @@ impl<'w> FormFiller<'w> {
             PdfName::new("V"),
             PdfObject::Name(PdfName::new(&state_name)),
         );
-        self.writer
-            .overwrite_object(field.field_id, PdfObject::Dict(field_dict));
+        self.overwrite_dict(field.field_id, field_dict);
 
         // Set /AS on each widget: the state if the widget has it, else /Off.
         for &widget_id in &field.widgets {
@@ -310,8 +354,7 @@ impl<'w> FormFiller<'w> {
             };
             let mut new_widget = widget_dict.clone();
             new_widget.insert(PdfName::new("AS"), PdfObject::Name(PdfName::new(as_state)));
-            self.writer
-                .overwrite_object(widget_id, PdfObject::Dict(new_widget));
+            self.overwrite_dict(widget_id, new_widget);
         }
         Ok(())
     }
@@ -427,6 +470,38 @@ mod tests {
             .as_bytes(),
         );
         pdf
+    }
+
+    #[test]
+    fn batch_restores_object_numbers_and_existing_edits_after_appearance_exhaustion() {
+        let mut writer = IncrementalWriter::new(pdf_with_text_field()).unwrap();
+        writer.fill_fields([("name", "accepted")]).unwrap();
+        let original = writer.resolve_current(ObjectId(4, 0)).unwrap();
+        let pending = writer.pending.len();
+        writer.next_obj_num = u32::MAX - 1;
+        let err = writer
+            .fill_fields([("name", "first"), ("name", "second")])
+            .unwrap_err();
+        assert!(err.to_string().contains("object number space is exhausted"));
+        assert_eq!(writer.pending.len(), pending);
+        assert_eq!(writer.next_obj_num, u32::MAX - 1);
+        assert_eq!(writer.resolve_current(ObjectId(4, 0)).unwrap(), original);
+        writer.fill_fields([("name", "retry")]).unwrap();
+        assert_eq!(writer.next_obj_num, u32::MAX);
+    }
+
+    #[test]
+    fn batch_restores_fields_when_finishing_the_form_fails() {
+        let mut writer = IncrementalWriter::new(pdf_with_text_field()).unwrap();
+        writer.overwrite_object(ObjectId(5, 0), PdfObject::Null);
+        let first_new = writer.next_obj_num;
+        assert!(writer.fill_fields([("name", "unsent")]).is_err());
+        assert_eq!(writer.next_obj_num, first_new);
+        assert_eq!(writer.pending.len(), 1);
+        assert_eq!(
+            writer.resolve_current(ObjectId(5, 0)).unwrap(),
+            PdfObject::Null
+        );
     }
 
     #[test]

@@ -563,7 +563,7 @@ export class PdfEditor {
     /**
      * Fill AcroForm fields by fully-qualified name. `names` and `values` are
      * parallel arrays (wasm-bindgen has no `Vec<(String,String)>` without
-     * serde). Errors if the document has no AcroForm, or on a signature field.
+     * serde). On error the entire batch is discarded, preserving earlier edits.
      * @param {string[]} names
      * @param {string[]} values
      */

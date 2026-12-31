@@ -8,6 +8,10 @@ additional faces for fallback coverage. The saved PDF embeds the selected
 subset fonts; unavailable characters cause an error rather than substitution
 with question marks.
 
+`editor.fill_fields(names, values)` applies the batch as one edit. If any
+field fails, the next `save()` retains only previously accepted edits. You can
+correct the input and retry on the same editor.
+
 Pure Rust with zero C dependencies — no pdfium, no MuPDF, no `poppler` — makes this build feasible on `wasm32-unknown-unknown` where native-library ports would struggle. The CPU backend's tiny-skia rasterizer and the SVG exporter's direct DisplayList translation run entirely in your browser; no uploads, no server round-trips.
 
 ## Build

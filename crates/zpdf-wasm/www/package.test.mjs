@@ -422,6 +422,64 @@ test("packaged editor saves Unicode, page edits, extraction and optimization", (
   } finally { one.free(); }
 });
 
+test("a rejected form batch leaves no values or appearances in a later save", () => {
+  const editor = bindings.PdfEditor.open(fixture());
+  try {
+    editor.set_title("Pending");
+    editor.rotate_page(1, 90);
+    const before = editor.save();
+    assert.throws(() => editor.fill_fields(["name", "typo"], ["Unsent", "unused"]), /field not found/);
+    assert.deepEqual(editor.save(), before);
+
+    editor.fill_fields(["name"], ["Accepted"]);
+    const accepted = editor.save();
+    assert.ok(Buffer.from(accepted).includes("/V (Accepted)"));
+    // The same field can be overwritten several times before a later value
+    // fails during appearance generation, even when every name is valid.
+    assert.throws(() => editor.fill_fields(["name", "name", "name"], ["First", "Second", "中"]), /no font covers/);
+    assert.deepEqual(editor.save(), accepted);
+
+    editor.fill_fields(["name"], ["Corrected"]);
+    const saved = editor.save();
+    assert.ok(Buffer.from(saved).includes("/V (Corrected)"));
+    const pdf = bindings.Pdf.open(saved);
+    try {
+      assert.equal(pdf.title, "Pending");
+      assert.deepEqual(Array.from(pdf.page_size(1)), [100, 200]);
+    } finally { pdf.free(); }
+
+    editor.register_font(font, 0);
+    assert.throws(() => editor.fill_fields(["name", "typo"], ["中", "unused"]), /field not found/);
+    assert.deepEqual(editor.save(), saved, "discard imported appearance fonts and streams");
+    editor.fill_fields(["name"], ["中"]);
+    assert.notDeepEqual(editor.save(), saved);
+  } finally { editor.free(); }
+});
+
+test("a rejected form batch targeting a signature restores separate fields and widgets", () => {
+  const editor = bindings.PdfEditor.open(pdfBytes([
+    "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R 7 0 R] /DA (/Helv 10 Tf 0 g) >> >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Annots [5 0 R 6 0 R 7 0 R] >>",
+    "<< /FT /Tx /T (name) /V (old) /Kids [5 0 R] >>",
+    "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [0 0 50 20] /P 3 0 R >>",
+    "<< /Type /Annot /Subtype /Widget /FT /Sig /T (signature) /Rect [50 0 100 20] /P 3 0 R >>",
+    "<< /Type /Annot /Subtype /Widget /FT /Btn /T (check) /V /Yes /AS /Yes /Rect [0 30 20 50] /P 3 0 R >>",
+  ]));
+  try {
+    editor.fill_fields(["name"], ["Accepted"]);
+    const before = editor.save();
+    assert.throws(() => editor.fill_fields(
+      ["name", "check", "signature"], ["Unsent", "off", "unused"],
+    ), /signature fields/);
+    assert.deepEqual(editor.save(), before);
+    editor.fill_fields(["name", "check"], ["Corrected", "off"]);
+    const saved = Buffer.from(editor.save());
+    assert.ok(saved.includes("/V (Corrected)"));
+    assert.ok(saved.includes("/AS /Off"));
+  } finally { editor.free(); }
+});
+
 test("packaged editor merge appends pages and owns input after caller reuses buffer", () => {
   const base = fixture();
   const other = fixture();
