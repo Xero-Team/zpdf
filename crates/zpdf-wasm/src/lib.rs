@@ -23,6 +23,79 @@ fn js_err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
+// Keep the JS values intact until validation. A wasm32 integer argument or a
+// Uint32Array copy would silently truncate fractions and wrap large numbers.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "number")]
+    pub type PageIndex;
+    #[wasm_bindgen(typescript_type = "Uint32Array | number[]")]
+    pub type PageIndices;
+
+    #[wasm_bindgen(js_namespace = Array, js_name = isArray, catch)]
+    fn is_array(value: &PageIndices) -> Result<bool, JsValue>;
+    #[wasm_bindgen(js_namespace = ArrayBuffer, js_name = isView)]
+    fn is_view(value: &PageIndices) -> bool;
+    #[wasm_bindgen(method, getter, catch)]
+    fn length(this: &PageIndices) -> Result<PageIndex, JsValue>;
+    #[wasm_bindgen(method, indexing_getter, catch)]
+    fn get(this: &PageIndices, i: u32) -> Result<PageIndex, JsValue>;
+}
+
+// Native callers already pass integer positions and have no JS runtime.
+#[cfg(not(target_arch = "wasm32"))]
+type PageIndex = usize;
+#[cfg(not(target_arch = "wasm32"))]
+type PageIndices = Vec<usize>;
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn checked_page_index(value: f64) -> Option<usize> {
+    if value.fract() != 0.0 || !(0.0..=u32::MAX as f64).contains(&value) {
+        return None;
+    }
+    Some(value as usize)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn page_index(index: PageIndex) -> Result<usize, JsError> {
+    index
+        .as_f64()
+        .and_then(checked_page_index)
+        .ok_or_else(|| JsError::new("page index must be an integer between 0 and 4294967295"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn page_index(index: PageIndex) -> Result<usize, JsError> {
+    Ok(index)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn page_indices(pages: PageIndices) -> Result<Vec<usize>, JsError> {
+    if !is_array(&pages).unwrap_or(false) && !is_view(&pages) {
+        return Err(JsError::new("expected a page index array or Uint32Array"));
+    }
+    let len = page_index(
+        pages
+            .length()
+            .map_err(|_| JsError::new("cannot read page index count"))?,
+    )?;
+    // Read each element once, including holes, before applying any edits.
+    (0..len)
+        .map(|i| {
+            let value = pages
+                .get(i as u32)
+                .map_err(|_| JsError::new("cannot read page index"))?;
+            page_index(value)
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn page_indices(pages: PageIndices) -> Result<Vec<usize>, JsError> {
+    Ok(pages)
+}
+
 /// A rendered page raster: tightly packed RGBA8, ready for
 /// `ImageData`/`putImageData` (the page composites over an opaque background,
 /// so premultiplied and straight alpha coincide).
@@ -154,7 +227,8 @@ impl Pdf {
 
     /// `[width, height]` of a page's effective box in PDF points (72 dpi),
     /// with `/Rotate` taken into account (90°/270° swap the sides).
-    pub fn page_size(&self, index: usize) -> Result<Vec<f64>, JsError> {
+    pub fn page_size(&self, index: PageIndex) -> Result<Vec<f64>, JsError> {
+        let index = page_index(index)?;
         let page = self.doc.page(index).map_err(js_err)?;
         let rect = page.effective_box_points();
         let (w, h) = if page.rotate % 180 != 0 {
@@ -167,7 +241,8 @@ impl Pdf {
 
     /// Rasterize a page with the CPU backend. `scale` is relative to 72 dpi
     /// (i.e. `scale = dpi / 72`), clamped to a sane range.
-    pub fn render_page(&mut self, index: usize, scale: f32) -> Result<PageBitmap, JsError> {
+    pub fn render_page(&mut self, index: PageIndex, scale: f32) -> Result<PageBitmap, JsError> {
+        let index = page_index(index)?;
         let scale = if scale.is_finite() {
             scale.clamp(0.05, 8.0)
         } else {
@@ -203,7 +278,8 @@ impl Pdf {
 
     /// Extract a page's text in reading order (struct-tree order when the
     /// document is tagged, geometric order otherwise).
-    pub fn page_text(&mut self, index: usize) -> Result<String, JsError> {
+    pub fn page_text(&mut self, index: PageIndex) -> Result<String, JsError> {
+        let index = page_index(index)?;
         let result = zpdf::convert_pdf(
             &self.doc,
             &[index],
@@ -218,7 +294,8 @@ impl Pdf {
     }
 
     /// Export a page as a standalone vector SVG document.
-    pub fn page_svg(&mut self, index: usize) -> Result<String, JsError> {
+    pub fn page_svg(&mut self, index: PageIndex) -> Result<String, JsError> {
+        let index = page_index(index)?;
         let zpdf::InterpretedPage {
             stats,
             display_list: dl,
@@ -294,6 +371,18 @@ fn encrypted_redaction_error() -> zpdf::Error {
 }
 
 impl PdfEditor {
+    fn editing_page(&self, page: PageIndex) -> Result<usize, JsError> {
+        self.writer.page_index_at(page_index(page)?).map_err(js_err)
+    }
+
+    fn editing_pages(&self, pages: PageIndices) -> Result<Vec<usize>, JsError> {
+        let mut pages = page_indices(pages)?;
+        for page in &mut pages {
+            *page = self.writer.page_index_at(*page).map_err(js_err)?;
+        }
+        Ok(pages)
+    }
+
     /// Keep the lifecycle and failure policy testable without constructing a
     /// JavaScript exception on the native test target.
     fn redact_core(
@@ -415,29 +504,21 @@ impl PdfEditor {
     // — page operations ————————————————————————————————————————————————
 
     /// Set a page's absolute rotation to a multiple of 90 degrees.
-    pub fn rotate_page(&mut self, page: usize, degrees: i32) -> Result<(), JsError> {
-        let page = self.writer.page_index_at(page).map_err(js_err)?;
+    pub fn rotate_page(&mut self, page: PageIndex, degrees: i32) -> Result<(), JsError> {
+        let page = self.editing_page(page)?;
         self.writer.rotate_page(page, degrees).map_err(js_err)
     }
 
     /// Delete the given (0-based) pages. Deleting every page is an error.
-    pub fn delete_pages(&mut self, pages: Vec<usize>) -> Result<(), JsError> {
-        let pages = pages
-            .into_iter()
-            .map(|p| self.writer.page_index_at(p))
-            .collect::<zpdf::Result<Vec<_>>>()
-            .map_err(js_err)?;
+    pub fn delete_pages(&mut self, pages: PageIndices) -> Result<(), JsError> {
+        let pages = self.editing_pages(pages)?;
         self.writer.delete_pages(&pages).map_err(js_err)
     }
 
     /// Reorder pages: `order[i]` is the current position of the page that becomes
     /// new page `i` (a full permutation of `0..page_count`).
-    pub fn reorder_pages(&mut self, order: Vec<usize>) -> Result<(), JsError> {
-        let order = order
-            .into_iter()
-            .map(|p| self.writer.page_index_at(p))
-            .collect::<zpdf::Result<Vec<_>>>()
-            .map_err(js_err)?;
+    pub fn reorder_pages(&mut self, order: PageIndices) -> Result<(), JsError> {
+        let order = self.editing_pages(order)?;
         self.writer.reorder_pages(&order).map_err(js_err)
     }
 
@@ -494,7 +575,7 @@ impl PdfEditor {
     /// DeviceRGB in `[0,1]`; `font` is a Standard-14 name (e.g. `"Helvetica"`).
     pub fn stamp_text(
         &mut self,
-        page: usize,
+        page: PageIndex,
         text: &str,
         x: f64,
         y: f64,
@@ -512,7 +593,7 @@ impl PdfEditor {
             size,
             color: (r, g, b),
         };
-        let page = self.writer.page_index_at(page).map_err(js_err)?;
+        let page = self.editing_page(page)?;
         self.writer.stamp_page(page, &[item]).map_err(js_err)
     }
 
@@ -520,7 +601,7 @@ impl PdfEditor {
     /// `width*height*4` bytes; the alpha channel becomes a `/SMask`.
     pub fn stamp_image_rgba(
         &mut self,
-        page: usize,
+        page: PageIndex,
         pixels: &[u8],
         width: u32,
         height: u32,
@@ -550,7 +631,7 @@ impl PdfEditor {
             width: w,
             height: h,
         };
-        let page = self.writer.page_index_at(page).map_err(js_err)?;
+        let page = self.editing_page(page)?;
         self.writer.stamp_page(page, &[item]).map_err(js_err)
     }
 
@@ -558,7 +639,7 @@ impl PdfEditor {
 
     pub fn add_highlight(
         &mut self,
-        page: usize,
+        page: PageIndex,
         x0: f64,
         y0: f64,
         x1: f64,
@@ -581,7 +662,7 @@ impl PdfEditor {
     }
     pub fn add_underline(
         &mut self,
-        page: usize,
+        page: PageIndex,
         x0: f64,
         y0: f64,
         x1: f64,
@@ -604,7 +685,7 @@ impl PdfEditor {
     }
     pub fn add_strikeout(
         &mut self,
-        page: usize,
+        page: PageIndex,
         x0: f64,
         y0: f64,
         x1: f64,
@@ -627,7 +708,7 @@ impl PdfEditor {
     }
     pub fn add_squiggly(
         &mut self,
-        page: usize,
+        page: PageIndex,
         x0: f64,
         y0: f64,
         x1: f64,
@@ -651,7 +732,7 @@ impl PdfEditor {
     fn add_markup(
         &mut self,
         kind: zpdf_writer::MarkupKind,
-        page: usize,
+        page: PageIndex,
         x0: f64,
         y0: f64,
         x1: f64,
@@ -662,14 +743,14 @@ impl PdfEditor {
     ) -> Result<(), JsError> {
         let rect = zpdf::Rect::new(x0, y0, x1, y1);
         let spec = zpdf_writer::AnnotationSpec::markup_from_rects(kind, &[rect], (r, g, b), None);
-        let page = self.writer.page_index_at(page).map_err(js_err)?;
+        let page = self.editing_page(page)?;
         self.writer.add_annotation(page, &spec).map_err(js_err)?;
         Ok(())
     }
 
     pub fn add_note(
         &mut self,
-        page: usize,
+        page: PageIndex,
         x: f64,
         y: f64,
         contents: &str,
@@ -685,14 +766,14 @@ impl PdfEditor {
             color: color3(r, g, b),
             icon,
         };
-        let page = self.writer.page_index_at(page).map_err(js_err)?;
+        let page = self.editing_page(page)?;
         self.writer.add_annotation(page, &spec).map_err(js_err)?;
         Ok(())
     }
 
     pub fn add_freetext(
         &mut self,
-        page: usize,
+        page: PageIndex,
         x0: f64,
         y0: f64,
         x1: f64,
@@ -709,14 +790,14 @@ impl PdfEditor {
             size,
             color: color3(r, g, b),
         };
-        let page = self.writer.page_index_at(page).map_err(js_err)?;
+        let page = self.editing_page(page)?;
         self.writer.add_annotation(page, &spec).map_err(js_err)?;
         Ok(())
     }
 
     pub fn add_square(
         &mut self,
-        page: usize,
+        page: PageIndex,
         x0: f64,
         y0: f64,
         x1: f64,
@@ -735,14 +816,14 @@ impl PdfEditor {
             interior: color3(ir, ig, ib),
             width,
         };
-        let page = self.writer.page_index_at(page).map_err(js_err)?;
+        let page = self.editing_page(page)?;
         self.writer.add_annotation(page, &spec).map_err(js_err)?;
         Ok(())
     }
 
     pub fn add_circle(
         &mut self,
-        page: usize,
+        page: PageIndex,
         x0: f64,
         y0: f64,
         x1: f64,
@@ -761,14 +842,14 @@ impl PdfEditor {
             interior: color3(ir, ig, ib),
             width,
         };
-        let page = self.writer.page_index_at(page).map_err(js_err)?;
+        let page = self.editing_page(page)?;
         self.writer.add_annotation(page, &spec).map_err(js_err)?;
         Ok(())
     }
 
     pub fn add_line(
         &mut self,
-        page: usize,
+        page: PageIndex,
         x1: f64,
         y1: f64,
         x2: f64,
@@ -786,7 +867,7 @@ impl PdfEditor {
             color: (r, g, b),
             width,
         };
-        let page = self.writer.page_index_at(page).map_err(js_err)?;
+        let page = self.editing_page(page)?;
         self.writer.add_annotation(page, &spec).map_err(js_err)?;
         Ok(())
     }
@@ -800,10 +881,11 @@ impl PdfEditor {
     /// an output-encryption policy.
     pub fn redact(
         &mut self,
-        page: usize,
+        page: PageIndex,
         rects: Vec<f64>,
         fill: Option<Vec<f64>>,
     ) -> Result<(), JsError> {
+        let page = page_index(page)?;
         let rects = rects_from_flat(&rects).map_err(|e| JsError::new(&e))?;
         let fill = match fill {
             Some(c) => {
@@ -843,7 +925,8 @@ impl PdfEditor {
 
 /// Extract selected (0-based) pages into a fresh self-contained PDF.
 #[wasm_bindgen]
-pub fn split_pages(data: &[u8], pages: Vec<usize>) -> Result<Vec<u8>, JsError> {
+pub fn split_pages(data: &[u8], pages: PageIndices) -> Result<Vec<u8>, JsError> {
+    let pages = page_indices(pages)?;
     let file = zpdf::PdfFile::parse(data).map_err(js_err)?;
     zpdf_writer::extract_pages(&file, &pages).map_err(js_err)
 }
@@ -898,6 +981,23 @@ pub fn optimize(data: &[u8], opts: OptimizeOptions) -> Result<Vec<u8>, JsError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_indices_must_be_exact_wasm32_integers() {
+        assert_eq!(checked_page_index(0.0), Some(0));
+        assert_eq!(checked_page_index(u32::MAX as f64), Some(u32::MAX as usize));
+        for value in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.5,
+            1.5,
+            u32::MAX as f64 + 1.0,
+        ] {
+            assert_eq!(checked_page_index(value), None, "{value}");
+        }
+    }
 
     #[test]
     fn bitmap_transfer_reuses_pixels_and_copy_api_stays_independent() {

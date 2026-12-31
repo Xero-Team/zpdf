@@ -398,18 +398,17 @@ export class PdfEditor {
      * @param {number | null} [b]
      */
     add_freetext(page, x0, y0, x1, y1, contents, size, r, g, b) {
-        const val2 = +page;
-        const val3 = +x0;
-        const val4 = +y0;
-        const val5 = +x1;
-        const val6 = +y1;
-        const val7 = +(isLikeNone(size) ? 0 : size);
-        const val8 = +(isLikeNone(r) ? 0 : r);
-        const val9 = +(isLikeNone(g) ? 0 : g);
-        const val10 = +(isLikeNone(b) ? 0 : b);
+        const val2 = +x0;
+        const val3 = +y0;
+        const val4 = +x1;
+        const val5 = +y1;
+        const val6 = +(isLikeNone(size) ? 0 : size);
+        const val7 = +(isLikeNone(r) ? 0 : r);
+        const val8 = +(isLikeNone(g) ? 0 : g);
+        const val9 = +(isLikeNone(b) ? 0 : b);
         const ptr0 = passStringToWasm0(contents, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.pdfeditor_add_freetext(this.__wbg_ptr, val2, val3, val4, val5, val6, ptr0, len0, !isLikeNone(size), val7, !isLikeNone(r), val8, !isLikeNone(g), val9, !isLikeNone(b), val10);
+        const ret = wasm.pdfeditor_add_freetext(this.__wbg_ptr, page, val2, val3, val4, val5, ptr0, len0, !isLikeNone(size), val6, !isLikeNone(r), val7, !isLikeNone(g), val8, !isLikeNone(b), val9);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -458,12 +457,11 @@ export class PdfEditor {
      * @param {string | null} [icon]
      */
     add_note(page, x, y, contents, r, g, b, icon) {
-        const val3 = +page;
-        const val4 = +x;
-        const val5 = +y;
-        const val6 = +(isLikeNone(r) ? 0 : r);
-        const val7 = +(isLikeNone(g) ? 0 : g);
-        const val8 = +(isLikeNone(b) ? 0 : b);
+        const val3 = +x;
+        const val4 = +y;
+        const val5 = +(isLikeNone(r) ? 0 : r);
+        const val6 = +(isLikeNone(g) ? 0 : g);
+        const val7 = +(isLikeNone(b) ? 0 : b);
         let ptr0, len0, ptr1, len1;
         try {
             ptr0 = passStringToWasm0(contents, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -475,7 +473,7 @@ export class PdfEditor {
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.pdfeditor_add_note(this.__wbg_ptr, val3, val4, val5, ptr0, len0, !isLikeNone(r), val6, !isLikeNone(g), val7, !isLikeNone(b), val8, ptr1, len1);
+        const ret = wasm.pdfeditor_add_note(this.__wbg_ptr, page, val3, val4, ptr0, len0, !isLikeNone(r), val5, !isLikeNone(g), val6, !isLikeNone(b), val7, ptr1, len1);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -553,9 +551,7 @@ export class PdfEditor {
      * @param {Uint32Array | number[]} pages
      */
     delete_pages(pages) {
-        const ptr0 = passArray32ToWasm0(pages, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.pdfeditor_delete_pages(this.__wbg_ptr, ptr0, len0);
+        const ret = wasm.pdfeditor_delete_pages(this.__wbg_ptr, pages);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -655,7 +651,6 @@ export class PdfEditor {
      * @param {Float64Array | number[] | null} [fill]
      */
     redact(page, rects, fill) {
-        const val3 = +page;
         let ptr0, len0, ptr1, len1;
         try {
             ptr0 = passArrayF64ToWasm0(rects, wasm.__wbindgen_malloc);
@@ -667,7 +662,7 @@ export class PdfEditor {
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 8, 8); }
             throw e;
         }
-        const ret = wasm.pdfeditor_redact(this.__wbg_ptr, val3, ptr0, len0, ptr1, len1);
+        const ret = wasm.pdfeditor_redact(this.__wbg_ptr, page, ptr0, len0, ptr1, len1);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -694,9 +689,7 @@ export class PdfEditor {
      * @param {Uint32Array | number[]} order
      */
     reorder_pages(order) {
-        const ptr0 = passArray32ToWasm0(order, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.pdfeditor_reorder_pages(this.__wbg_ptr, ptr0, len0);
+        const ret = wasm.pdfeditor_reorder_pages(this.__wbg_ptr, order);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -805,16 +798,15 @@ export class PdfEditor {
      * @param {number} h
      */
     stamp_image_rgba(page, pixels, width, height, x, y, w, h) {
-        const val2 = +page;
-        const val3 = +width;
-        const val4 = +height;
-        const val5 = +x;
-        const val6 = +y;
-        const val7 = +w;
-        const val8 = +h;
+        const val2 = +width;
+        const val3 = +height;
+        const val4 = +x;
+        const val5 = +y;
+        const val6 = +w;
+        const val7 = +h;
         const ptr0 = passArray8ToWasm0(pixels, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.pdfeditor_stamp_image_rgba(this.__wbg_ptr, val2, ptr0, len0, val3, val4, val5, val6, val7, val8);
+        const ret = wasm.pdfeditor_stamp_image_rgba(this.__wbg_ptr, page, ptr0, len0, val2, val3, val4, val5, val6, val7);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -833,13 +825,12 @@ export class PdfEditor {
      * @param {number} b
      */
     stamp_text(page, text, x, y, font, size, r, g, b) {
-        const val3 = +page;
-        const val4 = +x;
-        const val5 = +y;
-        const val6 = +size;
-        const val7 = +r;
-        const val8 = +g;
-        const val9 = +b;
+        const val3 = +x;
+        const val4 = +y;
+        const val5 = +size;
+        const val6 = +r;
+        const val7 = +g;
+        const val8 = +b;
         let ptr0, len0, ptr1, len1;
         try {
             ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -851,7 +842,7 @@ export class PdfEditor {
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        const ret = wasm.pdfeditor_stamp_text(this.__wbg_ptr, val3, ptr0, len0, val4, val5, ptr1, len1, val6, val7, val8, val9);
+        const ret = wasm.pdfeditor_stamp_text(this.__wbg_ptr, page, ptr0, len0, val3, val4, ptr1, len1, val5, val6, val7, val8);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -895,24 +886,15 @@ export function optimize(data, opts) {
  * @returns {Uint8Array}
  */
 export function split_pages(data, pages) {
-    let ptr0, len0, ptr1, len1;
-    try {
-        ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_malloc);
-        len0 = WASM_VECTOR_LEN;
-        ptr1 = passArray32ToWasm0(pages, wasm.__wbindgen_malloc);
-        len1 = WASM_VECTOR_LEN;
-    } catch (e) {
-        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
-        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-        throw e;
-    }
-    const ret = wasm.split_pages(ptr0, len0, ptr1, len1);
+    const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.split_pages(ptr0, len0, pages);
     if (ret[3]) {
         throw takeFromExternrefTable0(ret[2]);
     }
-    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-    return v3;
+    return v2;
 }
 
 /**
@@ -944,6 +926,12 @@ function __wbg_get_imports() {
         __wbg___wbindgen_is_undefined_d7900680c4b516fa: function(arg0) {
             const ret = arg0 === undefined;
             return ret;
+        },
+        __wbg___wbindgen_number_get_b43464d9a51bf96f: function(arg0, arg1) {
+            const obj = arg1;
+            const ret = typeof(obj) === 'number' ? obj : undefined;
+            getDataViewMemory0().setFloat64((arg0 >>> 0) + 8 * 1, isLikeNone(ret) ? 0 : ret, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, !isLikeNone(ret), true);
         },
         __wbg___wbindgen_string_get_79aced79d7fa0b56: function(arg0, arg1) {
             const obj = arg1;
@@ -977,6 +965,22 @@ function __wbg_get_imports() {
         },
         __wbg_getRandomValues_d2908e0b99612b91: function() { return handleError(function (arg0, arg1) {
             arg0.getRandomValues(arg1);
+        }, arguments); },
+        __wbg_get_a96e248c64191261: function() { return handleError(function (arg0, arg1) {
+            const ret = arg0[arg1 >>> 0];
+            return ret;
+        }, arguments); },
+        __wbg_isArray_9c8426ffd05a1d0f: function() { return handleError(function (arg0) {
+            const ret = Array.isArray(arg0);
+            return ret;
+        }, arguments); },
+        __wbg_isView_3d5ee40c838100c1: function(arg0) {
+            const ret = ArrayBuffer.isView(arg0);
+            return ret;
+        },
+        __wbg_length_edba8e755251065e: function() { return handleError(function (arg0) {
+            const ret = arg0.length;
+            return ret;
         }, arguments); },
         __wbg_length_f910e4387e9c59ad: function(arg0) {
             const ret = arg0.length;
@@ -1140,14 +1144,6 @@ function getStringFromWasm0(ptr, len) {
     return decodeText(getUint8ArrayMemory0().subarray(ptr, ptr + len));
 }
 
-let cachedUint32ArrayMemory0 = null;
-function getUint32ArrayMemory0() {
-    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
-        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
-    }
-    return cachedUint32ArrayMemory0;
-}
-
 let cachedUint8ArrayMemory0 = null;
 function getUint8ArrayMemory0() {
     if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.byteLength === 0) {
@@ -1168,13 +1164,6 @@ function handleError(f, args) {
 
 function isLikeNone(x) {
     return x === undefined || x === null;
-}
-
-function passArray32ToWasm0(arg, malloc) {
-    const ptr = malloc(arg.length * 4, 4) >>> 0;
-    getUint32ArrayMemory0().set(arg, ptr / 4);
-    WASM_VECTOR_LEN = arg.length;
-    return ptr;
 }
 
 function passArray8ToWasm0(arg, malloc) {
@@ -1280,7 +1269,6 @@ function __wbg_finalize_init(instance, module) {
     wasmModule = module;
     cachedDataViewMemory0 = null;
     cachedFloat64ArrayMemory0 = null;
-    cachedUint32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     wasm.__wbindgen_start();
     return wasm;

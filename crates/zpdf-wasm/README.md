@@ -53,6 +53,12 @@ the copy into persistent shared storage remain; opening no longer creates an
 intermediate whole-file Rust `Vec`. The caller may reuse or mutate its original
 `Uint8Array` after `open` returns. Release readers/editors with `free()` when done.
 
+Page indices must be integer numbers from zero through `page_count - 1`.
+Pass a `number[]` or `Uint32Array` to `delete_pages`, `reorder_pages` and
+`split_pages`. An invalid index rejects the whole operation before any edit.
+Use a plain array for unchecked input because constructing a `Uint32Array`
+already converts its elements to unsigned integers.
+
 ```js
 import init, { Pdf } from "./pkg/zpdf_wasm.js";
 await init();  // load the wasm
