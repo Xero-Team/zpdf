@@ -100,6 +100,48 @@ fn built_pdf_opens_and_has_pages() {
 }
 
 #[test]
+fn standard_latin_fonts_round_trip_winansi_text() {
+    let text = "Café's €10 — déjà vu";
+    for name in ["Helvetica", "Times-Roman", "Courier-Bold", "Arial"] {
+        let mut builder = DocumentBuilder::new();
+        let page = builder.add_page(300.0, 100.0);
+        builder
+            .add_text(page, text, 10.0, 50.0, name, 12.0, (0.0, 0.0, 0.0))
+            .unwrap();
+        let doc = PdfDocument::open(builder.build().unwrap())
+            .unwrap()
+            .with_font_provider(std::sync::Arc::new(zpdf_font::FontProvider::memory_only()));
+        let page = doc.page(0).unwrap();
+        let mut fonts = doc.load_page_fonts(&page);
+        let mut spans = Vec::new();
+        zpdf_content::interpreter::ContentInterpreter::new(page.effective_box())
+            .with_fonts(&mut fonts)
+            .with_document(doc.file(), &page.resources)
+            .with_text_sink(&mut spans)
+            .interpret(&doc.page_content_bytes(&page).unwrap());
+        let extracted: String = spans.into_iter().map(|span| span.text).collect();
+        assert_eq!(extracted, text, "{name}");
+    }
+}
+
+#[test]
+fn symbolic_standard_fonts_keep_their_builtin_encoding() {
+    let mut builder = DocumentBuilder::new();
+    let page = builder.add_page(200.0, 100.0);
+    for name in ["Symbol", "ZapfDingbats"] {
+        builder
+            .add_text(page, "A", 10.0, 50.0, name, 12.0, (0.0, 0.0, 0.0))
+            .unwrap();
+    }
+    let doc = PdfDocument::open(builder.build().unwrap()).unwrap();
+    let page = doc.page(0).unwrap();
+    for name in ["F1", "F2"] {
+        let font = doc.file().resolve(page.resources.fonts[name]).unwrap();
+        assert!(font.as_dict().unwrap().get("Encoding").is_none());
+    }
+}
+
+#[test]
 fn built_pdf_content_stream_decodes() {
     let mut builder = DocumentBuilder::new();
     let p = builder.add_page(300.0, 300.0);

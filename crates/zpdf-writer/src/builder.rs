@@ -2482,6 +2482,14 @@ impl DocumentBuilder {
                     PdfName::new("BaseFont"),
                     PdfObject::Name(PdfName::new(name)),
                 );
+                // Match the bytes emitted by escape_text (ISO 32000-1 §9.6.6,
+                // Annex D). The two symbolic fonts use their own built-in encodings.
+                if !matches!(name.as_str(), "Symbol" | "ZapfDingbats") {
+                    font_dict.insert(
+                        PdfName::new("Encoding"),
+                        PdfObject::Name(PdfName::new("WinAnsiEncoding")),
+                    );
+                }
                 objects.push((*num, PdfObject::Dict(font_dict)));
             }
         }
