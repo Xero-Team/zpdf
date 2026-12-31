@@ -2956,7 +2956,7 @@ fn cmd_redact(args: &[String]) -> zpdf::Result<()> {
     let (args, password) = extract_password(args);
     let mut input = None;
     let mut output = None;
-    let mut page_num: usize = 1;
+    let mut page_num = None;
     let mut rects: Vec<zpdf::Rect> = Vec::new();
     let mut fill: Option<(f64, f64, f64)> = Some((0.0, 0.0, 0.0));
 
@@ -2992,7 +2992,7 @@ fn cmd_redact(args: &[String]) -> zpdf::Result<()> {
                 i += 2;
             }
             "-p" => {
-                page_num = args
+                let page = args
                     .get(i + 1)
                     .and_then(|s| s.parse::<usize>().ok())
                     .filter(|&page| page > 0)
@@ -3000,6 +3000,11 @@ fn cmd_redact(args: &[String]) -> zpdf::Result<()> {
                         statusln!("-p requires a positive page number");
                         process::exit(2);
                     });
+                if page_num.is_some_and(|previous| previous != page) {
+                    statusln!("redact accepts only one target page per invocation");
+                    process::exit(2);
+                }
+                page_num = Some(page);
                 i += 2;
             }
             "--rect" => {
@@ -3056,6 +3061,7 @@ fn cmd_redact(args: &[String]) -> zpdf::Result<()> {
         process::exit(1);
     }
 
+    let page_num = page_num.unwrap_or(1);
     let bytes = fs::read(&input_path).map_err(zpdf::Error::Io)?;
     // A document with an empty user password opens without --password, so
     // ask the file rather than the flag.
