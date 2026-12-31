@@ -156,10 +156,53 @@ fn assemble(objects: &[Vec<u8>]) -> Vec<u8> {
 }
 
 #[test]
+fn rich_conversion_skips_images_outside_the_active_clip() {
+    let image_dict = "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                      /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+          /Resources << /XObject << /Hidden 5 0 R /Im 6 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream(
+            "",
+            // Disjoint clips, a disjoint image, a partially clipped rotated
+            // image, an off-page draw, then a visible draw after restoring Q.
+            b"q 0 0 10 10 re W n 20 20 5 5 re W n /Hidden Do Q \
+              q 0 0 10 10 re W n 5 0 0 5 30 0 cm /Im Do Q \
+              q 0 0 10 10 re W n 0 10 -10 0 15 2 cm /Im Do Q \
+              q 5 0 0 5 120 0 cm /Im Do Q \
+              q 5 0 0 5 50 50 cm /Im Do Q",
+        ),
+        stream(image_dict, &[255, 0, 0]),
+        stream(image_dict, &[0, 200, 50]),
+    ]);
+    let doc = PdfDocument::open(pdf).unwrap();
+    let rich = convert_pdf(
+        &doc,
+        &[0],
+        ConversionOptions {
+            mode: ConversionMode::Rich,
+            use_structure: false,
+        },
+    )
+    .unwrap();
+    assert!(rich.is_complete());
+    let images = &rich.pages[0].images;
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].image.data, [0, 200, 50, 255]);
+    let placements = &images[0].placements;
+    assert_eq!(placements.len(), 2);
+    assert_eq!(placements[0].transform.e, 15.0);
+    assert_eq!(placements[1].transform.e, 50.0);
+}
+
+#[test]
 fn rich_conversion_extracts_images_from_tiling_patterns() {
     // 20×20 pattern cell painting a 1×1 green image scaled to 10×10 at (2, 3),
-    // with pattern /Matrix translating by (10, 20), tiled across a 40×20 rect
-    // (2 cells horizontally: i=0 and i=1).
+    // with pattern /Matrix translating by (10, 20), tiled across a 41×20 rect.
+    // The third cell touches the fill, but its image starts outside it.
     let cell = stream(
         "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
          /BBox [0 0 20 20] /XStep 20 /YStep 20 \
@@ -172,7 +215,7 @@ fn rich_conversion_extracts_images_from_tiling_patterns() {
          /ColorSpace /DeviceRGB /BitsPerComponent 8",
         &[0, 200, 50],
     );
-    let content = stream("", b"/Pattern cs /P0 scn 10 20 40 20 re f");
+    let content = stream("", b"/Pattern cs /P0 scn 10 20 41 20 re f");
     let pdf = assemble(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), // 1
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), // 2
@@ -203,7 +246,7 @@ fn rich_conversion_extracts_images_from_tiling_patterns() {
     let page = &rich.pages[0];
     assert!(
         rich.is_complete(),
-        "2-cell pattern should complete cleanly: {:?}",
+        "partially clipped pattern should complete cleanly: {:?}",
         page.diagnostics
     );
     assert_eq!(
@@ -215,7 +258,7 @@ fn rich_conversion_extracts_images_from_tiling_patterns() {
     assert_eq!(
         page.images[0].placements.len(),
         2,
-        "two-cell pattern must produce two transformed placements"
+        "only the first two cells have visible images"
     );
     let mut xs: Vec<f64> = page.images[0]
         .placements
