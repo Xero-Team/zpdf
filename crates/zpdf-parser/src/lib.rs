@@ -1022,11 +1022,9 @@ impl PdfFile {
         }
     }
 
-    /// If `/Filter` or the selected `/DecodeParms` (falling back to `/DP`)
-    /// is an indirect reference or array containing one, clone `dict` with it
-    /// resolved one level. `None` when nothing needs resolving (common case —
-    /// avoids cloning the dict). When `inline_globals` is set, a DecodeParms
-    /// `/JBIG2Globals` stream reference is also inlined (see
+    /// Resolve filter names, parameter dictionaries and their scalar options.
+    /// Direct values need no dictionary clone. When `inline_globals` is set,
+    /// a `/JBIG2Globals` stream reference is also inlined (see
     /// [`Self::inline_jbig2_globals`]).
     fn dict_with_resolved_filters(
         &self,
@@ -1042,19 +1040,14 @@ impl PdfFile {
             "DP"
         };
         let keys = ["Filter", parameters_key];
-        // A DecodeParms dict containing a /JBIG2Globals reference needs the
-        // globals stream inlined even though the dict itself is direct.
-        let dict_needs_globals = |obj: &PdfObject| {
-            inline_globals
-                && matches!(obj, PdfObject::Dict(d)
-                    if matches!(d.get("JBIG2Globals"), Some(PdfObject::Ref(_))))
+        let slot_needs_resolution = |obj: &PdfObject| {
+            matches!(obj, PdfObject::Ref(_))
+                || matches!(obj, PdfObject::Dict(d)
+                    if d.0.values().any(|v| matches!(v, PdfObject::Ref(_))))
         };
         let needs_resolve = |obj: &PdfObject| match obj {
-            PdfObject::Ref(_) => true,
-            PdfObject::Array(a) => a
-                .iter()
-                .any(|e| matches!(e, PdfObject::Ref(_)) || dict_needs_globals(e)),
-            other => dict_needs_globals(other),
+            PdfObject::Array(a) => a.iter().any(slot_needs_resolution),
+            other => slot_needs_resolution(other),
         };
         if !keys.iter().any(|k| dict.get(k).is_some_and(needs_resolve)) {
             return Ok(None);
@@ -1074,7 +1067,7 @@ impl PdfFile {
         let mut out = dict.clone();
         for key in keys {
             let Some(value) = dict.get(key) else { continue };
-            let resolved = match resolve_shallow(value) {
+            let mut resolved = match resolve_shallow(value) {
                 // Also resolve refs *inside* a (possibly itself indirect) array.
                 PdfObject::Array(a) => PdfObject::Array(
                     a.iter()
@@ -1084,9 +1077,69 @@ impl PdfFile {
                 ),
                 other => inline(other)?,
             };
+            // The filter names have already been resolved in the first pass.
+            if key == parameters_key {
+                if let Some(filters) = out.get("Filter") {
+                    self.resolve_decode_parm_scalars(filters, &mut resolved)?;
+                }
+            }
             out.insert(PdfName::new(key), resolved);
         }
         Ok(Some(out))
+    }
+
+    /// Match each parameter dictionary to its filter (ISO 32000-1 §7.3.8.2).
+    /// Only follow scalar options consumed by that filter, never arbitrary
+    /// descendants or a stream referenced by an unrelated extension key.
+    fn resolve_decode_parm_scalars(
+        &self,
+        filters: &PdfObject,
+        params: &mut PdfObject,
+    ) -> Result<()> {
+        let filters = match filters {
+            PdfObject::Array(items) => items.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        let params = match params {
+            PdfObject::Array(items) => items.as_mut_slice(),
+            one => std::slice::from_mut(one),
+        };
+        for (filter, param) in filters.iter().zip(params) {
+            let (PdfObject::Name(name), PdfObject::Dict(dict)) = (filter, param) else {
+                continue;
+            };
+            let keys: &[&str] = match name.as_str() {
+                "FlateDecode" | "Fl" => &["Predictor", "Colors", "BitsPerComponent", "Columns"],
+                "LZWDecode" | "LZW" => &[
+                    "Predictor",
+                    "Colors",
+                    "BitsPerComponent",
+                    "Columns",
+                    "EarlyChange",
+                ],
+                "CCITTFaxDecode" | "CCF" => &[
+                    "K",
+                    "Columns",
+                    "Rows",
+                    "BlackIs1",
+                    "EncodedByteAlign",
+                    "EndOfLine",
+                    "EndOfBlock",
+                    "DamagedRowsBeforeError",
+                ],
+                "DCTDecode" | "DCT" => &["ColorTransform"],
+                _ => continue,
+            };
+            for &key in keys {
+                if let Some(PdfObject::Ref(id)) = dict.get(key) {
+                    let value = self.resolve_shared(*id)?;
+                    if matches!(&*value, PdfObject::Integer(_) | PdfObject::Bool(_)) {
+                        dict.insert(PdfName::new(key), (*value).clone());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// If `obj` is a DecodeParms dict whose `/JBIG2Globals` is an indirect
@@ -2529,6 +2582,65 @@ mod tests {
         assert!(matches!(
             file.resolve_stream_data_with_limit(ObjectId(2, 0), u64::MAX),
             Err(zpdf_core::Error::StreamSizeLimit(2))
+        ));
+    }
+
+    #[test]
+    fn indirect_decode_parm_values_are_resolved() {
+        // ASCIIHex of Flate-compressed rows [10, 2, 3] and [6, 1, 2].
+        let pdf = build_pdf(
+            &[
+                (1, "<< /Type /Catalog >>"),
+                (
+                    2,
+                    "<< /Length 29 /Filter [/ASCIIHexDecode /FlateDecode] \
+                     /DecodeParms [null << /Predictor 3 0 R /Columns 4 0 R >>] >>\n\
+                     stream\n789ce362626663640200006e0019>\nendstream",
+                ),
+                (3, "2"),
+                (4, "3"),
+            ],
+            1,
+        );
+        let file = PdfFile::parse(pdf).unwrap();
+        let id = ObjectId(2, 0);
+        let expected = [10, 12, 15, 6, 7, 9];
+        assert_eq!(file.resolve_stream_data(id).unwrap(), expected);
+        // ASCIIHex reserves 15 bytes, then Flate consumes six.
+        assert_eq!(
+            file.resolve_stream_data_shared_with_limit(id, 21)
+                .unwrap()
+                .as_ref(),
+            expected
+        );
+        assert!(file.resolve_stream_data_with_limit(id, 20).is_err());
+    }
+
+    #[test]
+    fn indirect_decode_parms_only_resolve_options_for_the_selected_filter() {
+        // 'r' = 0111 0010: a Group 3 run of two white and six black pixels.
+        // Object 5 exceeds the raw stream limit. Only its use as a CCITT
+        // option should cause a resolution error.
+        let pdf = build_pdf(
+            &[
+                (1, "<< /Type /Catalog >>"),
+                (2, "<< /Length 1 /Filter /CCITTFaxDecode /DecodeParms 3 0 R >>\nstream\nr\nendstream"),
+                (3, "<< /Columns 8 /Rows 1 /EndOfBlock false /BlackIs1 4 0 R /ColorTransform 5 0 R >>"),
+                (4, "true"),
+                (5, "<< /Length 2 >>\nstream\nxx\nendstream"),
+                (6, "<< /Length 1 /Filter /CCITTFaxDecode /DecodeParms << /Columns 5 0 R >> >>\nstream\nr\nendstream"),
+            ],
+            1,
+        );
+        let limits = ParseLimits {
+            max_stream_bytes: 1,
+            ..ParseLimits::default()
+        };
+        let file = PdfFile::parse_with_limits(pdf, limits).unwrap();
+        assert_eq!(file.resolve_stream_data(ObjectId(2, 0)).unwrap(), [0x3f]);
+        assert!(matches!(
+            file.resolve_stream_data(ObjectId(6, 0)),
+            Err(zpdf_core::Error::StreamSizeLimit(1))
         ));
     }
 
