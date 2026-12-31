@@ -104,6 +104,29 @@ fn converts_builder_pdf_to_pdfa2b() {
     );
 }
 
+// Check the actual descriptor edge and decoded program, independent of the
+// validator's treatment of a present but unusable /FontFile2 entry.
+fn assert_fallback_program(pdf: &[u8], expected: &[u8]) {
+    let doc = zpdf_document::PdfDocument::open(pdf.to_vec()).unwrap();
+    let file = doc.file();
+    let page = doc.page(0).unwrap();
+    let mut font = file
+        .resolve(*page.resources.fonts.get("F1").unwrap())
+        .unwrap();
+    if let Ok(descendants) = font.as_dict().unwrap().get_array("DescendantFonts") {
+        font = file.resolve(descendants[0].as_ref().unwrap()).unwrap();
+    }
+    let descriptor = file
+        .resolve(font.as_dict().unwrap().get_ref("FontDescriptor").unwrap())
+        .unwrap();
+    let program = descriptor
+        .as_dict()
+        .unwrap()
+        .get_ref("FontFile2")
+        .expect("indirect fallback program");
+    assert_eq!(file.resolve_stream_data(program).unwrap(), expected);
+}
+
 /// A minimal PDF whose only font is non-embedded (a TrueType with a
 /// FontDescriptor but no FontFile). Converting with a `fallback_font` embeds
 /// it as `/FontFile2`, satisfying PDF/A's embedding requirement.
@@ -131,12 +154,13 @@ fn fallback_font_embeds_nonembedded_font() {
             pdfa: Some(PdfaConvertConfig {
                 profile: PdfaProfile::A1b,
                 icc: None,
-                fallback_font: Some(fallback),
+                fallback_font: Some(fallback.clone()),
             }),
             ..Default::default()
         },
     )
     .expect("convert");
+    assert_fallback_program(&converted, &fallback);
     assert!(
         conforms(&converted, Profile::A1b).is_ok(),
         "fallback-embedded PDF should conform to PDF/A-1b: {}",
@@ -189,7 +213,13 @@ fn fallback_font_embeds_nonembedded_type0_font() {
          /Encoding /Identity-H /DescendantFonts [5 0 R] >>",
         "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestType0 \
          /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
-         /FontDescriptor 6 0 R /DW 1000 >>",
+         /FontDescriptor 10 0 R /DW 1000 >>",
+        // Six reachable objects plus ICC, intent and XMP put the new program
+        // at object 10, colliding with the descriptor's *source* number.
+        "null",
+        "null",
+        "null",
+        "null",
         "<< /Type /FontDescriptor /FontName /TestType0 /Flags 4 \
          /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 \
          /CapHeight 700 /StemV 80 >>",
@@ -206,7 +236,7 @@ fn fallback_font_embeds_nonembedded_type0_font() {
             pdfa: Some(PdfaConvertConfig {
                 profile: PdfaProfile::A1b,
                 icc: None,
-                fallback_font: Some(fallback),
+                fallback_font: Some(fallback.clone()),
             }),
             ..Default::default()
         },
@@ -216,10 +246,7 @@ fn fallback_font_embeds_nonembedded_type0_font() {
     // The converted output embeds a FontFile2 and uses /CIDToGIDMap /Identity
     // on the descendant, and conforms to PDF/A-1b (font embedding satisfied).
     let body = String::from_utf8_lossy(&converted);
-    assert!(
-        body.contains("/FontFile2"),
-        "Type0 fallback must embed /FontFile2"
-    );
+    assert_fallback_program(&converted, &fallback);
     assert!(
         body.contains("/CIDToGIDMap /Identity"),
         "Type0 fallback must set /CIDToGIDMap /Identity: {body}"

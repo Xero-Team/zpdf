@@ -29,7 +29,7 @@ use zpdf_core::{ObjectId, PdfDict, PdfName, PdfObject};
 use zpdf_parser::PdfFile;
 
 use crate::metadata::encode_text_string;
-use crate::rewrite::{renumber, PdfaConvertConfig, PdfaProfile};
+use crate::rewrite::{renumber, renumber_dict, PdfaConvertConfig, PdfaProfile};
 use crate::{flate_compress, invalid_data};
 
 /// The default sRGB v2 ICC profile, embedded as the `/DestOutputProfile` for
@@ -566,7 +566,7 @@ fn embed_fallback_fonts(
                     if already_embedded {
                         continue;
                     }
-                    // Embed the fallback as /FontFile2 on this descriptor.
+                    // The new /FontFile2 is already numbered in the output graph.
                     let file_num = *next_extra;
                     *next_extra += 1;
                     let mut file_dict = PdfDict::new();
@@ -581,13 +581,14 @@ fn embed_fallback_fonts(
                     edits
                         .extras
                         .push((file_num, ExtraObj::Stream(file_dict, compressed.clone())));
-                    let mut new_desc = desc.clone();
+                    let mut new_desc = renumber_dict(&desc, map);
                     new_desc.insert(
                         PdfName::new("FontFile2"),
                         PdfObject::Ref(ObjectId(file_num, 0)),
                     );
-                    let ren = renumber(&PdfObject::Dict(new_desc), map);
-                    edits.transforms.insert(*desc_ref, ren);
+                    edits
+                        .transforms
+                        .insert(*desc_ref, PdfObject::Dict(new_desc));
                 }
             }
         }
@@ -670,14 +671,15 @@ fn embed_type0_fallback(
         .extras
         .push((file_num, ExtraObj::Stream(file_dict, compressed.to_vec())));
 
-    // Patch the FontDescriptor with /FontFile2.
-    let mut new_desc = desc.clone();
+    // Remap only source references. The new /FontFile2 already has its final ID.
+    let mut new_desc = renumber_dict(&desc, map);
     new_desc.insert(
         PdfName::new("FontFile2"),
         PdfObject::Ref(ObjectId(file_num, 0)),
     );
-    let ren = renumber(&PdfObject::Dict(new_desc), map);
-    edits.transforms.insert(*desc_ref, ren);
+    edits
+        .transforms
+        .insert(*desc_ref, PdfObject::Dict(new_desc));
 
     // Patch the descendant CIDFont: /CIDToGIDMap /Identity + a default /DW
     // when absent (so the read side resolves glyph metrics without the

@@ -486,7 +486,7 @@ pub(crate) fn renumber(obj: &PdfObject, map: &HashMap<ObjectId, u32>) -> PdfObje
     }
 }
 
-fn renumber_dict(dict: &PdfDict, map: &HashMap<ObjectId, u32>) -> PdfDict {
+pub(crate) fn renumber_dict(dict: &PdfDict, map: &HashMap<ObjectId, u32>) -> PdfDict {
     let mut out = PdfDict::new();
     for (k, v) in &dict.0 {
         out.insert(k.clone(), renumber(v, map));
