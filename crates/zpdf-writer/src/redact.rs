@@ -27,9 +27,10 @@
 //!
 //! The tracker mirrors just enough interpreter state to place operators in
 //! user space: `cm` (CTM with q/Q stack), `BT`/`ET`, `Tm`/`Td`/`TD`/`T*`/`TL`,
-//! font size for a glyph-height estimate. Text extents are approximate: custom
-//! widths, spacing and writing modes can differ from this tracker. Inspect
-//! extracted text and rendered output before distributing sensitive documents.
+//! text rise (`Ts`), and font size for a glyph-height estimate. Text extents
+//! are approximate. Custom widths, spacing and writing modes can differ from
+//! this tracker. Inspect extracted text and rendered output before distributing
+//! sensitive documents.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Cursor, Write};
@@ -1060,6 +1061,7 @@ struct TrackState {
     line_matrix: Matrix,
     font_size: f64,
     leading: f64,
+    rise: f64,
 }
 
 impl Default for TrackState {
@@ -1070,6 +1072,7 @@ impl Default for TrackState {
             line_matrix: Matrix::identity(),
             font_size: 12.0,
             leading: 0.0,
+            rise: 0.0,
         }
     }
 }
@@ -2671,6 +2674,10 @@ fn apply_operator(
             state.leading = num(0);
             Keep::Yes
         }
+        "Ts" => {
+            state.rise = num(0);
+            Keep::Yes
+        }
         "Tm" => {
             if operands.len() >= 6 {
                 let m = Matrix::new(num(0), num(1), num(2), num(3), num(4), num(5));
@@ -2869,7 +2876,12 @@ fn estimate_text_width(operands: &[PdfObject], font_size: f64) -> f64 {
 /// the estimated width, and the font size for height (descender to ascender,
 /// padded ±20%).
 fn text_extent(operands: &[PdfObject], state: &TrackState) -> Rect {
-    let trm = state.ctm.concat(&state.text_matrix);
+    // ISO 32000-1 §9.4.4: rise shifts the glyph origin in text space,
+    // without advancing the text matrix or moving the line origin.
+    let trm = state
+        .ctm
+        .concat(&state.text_matrix)
+        .concat(&Matrix::translate(0.0, state.rise));
     let width = estimate_text_width(operands, state.font_size);
     let h = state.font_size;
     let corners = [

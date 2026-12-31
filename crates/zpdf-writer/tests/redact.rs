@@ -959,6 +959,47 @@ fn annotation_widget_alias_budget_failure_preserves_pending_edits() {
 }
 
 #[test]
+fn redaction_applies_text_rise_before_the_text_and_page_transforms() {
+    // Rise persists across BT/ET, so the first two baselines are at 80 and
+    // 140. Q restores zero rise for the third. In the rotated run, -20 Ts
+    // moves the origin right to x = 10 + 2 * (90 + 20) = 230.
+    let content = "q /Span << /ActualText (replacement) >> BDC \
+                   BT /F1 10 Tf 60 Ts 20 20 Td (RAISED) Tj ET EMC \
+                   BT /F1 10 Tf 20 80 Td (HIGHER) Tj ET Q \
+                   BT /F1 10 Tf 20 20 Td (BASELINE) Tj ET \
+                   q 2 0 0 2 10 0 cm \
+                   BT /F1 10 Tf -20 Ts 0 1 -1 0 90 10 Tm [(ROTATED)] TJ ET Q";
+    let pdf = build_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .into(),
+        stream("", content),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+    ]);
+    let out = redact_pdf(
+        pdf,
+        b"",
+        0,
+        &[
+            Rect::new(15.0, 75.0, 100.0, 95.0),
+            Rect::new(205.0, 15.0, 240.0, 140.0),
+        ],
+        &RedactOptions { fill: None },
+    )
+    .unwrap();
+    let doc = PdfDocument::open(out).unwrap();
+    let content = page_content(&doc);
+    assert!(content.contains("HIGHER"), "{content}");
+    assert!(content.contains("BASELINE"), "{content}");
+    let payload = String::from_utf8_lossy(&all_payload_bytes(&doc)).into_owned();
+    for removed in ["RAISED", "ROTATED", "replacement"] {
+        assert!(!payload.contains(removed), "{payload}");
+    }
+}
+
+#[test]
 fn form_redaction_uses_bbox_and_matrix_instead_of_the_image_unit_square() {
     let pdf = build_pdf(&[
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
