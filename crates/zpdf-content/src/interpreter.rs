@@ -54,7 +54,6 @@ pub struct ContentInterpreter<'a> {
     /// Document whose shared font cache form and ExtGState fonts load through
     /// (see [`Self::with_shared_fonts`]).
     shared_font_doc: Option<&'a zpdf_document::PdfDocument>,
-    current_font_id: Option<zpdf_font::FontId>,
     /// Font IDs whose embedded-program fallback diagnostics have already been
     /// merged into `self.stats.diagnostics` during this interpretation.
     reported_font_fallbacks: Vec<zpdf_font::FontId>,
@@ -305,8 +304,6 @@ pub struct ContentInterpreter<'a> {
     /// state at page start, or the invoking graphics state on Form XObject
     /// entry) so tiling pattern cells inherit it per ISO 32000-1 §8.7.3.1.
     base_state: GraphicsState,
-    /// Active font ID captured alongside `base_state` at stream entry.
-    base_font_id: Option<zpdf_font::FontId>,
     /// Cumulative transform from the current display list's coordinate space to
     /// page space (`Matrix::identity()` at page level, `to_page` inside a tiling
     /// pattern cell). Used to size shading rasters from their transformed
@@ -748,7 +745,7 @@ impl InheritedGraphicsStateKey {
         }
     }
 
-    fn from_state(state: &GraphicsState, font_id: Option<zpdf_font::FontId>) -> Option<Self> {
+    fn from_state(state: &GraphicsState) -> Option<Self> {
         if state.fill_pattern.is_some() || state.stroke_pattern.is_some() {
             return None;
         }
@@ -800,7 +797,7 @@ impl InheritedGraphicsStateKey {
             overprint_mode: state.overprint_mode,
             fill_colorant: colorant_bits(state.fill_colorant),
             stroke_colorant: colorant_bits(state.stroke_colorant),
-            font_id,
+            font_id: state.font_id,
             font_name: state.font_name.clone(),
             text_scalars: [
                 state.font_size,
@@ -1653,6 +1650,8 @@ struct GraphicsState {
     miter_limit: f32,
     dash: Option<DashPattern>,
     font_name: String,
+    // Preserve the binding even when a nested resource scope reuses the name.
+    font_id: Option<zpdf_font::FontId>,
     font_size: f32,
     char_spacing: f32,
     word_spacing: f32,
@@ -1744,6 +1743,7 @@ impl Default for GraphicsState {
             miter_limit: 10.0,
             dash: None,
             font_name: String::new(),
+            font_id: None,
             font_size: 12.0,
             char_spacing: 0.0,
             word_spacing: 0.0,
@@ -1841,7 +1841,6 @@ impl<'a> ContentInterpreter<'a> {
             text_clip_unavailable: false,
             font_cache: None,
             shared_font_doc: None,
-            current_font_id: None,
             reported_font_fallbacks: Vec::new(),
             reported_font_outline_misses: Vec::new(),
             reported_font_text_misses: Vec::new(),
@@ -1917,7 +1916,6 @@ impl<'a> ContentInterpreter<'a> {
             rule_sink: None,
             base_ctm: Matrix::identity(),
             base_state: GraphicsState::default(),
-            base_font_id: None,
             shading_space_to_page: Matrix::identity(),
             page_base_ctm: Matrix::identity(),
             suppress_color_ops: false,
@@ -3270,11 +3268,11 @@ impl<'a> ContentInterpreter<'a> {
                 self.current.font_name = name.clone();
                 self.current.font_size = size;
                 // An unresolvable font must not leave the previous one active.
-                self.current_font_id = None;
+                self.current.font_id = None;
                 let lookup_name = self.resolve_font_name(&name);
                 if let Some(fc) = self.font_cache.as_ref() {
                     if let Some((fid, _font)) = fc.get_by_name(&lookup_name) {
-                        self.current_font_id = Some(fid);
+                        self.current.font_id = Some(fid);
                     }
                 }
             }
@@ -7009,9 +7007,7 @@ impl<'a> ContentInterpreter<'a> {
         let Some(gs_id) = gs_id else {
             return self.build_soft_mask(sm);
         };
-        let Some(inherited) =
-            InheritedGraphicsStateKey::from_state(&self.current, self.current_font_id)
-        else {
+        let Some(inherited) = InheritedGraphicsStateKey::from_state(&self.current) else {
             return self.build_soft_mask(sm);
         };
         let (ctm, base) = (&self.current.ctm, &self.base_ctm);
@@ -8888,10 +8884,8 @@ impl<'a> ContentInterpreter<'a> {
         // defined in this form inherit its entry graphics state (§8.7.3.1).
         let saved_base_ctm = self.base_ctm;
         let saved_base_state = self.base_state.clone();
-        let saved_base_font_id = self.base_font_id;
         self.base_ctm = form_ctm;
         self.base_state = self.current.clone();
-        self.base_font_id = self.current_font_id;
         self.text_matrix = Matrix::identity();
         self.text_line_matrix = Matrix::identity();
         self.current.clip_depth = 0;
@@ -9020,7 +9014,6 @@ impl<'a> ContentInterpreter<'a> {
         self.type3_inline_ctx = saved_type3_inline_ctx;
         self.base_ctm = saved_base_ctm;
         self.base_state = saved_base_state;
-        self.base_font_id = saved_base_font_id;
         self.pop_form_fonts();
         if pushed_resources {
             self.form_resources.pop();
@@ -9035,7 +9028,7 @@ impl<'a> ContentInterpreter<'a> {
         let name = format!("__font_{}_{}", font_ref.0, font_ref.1);
         self.current.font_name = name.clone();
         self.current.font_size = size;
-        self.current_font_id = None;
+        self.current.font_id = None;
         let (Some(file), Some(fc)) = (self.file, self.font_cache.as_mut()) else {
             return;
         };
@@ -9054,7 +9047,7 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
         }
-        self.current_font_id = fc.get_by_name(&name).map(|(fid, _)| fid);
+        self.current.font_id = fc.get_by_name(&name).map(|(fid, _)| fid);
     }
 
     fn resolve_font_name(&self, name: &str) -> String {
@@ -11372,7 +11365,6 @@ impl<'a> ContentInterpreter<'a> {
         } else {
             cell_state.transfer_fn = self.current.transfer_fn.clone();
         }
-        let cell_font_id = self.base_font_id;
 
         let outer_page_base_ctm = if self.form_depth == 0 {
             self.base_ctm
@@ -11396,27 +11388,25 @@ impl<'a> ContentInterpreter<'a> {
         };
 
         let cache_key =
-            InheritedGraphicsStateKey::from_state(&cell_state, cell_font_id).map(|inherited| {
-                TilingCellKey {
-                    pat_id: def.pat_id,
-                    uncolored_color: uncolored.then(|| {
-                        [
-                            pattern_color.r,
-                            pattern_color.g,
-                            pattern_color.b,
-                            pattern_color.a,
-                        ]
-                        .map(f32::to_bits)
-                    }),
-                    image_downscale: cell_downscale_scale.map(f32::to_bits),
-                    mask_upsample_scale: cell_mask_upsample_scale.map(f32::to_bits),
-                    shading_scale,
-                    inherited,
-                    transfer_fn: cell_state.transfer_fn.clone(),
-                    resource_scopes: self.form_resource_scopes.clone(),
-                    embed_type3_inline_images: self.image_cache.is_none()
-                        && !self.active_type3_glyphs.is_empty(),
-                }
+            InheritedGraphicsStateKey::from_state(&cell_state).map(|inherited| TilingCellKey {
+                pat_id: def.pat_id,
+                uncolored_color: uncolored.then(|| {
+                    [
+                        pattern_color.r,
+                        pattern_color.g,
+                        pattern_color.b,
+                        pattern_color.a,
+                    ]
+                    .map(f32::to_bits)
+                }),
+                image_downscale: cell_downscale_scale.map(f32::to_bits),
+                mask_upsample_scale: cell_mask_upsample_scale.map(f32::to_bits),
+                shading_scale,
+                inherited,
+                transfer_fn: cell_state.transfer_fn.clone(),
+                resource_scopes: self.form_resource_scopes.clone(),
+                embed_type3_inline_images: self.image_cache.is_none()
+                    && !self.active_type3_glyphs.is_empty(),
             });
         if let Some(hit) = cache_key.as_ref().and_then(|key| {
             self.tiling_cell_cache.get(key).and_then(|entries| {
@@ -11504,7 +11494,6 @@ impl<'a> ContentInterpreter<'a> {
         let saved_text_clip_accum = self.text_clip_accum.take();
         let saved_text_clip_requested = std::mem::replace(&mut self.text_clip_requested, false);
         let saved_text_clip_unavailable = std::mem::replace(&mut self.text_clip_unavailable, false);
-        let saved_current_font_id = self.current_font_id;
         let saved_operand_stack = std::mem::take(&mut self.operand_stack);
         let saved_current_path = std::mem::take(&mut self.current_path);
         let saved_pending_clip = self.pending_clip.take();
@@ -11525,7 +11514,6 @@ impl<'a> ContentInterpreter<'a> {
         let saved_base_ctm = self.base_ctm;
         let saved_page_base_ctm = self.page_base_ctm;
         let saved_base_state = self.base_state.clone();
-        let saved_base_font_id = self.base_font_id;
         let saved_shading_space_to_page =
             std::mem::replace(&mut self.shading_space_to_page, cell_to_page);
         // Soft masks built inside the cell live in pattern-cell space (`def.bbox`),
@@ -11543,8 +11531,6 @@ impl<'a> ContentInterpreter<'a> {
         // Pattern-cell initial graphics state inherited from parent stream entry.
         self.current = cell_state.clone();
         self.base_state = cell_state;
-        self.base_font_id = cell_font_id;
-        self.current_font_id = cell_font_id;
         self.text_matrix = Matrix::identity();
         self.text_line_matrix = Matrix::identity();
         self.base_ctm = Matrix::identity();
@@ -11638,7 +11624,6 @@ impl<'a> ContentInterpreter<'a> {
         self.text_clip_accum = saved_text_clip_accum;
         self.text_clip_requested = saved_text_clip_requested;
         self.text_clip_unavailable = saved_text_clip_unavailable;
-        self.current_font_id = saved_current_font_id;
         self.operand_stack = saved_operand_stack;
         self.current_path = saved_current_path;
         self.pending_clip = saved_pending_clip;
@@ -11657,7 +11642,6 @@ impl<'a> ContentInterpreter<'a> {
         self.base_ctm = saved_base_ctm;
         self.page_base_ctm = saved_page_base_ctm;
         self.base_state = saved_base_state;
-        self.base_font_id = saved_base_font_id;
         self.shading_space_to_page = saved_shading_space_to_page;
         self.soft_mask_cache = saved_soft_mask_cache;
         self.image_downscale_scale = saved_image_downscale_scale;
@@ -12214,7 +12198,6 @@ impl<'a> ContentInterpreter<'a> {
             let saved_text_clip_requested = std::mem::replace(&mut self.text_clip_requested, false);
             let saved_text_clip_unavailable =
                 std::mem::replace(&mut self.text_clip_unavailable, false);
-            let saved_current_font_id = self.current_font_id;
             let saved_operand_stack = std::mem::take(&mut self.operand_stack);
             let saved_current_path = std::mem::take(&mut self.current_path);
             let saved_pending_clip = self.pending_clip.take();
@@ -12307,7 +12290,6 @@ impl<'a> ContentInterpreter<'a> {
             self.text_clip_accum = saved_text_clip_accum;
             self.text_clip_requested = saved_text_clip_requested;
             self.text_clip_unavailable = saved_text_clip_unavailable;
-            self.current_font_id = saved_current_font_id;
             self.operand_stack = saved_operand_stack;
             self.current_path = saved_current_path;
             self.pending_clip = saved_pending_clip;
@@ -12437,16 +12419,16 @@ impl<'a> ContentInterpreter<'a> {
     where
         I: Iterator<Item = &'b [u8]>,
     {
-        let current = self.current_font_id?;
+        let current = self.current.font_id?;
         let cache = self.font_cache.as_deref()?;
         let target = self.font_repair.leaked_font(cache, current, strings)?;
         self.font_override = true;
-        Some(self.current_font_id.replace(target))
+        Some(self.current.font_id.replace(target))
     }
 
     fn restore_font(&mut self, restore: Option<Option<zpdf_font::FontId>>) {
         if let Some(previous) = restore {
-            self.current_font_id = previous;
+            self.current.font_id = previous;
             self.font_override = false;
         }
     }
@@ -12463,7 +12445,7 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     fn show_text(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() && !self.oc_suppressed() && self.current_font_id.is_none() {
+        if !bytes.is_empty() && !self.oc_suppressed() && self.current.font_id.is_none() {
             self.stats.diagnostics.missing_resources =
                 self.stats.diagnostics.missing_resources.saturating_add(1);
         }
@@ -12485,7 +12467,7 @@ impl<'a> ContentInterpreter<'a> {
         let want_text =
             self.text_sink.is_some() && !self.oc_suppressed() && replacement_len != Some(0);
 
-        let font_and_id = self.current_font_id.and_then(|fid| {
+        let font_and_id = self.current.font_id.and_then(|fid| {
             self.font_cache
                 .as_ref()
                 .and_then(|fc| fc.get(fid).map(|f| (fid, f)))
@@ -12851,8 +12833,8 @@ impl<'a> ContentInterpreter<'a> {
         // clipping machinery when no application fonts, retained embedded
         // companions, or unreadable embedded glyphs are active. Capture the
         // outer font ID before painting because tiling-pattern replay can
-        // change `self.current_font_id` with `Tf`.
-        let show_font_id = self.current_font_id;
+        // change `self.current.font_id` with `Tf`.
+        let show_font_id = self.current.font_id;
         let has_companion = show_font_id.is_some_and(|fid| {
             self.font_cache.as_ref().is_some_and(|cache| {
                 cache.has_embedded_companion_for_budget(fid, self.max_font_cache_bytes)
@@ -13317,7 +13299,8 @@ impl<'a> ContentInterpreter<'a> {
         // while the text-extraction sink below still records the glyphs.
         let no_marks = self.current.text_produces_no_marks();
         let is_type3 = self
-            .current_font_id
+            .current
+            .font_id
             .and_then(|fid| self.font_cache.as_ref().and_then(|fc| fc.get(fid)))
             .is_some_and(|f| f.is_type3());
         let invisible = matches!(self.current.render_mode, 3 | 7) || (no_marks && !is_type3);
@@ -13333,7 +13316,7 @@ impl<'a> ContentInterpreter<'a> {
             return;
         }
 
-        let resolved_runs = self.current_font_id.and_then(|font_id| {
+        let resolved_runs = self.current.font_id.and_then(|font_id| {
             self.resolve_text_glyphs(
                 font_id,
                 bytes,
@@ -13359,7 +13342,7 @@ impl<'a> ContentInterpreter<'a> {
             1 | 5 => self.current.stroke_pattern.clone(),
             _ => self.current.fill_pattern.clone(),
         };
-        if let Some(font_id) = self.current_font_id {
+        if let Some(font_id) = self.current.font_id {
             if !glyphs.is_empty() || resolved_runs.is_some() {
                 if unreadable_embedded {
                     self.ensure_lazy_embedded_fallback(font_id);
@@ -13373,7 +13356,7 @@ impl<'a> ContentInterpreter<'a> {
             }
         }
         // No font at all leaves the shown codes without any outline source.
-        let mut outlines_unavailable = self.current_font_id.is_none();
+        let mut outlines_unavailable = self.current.font_id.is_none();
         // Per resolved run: true when its font has no outlines to clip with.
         let mut outline_less_runs: Vec<bool> = Vec::new();
         let glyph_clip = if wants_clip || text_pattern.is_some() {
@@ -13414,7 +13397,7 @@ impl<'a> ContentInterpreter<'a> {
                     .iter()
                     .map(|(font_id, glyphs)| !append(*font_id, glyphs))
                     .collect();
-            } else if let Some(font_id) = self.current_font_id {
+            } else if let Some(font_id) = self.current.font_id {
                 append(font_id, &glyphs);
             }
             union
@@ -13430,7 +13413,7 @@ impl<'a> ContentInterpreter<'a> {
                     .extend_from_path(path);
             }
         }
-        if let Some(font_id) = self.current_font_id {
+        if let Some(font_id) = self.current.font_id {
             if (!glyphs.is_empty() || resolved_runs.is_some()) && paints {
                 if matches!(self.current.render_mode, 1 | 2 | 5 | 6) {
                     if let Some(runs) = resolved_runs {
@@ -13925,7 +13908,8 @@ impl<'a> ContentInterpreter<'a> {
         // Per PDF 9.4.4 it moves tx (scaled by Th) in horizontal mode but ty
         // (no Th factor) in vertical writing mode.
         let vertical = self
-            .current_font_id
+            .current
+            .font_id
             .and_then(|fid| self.font_cache.as_ref().and_then(|fc| fc.get(fid)))
             .and_then(|f| f.cid_cmap.as_ref())
             .map(|c| c.wmode == 1)
@@ -16278,6 +16262,67 @@ mod tests {
             zpdf_font::LoadedFont::new_placeholder("F1".to_string()),
         );
         fc
+    }
+
+    fn run_fonts(dl: &DisplayList) -> Vec<(FontId, f32)> {
+        dl.commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::DrawGlyphRun(run) => Some((run.font_id, run.font_size)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn restore_selected_font_after_q() {
+        let mut fonts = cache_with_f1();
+        let outer = fonts.get_by_name("F1").unwrap().0;
+        let inner = fonts.insert(
+            "F2".into(),
+            zpdf_font::LoadedFont::new_placeholder("F2".into()),
+        );
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_fonts(&mut fonts)
+            .interpret(b"BT /F1 12 Tf (A) Tj ET q BT /F2 24 Tf (B) Tj ET Q BT (C) Tj ET");
+        assert_eq!(
+            run_fonts(&dl),
+            [(outer, 12.0), (inner, 24.0), (outer, 12.0)]
+        );
+    }
+
+    #[test]
+    fn restore_selected_font_after_unresolved_tf() {
+        let mut fonts = cache_with_f1();
+        let outer = fonts.get_by_name("F1").unwrap().0;
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_fonts(&mut fonts)
+            .interpret(b"BT /F1 12 Tf ET q BT /Missing 24 Tf (B) Tj ET Q BT (C) Tj ET");
+        assert_eq!(run_fonts(&dl), [(outer, 12.0)]);
+    }
+
+    #[test]
+    fn restore_selected_font_after_form_with_shadowed_name() {
+        let body = "BT /F1 24 Tf (B) Tj ET";
+        let file = object_file(&[
+            &format!(
+                "<< /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 2 0 R >> >> \
+                 /Length {} >>\nstream\n{body}\nendstream",
+                body.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+        ]);
+        let mut resources = ResourceDict::default();
+        resources.xobjects.insert("Fm".into(), ObjectId(1, 0));
+        let mut fonts = cache_with_f1();
+        let outer = fonts.get_by_name("F1").unwrap().0;
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_document(&file, &resources)
+            .with_fonts(&mut fonts)
+            .interpret(b"BT /F1 12 Tf ET /Fm Do BT (C) Tj ET");
+        let inner = fonts.get_by_name("__font_2_0").unwrap().0;
+        assert_ne!(inner, outer);
+        assert_eq!(run_fonts(&dl), [(inner, 24.0), (outer, 12.0)]);
     }
 
     #[test]
