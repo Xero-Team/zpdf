@@ -54,7 +54,8 @@ fn stub_pdf() -> Vec<u8> {
 
 /// Extract the given 0-based pages of `source` into a fresh, self-contained
 /// PDF containing only those pages and the resources they need. Pages appear
-/// in the order given.
+/// in the order given. Readable scalar fields from the source trailer's
+/// `/Info` dictionary are preserved.
 ///
 /// Unselected source pages and their content are never copied. Internal links
 /// and `/GoTo` actions pointing to other selected pages are preserved, while
@@ -75,10 +76,69 @@ pub fn extract_pages(source: &PdfFile, page_indices: &[usize]) -> Result<Vec<u8>
     // Shadow the placeholder page object from `stub_pdf()` so the output xref
     // contains only the extracted `/Type /Page` objects.
     writer.overwrite_object(stub_page, PdfObject::Null);
+    copy_source_info(&mut writer, source, &mut id_map)?;
 
     let mut out = std::io::Cursor::new(Vec::new());
     writer.write(&mut out)?;
     Ok(out.into_inner())
+}
+
+/// Document information (ISO 32000-1 §14.3.3) uses text strings and a
+/// /Trapped name. Accept other scalar custom values too, but never follow
+/// arbitrary object graphs from metadata into the source document.
+fn copy_source_info(
+    writer: &mut IncrementalWriter,
+    source: &PdfFile,
+    id_map: &mut ObjectIdMap,
+) -> Result<()> {
+    let resolved;
+    let dict = match source.trailer.get("Info") {
+        Some(PdfObject::Ref(id)) if !id_map.is_page_tree_object(source, *id) => {
+            let Ok(obj) = source.resolve_shared(*id) else {
+                return Ok(());
+            };
+            resolved = obj;
+            let PdfObject::Dict(dict) = resolved.as_ref() else {
+                return Ok(());
+            };
+            dict
+        }
+        Some(PdfObject::Dict(dict)) if !crate::copier::is_page_or_pages_type(source, dict) => dict,
+        _ => return Ok(()),
+    };
+
+    let mut info = PdfDict::new();
+    for (key, value) in &dict.0 {
+        // Validate before reserving anything. A bad field must neither abort
+        // page extraction nor leave a placeholder in the shared ID map.
+        let indirect;
+        let field = if let PdfObject::Ref(id) = value {
+            let Ok(obj) = source.resolve_shared(*id) else {
+                continue;
+            };
+            indirect = obj;
+            indirect.as_ref()
+        } else {
+            value
+        };
+        if matches!(
+            field,
+            PdfObject::String(_)
+                | PdfObject::Name(_)
+                | PdfObject::Integer(_)
+                | PdfObject::Real(_)
+                | PdfObject::Bool(_)
+        ) {
+            let copied = crate::copier::remap_via_copy(value, source, writer, id_map, &[])?;
+            info.insert(key.clone(), copied);
+        }
+    }
+    if !info.0.is_empty() {
+        let id = writer.reserve_object_number()?;
+        writer.set_reserved_object(id, PdfObject::Dict(info));
+        writer.set_info_ref(id);
+    }
+    Ok(())
 }
 
 impl IncrementalWriter {

@@ -125,6 +125,11 @@ impl ObjectIdMap {
         kind
     }
 
+    /// A selected leaf is already mapped, but is not a valid metadata object.
+    pub(crate) fn is_page_tree_object(&mut self, source: &PdfFile, id: ObjectId) -> bool {
+        self.classify_page_ref(source, id) != PageRefKind::Normal
+    }
+
     /// Whether `id` resolves to an unselected source page or page-tree node
     /// that must not be copied into the destination.
     pub(crate) fn is_excluded_page(&mut self, source: &PdfFile, id: ObjectId) -> bool {
@@ -167,7 +172,7 @@ fn resolve_name_value(source: &PdfFile, obj: Option<&PdfObject>) -> Option<Strin
     }
 }
 
-fn is_page_or_pages_type(source: &PdfFile, dict: &PdfDict) -> bool {
+pub(crate) fn is_page_or_pages_type(source: &PdfFile, dict: &PdfDict) -> bool {
     matches!(
         resolve_name_value(source, dict.get("Type")).as_deref(),
         Some("Page" | "Pages")

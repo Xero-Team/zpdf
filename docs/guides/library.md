@@ -303,6 +303,11 @@ pages, including inherited field attributes and default appearance resources.
 Widgets belonging only to excluded pages are removed. Document-wide XFA
 packets and calculation-order arrays are not copied into an extracted subset.
 
+`extract_pages` preserves readable scalar fields from a direct or indirect
+trailer `/Info` dictionary, including dates, custom strings, and `/Trapped`.
+It skips broken references and composite values. Page-tree nodes cannot
+become the extracted document's information dictionary.
+
 For Unicode form filling and stamps, register suitable TTF/OTF faces with a
 `FontProvider` and call `writer.set_font_provider(Arc::new(provider))`.
 The output embeds subset fonts and ToUnicode mappings. A memory-only provider
