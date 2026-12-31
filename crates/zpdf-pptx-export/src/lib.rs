@@ -6227,7 +6227,7 @@ fn track_blend_non_passthrough(cmd: &RenderCommand, stack: &mut Vec<bool>) {
 
 /// Resolve an overprinting color + opacity over one premultiplied RGBA8 backdrop
 /// pixel, matching `CpuRenderer::overprint_merge` (`out_a = ba + a * (1 - ba)`):
-/// - `px[3] == 0`: transparent isolated-Form backdrop (white paper inks, `out_a = alpha`)
+/// - `px[3] == 0`: full source tints on an ink-free backdrop, with opacity `alpha`
 /// - `px[3] == 255`: opaque backdrop (resolved color over `px[0..3]`, `out_a = 1.0`)
 /// - `0 < px[3] < 255`: unpremultiply the translucent Form backdrop and solve
 ///   for the exact SourceOver `TextBox` color `C_tb` with opacity `alpha` that
@@ -6245,8 +6245,10 @@ fn resolve_overprint_on_premul_rgba(
         0.0
     };
     match px[3] {
+        // The first mark in an isolated group has source weight a / out_a = 1.
+        // Only the TextBox opacity attenuates it (ISO 32000-1 §11.4.3).
         0 => Ok((
-            resolve_overprint_color_on_rgb((255, 255, 255), op, eff_a),
+            resolve_overprint_color_on_rgb((255, 255, 255), op, 1.0),
             eff_a,
         )),
         255 => Ok((
@@ -6266,18 +6268,23 @@ fn resolve_overprint_on_premul_rgba(
             ];
             let (bc, bm, by, bk) = zpdf_core::rgb_to_cmyk_naive(bg[0], bg[1], bg[2]);
             let bd = [bc, bm, by, bk];
+            // ISO 32000-1 §§11.3.3, 11.7.4.3: normalize the painted and
+            // retained inks before solving for the SourceOver text color.
+            let out_a = ba + a * (1.0 - ba);
+            let source_weight = a / out_a;
+            let retained_weight = ba / out_a;
             let mut res = [0.0f64; 4];
             for i in 0..4 {
-                let tgt = if op.paints(i) {
-                    if op.cmyk[i].is_finite() {
+                res[i] = if op.paints(i) {
+                    let tint = if op.cmyk[i].is_finite() {
                         op.cmyk[i].clamp(0.0, 1.0) as f64
                     } else {
                         0.0
-                    }
+                    };
+                    bd[i] + source_weight * (tint - bd[i])
                 } else {
-                    bd[i]
+                    bd[i] * retained_weight
                 };
-                res[i] = bd[i] + a * (tgt - bd[i]);
             }
             let (rr, rg, rb) = zpdf_core::cmyk_to_rgb_naive(res[0], res[1], res[2], res[3]);
             let enc = |v: f64| (v * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -6287,7 +6294,6 @@ fn resolve_overprint_on_premul_rgba(
                 // opaque `TextBox` on top of the translucent Form shape.
                 return Ok(((enc(rr), enc(rg), enc(rb)), 1.0));
             }
-            let out_a = ba + a * (1.0 - ba);
             let out_rgb = [rr, rg, rb];
             let mut tb_rgb = [0u8; 3];
             for k in 0..3 {
@@ -17825,17 +17831,21 @@ mod export_tests {
             cpu.execute(cmd).expect("execute");
         }
         let cpu_rendered = cpu.end_page().expect("end_page");
-        // Find a painted interior glyph pixel (differs from magenta (255, 0, 255) and has
-        // max green channel, i.e., full glyph interior coverage).
+        // Half-opaque black over magenta leaves green at zero. Red and blue
+        // are lowest at full glyph coverage (ISO 32000-1 §§11.4.3, 11.7.4.3).
         let cpu_glyph_px = cpu_rendered
             .data
             .as_chunks::<4>()
             .0
             .iter()
             .copied()
-            .filter(|px| px[1] > 20)
-            .max_by_key(|px| px[1])
+            .filter(|px| px[0] < 255)
+            .min_by_key(|px| px[0])
             .expect("rendered glyph pixel");
+        assert!(
+            matches!(cpu_glyph_px, [127..=128, 0, 127..=128, 255]),
+            "expected half-intensity magenta, got {cpu_glyph_px:?}"
+        );
 
         // 2. Empty-provider metrics-only Helvetica exported to PPTX.
         let empty_provider = std::sync::Arc::new(zpdf_font::FontProvider::memory_only());
@@ -17883,6 +17893,7 @@ mod export_tests {
             panic!("expected TextBox inside Opacity, got {element:?}");
         };
         assert_eq!(text, "AA");
+        assert_eq!(*color_rgb, (0, 0, 0));
         // Composite the exported TextBox + Opacity over the magenta page (255, 0, 255)
         // and verify it matches CpuRenderer with drawable outlines.
         let comp = [
@@ -18753,6 +18764,24 @@ mod export_tests {
                 ..
             } if text == "Child"
         ));
+    }
+
+    #[test]
+    fn cyan_overprint_retains_only_the_existing_yellow_on_a_translucent_backdrop() {
+        let cyan = zpdf_display_list::Overprint {
+            cmyk: [1.0, 0.0, 0.0, 0.0],
+            active: zpdf_display_list::Overprint::C,
+        };
+        let yellow = [128, 128, 0, 128];
+        // Match CpuRenderer's premultiplied result with an editable text box.
+        for (alpha, expected) in [
+            (128.0 / 255.0, [64, 192, 64, 192]),
+            (1.0, [0, 255, 127, 255]),
+        ] {
+            let (rgb, opacity) = resolve_overprint_on_premul_rgba(yellow, &cyan, alpha).unwrap();
+            assert_eq!(opacity, alpha);
+            assert_eq!(source_over_premul(rgb, opacity, yellow), expected);
+        }
     }
 
     #[test]
