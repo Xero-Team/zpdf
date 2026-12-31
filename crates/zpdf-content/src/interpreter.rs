@@ -6756,10 +6756,21 @@ impl<'a> ContentInterpreter<'a> {
     /// `gs_id` identifies the indirect ExtGState (None for inline dicts);
     /// it keys transfer table and soft-mask reuse.
     fn apply_ext_gstate_dict(&mut self, dict: &zpdf_core::PdfDict, gs_id: Option<ObjectId>) {
-        if let Ok(a) = dict.get_f64("ca") {
+        // The alpha constants in Table 58 may themselves be indirect (§7.3.10).
+        let mut alpha = |key: &str| match dict.get(key)? {
+            PdfObject::Ref(id) => self
+                .file?
+                .resolve_shared(*id)
+                .inspect_err(|e| self.stats.diagnostics.record_object_failure(*id, e))
+                .ok()?
+                .as_f64()
+                .ok(),
+            value => value.as_f64().ok(),
+        };
+        if let Some(a) = alpha("ca") {
             self.current.fill_alpha = a as f32;
         }
-        if let Ok(a) = dict.get_f64("CA") {
+        if let Some(a) = alpha("CA") {
             self.current.stroke_alpha = a as f32;
         }
         // Overprint (8.6.7): /OP = stroking, /op = nonstroking. Per spec, if
@@ -17101,6 +17112,42 @@ mod tests {
         ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
             .with_document(&file, &resources)
             .interpret(content)
+    }
+
+    #[test]
+    fn ext_gstate_resolves_indirect_fill_and_stroke_alpha() {
+        let file = object_file(&[
+            "<< /ca 2 0 R /CA 3 0 R >>",
+            "0",
+            "0.25",
+            "<< /ca 5 0 R /CA 6 0 R >>",
+            "/Invalid",
+        ]);
+        let mut resources = ResourceDict::default();
+        resources.ext_g_state.insert("GS".into(), ObjectId(1, 0));
+        resources.ext_g_state.insert("Bad".into(), ObjectId(4, 0));
+        let dl = ContentInterpreter::new(Rect::new(0.0, 0.0, 100.0, 100.0))
+            .with_document(&file, &resources)
+            .interpret(b"/GS gs 5 5 50 50 re B /Bad gs 5 5 20 20 re B");
+        let alphas: Vec<_> = dl
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                RenderCommand::FillPath { alpha, .. } => Some(("fill", *alpha)),
+                RenderCommand::StrokePath { alpha, .. } => Some(("stroke", *alpha)),
+                _ => None,
+            })
+            .collect();
+        // A nonnumeric target and a dangling reference leave both values intact.
+        assert_eq!(
+            alphas,
+            [
+                ("fill", 0.0),
+                ("stroke", 0.25),
+                ("fill", 0.0),
+                ("stroke", 0.25)
+            ]
+        );
     }
 
     #[test]
