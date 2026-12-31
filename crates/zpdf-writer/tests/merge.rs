@@ -1744,3 +1744,453 @@ fn extract_pages_terminates_on_cyclic_promoted_action_and_aa_replacements() {
         matches!(tail.get("URI"), Some(PdfObject::String(s)) if s.as_bytes() == b"https://promoted-tail.example")
     );
 }
+
+#[test]
+fn extract_pages_preserves_selected_outlines_and_prunes_excluded() {
+    use zpdf_core::PdfObject;
+
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R >>".into()),
+        (
+            2,
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".into(),
+        ),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 10 0 R >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 11 0 R >>".into(),
+        ),
+        (
+            5,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 602 792] /Contents 12 0 R >>".into(),
+        ),
+        (
+            6,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 603 792] /Contents 13 0 R >>".into(),
+        ),
+        (10, stream_object("% OUTLINE_PAGE_0")),
+        (11, stream_object("% OUTLINE_PAGE_1_EXCLUDED")),
+        (12, stream_object("% OUTLINE_PAGE_2")),
+        (13, stream_object("% OUTLINE_PAGE_3_EXCLUDED")),
+        // Outlines root
+        (
+            20,
+            "<< /Type /Outlines /First 21 0 R /Last 27 0 R /Count 7 >>".into(),
+        ),
+        // Top 1: targets page 0 (selected), styled with /C and /F
+        (
+            21,
+            "<< /Title (Title) /Parent 20 0 R /Next 22 0 R /Dest [3 0 R /Fit] /C [1 0 0] /F 2 >>"
+                .into(),
+        ),
+        // Top 2: targets page 1 (excluded), but child 24 targets page 2 (selected)
+        (
+            22,
+            "<< /Title (Part I) /Parent 20 0 R /Prev 21 0 R /Next 25 0 R \
+               /First 23 0 R /Last 24 0 R /Count 2 /Dest [4 0 R /Fit] >>"
+                .into(),
+        ),
+        // Child 2.1: targets page 1 (excluded -> pruned)
+        (
+            23,
+            "<< /Title (Section 1.1) /Parent 22 0 R /Next 24 0 R /Dest [4 0 R /Fit] >>".into(),
+        ),
+        // Child 2.2: targets page 2 (selected -> kept)
+        (
+            24,
+            "<< /Title (Section 1.2) /Parent 22 0 R /Prev 23 0 R /Dest [5 0 R /XYZ 0 700 null] >>"
+                .into(),
+        ),
+        // Top 3: targets page 3 (excluded), child also targets page 3 -> whole subtree pruned
+        (
+            25,
+            "<< /Title (Part II) /Parent 20 0 R /Prev 22 0 R /Next 27 0 R \
+               /First 26 0 R /Last 26 0 R /Count 1 /Dest [6 0 R /Fit] >>"
+                .into(),
+        ),
+        (
+            26,
+            "<< /Title (Section 2.1) /Parent 25 0 R /Dest [6 0 R /Fit] >>".into(),
+        ),
+        // Top 4: targetless heading whose only child targets page 3 -> pruned
+        (
+            27,
+            "<< /Title (Appendix) /Parent 20 0 R /Prev 25 0 R /First 28 0 R /Last 28 0 R /Count 1 >>"
+                .into(),
+        ),
+        (
+            28,
+            "<< /Title (Appendix A) /Parent 27 0 R /Dest [6 0 R /Fit] >>".into(),
+        ),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    // Extract page 2 then page 0 (reordered & non-contiguous).
+    let bytes = zpdf_writer::extract_pages(&src, &[2, 0]).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("OUTLINE_PAGE_0"));
+    assert!(text.contains("OUTLINE_PAGE_2"));
+    assert!(!text.contains("OUTLINE_PAGE_1_EXCLUDED"));
+    assert!(!text.contains("OUTLINE_PAGE_3_EXCLUDED"));
+
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 2);
+    assert_eq!(count_page_objects(&doc), 2);
+
+    let outline = doc.outline();
+    assert_eq!(outline.len(), 2);
+    assert_eq!(outline[0].title, "Title");
+    assert_eq!(outline[0].dest.as_ref().unwrap().page, Some(1));
+    assert!(outline[0].children.is_empty());
+
+    assert_eq!(outline[1].title, "Part I");
+    assert!(
+        outline[1].dest.is_none(),
+        "ancestor's excluded /Dest must be stripped"
+    );
+    assert!(outline[1].open);
+    assert_eq!(outline[1].children.len(), 1);
+    assert_eq!(outline[1].children[0].title, "Section 1.2");
+    assert_eq!(outline[1].children[0].dest.as_ref().unwrap().page, Some(0));
+
+    // Verify raw /Outlines structure, /Count, and /C & /F preservation.
+    let root_id = doc.file().trailer.get_ref("Root").unwrap();
+    let catalog = doc.file().resolve(root_id).unwrap();
+    let outlines_id = catalog.as_dict().unwrap().get_ref("Outlines").unwrap();
+    let outlines_obj = doc.file().resolve(outlines_id).unwrap();
+    let outlines_dict = outlines_obj.as_dict().unwrap();
+    assert_eq!(outlines_dict.get_i64("Count").unwrap(), 3);
+
+    let first_id = outlines_dict.get_ref("First").unwrap();
+    let first_obj = doc.file().resolve(first_id).unwrap();
+    let first_dict = first_obj.as_dict().unwrap();
+    assert_eq!(first_dict.get_i64("F").unwrap(), 2);
+    assert!(matches!(first_dict.get("C"), Some(PdfObject::Array(a)) if a.len() == 3));
+    assert!(first_dict.get("Prev").is_none());
+    let second_id = first_dict.get_ref("Next").unwrap();
+    assert_eq!(outlines_dict.get_ref("Last").unwrap(), second_id);
+
+    let second_obj = doc.file().resolve(second_id).unwrap();
+    let second_dict = second_obj.as_dict().unwrap();
+    assert_eq!(second_dict.get_ref("Prev").unwrap(), first_id);
+    assert!(second_dict.get("Next").is_none());
+    assert!(second_dict.get("Dest").is_none());
+    assert_eq!(second_dict.get_i64("Count").unwrap(), 1);
+}
+
+#[test]
+fn extract_pages_outlines_preserve_closed_and_nested_counts() {
+    // Verify ISO 32000-1 §12.3.3 /Count signs and totals across nested open/closed items.
+    let source = pdf_from_objects(&[
+        (
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R >>".into(),
+        ),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] >>".into(),
+        ),
+        (
+            20,
+            "<< /Type /Outlines /First 21 0 R /Last 25 0 R /Count 5 >>".into(),
+        ),
+        // Open A: 2 kept children (22, 23) + 1 pruned child (24) -> /Count 2
+        (
+            21,
+            "<< /Title (A) /Parent 20 0 R /Next 25 0 R /First 22 0 R /Last 24 0 R /Count 3 >>"
+                .into(),
+        ),
+        (
+            22,
+            "<< /Title (A1) /Parent 21 0 R /Next 23 0 R /Dest [3 0 R /Fit] >>".into(),
+        ),
+        (
+            23,
+            "<< /Title (A2) /Parent 21 0 R /Prev 22 0 R /Next 24 0 R /Dest [3 0 R /Fit] >>".into(),
+        ),
+        (
+            24,
+            "<< /Title (A3) /Parent 21 0 R /Prev 23 0 R /Dest [4 0 R /Fit] >>".into(),
+        ),
+        // Closed B: open child B1 (26, has 1 kept + 1 pruned) + closed child B2 (29, has 1 kept)
+        // If B is opened, visible items are B1, B1a, B2 -> /Count -3.
+        (
+            25,
+            "<< /Title (B) /Parent 20 0 R /Prev 21 0 R /First 26 0 R /Last 29 0 R /Count -4 >>"
+                .into(),
+        ),
+        (
+            26,
+            "<< /Title (B1) /Parent 25 0 R /Next 29 0 R /First 27 0 R /Last 28 0 R /Count 2 >>"
+                .into(),
+        ),
+        (
+            27,
+            "<< /Title (B1a) /Parent 26 0 R /Next 28 0 R /Dest [3 0 R /Fit] >>".into(),
+        ),
+        (
+            28,
+            "<< /Title (B1b) /Parent 26 0 R /Prev 27 0 R /Dest [4 0 R /Fit] >>".into(),
+        ),
+        (
+            29,
+            "<< /Title (B2) /Parent 25 0 R /Prev 26 0 R /First 30 0 R /Last 30 0 R /Count -1 >>"
+                .into(),
+        ),
+        (
+            30,
+            "<< /Title (B2a) /Parent 29 0 R /Dest [3 0 R /Fit] >>".into(),
+        ),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(count_page_objects(&doc), 1);
+
+    let root_id = doc.file().trailer.get_ref("Root").unwrap();
+    let catalog = doc.file().resolve(root_id).unwrap();
+    let outlines_id = catalog.as_dict().unwrap().get_ref("Outlines").unwrap();
+    let outlines = doc.file().resolve(outlines_id).unwrap();
+    let outlines_dict = outlines.as_dict().unwrap();
+    // Visible at root: A, A1, A2, B = 4 (B is closed)
+    assert_eq!(outlines_dict.get_i64("Count").unwrap(), 4);
+
+    let a_id = outlines_dict.get_ref("First").unwrap();
+    let a = doc.file().resolve(a_id).unwrap();
+    assert_eq!(a.as_dict().unwrap().get_i64("Count").unwrap(), 2);
+
+    let b_id = outlines_dict.get_ref("Last").unwrap();
+    let b = doc.file().resolve(b_id).unwrap();
+    let b_dict = b.as_dict().unwrap();
+    assert_eq!(b_dict.get_i64("Count").unwrap(), -3);
+
+    let b1_id = b_dict.get_ref("First").unwrap();
+    let b1 = doc.file().resolve(b1_id).unwrap();
+    assert_eq!(b1.as_dict().unwrap().get_i64("Count").unwrap(), 1);
+
+    let b2_id = b_dict.get_ref("Last").unwrap();
+    let b2 = doc.file().resolve(b2_id).unwrap();
+    assert_eq!(b2.as_dict().unwrap().get_i64("Count").unwrap(), -1);
+}
+
+#[test]
+fn extract_pages_outlines_named_dests_actions_se_and_empty_omission() {
+    let source = pdf_from_objects(&[
+        (
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R /Names << /Dests 15 0 R >> \
+               /Dests << /legacy_sec [3 0 R /Fit] >> >>"
+                .into(),
+        ),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 10 0 R >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 11 0 R >>".into(),
+        ),
+        (10, stream_object("% NAMED_OUTLINE_KEPT")),
+        (11, stream_object("% NAMED_OUTLINE_EXCLUDED")),
+        (15, "<< /Names [(sec1) [3 0 R /Fit] (sec_excl) [4 0 R /Fit]] >>".into()),
+        (
+            20,
+            "<< /Type /Outlines /First 21 0 R /Last 26 0 R /Count 6 >>".into(),
+        ),
+        // Named /Dest targeting selected page
+        (
+            21,
+            "<< /Title (Named Dest) /Parent 20 0 R /Next 22 0 R /Dest (sec1) >>".into(),
+        ),
+        // /A /GoTo with legacy /Dests name targeting selected page
+        (
+            22,
+            "<< /Title (GoTo Legacy) /Parent 20 0 R /Prev 21 0 R /Next 23 0 R \
+               /A << /S /GoTo /D /legacy_sec >> >>"
+                .into(),
+        ),
+        // /A /GoTo targeting excluded page, with surviving /Next /URI promoted
+        (
+            23,
+            "<< /Title (Promoted URI) /Parent 20 0 R /Prev 22 0 R /Next 24 0 R \
+               /A << /S /GoTo /D (sec_excl) /Next << /S /URI /URI (https://fallback.example) >> >> >>"
+                .into(),
+        ),
+        // /SE referencing structure element pointing at excluded page 4 -> /SE must be stripped
+        (
+            24,
+            "<< /Title (With SE) /Parent 20 0 R /Prev 23 0 R /Next 25 0 R \
+               /Dest [3 0 R /Fit] /SE 30 0 R >>"
+                .into(),
+        ),
+        // Missing named destination -> pruned
+        (
+            25,
+            "<< /Title (Broken Named) /Parent 20 0 R /Prev 24 0 R /Next 26 0 R /Dest (missing) >>"
+                .into(),
+        ),
+        // Named /Dest targeting excluded page -> pruned
+        (
+            26,
+            "<< /Title (Excluded Named) /Parent 20 0 R /Prev 25 0 R /Dest (sec_excl) >>".into(),
+        ),
+        // Structure element pointing to excluded page 4
+        (
+            30,
+            "<< /Type /StructElem /S /H1 /Pg 4 0 R /K 0 >>".into(),
+        ),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("NAMED_OUTLINE_KEPT"));
+    assert!(!text.contains("NAMED_OUTLINE_EXCLUDED"));
+    assert!(!text.contains("/StructElem"));
+
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(count_page_objects(&doc), 1);
+    let outline = doc.outline();
+    let titles: Vec<&str> = outline.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec!["Named Dest", "GoTo Legacy", "Promoted URI", "With SE"]
+    );
+    assert_eq!(outline[0].dest.as_ref().unwrap().page, Some(0));
+    assert_eq!(outline[1].dest.as_ref().unwrap().page, Some(0));
+    assert_eq!(outline[2].uri.as_deref(), Some("https://fallback.example"));
+    assert_eq!(outline[3].dest.as_ref().unwrap().page, Some(0));
+
+    // When extracting page 1 from a PDF whose only bookmark points to page 0,
+    // no /Outlines entry should be created in the catalog.
+    let only_p0 = pdf_from_objects(&[
+        (
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R >>".into(),
+        ),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] >>".into(),
+        ),
+        (
+            4,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] >>".into(),
+        ),
+        (
+            20,
+            "<< /Type /Outlines /First 21 0 R /Last 21 0 R /Count 1 >>".into(),
+        ),
+        (
+            21,
+            "<< /Title (Page 0 Only) /Parent 20 0 R /Dest [3 0 R /Fit] >>".into(),
+        ),
+    ]);
+    let src2 = PdfFile::parse(only_p0).unwrap();
+    let bytes2 = zpdf_writer::extract_pages(&src2, &[1]).unwrap();
+    let doc2 = PdfDocument::open(bytes2).unwrap();
+    let root2 = doc2.file().trailer.get_ref("Root").unwrap();
+    let cat2 = doc2.file().resolve(root2).unwrap();
+    assert!(cat2.as_dict().unwrap().get("Outlines").is_none());
+    assert!(doc2.outline().is_empty());
+}
+
+#[test]
+fn extract_pages_outlines_terminates_on_cyclic_and_parentless_items() {
+    // 21 has no /Parent (malformed) and /Next -> 22; 22 cycles /Next -> 21 and /First -> 20 (root).
+    let source = pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] >>".into()),
+        (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] >>".into()),
+        (20, "<< /Type /Outlines /First 21 0 R /Last 22 0 R /Count 2 >>".into()),
+        (
+            21,
+            "<< /Title (Parentless Valid) /Next 22 0 R /Dest [3 0 R /Fit] >>".into(),
+        ),
+        (
+            22,
+            "<< /Title (Cyclic Excluded) /Parent 20 0 R /Next 21 0 R /First 20 0 R /Dest [4 0 R /Fit] >>"
+                .into(),
+        ),
+    ]);
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(count_page_objects(&doc), 1);
+    let outline = doc.outline();
+    assert_eq!(outline.len(), 1);
+    assert_eq!(outline[0].title, "Parentless Valid");
+    assert_eq!(outline[0].dest.as_ref().unwrap().page, Some(0));
+}
+
+#[test]
+fn extract_pages_promotes_children_of_unreadable_outline_titles() {
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 30] >>".into()),
+        (4, "<< /Type /Outlines /First 5 0 R /Last 7 0 R /Count 3 >>".into()),
+        (5, "<< /Title 8 0 R /Parent 4 0 R /First 6 0 R /Last 6 0 R /Count 1 /Dest [3 0 R /Fit] /Next 7 0 R >>".into()),
+        (6, "<< /Title 9 0 R /Parent 5 0 R /Dest [3 0 R /Fit] >>".into()),
+        (7, "<< /Title (Sibling) /Parent 4 0 R /Prev 5 0 R /Dest [3 0 R /Fit] >>".into()),
+        (8, "@".into()), (9, "(Child)".into()),
+    ])).unwrap();
+    let doc = PdfDocument::open(zpdf_writer::extract_pages(&src, &[0]).unwrap()).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    let outline = doc.outline();
+    assert_eq!(outline.len(), 2);
+    assert_eq!(outline[0].title, "Child");
+    assert_eq!(outline[1].title, "Sibling");
+    let f = doc.file();
+    let catalog = f.resolve(f.trailer.get_ref("Root").unwrap()).unwrap();
+    let root = f
+        .resolve(catalog.as_dict().unwrap().get_ref("Outlines").unwrap())
+        .unwrap();
+    assert_eq!(root.as_dict().unwrap().get_i64("Count").unwrap(), 2);
+}
+
+#[test]
+fn extract_pages_filters_invalid_gotos_at_every_action_position() {
+    for (base, uri) in [
+        ("<< /Base (https://example.com/manual/) >>", "null"),
+        ("9 0 R", "<< /Base 10 0 R /Other 11 0 R >>"),
+    ] {
+        let src=PdfFile::parse(pdf_from_objects(&[
+            (1, format!("<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /URI {base} >>")),
+            (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 30] >>".into()),
+            (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] >>".into()),
+            (5, "<< /Type /Outlines /First 6 0 R /Last 7 0 R /Count 2 >>".into()),
+            (6, "<< /Title (Kept) /Parent 5 0 R /Next 7 0 R /A << /S /GoTo /D (missing) /Next [8 0 R << /S /URI /URI (guide.html) >>] >> >>".into()),
+            (7, "<< /Title (Pruned) /Parent 5 0 R /Prev 6 0 R /A << /S /GoTo /D [4 0 R /Fit] /Next 8 0 R >> >>".into()),
+            (8, "<< /S /GoTo /D (missing) >>".into()),
+            (9, uri.into()),(10, "(https://example.com/manual/)".into()),(11,"@".into()),
+        ])).unwrap();
+        let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("/D null"));
+        let doc = PdfDocument::open(bytes).unwrap();
+        let outline = doc.outline();
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].title, "Kept");
+        assert_eq!(outline[0].uri.as_deref(), Some("guide.html"));
+        let f = doc.file();
+        let catalog = f.resolve(f.trailer.get_ref("Root").unwrap()).unwrap();
+        let uri = catalog.as_dict().unwrap().get_dict("URI").unwrap();
+        assert!(
+            matches!(uri.get("Base"),Some(zpdf_core::PdfObject::String(s)) if s.as_bytes()==b"https://example.com/manual/")
+        );
+        assert!(uri.get("Other").is_none());
+    }
+}

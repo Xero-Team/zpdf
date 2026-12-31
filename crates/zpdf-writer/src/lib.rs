@@ -61,6 +61,8 @@ pub mod encrypt;
 #[cfg(feature = "rewrite")]
 mod extract_forms;
 #[cfg(feature = "rewrite")]
+mod extract_outlines;
+#[cfg(feature = "rewrite")]
 pub mod forms;
 #[cfg(feature = "rewrite")]
 pub mod linearize;

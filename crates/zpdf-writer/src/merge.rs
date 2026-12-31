@@ -56,10 +56,11 @@ fn stub_pdf() -> Vec<u8> {
 /// PDF containing only those pages and the resources they need. Pages appear
 /// in the order given.
 ///
-/// Unselected source pages and their content are never copied. Internal links
-/// and `/GoTo` actions pointing to other selected pages are preserved, while
-/// links and actions pointing to excluded pages are pruned without pulling in
-/// the destination page.
+/// Unselected source pages and their content are never copied. Internal links,
+/// outline bookmarks, and `/GoTo` actions pointing to other selected pages are
+/// preserved (with ancestor outline items retained for hierarchy), while links,
+/// bookmarks, and actions pointing to excluded pages are pruned without pulling
+/// in the destination page.
 pub fn extract_pages(source: &PdfFile, page_indices: &[usize]) -> Result<Vec<u8>> {
     if page_indices.is_empty() {
         return Err(invalid_data("no pages selected").into());
@@ -69,6 +70,7 @@ pub fn extract_pages(source: &PdfFile, page_indices: &[usize]) -> Result<Vec<u8>
     let page_ids = source_page_ids(source)?;
     let selected: Vec<ObjectId> = page_indices.iter().map(|&index| page_ids[index]).collect();
     crate::extract_forms::copy_selected_form(&mut writer, source, &selected, &mut id_map)?;
+    crate::extract_outlines::copy_selected_outlines(&mut writer, source, &mut id_map)?;
 
     let stub_page = writer.page_id(0)?;
     writer.delete_pages(&[0])?;

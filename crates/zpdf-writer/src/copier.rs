@@ -44,6 +44,8 @@ pub struct ObjectIdMap {
     mapping: HashMap<ObjectId, ObjectId>,
     named_dests: Option<Arc<HashMap<Vec<u8>, PdfObject>>>,
     page_filter: Option<PageFilter>,
+    /// A surviving URI action may depend on the source catalog's /URI /Base.
+    pub(crate) has_uri_action: bool,
 }
 
 impl ObjectIdMap {
@@ -180,15 +182,18 @@ fn is_navigation_dict(source: &PdfFile, dict: &PdfDict) -> bool {
     }
     // Outline items have a parent and a text string title. A resource
     // dictionary can legally contain keys called /Title and /Parent too.
-    dict.get_ref("Parent").is_ok()
-        && match dict.get("Title") {
-            Some(PdfObject::String(_)) => true,
-            Some(PdfObject::Ref(id)) => matches!(
-                source.resolve_shared(*id).ok().as_deref(),
-                Some(PdfObject::String(_))
-            ),
-            _ => false,
-        }
+    dict.get_ref("Parent").is_ok() && has_string_title(source, dict)
+}
+
+pub(crate) fn has_string_title(source: &PdfFile, dict: &PdfDict) -> bool {
+    match dict.get("Title") {
+        Some(PdfObject::String(_)) => true,
+        Some(PdfObject::Ref(id)) => matches!(
+            source.resolve_shared(*id).ok().as_deref(),
+            Some(PdfObject::String(_))
+        ),
+        _ => false,
+    }
 }
 
 fn is_action_dict(source: &PdfFile, dict: &PdfDict) -> bool {
@@ -288,16 +293,224 @@ fn explicit_dest_targets_excluded(
     matches!(arr.first(), Some(PdfObject::Ref(page_id)) if id_map.is_excluded_page(source, *page_id))
 }
 
-fn is_excluded_goto_action(source: &PdfFile, dict: &PdfDict, id_map: &mut ObjectIdMap) -> bool {
-    if resolve_name_value(source, dict.get("S")).as_deref() != Some("GoTo") {
-        return false;
+fn explicit_dest_targets_selected(
+    source: &PdfFile,
+    arr: &[PdfObject],
+    id_map: &mut ObjectIdMap,
+) -> bool {
+    matches!(
+        arr.first(),
+        Some(PdfObject::Ref(page_id))
+            if matches!(
+                id_map.classify_page_ref(source, *page_id),
+                PageRefKind::SelectedPage(_)
+            )
+    )
+}
+
+fn classify_selected_dest(
+    source: &PdfFile,
+    obj: &PdfObject,
+    id_map: &mut ObjectIdMap,
+) -> LocalDestOutcome {
+    let mut visited_refs = HashSet::new();
+    let mut current = obj.clone();
+    for _ in 0..MAX_DEST_STEPS {
+        match current {
+            PdfObject::Name(n) => {
+                return classify_selected_named_dest(source, n.as_str().as_bytes(), id_map);
+            }
+            PdfObject::String(s) => {
+                return classify_selected_named_dest(source, s.as_bytes(), id_map);
+            }
+            PdfObject::Array(arr) => {
+                return if explicit_dest_targets_selected(source, &arr, id_map) {
+                    LocalDestOutcome::KeepOriginal
+                } else {
+                    LocalDestOutcome::Excluded
+                };
+            }
+            PdfObject::Dict(d) => match d.get("D").cloned() {
+                Some(inner) => current = inner,
+                None => return LocalDestOutcome::Excluded,
+            },
+            PdfObject::Ref(id) => {
+                if !visited_refs.insert(id) {
+                    return LocalDestOutcome::Excluded;
+                }
+                match source.resolve_unfollowed(id) {
+                    Ok(next) => current = next,
+                    Err(_) => return LocalDestOutcome::Excluded,
+                }
+            }
+            _ => return LocalDestOutcome::Excluded,
+        }
     }
-    dict.get("D").is_some_and(|d| {
-        matches!(
-            classify_local_dest(source, d, id_map),
+    LocalDestOutcome::Excluded
+}
+
+fn classify_selected_named_dest(
+    source: &PdfFile,
+    name: &[u8],
+    id_map: &mut ObjectIdMap,
+) -> LocalDestOutcome {
+    let Some(names) = id_map.named_dests.as_ref() else {
+        return LocalDestOutcome::Excluded;
+    };
+    let Some(resolved) = names.get(name).cloned() else {
+        return LocalDestOutcome::Excluded;
+    };
+    if let PdfObject::Array(arr) = &resolved {
+        if explicit_dest_targets_selected(source, arr, id_map) {
+            return LocalDestOutcome::Replace(resolved);
+        }
+    }
+    LocalDestOutcome::Excluded
+}
+
+/// Whether an outline item dictionary carries a surviving navigation target
+/// (a `/Dest` resolving to a selected page, or an `/A` action whose `/GoTo`
+/// targets a selected page or survives via a non-`/GoTo` / promoted `/Next`
+/// action).
+pub(crate) fn outline_has_surviving_target(
+    source: &PdfFile,
+    item_id: ObjectId,
+    dict: &PdfDict,
+    id_map: &mut ObjectIdMap,
+) -> Result<bool> {
+    if let Some(dest) = dict.get("Dest") {
+        if !matches!(
+            classify_selected_dest(source, dest, id_map),
             LocalDestOutcome::Excluded
-        )
-    })
+        ) {
+            return Ok(true);
+        }
+    }
+    if let Some(action) = dict.get("A") {
+        let mut active_guards = HashSet::from([item_id]);
+        return Ok(!matches!(
+            sanitize_outline_action(source, action, id_map, &mut active_guards)?,
+            ActionOutcome::Pruned
+        ));
+    }
+    Ok(false)
+}
+
+/// Remap a single outline item dictionary for page extraction.
+///
+/// Structural outline links (`/Parent`, `/Prev`, `/Next`, `/First`, `/Last`,
+/// `/Count`) and `/SE` (structure element references) are stripped at the top
+/// level only so nested `/A` action `/Next` chains remain intact. `/Dest` is
+/// unconditionally treated as a local destination (even when `/Parent` is
+/// absent in a malformed source), and excluded or unresolvable `/Dest` / `/A`
+/// entries are omitted so ancestor items remain valid headings without dead
+/// targets.
+pub(crate) fn remap_outline_item(
+    item_id: ObjectId,
+    dict: &PdfDict,
+    source_file: &PdfFile,
+    writer: &mut IncrementalWriter,
+    id_map: &mut ObjectIdMap,
+) -> Result<PdfDict> {
+    let mut out = PdfDict::new();
+    let mut active_guards = HashSet::from([item_id]);
+    let mut work = Vec::new();
+
+    for (k, v) in &dict.0 {
+        let key = k.as_str();
+        if matches!(
+            key,
+            "Parent" | "Prev" | "Next" | "First" | "Last" | "Count" | "SE"
+        ) {
+            continue;
+        }
+
+        if key == "Dest" {
+            match classify_selected_dest(source_file, v, id_map) {
+                LocalDestOutcome::Excluded => continue,
+                LocalDestOutcome::Replace(replacement) => {
+                    out.insert(
+                        k.clone(),
+                        remap(
+                            &replacement,
+                            source_file,
+                            writer,
+                            id_map,
+                            &[],
+                            &mut active_guards,
+                            &mut work,
+                        )?,
+                    );
+                    continue;
+                }
+                LocalDestOutcome::KeepOriginal => {}
+            }
+        }
+
+        if key == "A" && id_map.page_filter.is_some() {
+            match sanitize_outline_action(source_file, v, id_map, &mut active_guards)? {
+                ActionOutcome::Pruned => continue,
+                ActionOutcome::Replace(sequence) => {
+                    let action = remap_action_sequence(
+                        sequence,
+                        source_file,
+                        writer,
+                        id_map,
+                        &[],
+                        &mut active_guards,
+                        &mut work,
+                    )?;
+                    out.insert(k.clone(), action);
+                    continue;
+                }
+                ActionOutcome::KeepOriginal => {}
+            }
+        }
+
+        if let PdfObject::Ref(r) = v {
+            match id_map.classify_page_ref(source_file, *r) {
+                PageRefKind::ExcludedPage => continue,
+                PageRefKind::SelectedPage(target) => {
+                    let dest = queue_object(target, writer, id_map, &mut work)?;
+                    out.insert(k.clone(), PdfObject::Ref(dest));
+                    continue;
+                }
+                PageRefKind::Normal => {}
+            }
+        }
+
+        out.insert(
+            k.clone(),
+            remap(
+                v,
+                source_file,
+                writer,
+                id_map,
+                &[],
+                &mut active_guards,
+                &mut work,
+            )?,
+        );
+    }
+
+    drain_work(&mut work, source_file, writer, id_map, &[])?;
+    Ok(out)
+}
+
+/// Apply the same test to the head and every promoted /Next action. The
+/// generic destination remapper can replace missing names with null, which
+/// is not a usable target for a local /GoTo.
+fn action_survives(source: &PdfFile, dict: &PdfDict, id_map: &mut ObjectIdMap) -> bool {
+    match resolve_name_value(source, dict.get("S")).as_deref() {
+        Some("GoTo") => dict.get("D").is_some_and(|dest| {
+            !matches!(
+                classify_selected_dest(source, dest, id_map),
+                LocalDestOutcome::Excluded
+            )
+        }),
+        Some(_) => true,
+        None => false,
+    }
 }
 
 fn push_guards(active: &mut HashSet<ObjectId>, ids: &[ObjectId]) -> Vec<ObjectId> {
@@ -330,13 +543,32 @@ struct ActionSequence {
     budget: usize,
 }
 
+fn sanitize_outline_action(
+    source: &PdfFile,
+    obj: &PdfObject,
+    id_map: &mut ObjectIdMap,
+    active: &mut HashSet<ObjectId>,
+) -> Result<ActionOutcome> {
+    let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
+    sanitize_single_action(
+        source,
+        obj,
+        id_map,
+        active,
+        &mut budget,
+        ActionOutcome::Pruned,
+    )
+}
+
+/// /A can be an ordinary resource key outside the outline tree. Callers
+/// choose whether to keep a value that is not an action dictionary.
 fn sanitize_single_action(
     source: &PdfFile,
     obj: &PdfObject,
     id_map: &mut ObjectIdMap,
     active_guards: &mut HashSet<ObjectId>,
     budget: &mut usize,
-    depth: usize,
+    non_action: ActionOutcome,
 ) -> Result<ActionOutcome> {
     let dict_arc;
     let (dict, pushed_id) = match obj {
@@ -346,25 +578,28 @@ fn sanitize_single_action(
                 return Ok(ActionOutcome::Pruned);
             }
             let Ok(resolved) = source.resolve_shared(*id) else {
-                return Ok(ActionOutcome::KeepOriginal);
+                return Ok(non_action);
             };
             dict_arc = resolved;
             match dict_arc.as_ref() {
                 PdfObject::Dict(d) => (d, Some(*id)),
-                _ => return Ok(ActionOutcome::KeepOriginal),
+                _ => return Ok(non_action),
             }
         }
-        _ => return Ok(ActionOutcome::KeepOriginal),
+        _ => return Ok(non_action),
     };
 
-    if !is_excluded_goto_action(source, dict, id_map) {
+    if !is_action_dict(source, dict) {
+        return Ok(non_action);
+    }
+    if action_survives(source, dict, id_map) {
         return Ok(ActionOutcome::KeepOriginal);
     }
 
     let Some(next) = dict.get("Next") else {
         return Ok(ActionOutcome::Pruned);
     };
-    if depth >= MAX_ACTION_DEPTH || *budget == 0 {
+    if *budget == 0 {
         return Err(invalid_data("action /Next chain exceeds expansion limit").into());
     }
     *budget -= 1;
@@ -374,15 +609,8 @@ fn sanitize_single_action(
         active_guards.insert(id);
         guards.push(id);
     }
-    let result = collect_surviving_next(
-        source,
-        next,
-        id_map,
-        active_guards,
-        budget,
-        depth + 1,
-        &mut guards,
-    );
+    let result =
+        collect_surviving_next(source, next, id_map, active_guards, budget, 1, &mut guards);
     if let Some(id) = pushed_id {
         active_guards.remove(&id);
     }
@@ -458,61 +686,45 @@ fn collect_surviving_action_into(
     guards: &mut Vec<ObjectId>,
     out: &mut Vec<PdfObject>,
 ) -> Result<()> {
-    match obj {
-        PdfObject::Dict(dict) => {
-            if !is_excluded_goto_action(source, dict, id_map) {
-                out.push(obj.clone());
-            } else if let Some(next) = dict.get("Next") {
-                if depth >= MAX_ACTION_DEPTH || *budget == 0 {
-                    return Err(invalid_data("action /Next chain exceeds expansion limit").into());
-                }
-                *budget -= 1;
-                out.extend(collect_surviving_next(
-                    source,
-                    next,
-                    id_map,
-                    active_guards,
-                    budget,
-                    depth + 1,
-                    guards,
-                )?);
-            }
-        }
-        PdfObject::Ref(id) => {
-            if active_guards.contains(id) {
-                return Ok(());
-            }
-            let Ok(resolved) = source.resolve_shared(*id) else {
-                out.push(obj.clone());
+    let resolved;
+    let (dict, id) = match obj {
+        PdfObject::Dict(dict) => (dict, None),
+        PdfObject::Ref(id) if !active_guards.contains(id) => {
+            let Ok(action) = source.resolve_shared(*id) else {
                 return Ok(());
             };
+            resolved = action;
             let PdfObject::Dict(dict) = resolved.as_ref() else {
-                out.push(obj.clone());
                 return Ok(());
             };
-            if !is_excluded_goto_action(source, dict, id_map) {
-                out.push(obj.clone());
-            } else if let Some(next) = dict.get("Next") {
-                if depth >= MAX_ACTION_DEPTH || *budget == 0 {
-                    return Err(invalid_data("action /Next chain exceeds expansion limit").into());
-                }
-                *budget -= 1;
-                active_guards.insert(*id);
-                guards.push(*id);
-                let next_items = collect_surviving_next(
-                    source,
-                    next,
-                    id_map,
-                    active_guards,
-                    budget,
-                    depth + 1,
-                    guards,
-                );
-                active_guards.remove(id);
-                out.extend(next_items?);
-            }
+            (dict, Some(*id))
         }
-        _ => out.push(obj.clone()),
+        _ => return Ok(()),
+    };
+    if action_survives(source, dict, id_map) {
+        out.push(obj.clone());
+    } else if let Some(next) = dict.get("Next") {
+        if depth >= MAX_ACTION_DEPTH || *budget == 0 {
+            return Err(invalid_data("action /Next chain exceeds expansion limit").into());
+        }
+        *budget -= 1;
+        if let Some(id) = id {
+            active_guards.insert(id);
+            guards.push(id);
+        }
+        let children = collect_surviving_next(
+            source,
+            next,
+            id_map,
+            active_guards,
+            budget,
+            depth + 1,
+            guards,
+        );
+        if let Some(id) = id {
+            active_guards.remove(&id);
+        }
+        out.extend(children?);
     }
     Ok(())
 }
@@ -639,7 +851,14 @@ fn sanitize_aa_dict(
     let mut entries = Vec::with_capacity(dict.0.len());
     for (k, v) in &dict.0 {
         let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
-        let outcome = sanitize_single_action(source, v, id_map, active_guards, &mut budget, 0);
+        let outcome = sanitize_single_action(
+            source,
+            v,
+            id_map,
+            active_guards,
+            &mut budget,
+            ActionOutcome::KeepOriginal,
+        );
         match outcome {
             Ok(ActionOutcome::Pruned) => changed = true,
             Ok(ActionOutcome::Replace(replacement)) => {
@@ -721,7 +940,14 @@ pub(crate) fn should_drop_link_annotation(
 
     if let Some(action) = dict.get("A") {
         let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
-        match sanitize_single_action(source, action, id_map, &mut active_guards, &mut budget, 0)? {
+        match sanitize_single_action(
+            source,
+            action,
+            id_map,
+            &mut active_guards,
+            &mut budget,
+            ActionOutcome::KeepOriginal,
+        )? {
             ActionOutcome::Pruned => pruned_any = true,
             ActionOutcome::KeepOriginal | ActionOutcome::Replace(_) => {
                 has_surviving_target = true;
@@ -1041,7 +1267,11 @@ fn remap_dict(
     work: &mut Vec<CopyJob>,
 ) -> Result<PdfDict> {
     let mut out = PdfDict::new();
-    let is_goto = resolve_name_value(source_file, dict.get("S")).as_deref() == Some("GoTo");
+    let action_type = resolve_name_value(source_file, dict.get("S"));
+    let is_goto = action_type.as_deref() == Some("GoTo");
+    if action_type.as_deref() == Some("URI") && dict.get("URI").is_some() {
+        id_map.has_uri_action = true;
+    }
     let is_action = is_action_dict(source_file, dict);
 
     for (k, v) in &dict.0 {
@@ -1078,7 +1308,14 @@ fn remap_dict(
         // promoting any surviving /Next actions while keeping cycle guards active.
         if key == "A" && id_map.page_filter.is_some() {
             let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
-            match sanitize_single_action(source_file, v, id_map, active_guards, &mut budget, 0)? {
+            match sanitize_single_action(
+                source_file,
+                v,
+                id_map,
+                active_guards,
+                &mut budget,
+                ActionOutcome::KeepOriginal,
+            )? {
                 ActionOutcome::Pruned => continue,
                 ActionOutcome::Replace(sequence) => {
                     let action = remap_action_sequence(
