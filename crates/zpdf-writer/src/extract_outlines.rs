@@ -100,8 +100,34 @@ pub(crate) fn copy_selected_outlines(
     let catalog_id = writer.catalog_ref();
     let mut catalog = writer.resolve_current(catalog_id)?.as_dict()?.clone();
     catalog.insert(PdfName::new("Outlines"), PdfObject::Ref(outlines_id));
+    if id_map.has_uri_action {
+        if let Some(base) = uri_base(source, src_catalog) {
+            let mut uri = PdfDict::new();
+            uri.insert(PdfName::new("Base"), base);
+            catalog.insert(PdfName::new("URI"), PdfObject::Dict(uri));
+        }
+    }
     writer.overwrite_object(catalog_id, PdfObject::Dict(catalog));
     Ok(())
+}
+
+/// Preserve the resolution context of relative URI actions (ISO 32000-1
+/// §12.6.4.7) without importing unrelated entries from the source catalog.
+fn uri_base(source: &PdfFile, catalog: &PdfDict) -> Option<PdfObject> {
+    let resolved;
+    let uri = match catalog.get("URI")? {
+        PdfObject::Dict(dict) => dict,
+        PdfObject::Ref(id) => {
+            resolved = source.resolve_shared(*id).ok()?;
+            resolved.as_dict().ok()?
+        }
+        _ => return None,
+    };
+    let base = match uri.get("Base")? {
+        PdfObject::Ref(id) => source.resolve(*id).ok()?,
+        obj => obj.clone(),
+    };
+    matches!(base, PdfObject::String(_)).then_some(base)
 }
 
 fn resolve_int(source: &PdfFile, obj: Option<&PdfObject>) -> Option<i64> {
@@ -153,6 +179,13 @@ fn collect_siblings(
             _ => Vec::new(),
         };
 
+        // /Title is required. Discover parse errors before reserving output
+        // IDs, and promote valid descendants of unreadable headings in order.
+        if !copier::has_string_title(source, &dict) {
+            out.extend(children);
+            cur = next;
+            continue;
+        }
         let has_target = copier::outline_has_surviving_target(source, id, &dict, id_map)?;
         if has_target || !children.is_empty() {
             let is_closed = resolve_int(source, dict.get("Count")).is_some_and(|n| n < 0);

@@ -2134,3 +2134,63 @@ fn extract_pages_outlines_terminates_on_cyclic_and_parentless_items() {
     assert_eq!(outline[0].title, "Parentless Valid");
     assert_eq!(outline[0].dest.as_ref().unwrap().page, Some(0));
 }
+
+#[test]
+fn extract_pages_promotes_children_of_unreadable_outline_titles() {
+    let src = PdfFile::parse(pdf_from_objects(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".into()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 30] >>".into()),
+        (4, "<< /Type /Outlines /First 5 0 R /Last 7 0 R /Count 3 >>".into()),
+        (5, "<< /Title 8 0 R /Parent 4 0 R /First 6 0 R /Last 6 0 R /Count 1 /Dest [3 0 R /Fit] /Next 7 0 R >>".into()),
+        (6, "<< /Title 9 0 R /Parent 5 0 R /Dest [3 0 R /Fit] >>".into()),
+        (7, "<< /Title (Sibling) /Parent 4 0 R /Prev 5 0 R /Dest [3 0 R /Fit] >>".into()),
+        (8, "@".into()), (9, "(Child)".into()),
+    ])).unwrap();
+    let doc = PdfDocument::open(zpdf_writer::extract_pages(&src, &[0]).unwrap()).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    let outline = doc.outline();
+    assert_eq!(outline.len(), 2);
+    assert_eq!(outline[0].title, "Child");
+    assert_eq!(outline[1].title, "Sibling");
+    let f = doc.file();
+    let catalog = f.resolve(f.trailer.get_ref("Root").unwrap()).unwrap();
+    let root = f
+        .resolve(catalog.as_dict().unwrap().get_ref("Outlines").unwrap())
+        .unwrap();
+    assert_eq!(root.as_dict().unwrap().get_i64("Count").unwrap(), 2);
+}
+
+#[test]
+fn extract_pages_filters_invalid_gotos_at_every_action_position() {
+    for (base, uri) in [
+        ("<< /Base (https://example.com/manual/) >>", "null"),
+        ("9 0 R", "<< /Base 10 0 R /Other 11 0 R >>"),
+    ] {
+        let src=PdfFile::parse(pdf_from_objects(&[
+            (1, format!("<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /URI {base} >>")),
+            (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 30] >>".into()),
+            (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] >>".into()),
+            (5, "<< /Type /Outlines /First 6 0 R /Last 7 0 R /Count 2 >>".into()),
+            (6, "<< /Title (Kept) /Parent 5 0 R /Next 7 0 R /A << /S /GoTo /D (missing) /Next [8 0 R << /S /URI /URI (guide.html) >>] >> >>".into()),
+            (7, "<< /Title (Pruned) /Parent 5 0 R /Prev 6 0 R /A << /S /GoTo /D [4 0 R /Fit] /Next 8 0 R >> >>".into()),
+            (8, "<< /S /GoTo /D (missing) >>".into()),
+            (9, uri.into()),(10, "(https://example.com/manual/)".into()),(11,"@".into()),
+        ])).unwrap();
+        let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("/D null"));
+        let doc = PdfDocument::open(bytes).unwrap();
+        let outline = doc.outline();
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].title, "Kept");
+        assert_eq!(outline[0].uri.as_deref(), Some("guide.html"));
+        let f = doc.file();
+        let catalog = f.resolve(f.trailer.get_ref("Root").unwrap()).unwrap();
+        let uri = catalog.as_dict().unwrap().get_dict("URI").unwrap();
+        assert!(
+            matches!(uri.get("Base"),Some(zpdf_core::PdfObject::String(s)) if s.as_bytes()==b"https://example.com/manual/")
+        );
+        assert!(uri.get("Other").is_none());
+    }
+}

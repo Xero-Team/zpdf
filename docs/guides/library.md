@@ -305,7 +305,9 @@ packets and calculation-order arrays are not copied into an extracted subset.
 It also preserves the surviving subset of `/Outlines` bookmarks (items whose
 destinations or actions survive the page selection plus their ancestor items
 with exact `/Count` values, stripping dead targets and `/SE` structure
-references).
+references). Children of unreadable headings move up one level. Broken
+local actions are skipped in favor of valid successors, and URI actions
+retain the document's base address for relative links.
 
 For Unicode form filling and stamps, register suitable TTF/OTF faces with a
 `FontProvider` and call `writer.set_font_provider(Arc::new(provider))`.
