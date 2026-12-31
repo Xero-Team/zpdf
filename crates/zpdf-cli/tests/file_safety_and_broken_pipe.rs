@@ -485,6 +485,65 @@ fn derived_output_paths_refuse_overwrite_without_force_and_succeed_with_force() 
 }
 
 #[test]
+fn optimize_rejects_incomplete_encryption_options_before_writing() {
+    let dir = TempDir::new("optimize-encryption");
+    let input = dir.path().join("in.pdf");
+    let output = dir.path().join("out.pdf");
+    fs::write(&input, make_text_pdf(1, 0)).unwrap();
+    let optimize = |args: &[&str]| {
+        zpdf()
+            .arg("optimize")
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(&output, b"keep").unwrap();
+    for args in [
+        &["--encrypt"][..],
+        &["--encrypt", "aes256", "--user-password"],
+        &["--encrypt", "aes256", "--owner-password"],
+        &["--encrypt", "aes256", "--user-password", "--no-compress"],
+        &["--user-password", "reader"],
+        &["--owner-password", "owner"],
+    ] {
+        let result = optimize(args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {result:?}");
+        assert_eq!(fs::read(&output).unwrap(), b"keep");
+    }
+
+    for (args, password) in [
+        (
+            &["--encrypt", "aes256", "--user-password", "reader"][..],
+            "reader",
+        ),
+        (
+            &[
+                "--encrypt=aes256",
+                "--user-password=-dash",
+                "--owner-password=",
+            ],
+            "-dash",
+        ),
+    ] {
+        let result = optimize(args);
+        assert!(result.status.success(), "{result:?}");
+        let bytes = fs::read(&output).unwrap();
+        assert!(matches!(
+            zpdf::PdfDocument::open(bytes.clone()),
+            Err(zpdf::Error::PasswordRequired)
+        ));
+        assert!(
+            zpdf::PdfDocument::open_with_password(bytes, password.as_bytes())
+                .unwrap()
+                .is_encrypted()
+        );
+    }
+}
+
+#[test]
 fn atomic_write_preserves_existing_file_and_cleans_temp_on_failure() {
     let dir = TempDir::new("atomic-failure");
     let input = dir.path().join("in.pdf");

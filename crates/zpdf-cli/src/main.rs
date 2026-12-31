@@ -2165,9 +2165,9 @@ fn cmd_optimize(args: &[String]) -> zpdf::Result<()> {
     let mut input = None;
     let mut output = None;
     let mut no_compress = false;
-    let mut encrypt_algo: Option<String> = None;
-    let mut user_pw = String::new();
-    let mut owner_pw = String::new();
+    let mut encrypt_algo = None;
+    let mut user_pw = None;
+    let mut owner_pw = None;
     let mut max_image_dim: Option<u32> = None;
     let mut linearize = false;
     let mut pdfa: Option<String> = None;
@@ -2176,7 +2176,32 @@ fn cmd_optimize(args: &[String]) -> zpdf::Result<()> {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        // Keep omitted options distinct from explicitly empty passwords. As for
+        // --password, use the inline form for values beginning with a dash.
+        let arg = args[i].as_str();
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        let encryption_option = match flag {
+            "--encrypt" => Some(&mut encrypt_algo),
+            "--user-password" => Some(&mut user_pw),
+            "--owner-password" => Some(&mut owner_pw),
+            _ => None,
+        };
+        if let Some(option) = encryption_option {
+            if let Some(value) = inline {
+                *option = Some(value);
+                i += 1;
+            } else if let Some(value) = args.get(i + 1).filter(|v| !v.starts_with('-')) {
+                *option = Some(value.as_str());
+                i += 2;
+            } else {
+                statusln!("{flag} requires a value; use {flag}=<value> for a leading dash");
+                process::exit(2);
+            }
+            continue;
+        }
+        match arg {
             "-o" => {
                 output = args.get(i + 1).cloned();
                 i += 2;
@@ -2184,18 +2209,6 @@ fn cmd_optimize(args: &[String]) -> zpdf::Result<()> {
             "--no-compress" => {
                 no_compress = true;
                 i += 1;
-            }
-            "--encrypt" => {
-                encrypt_algo = args.get(i + 1).cloned();
-                i += 2;
-            }
-            "--user-password" => {
-                user_pw = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "--owner-password" => {
-                owner_pw = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
             }
             "--max-image-dim" => {
                 max_image_dim = args.get(i + 1).and_then(|s| s.parse().ok());
@@ -2243,10 +2256,16 @@ fn cmd_optimize(args: &[String]) -> zpdf::Result<()> {
         process::exit(1);
     }
 
-    let encrypt = match encrypt_algo.as_deref() {
+    if encrypt_algo.is_none() && (user_pw.is_some() || owner_pw.is_some()) {
+        statusln!("--user-password and --owner-password require --encrypt aes256 or rc4");
+        process::exit(2);
+    }
+    let user_pw = user_pw.unwrap_or_default();
+    let owner_pw = owner_pw.unwrap_or_default();
+    let encrypt = match encrypt_algo {
         None => None,
-        Some("aes256") => Some(zpdf_writer::EncryptionConfig::aes256(&user_pw, &owner_pw)),
-        Some("rc4") => Some(zpdf_writer::EncryptionConfig::rc4_128(&user_pw, &owner_pw)),
+        Some("aes256") => Some(zpdf_writer::EncryptionConfig::aes256(user_pw, owner_pw)),
+        Some("rc4") => Some(zpdf_writer::EncryptionConfig::rc4_128(user_pw, owner_pw)),
         Some(other) => {
             statusln!("Unknown --encrypt algorithm: {other} (use aes256 or rc4)");
             process::exit(1);
