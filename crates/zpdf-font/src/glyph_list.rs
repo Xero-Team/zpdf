@@ -6,12 +6,14 @@
 //! "Unicode and Glyph Names" specification:
 //!
 //! 1. Strip any suffix after the first `.` (e.g. `"a.sc"` -> `"a"`).
-//! 2. Look the (stripped) name up in a curated AGL table.
+//! 2. Split the base name at underscores and resolve each component in order.
+//!    Try the curated AGL table first, then the Unicode forms below.
 //! 3. Decode `uniXXXX[YYYY...]` names (each group is exactly 4 uppercase hex
 //!    digits, a BMP code point; surrogate halves D800..DFFF are skipped).
 //! 4. Decode `uXXXX`..`uXXXXXX` names (4 to 6 uppercase hex digits) into a
 //!    single scalar value.
-//! 5. Otherwise return `None`.
+//! 5. Concatenate the results, ignoring unknown components. Return `None`
+//!    if no component maps to text.
 //!
 //! The curated table covers every glyph name in the Latin text encodings
 //! (StandardEncoding, WinAnsiEncoding, MacRomanEncoding, PDFDocEncoding), common
@@ -22,115 +24,73 @@
 //! so ZapfDingbats fonts resolve all 201 dingbat names without colliding with
 //! custom `a<N>` glyph names in non-ZapfDingbats fonts (ISO 32000-1 §9.10.2).
 
+/// Strip the suffix before splitting, so no part of a suffix can become text.
+fn components(name: &str) -> impl Iterator<Item = &str> {
+    let base = name.split_once('.').map_or(name, |(base, _)| base);
+    base.split('_').filter(|part| !part.is_empty())
+}
+
 /// Glyph name -> Unicode string (usually 1 char; ligatures may be >1).
 pub fn glyph_name_to_string(name: &str) -> Option<String> {
-    // Step 1: strip suffix after the first '.'.
-    // A leading '.' (e.g. ".notdef") has no base name; the part before the
-    // first '.' is empty, which will fail every subsequent lookup -> None.
-    let base = match name.find('.') {
-        Some(idx) => &name[..idx],
-        None => name,
-    };
+    glyph_string(name, false)
+}
 
-    if base.is_empty() {
-        return None;
-    }
-
-    // Step 2: curated AGL table lookup.
-    if let Some(s) = lookup_agl(base) {
-        return Some(s.to_string());
-    }
-
-    // Step 3: "uniXXXX" (one or more 4-hex-digit groups).
-    if let Some(rest) = base.strip_prefix("uni") {
-        if !rest.is_empty() && rest.len() % 4 == 0 && is_all_upper_hex(rest) {
-            let mut out = String::new();
-            let mut ok = true;
-            let mut any = false;
-            let bytes = rest.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                let group = &rest[i..i + 4];
-                let Ok(cp) = u32::from_str_radix(group, 16) else {
-                    return None;
-                };
-                // Skip surrogate halves per the AGL algorithm.
-                if (0xD800..=0xDFFF).contains(&cp) {
-                    i += 4;
-                    continue;
-                }
-                match char::from_u32(cp) {
-                    Some(c) => {
-                        out.push(c);
-                        any = true;
-                    }
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-                i += 4;
+fn glyph_string(name: &str, zapf: bool) -> Option<String> {
+    let mut text = String::new();
+    for part in components(name) {
+        if zapf {
+            if let Some(ch) = lookup_zapf_dingbats(part) {
+                text.push(ch);
+                continue;
             }
-            if ok && any {
-                return Some(out);
-            }
-            // If every group was a surrogate (nothing produced) or a group was
-            // invalid, fall through to None for this branch. Since the prefix
-            // was "uni" with valid hex grouping, no other rule applies.
-            return None;
+        }
+        if let Some(value) = lookup_agl(part) {
+            text.push_str(value);
+        } else if let Some(hex) = part.strip_prefix("uni") {
+            text.extend(uni_scalars(hex));
+        } else if let Some(ch) = u_scalar(part) {
+            text.push(ch);
         }
     }
-
-    // Step 4: "uXXXX".."uXXXXXX" (4 to 6 uppercase hex digits -> one scalar).
-    if let Some(rest) = base.strip_prefix('u') {
-        let len = rest.len();
-        if (4..=6).contains(&len) && is_all_upper_hex(rest) {
-            let cp = u32::from_str_radix(rest, 16).ok()?;
-            if (0xD800..=0xDFFF).contains(&cp) {
-                return None;
-            }
-            if let Some(c) = char::from_u32(cp) {
-                return Some(c.to_string());
-            }
-            return None;
-        }
-    }
-
-    None
+    (!text.is_empty()).then_some(text)
 }
 
 /// Glyph name -> first Unicode scalar (for cmap lookup convenience).
 pub fn glyph_name_to_char(name: &str) -> Option<char> {
-    // This helper sits on the glyph-resolution hot path. Resolve the first
-    // scalar directly instead of allocating a temporary `String` per glyph.
-    let base = name.split('.').next()?;
-    if base.is_empty() {
-        return None;
-    }
-    if let Some(value) = lookup_agl(base) {
+    components(name).find_map(component_to_char)
+}
+
+// Keep first-scalar lookup allocation-free, including for ligature names.
+fn component_to_char(part: &str) -> Option<char> {
+    if let Some(value) = lookup_agl(part) {
         return value.chars().next();
     }
-    if let Some(rest) = base.strip_prefix("uni") {
-        if !rest.is_empty() && rest.len() % 4 == 0 && is_all_upper_hex(rest) {
-            for group in rest.as_bytes().as_chunks::<4>().0 {
-                let group = std::str::from_utf8(group).ok()?;
-                let cp = u32::from_str_radix(group, 16).ok()?;
-                if !(0xD800..=0xDFFF).contains(&cp) {
-                    return char::from_u32(cp);
-                }
-            }
-            return None;
-        }
+    if let Some(hex) = part.strip_prefix("uni") {
+        return uni_scalars(hex).next();
     }
-    if let Some(rest) = base.strip_prefix('u') {
-        if (4..=6).contains(&rest.len()) && is_all_upper_hex(rest) {
-            let cp = u32::from_str_radix(rest, 16).ok()?;
-            if !(0xD800..=0xDFFF).contains(&cp) {
-                return char::from_u32(cp);
-            }
-        }
+    u_scalar(part)
+}
+
+// A uniXXXX[YYYY...] component must consist entirely of four-digit groups.
+// As in single-component names, skip surrogate halves within the sequence.
+fn uni_scalars(hex: &str) -> impl Iterator<Item = char> + '_ {
+    let groups = if hex.len().is_multiple_of(4) && is_all_upper_hex(hex) {
+        hex.as_bytes().as_chunks::<4>().0
+    } else {
+        &[]
+    };
+    groups.iter().filter_map(|group| {
+        let digits = std::str::from_utf8(group).ok()?;
+        char::from_u32(u32::from_str_radix(digits, 16).ok()?)
+    })
+}
+
+fn u_scalar(part: &str) -> Option<char> {
+    let hex = part.strip_prefix('u')?;
+    if !(4..=6).contains(&hex.len()) || !is_all_upper_hex(hex) {
+        return None;
     }
-    None
+    char::from_u32(u32::from_str_radix(hex, 16).ok()?)
 }
 
 /// ZapfDingbats glyph name -> Unicode string using the complete Adobe ITC
@@ -138,27 +98,13 @@ pub fn glyph_name_to_char(name: &str) -> Option<char> {
 /// Adobe Glyph List ([`glyph_name_to_string`]) for names such as `"space"` or
 /// `/Differences` overrides.
 pub fn zapf_dingbats_glyph_name_to_string(name: &str) -> Option<String> {
-    if let Some(ch) = lookup_zapf_dingbats_stripped(name) {
-        return Some(ch.to_string());
-    }
-    glyph_name_to_string(name)
+    glyph_string(name, true)
 }
 
 /// ZapfDingbats glyph name -> first Unicode scalar using ZDGL (`a1`..`a206`),
 /// falling back to [`glyph_name_to_char`].
 pub fn zapf_dingbats_glyph_name_to_char(name: &str) -> Option<char> {
-    if let Some(ch) = lookup_zapf_dingbats_stripped(name) {
-        return Some(ch);
-    }
-    glyph_name_to_char(name)
-}
-
-fn lookup_zapf_dingbats_stripped(name: &str) -> Option<char> {
-    let base = name.split('.').next()?;
-    if base.is_empty() {
-        return None;
-    }
-    lookup_zapf_dingbats(base)
+    components(name).find_map(|part| lookup_zapf_dingbats(part).or_else(|| component_to_char(part)))
 }
 
 /// Complete Adobe ITC ZapfDingbats Glyph List (ZDGL, `zapfdingbats.txt`, 201
