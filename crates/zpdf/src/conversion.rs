@@ -41,6 +41,8 @@ pub struct ConversionOptions {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImagePlacement {
     pub transform: Matrix,
+    /// Constant opacity from the draw, enclosing patterns and transparency
+    /// groups. Per-pixel masks and blending are not represented here.
     pub alpha: f32,
 }
 
@@ -565,11 +567,13 @@ fn collect_images_recursive(
     commands: &[RenderCommand],
     ctm: &Matrix,
     initial_clip: Option<Rect>,
-    outer_alpha: f32,
+    initial_alpha: f32,
     depth: u8,
     collector: &mut ImageCollector<'_>,
 ) {
     let mut clip_stack: Vec<Option<Rect>> = vec![initial_clip];
+    let mut alpha_stack = Vec::new();
+    let mut outer_alpha = initial_alpha;
 
     for command in commands {
         if depth > 0 {
@@ -581,6 +585,19 @@ fn collect_images_recursive(
         }
         let active_clip = *clip_stack.last().unwrap_or(&initial_clip);
         match command {
+            // A transparency Form consumes the caller's alpha at group entry
+            // and resets it for the enclosed draws (ISO 32000-1 §11.6.6).
+            RenderCommand::PushBlendGroup { alpha, .. } => {
+                alpha_stack.push(outer_alpha);
+                outer_alpha *= if alpha.is_finite() {
+                    alpha.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            RenderCommand::PopBlendGroup => {
+                outer_alpha = alpha_stack.pop().unwrap_or(initial_alpha);
+            }
             RenderCommand::PushClip { path, .. } => {
                 let next = if path.is_empty() {
                     None
@@ -608,6 +625,7 @@ fn collect_images_recursive(
                     clip_stack.pop();
                 }
             }
+            _ if outer_alpha == 0.0 => continue,
             RenderCommand::DrawImage(draw) => {
                 if depth > 0 && active_clip.is_none() {
                     continue;

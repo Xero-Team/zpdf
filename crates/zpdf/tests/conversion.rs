@@ -233,6 +233,62 @@ fn rich_conversion_extracts_images_from_tiling_patterns() {
 }
 
 #[test]
+fn rich_conversion_applies_nested_group_opacity_to_image_placements() {
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+          /Resources << /XObject << /Outer 5 0 R /Im 7 0 R >> \
+          /ExtGState << /Half << /ca 0.5 >> /Zero << /ca 0 >> >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream(
+            "",
+            b"q /Half gs /Outer Do Q q /Zero gs /Outer Do Q \
+              q 10 0 0 10 60 0 cm /Im Do Q",
+        ),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 40 10] \
+             /Group << /S /Transparency /I true >> \
+             /Resources << /XObject << /Inner 6 0 R /Im 7 0 R >> \
+             /ExtGState << /Quarter << /ca 0.25 >> >> >>",
+            b"q /Quarter gs /Inner Do Q q 10 0 0 10 20 0 cm /Im Do Q",
+        ),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 10 10] \
+             /Group << /S /Transparency /I true >> \
+             /Resources << /XObject << /Im 7 0 R >> >>",
+            b"10 0 0 10 0 0 cm /Im Do",
+        ),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+             /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            &[0, 200, 50],
+        ),
+    ]);
+    let doc = PdfDocument::open(pdf).unwrap();
+    let rich = convert_pdf(
+        &doc,
+        &[0],
+        ConversionOptions {
+            mode: ConversionMode::Rich,
+            use_structure: false,
+        },
+    )
+    .unwrap();
+    assert!(rich.is_complete());
+    let images = &rich.pages[0].images;
+    assert_eq!(images.len(), 1);
+    let placements: Vec<_> = images[0]
+        .placements
+        .iter()
+        .map(|p| (p.transform.e, p.alpha))
+        .collect();
+    // The second invocation of /Outer is invisible. Each group pop restores
+    // the enclosing opacity for the next image.
+    assert_eq!(placements, [(0.0, 0.125), (20.0, 0.5), (60.0, 1.0)]);
+}
+
+#[test]
 fn rich_conversion_bounds_dense_tiling_image_placements() {
     // 100×100 = 10,000 cells painting an image XObject: rich conversion must
     // collect the image while bounding placement expansion and signaling truncation.
