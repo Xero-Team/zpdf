@@ -68,9 +68,8 @@ pub struct CidWidths {
     widths: HashMap<u16, f64>,
     default_width: f64,
     /// True when `default_width` comes from an explicit PDF `/Widths` +
-    /// `/FontDescriptor` (`/MissingWidth`) specification, so a substituted
-    /// simple font must honor it for out-of-range codes instead of reading
-    /// the substitute face's `hmtx`.
+    /// `/FontDescriptor` (`/MissingWidth`) specification, so simple fonts must
+    /// honor it for out-of-range codes before consulting the face's `hmtx`.
     authoritative_default: bool,
     /// /W2 per-CID vertical metrics: cid → (w1y, vx, vy) in 1/1000 glyph-space
     /// units. `w1y` is the vertical displacement (advance); `(vx, vy)` is the
@@ -2143,10 +2142,9 @@ impl LoadedFont {
         if let Some(w) = self.cid_widths.get_opt(code) {
             return w / 1000.0 * self.units_per_em;
         }
-        // When a substituted simple font supplied PDF /Widths with a descriptor,
-        // codes outside /Widths advance by /MissingWidth rather than the
-        // substitute face's unrelated hmtx.
-        if self.is_substitute && self.cid_widths.has_authoritative_default() {
+        // Outside /Widths, /MissingWidth applies to embedded and substituted
+        // simple fonts alike (ISO 32000-1, Tables 111 and 122).
+        if self.cid_widths.has_authoritative_default() {
             return self.cid_widths.default_width() / 1000.0 * self.units_per_em;
         }
         if let Some(data) = &self.font_data {
