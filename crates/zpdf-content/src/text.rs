@@ -514,33 +514,34 @@ fn horizontal_cut(
 /// Group a leaf block's spans into lines (by baseline) and join them.
 fn block_to_text(block: &[usize], spans: &[TextSpan], line_tol: f64) -> String {
     let mut items: Vec<&TextSpan> = block.iter().map(|&i| &spans[i]).collect();
-    // Top-to-bottom (y descending), then left-to-right (x ascending).
-    items.sort_by(|a, b| {
-        b.y.partial_cmp(&a.y)
-            .unwrap_or(Ordering::Equal)
-            .then(a.x.partial_cmp(&b.x).unwrap_or(Ordering::Equal))
-    });
+    items.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(Ordering::Equal));
 
     let mut out = String::new();
-    let mut current_y = items[0].y;
-    let mut prev_end_x: Option<f64> = None;
-
-    for s in &items {
-        let thresh = line_tol.max(s.size as f64 * 0.5);
-        if (current_y - s.y).abs() > thresh {
+    let mut remaining = items.as_mut_slice();
+    while let Some((first, rest)) = remaining.split_first() {
+        // Group against the highest baseline before reordering the line.
+        // Small baseline offsets must not take precedence over horizontal position.
+        let len = 1 + rest
+            .iter()
+            .take_while(|s| first.y - s.y <= line_tol.max(s.size as f64 * 0.5))
+            .count();
+        let (line, tail) = remaining.split_at_mut(len);
+        remaining = tail;
+        line.sort_by(|a, b| a.x_bounds().0.total_cmp(&b.x_bounds().0));
+        if !out.is_empty() {
             out.push('\n');
-            current_y = s.y;
-        } else if let Some(prev_x) = prev_end_x {
-            let gap = s.x_bounds().0 - prev_x;
-            let needs_space = gap > s.size as f64 * 0.25
+        }
+        let mut prev_end_x = None;
+        for s in line {
+            if prev_end_x.is_some_and(|end| s.x_bounds().0 - end > s.size as f64 * 0.25)
                 && !out.ends_with(char::is_whitespace)
-                && !s.text.starts_with(char::is_whitespace);
-            if needs_space {
+                && !s.text.starts_with(char::is_whitespace)
+            {
                 out.push(' ');
             }
+            out.push_str(&s.text);
+            prev_end_x = Some(s.x_bounds().1);
         }
-        out.push_str(&s.text);
-        prev_end_x = Some(s.x_bounds().1);
     }
     out
 }
@@ -1005,6 +1006,27 @@ mod tests {
             span("second line", 50.0, 686.0, 12.0),
         ];
         assert_eq!(spans_to_text(spans, 2.0), "first line\nsecond line");
+    }
+
+    #[test]
+    fn offset_baselines_keep_words_in_horizontal_order() {
+        let spans = vec![
+            span("Hello", 10.0, 700.0, 12.0),
+            span("World", 50.0, 701.0, 12.0),
+        ];
+        assert_eq!(spans_to_text(spans, 2.0), "Hello World");
+    }
+
+    #[test]
+    fn offset_baselines_keep_line_boundaries_and_adjacent_fragments() {
+        // The last fragment is within tolerance of the middle one, but
+        // belongs to a new line relative to the first (highest) baseline.
+        let spans = vec![
+            span("next", 10.0, 692.0, 12.0),
+            span("lo", 28.0, 700.0, 12.0),
+            span("Hel", 10.0, 696.0, 12.0),
+        ];
+        assert_eq!(spans_to_text(spans, 2.0), "Hello\nnext");
     }
 
     #[test]
