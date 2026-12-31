@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Writer (`zpdf-writer`)
+
+- **Preserve trailer `/Info` dictionary in `extract_pages` (#273):**
+  - Copy the source trailer's `/Info` dictionary (indirect references including alias chains and indirect string values, or direct dictionaries) through the object copier into the extracted PDF trailer so `/Title`, `/Author`, `/Subject`, `/Keywords`, `/Creator`, `/Producer`, `/CreationDate`, `/ModDate`, and custom entries are retained verbatim (including UTF-16BE and PDFDocEncoding bytes).
+  - Reuse the extraction `PageFilter` and validate `/Info` targets so malformed, dangling, or page-referencing `/Info` entries never pull in excluded pages or abort extraction.
+
 ## 0.26.0 — Production writer export parity, iOS/platform font fallback, CLI/viewer safety, and fuzz hardening
 
 Released 2026-12-30.

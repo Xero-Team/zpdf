@@ -59,7 +59,8 @@ fn stub_pdf() -> Vec<u8> {
 /// Unselected source pages and their content are never copied. Internal links
 /// and `/GoTo` actions pointing to other selected pages are preserved, while
 /// links and actions pointing to excluded pages are pruned without pulling in
-/// the destination page.
+/// the destination page. The source trailer's `/Info` dictionary is copied
+/// into the output trailer when present.
 pub fn extract_pages(source: &PdfFile, page_indices: &[usize]) -> Result<Vec<u8>> {
     if page_indices.is_empty() {
         return Err(invalid_data("no pages selected").into());
@@ -69,6 +70,7 @@ pub fn extract_pages(source: &PdfFile, page_indices: &[usize]) -> Result<Vec<u8>
     let page_ids = source_page_ids(source)?;
     let selected: Vec<ObjectId> = page_indices.iter().map(|&index| page_ids[index]).collect();
     crate::extract_forms::copy_selected_form(&mut writer, source, &selected, &mut id_map)?;
+    copy_source_info(&mut writer, source, &mut id_map)?;
 
     let stub_page = writer.page_id(0)?;
     writer.delete_pages(&[0])?;
@@ -79,6 +81,66 @@ pub fn extract_pages(source: &PdfFile, page_indices: &[usize]) -> Result<Vec<u8>
     let mut out = std::io::Cursor::new(Vec::new());
     writer.write(&mut out)?;
     Ok(out.into_inner())
+}
+
+/// Copy the source trailer's `/Info` dictionary into `writer` so extracted
+/// documents preserve `/Title`, `/Author`, `/Subject`, `/Keywords`, `/Creator`,
+/// `/Producer`, `/CreationDate`, `/ModDate`, and any custom entries.
+fn copy_source_info(
+    writer: &mut IncrementalWriter,
+    source: &PdfFile,
+    id_map: &mut ObjectIdMap,
+) -> Result<()> {
+    let Some(info_entry) = source.trailer.get("Info").cloned() else {
+        return Ok(());
+    };
+    match info_entry {
+        PdfObject::Null => Ok(()),
+        PdfObject::Ref(info_id) => {
+            if id_map.is_excluded_page(source, info_id) {
+                tracing::warn!(
+                    "source trailer /Info {info_id} points to an excluded page; skipped"
+                );
+                return Ok(());
+            }
+            match source.resolve(info_id) {
+                Ok(PdfObject::Dict(dict)) => {
+                    if matches!(dict.get_name("Type"), Ok("Page" | "Pages")) {
+                        tracing::warn!(
+                            "source trailer /Info {info_id} points to a page tree object; skipped"
+                        );
+                        return Ok(());
+                    }
+                    let dest =
+                        crate::copier::copy_object_graph(source, info_id, writer, id_map, &[])?;
+                    writer.set_info_ref(dest);
+                }
+                Ok(other) => {
+                    tracing::warn!(
+                        "source trailer /Info {info_id} is {}; skipped",
+                        other.type_name()
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "source trailer /Info {info_id} failed to resolve ({e}); skipped"
+                    );
+                }
+            }
+            Ok(())
+        }
+        PdfObject::Dict(dict) => {
+            let remapped =
+                crate::copier::remap_via_copy(&PdfObject::Dict(dict), source, writer, id_map, &[])?;
+            let (num, gen) = writer.try_add_object(&remapped)?;
+            writer.set_info_ref(ObjectId(num, gen as u16));
+            Ok(())
+        }
+        other => {
+            tracing::warn!("source trailer /Info is {}; skipped", other.type_name());
+            Ok(())
+        }
+    }
 }
 
 impl IncrementalWriter {

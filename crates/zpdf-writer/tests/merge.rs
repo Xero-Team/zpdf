@@ -1744,3 +1744,196 @@ fn extract_pages_terminates_on_cyclic_promoted_action_and_aa_replacements() {
         matches!(tail.get("URI"), Some(PdfObject::String(s)) if s.as_bytes() == b"https://promoted-tail.example")
     );
 }
+
+fn pdf_from_objects_with_trailer(objects: &[(u32, String)], trailer_extra: &str) -> Vec<u8> {
+    let max_num = objects.iter().map(|(n, _)| *n).max().unwrap_or(0);
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = vec![0u64; max_num as usize + 1];
+    for (num, body) in objects {
+        offsets[*num as usize] = pdf.len() as u64;
+        pdf.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", max_num + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets[1..] {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R {trailer_extra} >>\nstartxref\n{xref}\n%%EOF\n",
+            max_num + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn extract_pages_preserves_indirect_info_including_utf16_and_indirect_strings() {
+    use zpdf_core::PdfObject;
+
+    let source = pdf_from_objects_with_trailer(
+        &[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] >>".into(),
+            ),
+            (
+                4,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] >>".into(),
+            ),
+            (
+                10,
+                "<< /Title <FEFF4E2D6587> /Author 11 0 R /Subject (Manual) \
+                   /Keywords (pdf, rust) /Creator (genps.pl) /Producer (Ghostscript 10.07) \
+                   /CreationDate (D:20260630174807+08'00') /ModDate (D:20260630174808+08'00') \
+                   /CustomKey (custom-value) >>"
+                    .into(),
+            ),
+            (11, "(Indirect Author)".into()),
+        ],
+        "/Info 10 0 R",
+    );
+
+    let src = PdfFile::parse(source).unwrap();
+    let bytes = zpdf_writer::extract_pages(&src, &[0]).unwrap();
+    let doc = PdfDocument::open(bytes).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert_eq!(count_page_objects(&doc), 1);
+
+    let info = doc.info().expect("extracted PDF must retain /Info");
+    assert_eq!(info.title.as_deref(), Some("中文"));
+    assert_eq!(info.author.as_deref(), Some("Indirect Author"));
+    assert_eq!(info.subject.as_deref(), Some("Manual"));
+    assert_eq!(info.keywords.as_deref(), Some("pdf, rust"));
+    assert_eq!(info.creator.as_deref(), Some("genps.pl"));
+    assert_eq!(info.producer.as_deref(), Some("Ghostscript 10.07"));
+    assert_eq!(
+        info.creation_date.as_deref(),
+        Some("D:20260630174807+08'00'")
+    );
+    assert_eq!(info.mod_date.as_deref(), Some("D:20260630174808+08'00'"));
+
+    // Verify raw /Info preserves UTF-16BE bytes verbatim and custom keys.
+    let info_id = doc.file().trailer.get_ref("Info").unwrap();
+    let info_obj = doc.file().resolve(info_id).unwrap();
+    let info_dict = info_obj.as_dict().unwrap();
+    assert!(
+        matches!(info_dict.get("Title"), Some(PdfObject::String(s)) if s.as_bytes() == [0xFE, 0xFF, 0x4E, 0x2D, 0x65, 0x87])
+    );
+    assert!(
+        matches!(info_dict.get("CustomKey"), Some(PdfObject::String(s)) if s.as_bytes() == b"custom-value")
+    );
+}
+
+#[test]
+fn extract_pages_handles_direct_absent_broken_and_page_referencing_info() {
+    // Direct /Info dictionary in source trailer -> copied as an indirect /Info object.
+    let direct_src = pdf_from_objects_with_trailer(
+        &[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] >>".into(),
+            ),
+            (
+                4,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] >>".into(),
+            ),
+        ],
+        "/Info << /Title (Direct Info) /Creator (Tool) >>",
+    );
+    let doc = PdfDocument::open(
+        zpdf_writer::extract_pages(&PdfFile::parse(direct_src).unwrap(), &[0]).unwrap(),
+    )
+    .unwrap();
+    assert!(doc.file().trailer.get_ref("Info").is_ok());
+    let info = doc.info().expect("direct /Info preserved");
+    assert_eq!(info.title.as_deref(), Some("Direct Info"));
+    assert_eq!(info.creator.as_deref(), Some("Tool"));
+
+    // Absent /Info -> output trailer has no /Info.
+    let absent_src = pdf_with_pages(2, 600);
+    let doc_absent = PdfDocument::open(
+        zpdf_writer::extract_pages(&PdfFile::parse(absent_src).unwrap(), &[0]).unwrap(),
+    )
+    .unwrap();
+    assert!(doc_absent.file().trailer.get("Info").is_none());
+
+    // Dangling /Info reference -> extraction succeeds without /Info.
+    let dangling_src = pdf_from_objects_with_trailer(
+        &[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] >>".into(),
+            ),
+            (
+                4,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] >>".into(),
+            ),
+        ],
+        "/Info 99 0 R",
+    );
+    let doc_dangling = PdfDocument::open(
+        zpdf_writer::extract_pages(&PdfFile::parse(dangling_src).unwrap(), &[0]).unwrap(),
+    )
+    .unwrap();
+    assert!(doc_dangling.file().trailer.get("Info").is_none());
+
+    // /Info pointing directly to excluded page 4 -> skipped without copying page 4.
+    let page_as_info_src = pdf_from_objects_with_trailer(
+        &[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R >>".into(),
+            ),
+            (
+                4,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+            ),
+            (5, stream_object("% INFO_KEPT_PAGE")),
+            (6, stream_object("% INFO_EXCLUDED_PAGE")),
+        ],
+        "/Info 4 0 R",
+    );
+    let bytes_page_info =
+        zpdf_writer::extract_pages(&PdfFile::parse(page_as_info_src).unwrap(), &[0]).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes_page_info).contains("INFO_EXCLUDED_PAGE"));
+    let doc_page_info = PdfDocument::open(bytes_page_info).unwrap();
+    assert_eq!(count_page_objects(&doc_page_info), 1);
+    assert!(doc_page_info.file().trailer.get("Info").is_none());
+
+    // /Info containing an entry referencing excluded page 4 -> /Title kept, excluded ref stripped.
+    let bad_entry_src = pdf_from_objects_with_trailer(
+        &[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Contents 5 0 R >>".into(),
+            ),
+            (
+                4,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 601 792] /Contents 6 0 R >>".into(),
+            ),
+            (5, stream_object("% INFO_BAD_ENTRY_KEPT")),
+            (6, stream_object("% INFO_BAD_ENTRY_EXCLUDED")),
+            (10, "<< /Title (Safe Title) /BadRef 4 0 R >>".into()),
+        ],
+        "/Info 10 0 R",
+    );
+    let bytes_bad =
+        zpdf_writer::extract_pages(&PdfFile::parse(bad_entry_src).unwrap(), &[0]).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes_bad).contains("INFO_BAD_ENTRY_EXCLUDED"));
+    let doc_bad = PdfDocument::open(bytes_bad).unwrap();
+    assert_eq!(count_page_objects(&doc_bad), 1);
+    assert_eq!(doc_bad.info().unwrap().title.as_deref(), Some("Safe Title"));
+}
