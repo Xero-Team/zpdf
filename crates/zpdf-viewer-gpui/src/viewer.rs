@@ -536,6 +536,33 @@ fn commit_buffered_edits(
     Ok(num_edits)
 }
 
+// Stamping writes immediately and reloads a different document snapshot.
+// Require the user to resolve pending work before that reload clears it.
+fn stamp_blocker(edits: &EditBuffer, ink: &InkOverlayState) -> Option<&'static str> {
+    if ink.total_points() != 0 {
+        Some("Save or cancel ink before stamping")
+    } else if !edits.is_empty() {
+        Some("Save annotation edits with Ctrl/Cmd+S before stamping")
+    } else {
+        None
+    }
+}
+
+fn commit_stamp(
+    document: &LoadedDocument,
+    page_index: usize,
+    stamp: zpdf::StampItem,
+    edits: &EditBuffer,
+    ink: &InkOverlayState,
+) -> Result<(), String> {
+    if let Some(message) = stamp_blocker(edits, ink) {
+        return Err(message.into());
+    }
+    document
+        .save_incremental_update(|writer| writer.stamp_page(page_index, &[stamp]))
+        .map_err(|e| format!("Failed to stamp: {e}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reload_document_state(
     document: &mut LoadedDocument,
@@ -878,12 +905,14 @@ impl Viewer {
             color,
         };
 
-        let page_index = self.current_page;
-        if let Err(e) = self
-            .document
-            .save_incremental_update(|writer| writer.stamp_page(page_index, &[stamp]))
-        {
-            self.last_error = Some(format!("Failed to stamp: {}", e));
+        if let Err(message) = commit_stamp(
+            &self.document,
+            self.current_page,
+            stamp,
+            &self.edit_buffer,
+            &self.ink.borrow(),
+        ) {
+            self.last_error = Some(message);
             cx.notify();
             return;
         }
@@ -2158,10 +2187,10 @@ impl Render for Viewer {
                                 page.rotate
                             )))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0x594f43))
-                                    .child("Arrows or j/k to navigate • +/- to zoom"),
+                                div().text_sm().text_color(rgb(0x594f43)).child(
+                                    stamp_blocker(&self.edit_buffer, &self.ink.borrow())
+                                        .unwrap_or("Arrows or j/k to navigate • +/- to zoom"),
+                                ),
                             ),
                     ),
             )
@@ -2295,6 +2324,71 @@ mod tests {
 
         let reloaded = load_document(path).unwrap();
         assert!(reloaded.document().page(0).unwrap().annots.is_empty());
+    }
+
+    #[test]
+    fn stamp_preserves_pending_annotation_edits() {
+        let dir = TempDir::new("stamp-edits");
+        let path = dir.0.join("doc.pdf");
+        let (bytes, id) = pdf_with_square_annot(300.0, 300.0);
+        std::fs::write(&path, &bytes).unwrap();
+        let doc = load_document(path.clone()).unwrap();
+        let mut edits = EditBuffer::default();
+        edits.add(EditOperation::Delete {
+            object_id: id,
+            page_index: 0,
+        });
+        let ink = InkOverlayState::new();
+
+        let result = commit_stamp(&doc, 0, draft_stamp(), &edits, &ink);
+        assert_eq!(
+            result.unwrap_err(),
+            "Save annotation edits with Ctrl/Cmd+S before stamping"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(commit_buffered_edits(&doc, &mut edits).unwrap(), 1);
+
+        let saved = load_document(path.clone()).unwrap();
+        commit_stamp(&saved, 0, draft_stamp(), &edits, &ink).unwrap();
+        let stamped = load_document(path).unwrap();
+        assert_ne!(stamped.content_sha256(), saved.content_sha256());
+        assert!(stamped.document().page(0).unwrap().annots.is_empty());
+    }
+
+    #[test]
+    fn stamp_preserves_unfinished_and_completed_ink() {
+        let dir = TempDir::new("stamp-ink");
+        let path = dir.0.join("doc.pdf");
+        let (bytes, _) = pdf_with_square_annot(300.0, 300.0);
+        std::fs::write(&path, &bytes).unwrap();
+        let doc = load_document(path.clone()).unwrap();
+        let edits = EditBuffer::default();
+        let mut ink = InkOverlayState::new();
+        assert!(ink.begin_stroke((10.0, 10.0)));
+        assert_eq!(ink.push_point((20.0, 30.0), 1.0), InkPointResult::Added);
+        assert_eq!(
+            commit_stamp(&doc, 0, draft_stamp(), &edits, &ink).unwrap_err(),
+            "Save or cancel ink before stamping"
+        );
+        assert!(ink.finish_stroke());
+        assert!(commit_stamp(&doc, 0, draft_stamp(), &edits, &ink).is_err());
+        assert_eq!(ink.total_points(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        ink.clear();
+        commit_stamp(&doc, 0, draft_stamp(), &edits, &ink).unwrap();
+        assert_ne!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    fn draft_stamp() -> zpdf::StampItem {
+        zpdf::StampItem::Text {
+            text: "DRAFT".into(),
+            x: 50.0,
+            y: 150.0,
+            font: "Helvetica-Bold".into(),
+            size: 72.0,
+            color: (1.0, 0.0, 0.0),
+        }
     }
 
     #[test]
