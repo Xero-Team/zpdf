@@ -2057,7 +2057,7 @@ fn cmd_split(args: &[String]) -> zpdf::Result<()> {
     let (args, password) = extract_password(args);
     let mut input = None;
     let mut output: Option<String> = None;
-    let mut pages_spec: Option<String> = None;
+    let mut pages_spec = None;
     let mut force = false;
 
     let mut i = 0;
@@ -2068,7 +2068,7 @@ fn cmd_split(args: &[String]) -> zpdf::Result<()> {
                 i += 2;
             }
             "--pages" => {
-                pages_spec = args.get(i + 1).cloned();
+                pages_spec = Some(required_page_spec(&args, i));
                 i += 2;
             }
             "--force" => {
@@ -2098,7 +2098,7 @@ fn cmd_split(args: &[String]) -> zpdf::Result<()> {
     match pages_spec {
         // One output containing the selected pages.
         Some(spec) => {
-            let pages = parse_page_list(&spec).unwrap_or_else(|error| {
+            let pages = parse_page_list(spec).unwrap_or_else(|error| {
                 statusln!("invalid page list: {error}");
                 process::exit(1);
             });
@@ -3420,6 +3420,15 @@ fn cmd_tag(args: &[String]) -> zpdf::Result<()> {
     Ok(())
 }
 
+/// A present selector must never fall back to the command's default pages.
+fn required_page_spec(args: &[String], index: usize) -> &str {
+    let Some(value) = args.get(index + 1).filter(|s| !s.starts_with('-')) else {
+        statusln!("{} requires a value", args[index]);
+        process::exit(2);
+    };
+    value
+}
+
 /// Parse "1,3-5,8" into 0-based indices [0,2,3,4,7]. "all" is not supported.
 pub(crate) fn parse_page_list(s: &str) -> std::result::Result<Vec<usize>, String> {
     const MAX_SELECTED_PAGES: usize = 1_000_000;
@@ -3480,7 +3489,7 @@ fn cmd_export_pptx(args: &[String], out: &mut StdoutWriter) -> zpdf::Result<()> 
 
     let pdf_path = &args[0];
     let mut output: Option<String> = None;
-    let mut pages_spec: Option<String> = None;
+    let mut pages_spec = None;
     let mut all = false;
     let mut force = false;
 
@@ -3491,12 +3500,8 @@ fn cmd_export_pptx(args: &[String], out: &mut StdoutWriter) -> zpdf::Result<()> 
                 output = args.get(i + 1).cloned();
                 i += 2;
             }
-            "-p" => {
-                pages_spec = args.get(i + 1).map(|s| s.to_string());
-                i += 2;
-            }
-            "--pages" => {
-                pages_spec = args.get(i + 1).cloned();
+            "-p" | "--pages" => {
+                pages_spec = Some(required_page_spec(&args, i));
                 i += 2;
             }
             "--all" => {
@@ -3537,7 +3542,7 @@ fn cmd_export_pptx(args: &[String], out: &mut StdoutWriter) -> zpdf::Result<()> 
 
     // Determine which pages to export
     let page_indices: Vec<usize> = if let Some(spec) = pages_spec {
-        parse_page_list(&spec).unwrap_or_else(|error| {
+        parse_page_list(spec).unwrap_or_else(|error| {
             statusln!("invalid page list: {error}");
             process::exit(1);
         })
@@ -3655,7 +3660,7 @@ fn cmd_export_svg(args: &[String]) -> zpdf::Result<()> {
 
     let pdf_path = &args[0];
     let mut output: Option<String> = None;
-    let mut pages_spec: Option<String> = None;
+    let mut pages_spec = None;
     let mut all = false;
     let mut background = true;
     let mut force = false;
@@ -3668,7 +3673,7 @@ fn cmd_export_svg(args: &[String]) -> zpdf::Result<()> {
                 i += 2;
             }
             "-p" | "--pages" => {
-                pages_spec = args.get(i + 1).cloned();
+                pages_spec = Some(required_page_spec(&args, i));
                 i += 2;
             }
             "--all" => {
@@ -3694,7 +3699,7 @@ fn cmd_export_svg(args: &[String]) -> zpdf::Result<()> {
     let total_pages = doc.page_count();
 
     let page_indices: Vec<usize> = if let Some(spec) = pages_spec {
-        parse_page_list(&spec).unwrap_or_else(|error| {
+        parse_page_list(spec).unwrap_or_else(|error| {
             statusln!("invalid page list: {error}");
             process::exit(1);
         })
