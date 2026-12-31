@@ -1740,7 +1740,7 @@ fn decode_raw_samples(
             _ => {
                 for (src, dst) in data.chunks_exact(ncomp).zip(rgba.as_chunks_mut::<4>().0) {
                     for c in 0..ncomp {
-                        comps[c] = luts[c][src[c] as usize];
+                        comps[c] = luts[c].table[src[c] as usize];
                     }
                     let [r, g, b] = color.convert(&comps[..ncomp]);
                     *dst = [r, g, b, 255];
@@ -1803,7 +1803,7 @@ struct SampleLayout {
 fn unpack_rgba(
     data: &[u8],
     layout: &SampleLayout,
-    luts: &[Vec<u8>],
+    luts: &[ComponentLut],
     color_key: Option<&[(u16, u16)]>,
     rgba_size: usize,
     mut convert: impl FnMut(&[u8]) -> [u8; 3],
@@ -1838,12 +1838,7 @@ fn unpack_rgba(
                 continue;
             }
             for c in 0..ncomp {
-                let idx = if bpc == 16 {
-                    (raw[c] >> 8) as usize
-                } else {
-                    raw[c] as usize
-                };
-                comps[c] = luts[c][idx];
+                comps[c] = luts[c].map(raw[c]);
             }
             let [r, g, b] = convert(&comps[..ncomp]);
             rgba.extend_from_slice(&[r, g, b, 255]);
@@ -1859,17 +1854,17 @@ fn unpack_rgba(
 fn fill_rgba_8bpc<const N: usize>(
     data: &[u8],
     rgba: &mut [u8],
-    luts: &[Vec<u8>],
+    luts: &[ComponentLut],
     mut convert: impl FnMut(&[u8; N]) -> [u8; 3],
 ) {
-    let luts: &[Vec<u8>; N] = luts.try_into().expect("one LUT per component");
+    let luts: &[ComponentLut; N] = luts.try_into().expect("one LUT per component");
     for (src, dst) in data
         .as_chunks::<N>()
         .0
         .iter()
         .zip(rgba.as_chunks_mut::<4>().0)
     {
-        let comps: [u8; N] = std::array::from_fn(|c| luts[c][src[c] as usize]);
+        let comps: [u8; N] = std::array::from_fn(|c| luts[c].table[src[c] as usize]);
         let [r, g, b] = convert(&comps);
         *dst = [r, g, b, 255];
     }
@@ -1937,12 +1932,7 @@ fn decode_raw_samples_icc(
             masked.push(is_masked);
             any_masked |= is_masked;
             for c in 0..ncomp {
-                let idx = if bpc == 16 {
-                    (raw[c] >> 8) as usize
-                } else {
-                    raw[c] as usize
-                };
-                comps.push(luts[c][idx]);
+                comps.push(luts[c].map(raw[c]));
             }
             if masked.len() == CHUNK_PIXELS {
                 append_icc_chunk(transform, &mut comps, &mut masked, &mut rgb, &mut rgba)?;
@@ -1991,57 +1981,72 @@ fn append_icc_chunk(
     Ok(())
 }
 
-/// Per-component lookup tables mapping a raw sample (or its high byte for
-/// 16 bpc) to its decoded 8-bit value. Defaults follow /Decode `[0 1]` per
-/// component, so 1/2/4-bpc values scale to 0..=255 (DeviceGray sample 0 is
-/// black) and 16 bpc keeps the high byte. For Indexed spaces the table yields
-/// the palette *index* (default /Decode `[0 2^bpc − 1]`), clamped to `hival`.
-fn build_component_luts(bpc: u8, cs: &ResolvedColorSpace, decode: Option<&[f32]>) -> Vec<Vec<u8>> {
-    let ncomp = cs.components();
-    let lut_max: usize = if bpc == 16 { 255 } else { (1usize << bpc) - 1 };
-    let maxf = lut_max as f32;
-    (0..ncomp)
+/// Map a sample to an 8-bit component or palette index (ISO 32000-1 §8.9.5).
+/// Up to 8 bpc, cache every result. For 16 bpc, evaluate the same linear
+/// mapping directly to keep both bytes without a 64 KiB table per component.
+struct ComponentLut {
+    table: Vec<u8>,
+    start: f64,
+    step: f64,
+    limit: u8,
+}
+
+impl ComponentLut {
+    #[inline]
+    fn map(&self, raw: u16) -> u8 {
+        if self.table.is_empty() {
+            self.interpolate(raw)
+        } else {
+            self.table[raw as usize]
+        }
+    }
+
+    fn interpolate(&self, raw: u16) -> u8 {
+        (self.start + f64::from(raw) * self.step)
+            .round()
+            .clamp(0.0, f64::from(self.limit)) as u8
+    }
+}
+
+fn build_component_luts(
+    bpc: u8,
+    cs: &ResolvedColorSpace,
+    decode: Option<&[f32]>,
+) -> Vec<ComponentLut> {
+    let max_sample = u16::MAX >> (16 - bpc);
+    (0..cs.components())
         .map(|c| {
-            let (dmin, dmax) = match cs {
-                ResolvedColorSpace::Indexed { .. } => {
-                    // /Decode is expressed in index units for Indexed spaces.
-                    let full = if bpc == 16 { 65535.0 } else { maxf };
-                    decode.map_or((0.0, full), |d| (d[c * 2], d[c * 2 + 1]))
-                }
-                ResolvedColorSpace::Lab { range, .. } => {
-                    let default = match c {
-                        0 => (0.0, 100.0),
-                        1 => (range[0] as f32, range[1] as f32),
-                        _ => (range[2] as f32, range[3] as f32),
-                    };
-                    decode.map_or(default, |d| (d[c * 2], d[c * 2 + 1]))
-                }
-                _ => decode.map_or((0.0, 1.0), |d| (d[c * 2], d[c * 2 + 1])),
+            // Express /Decode endpoints in output units. Indexed values are
+            // already indices, while Lab has a different range on each axis.
+            let (min, max, limit) = match cs {
+                ResolvedColorSpace::Indexed { hival, .. } => (0.0, f64::from(max_sample), *hival),
+                ResolvedColorSpace::Lab { range, .. } => match c {
+                    0 => (0.0, 100.0, 255),
+                    1 => (range[0], range[1], 255),
+                    _ => (range[2], range[3], 255),
+                },
+                _ => (0.0, 1.0, 255),
             };
-            (0..=lut_max)
-                .map(|raw| {
-                    let v = dmin + (raw as f32 / maxf) * (dmax - dmin);
-                    match cs {
-                        ResolvedColorSpace::Indexed { hival, .. } => {
-                            v.round().clamp(0.0, *hival as f32) as u8
-                        }
-                        ResolvedColorSpace::Lab { range, .. } => {
-                            let (min, max) = match c {
-                                0 => (0.0, 100.0),
-                                1 => (range[0] as f32, range[1] as f32),
-                                _ => (range[2] as f32, range[3] as f32),
-                            };
-                            let normalized = if (max - min).abs() <= f32::EPSILON {
-                                0.0
-                            } else {
-                                (v - min) / (max - min)
-                            };
-                            (normalized.clamp(0.0, 1.0) * 255.0).round() as u8
-                        }
-                        _ => (v.clamp(0.0, 1.0) * 255.0).round() as u8,
-                    }
-                })
-                .collect()
+            let (lo, hi) = decode.map_or((min, max), |d| {
+                (f64::from(d[c * 2]), f64::from(d[c * 2 + 1]))
+            });
+            let scale = if matches!(cs, ResolvedColorSpace::Indexed { .. }) {
+                1.0
+            } else if max == min {
+                0.0
+            } else {
+                255.0 / (max - min)
+            };
+            let mut lut = ComponentLut {
+                table: Vec::new(),
+                start: (lo - min) * scale,
+                step: (hi - lo) * scale / f64::from(max_sample),
+                limit,
+            };
+            if bpc <= 8 {
+                lut.table = (0..=max_sample).map(|raw| lut.interpolate(raw)).collect();
+            }
+            lut
         })
         .collect()
 }
@@ -3089,12 +3094,38 @@ mod tests {
     }
 
     #[test]
-    fn gray16_takes_high_byte() {
-        let samples = vec![0x12, 0x34, 0xFF, 0xFF];
-        let dict = image_dict(2, 1, 16, Some("DeviceGray"));
+    fn gray16_rounds_the_full_sample() {
+        let samples = [0x12, 0x34, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0x00];
+        let dict = image_dict(4, 1, 16, Some("DeviceGray"));
         let img = decode_image_xobject(&samples, &dict).unwrap();
         assert_eq!(pixel(&img, 0)[0], 0x12);
         assert_eq!(pixel(&img, 1)[0], 0xFF);
+        assert_eq!(pixel(&img, 2)[0], 1);
+        assert_eq!(pixel(&img, 3)[0], 254);
+    }
+
+    #[test]
+    fn decode16_preserves_low_bits_before_clipping_and_masking() {
+        // [-128 129] maps 0x7f80..=0x807f exactly onto the 256 gray levels.
+        let mut dict = image_dict(4, 1, 16, Some("DeviceGray"));
+        dict.insert(PdfName::new("Decode"), int_array(&[-128, 129]));
+        dict.insert(PdfName::new("Mask"), int_array(&[0x7fc1, 0x7fc1]));
+        let samples = [0x7f, 0xc0, 0x7f, 0xc1, 0x80, 0x3f, 0xff, 0xff];
+        let img = decode_image_xobject(&samples, &dict).unwrap();
+        assert_eq!(pixel(&img, 0), &[64, 64, 64, 255]);
+        assert_eq!(pixel(&img, 1), &[0; 4]);
+        assert_eq!(pixel(&img, 2), &[191, 191, 191, 255]);
+        assert_eq!(pixel(&img, 3), &[255; 4]);
+    }
+
+    #[test]
+    fn decode16_maps_full_samples_before_icc_conversion() {
+        let cs = icc_cs(include_bytes!("testdata/gray_linear.icc"));
+        let mut dict = image_dict(1, 1, 16, None);
+        dict.insert(PdfName::new("Decode"), int_array(&[129, -128]));
+        let img =
+            decode_image_xobject_resolved(&[0x80, 0x3f], &dict, [0; 3], Some(cs.clone())).unwrap();
+        assert_eq!(pixel(&img, 0)[..3], components_to_rgb(&cs, &[64]));
     }
 
     #[test]

@@ -165,12 +165,7 @@ pub fn decode_scan_at_footprint(
                     for px in row.as_chunks_mut::<4>().0 {
                         for c in 0..ncomp {
                             let sample = read_sample(data, start, &mut bit, bpc);
-                            let index = if bpc == 16 {
-                                (sample >> 8) as usize
-                            } else {
-                                sample as usize
-                            };
-                            px[c] = luts[c][index];
+                            px[c] = luts[c].map(sample);
                         }
                         if ncomp == 1 {
                             px[1] = px[0];
@@ -264,6 +259,26 @@ mod tests {
             })),
         );
         d
+    }
+
+    #[test]
+    fn decode16_uses_low_bits_in_reduced_scans() {
+        let mut d = dict(32, 32, 16, true);
+        d.insert(
+            zpdf_core::PdfName::new("Decode"),
+            PdfObject::Array(vec![PdfObject::Integer(-128), PdfObject::Integer(129)]),
+        );
+        let scan = decode_scan_at_footprint(
+            &[0x7f, 0xc0].repeat(32 * 32),
+            &d,
+            None,
+            &zpdf_core::Matrix::scale(1., 1.),
+            1.,
+            &ParseLimits::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(scan.image.data, [64, 64, 64, 255]);
     }
 
     #[test]
