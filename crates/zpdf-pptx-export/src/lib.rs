@@ -4280,7 +4280,8 @@ impl<'a> SlideConverter<'a> {
             Paint::Solid(c) => Some(color_to_rgb_u8(c)),
             _ => None,
         };
-        let exact_shapes = in_artwork_range || gradient_fill.is_some();
+        let allow_ellipse =
+            !in_artwork_range && gradient_fill.is_none() && self.options.recognize_ellipses;
         let wrap_fill = |element: SlideElement| {
             let element = match gradient_fill {
                 Some(fill) => SlideElement::GradientFill {
@@ -4292,16 +4293,8 @@ impl<'a> SlideConverter<'a> {
             with_opacity(element, effective_alpha)
         };
 
-        // Glyph artwork and gradients require an exact
-        // four-corner axis-aligned rectangle so explicitly closed triangles
-        // or sheared/rotated quads never expand to their bounding box.
         if self.options.recognize_rectangles {
-            let recognized = if exact_shapes {
-                exact_axis_aligned_rect(path)
-            } else {
-                shape_recognizer::recognize_rectangle(path)
-            };
-            if let Some(rect) = recognized {
+            if let Some(rect) = shape_recognizer::recognize_rectangle(path) {
                 let (x_ppt, y_ppt) = self.pdf_to_ppt_coords(rect.x0, rect.y1);
                 let element = SlideElement::Rectangle {
                     x_emu: pt_to_emu(x_ppt),
@@ -4317,7 +4310,7 @@ impl<'a> SlideConverter<'a> {
             }
         }
 
-        if !exact_shapes && self.options.recognize_ellipses {
+        if allow_ellipse {
             if let Some(rect) = shape_recognizer::recognize_ellipse(path) {
                 let (x_ppt, y_ppt) = self.pdf_to_ppt_coords(rect.x0, rect.y1);
                 let element = SlideElement::Ellipse {
@@ -4864,87 +4857,6 @@ fn tighten_rect_to_clip(raw_bounds: Rect, clip_cmd: &RenderCommand) -> Option<Re
 thread_local! {
     static RECT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CLIP_BOUNDS_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Returns `Some(rect)` iff `path` is a single simple non-degenerate
-/// axis-aligned rectangle (alternating horizontal and vertical edges across 4
-/// corners, no curves or multiple subpaths). Because such a polygon has no
-/// self-intersections, its interior is identical under NonZero and EvenOdd.
-fn exact_axis_aligned_rect(path: &zpdf_display_list::Path) -> Option<Rect> {
-    use zpdf_display_list::PathElement;
-
-    #[cfg(test)]
-    RECT_CHECKS.set(RECT_CHECKS.get() + 1);
-    // Four corners plus an optional explicit line back to the first corner.
-    let mut pts = [zpdf_core::Point::zero(); 5];
-    let mut len = 0;
-    let mut saw_move = false;
-    let mut saw_close = false;
-    for elem in path.iter() {
-        match elem {
-            PathElement::MoveTo(p) => {
-                if saw_move || !(p.x.is_finite() && p.y.is_finite()) {
-                    return None;
-                }
-                saw_move = true;
-                pts[0] = p;
-                len = 1;
-            }
-            PathElement::LineTo(p) => {
-                if !saw_move
-                    || saw_close
-                    || len == pts.len()
-                    || !(p.x.is_finite() && p.y.is_finite())
-                {
-                    return None;
-                }
-                pts[len] = p;
-                len += 1;
-            }
-            PathElement::Close => {
-                if !saw_move || saw_close {
-                    return None;
-                }
-                saw_close = true;
-            }
-            PathElement::CurveTo(..) => return None,
-        }
-    }
-    if len == 5 && (pts[4].x - pts[0].x).abs() <= 1e-6 && (pts[4].y - pts[0].y).abs() <= 1e-6 {
-        len -= 1;
-    }
-    if len != 4 {
-        return None;
-    }
-    let mut prev_horiz: Option<bool> = None;
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for i in 0..4 {
-        let a = pts[i];
-        let b = pts[(i + 1) % 4];
-        let dx = (b.x - a.x).abs();
-        let dy = (b.y - a.y).abs();
-        let is_horiz = if dy <= 1e-6 && dx > 1e-6 {
-            true
-        } else if dx <= 1e-6 && dy > 1e-6 {
-            false
-        } else {
-            return None;
-        };
-        if let Some(prev) = prev_horiz {
-            if prev == is_horiz {
-                return None;
-            }
-        }
-        prev_horiz = Some(is_horiz);
-        x0 = x0.min(a.x);
-        y0 = y0.min(a.y);
-        x1 = x1.max(a.x);
-        y1 = y1.max(a.y);
-    }
-    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1, y1))
 }
 
 fn glyph_run_box_bounds(run: &zpdf_display_list::GlyphRun) -> Option<Rect> {
@@ -6631,7 +6543,10 @@ impl ActiveClip {
         let RenderCommand::PushClip { path, .. } = clip else {
             return Self::Complex;
         };
-        let Some(rect) = exact_axis_aligned_rect(path) else {
+        // Count clip classifications independently of ordinary fill recognition.
+        #[cfg(test)]
+        RECT_CHECKS.set(RECT_CHECKS.get() + 1);
+        let Some(rect) = shape_recognizer::recognize_rectangle(path) else {
             return Self::Complex;
         };
         Self::Rect(match previous {
@@ -7088,7 +7003,7 @@ fn opaque_normal_fill_cover_rect(
     {
         return None;
     }
-    let rect = exact_axis_aligned_rect(path)?;
+    let rect = shape_recognizer::recognize_rectangle(path)?;
     match active_clip() {
         ActiveClip::None => Some(rect),
         ActiveClip::Rect(Some(clip)) => intersect_rect(rect, clip),
@@ -12539,6 +12454,60 @@ mod export_tests {
             rgba.pixels()
                 .any(|p| p.0[3] > 200 && p.0[0] > 200 && p.0[2] < 40),
             "unmapped Type 3 nested-font icon must preserve its opaque red glyph artwork"
+        );
+    }
+
+    #[test]
+    fn ordinary_fills_require_four_ordered_corners_for_a_rectangle() {
+        use zpdf_core::Point;
+        use zpdf_display_list::{FillRule, Path};
+
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let a = Point::new(10.0, 10.0);
+        let b = Point::new(40.0, 10.0);
+        let c = Point::new(40.0, 30.0);
+        let d = Point::new(10.0, 30.0);
+        // An explicitly closed triangle, a bow tie and a rectangle all
+        // have four point entries drawn from the same two X and Y values.
+        for corners in [[a, b, d, a], [a, c, d, b], [a, b, c, d]] {
+            let mut path = Path::new();
+            path.move_to(corners[0]);
+            for &p in &corners[1..] {
+                path.line_to(p);
+            }
+            path.close();
+            dl.push(RenderCommand::FillPath {
+                path,
+                rule: FillRule::NonZero,
+                paint: Paint::Solid(Color::black()),
+                alpha: 1.0,
+                overprint: None,
+            });
+        }
+        let slide = display_list_to_slide(
+            &dl,
+            0,
+            &FontCache::new(),
+            &ImageCache::new(),
+            &ConversionOptions::default(),
+        )
+        .unwrap();
+        let [SlideElement::FreeformPath {
+            path_data: triangle,
+            ..
+        }, SlideElement::FreeformPath {
+            path_data: bow_tie, ..
+        }, SlideElement::Rectangle { .. }] = slide.elements.as_slice()
+        else {
+            panic!("unexpected shape recognition: {:?}", slide.elements);
+        };
+        assert_eq!(
+            triangle,
+            "M 10.00 90.00 L 40.00 90.00 L 10.00 70.00 L 10.00 90.00 Z "
+        );
+        assert_eq!(
+            bow_tie,
+            "M 10.00 90.00 L 40.00 70.00 L 10.00 70.00 L 40.00 90.00 Z "
         );
     }
 

@@ -6,50 +6,81 @@
 use zpdf_core::{Point, Rect};
 use zpdf_display_list::{Path, PathElement};
 
-/// Recognize if a path is a simple rectangle.
+/// Returns `Some(rect)` iff `path` is a single simple non-degenerate
+/// axis-aligned rectangle (alternating horizontal and vertical edges across 4
+/// corners, no curves or multiple subpaths). Because such a polygon has no
+/// self-intersections, its interior is identical under NonZero and EvenOdd.
 pub fn recognize_rectangle(path: &Path) -> Option<Rect> {
-    if path.len() != 5 {
-        return None;
-    }
-
-    let mut corners = Vec::new();
-
-    for elem in path {
+    // Four corners plus an optional explicit line back to the first corner.
+    let mut pts = [Point::zero(); 5];
+    let mut len = 0;
+    let mut saw_move = false;
+    let mut saw_close = false;
+    for elem in path.iter() {
         match elem {
             PathElement::MoveTo(p) => {
-                corners.push(p);
+                if saw_move || !(p.x.is_finite() && p.y.is_finite()) {
+                    return None;
+                }
+                saw_move = true;
+                pts[0] = p;
+                len = 1;
             }
             PathElement::LineTo(p) => {
-                corners.push(p);
+                if !saw_move
+                    || saw_close
+                    || len == pts.len()
+                    || !(p.x.is_finite() && p.y.is_finite())
+                {
+                    return None;
+                }
+                pts[len] = p;
+                len += 1;
             }
-            PathElement::Close => {}
-            _ => return None, // Curves disqualify it as a rectangle
+            PathElement::Close => {
+                if !saw_move || saw_close {
+                    return None;
+                }
+                saw_close = true;
+            }
+            PathElement::CurveTo(..) => return None,
         }
     }
-
-    // Should have MoveTo + 3 LineTo + Close = 4 corners
-    if corners.len() != 4 {
+    if len == 5 && (pts[4].x - pts[0].x).abs() <= 1e-6 && (pts[4].y - pts[0].y).abs() <= 1e-6 {
+        len -= 1;
+    }
+    if len != 4 {
         return None;
     }
-
-    // Check if corners form a rectangle (axis-aligned)
-    let xs: Vec<f64> = corners.iter().map(|p| p.x).collect();
-    let ys: Vec<f64> = corners.iter().map(|p| p.y).collect();
-
-    let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-    // Check that we have exactly 2 unique X values and 2 unique Y values
-    let unique_xs: std::collections::HashSet<_> = xs.iter().map(|x| (*x * 100.0) as i64).collect();
-    let unique_ys: std::collections::HashSet<_> = ys.iter().map(|y| (*y * 100.0) as i64).collect();
-
-    if unique_xs.len() == 2 && unique_ys.len() == 2 {
-        Some(Rect::new(min_x, min_y, max_x, max_y))
-    } else {
-        None
+    let mut prev_horiz: Option<bool> = None;
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for i in 0..4 {
+        let a = pts[i];
+        let b = pts[(i + 1) % 4];
+        let dx = (b.x - a.x).abs();
+        let dy = (b.y - a.y).abs();
+        let is_horiz = if dy <= 1e-6 && dx > 1e-6 {
+            true
+        } else if dx <= 1e-6 && dy > 1e-6 {
+            false
+        } else {
+            return None;
+        };
+        if let Some(prev) = prev_horiz {
+            if prev == is_horiz {
+                return None;
+            }
+        }
+        prev_horiz = Some(is_horiz);
+        x0 = x0.min(a.x);
+        y0 = y0.min(a.y);
+        x1 = x1.max(a.x);
+        y1 = y1.max(a.y);
     }
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1, y1))
 }
 
 /// Recognize if a path is an ellipse (approximate check using bounding box).
