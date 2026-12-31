@@ -6,6 +6,6 @@
   "source_files": 174,
   "artifacts": {
     "zpdf_wasm.js": "66f0c9dcfb2e06de4eac178a76cdf87ea3e7058eca094a5f7d204e95535d8763",
-    "zpdf_wasm_bg.wasm": "961f48d4c55c7b3e397e59bc3606784771648a6e6bf5bb275290237b8e7bc227"
+    "zpdf_wasm_bg.wasm": "af31e93fada4c76318cea6ca6b9a2b7d4d755c16de34c352758ddffc36aa279c"
   }
 }
