@@ -10,6 +10,7 @@
 //! (for streams) the decoded stream data, so this crate stays independent of
 //! the parser.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,9 +18,9 @@ use zpdf_core::{ObjectId, PdfDict, PdfObject};
 
 /// Maximum nesting for stitching sub-functions (guards cyclic references).
 const MAX_FUNCTION_DEPTH: u32 = 8;
-/// Total function nodes one top-level parse may visit, counting every
-/// (sub-)function reference — including re-references of an already parsed
-/// object. Depth and width limits alone still allow `256^8` nodes when wide
+/// Total function nodes and indirect parameters one top-level parse may
+/// visit, including re-references of an already parsed object.
+/// Depth and width limits alone still allow `256^8` nodes when wide
 /// stitching levels all point at the next level, so the whole tree is bounded.
 const MAX_FUNCTION_NODES: u32 = 4096;
 /// Maximum local breakpoints retained for one gradient function.
@@ -102,12 +103,50 @@ impl ParseState {
         self.nodes = self.nodes.checked_sub(1)?;
         Some(())
     }
+
+    /// ISO 32000-1 §7.3.10 permits indirect parameters. Resolve just the
+    /// requested value, never a recursive object graph. A reference returned
+    /// by the resolver will fail the caller's number or array type check.
+    fn parameter<'a>(
+        &mut self,
+        obj: &'a PdfObject,
+        resolve: &mut Resolver<'_>,
+    ) -> Option<Cow<'a, PdfObject>> {
+        match obj {
+            PdfObject::Ref(id) => {
+                self.take_node()?;
+                Some(Cow::Owned(resolve(*id)?.0))
+            }
+            _ => Some(Cow::Borrowed(obj)),
+        }
+    }
+
+    fn numbers(&mut self, obj: &PdfObject, resolve: &mut Resolver<'_>) -> Option<Vec<f64>> {
+        let value = self.parameter(obj, resolve)?;
+        let arr = value.as_array().ok()?;
+        if arr.len() > MAX_FUNCTION_COMPONENTS * 2 {
+            return None;
+        }
+        arr.iter()
+            .map(|item| finite(self.parameter(item, resolve)?.as_f64().ok()?))
+            .collect()
+    }
+
+    fn number_pairs(
+        &mut self,
+        obj: &PdfObject,
+        resolve: &mut Resolver<'_>,
+    ) -> Option<Vec<[f64; 2]>> {
+        let nums = self.numbers(obj, resolve)?;
+        let (pairs, tail) = nums.as_chunks::<2>();
+        tail.is_empty().then(|| pairs.to_vec())
+    }
 }
 
 impl PdfFunction {
     /// Parse a function from a (resolved) dict plus optional decoded stream
     /// data (required for types 0 and 4). `resolve` is used for indirect
-    /// sub-functions of stitching functions.
+    /// parameters and stitching sub-functions.
     pub fn parse(
         dict: &PdfDict,
         stream_data: Option<&[u8]>,
@@ -177,14 +216,17 @@ impl PdfFunction {
             return None;
         }
         state.take_node()?;
-        let ftype = dict.get_i64("FunctionType").ok()?;
-        let domain = number_pairs(dict.get("Domain")?)?;
+        let ftype = state
+            .parameter(dict.get("FunctionType")?, resolve)?
+            .as_i64()
+            .ok()?;
+        let domain = state.number_pairs(dict.get("Domain")?, resolve)?;
         if domain.is_empty() || domain.len() > MAX_FUNCTION_COMPONENTS || !ordered_pairs(&domain) {
             return None;
         }
         let range = match dict.get("Range") {
             Some(obj) => {
-                let pairs = number_pairs(obj)?;
+                let pairs = state.number_pairs(obj, resolve)?;
                 if pairs.is_empty()
                     || pairs.len() > MAX_FUNCTION_COMPONENTS
                     || !ordered_pairs(&pairs)
@@ -199,7 +241,8 @@ impl PdfFunction {
         let kind = match ftype {
             0 => {
                 let data = stream_data?;
-                let size: Vec<u32> = numbers(dict.get("Size")?)?
+                let size: Vec<u32> = state
+                    .numbers(dict.get("Size")?, resolve)?
                     .into_iter()
                     .map(|v| {
                         (v >= 1.0 && v <= u32::MAX as f64 && v.fract() == 0.0).then_some(v as u32)
@@ -208,7 +251,10 @@ impl PdfFunction {
                 if size.len() != domain.len() || size.len() > MAX_SAMPLED_INPUTS {
                     return None;
                 }
-                let bps = dict.get_i64("BitsPerSample").ok()?;
+                let bps = state
+                    .parameter(dict.get("BitsPerSample")?, resolve)?
+                    .as_i64()
+                    .ok()?;
                 if ![1, 2, 4, 8, 12, 16, 24, 32].contains(&bps) {
                     return None;
                 }
@@ -220,11 +266,11 @@ impl PdfFunction {
                     return None;
                 }
                 let encode = match dict.get("Encode") {
-                    Some(obj) => number_pairs(obj)?,
+                    Some(obj) => state.number_pairs(obj, resolve)?,
                     None => size.iter().map(|&s| [0.0, (s - 1) as f64]).collect(),
                 };
                 let decode = match dict.get("Decode") {
-                    Some(obj) => number_pairs(obj)?,
+                    Some(obj) => state.number_pairs(obj, resolve)?,
                     None => range.clone(),
                 };
                 if encode.len() != size.len() || decode.len() != n_outputs {
@@ -256,14 +302,14 @@ impl PdfFunction {
                 if domain.len() != 1 {
                     return None;
                 }
-                let c0 = dict
-                    .get("C0")
-                    .and_then(numbers)
-                    .unwrap_or_else(|| vec![0.0]);
-                let c1 = dict
-                    .get("C1")
-                    .and_then(numbers)
-                    .unwrap_or_else(|| vec![1.0]);
+                let c0 = match dict.get("C0") {
+                    None | Some(PdfObject::Null) => vec![0.0],
+                    Some(obj) => state.numbers(obj, resolve)?,
+                };
+                let c1 = match dict.get("C1") {
+                    None | Some(PdfObject::Null) => vec![1.0],
+                    Some(obj) => state.numbers(obj, resolve)?,
+                };
                 if c0.len() != c1.len()
                     || c0.is_empty()
                     || c0.len() > MAX_FUNCTION_COMPONENTS
@@ -271,7 +317,10 @@ impl PdfFunction {
                 {
                     return None;
                 }
-                let n = dict.get_f64("N").unwrap_or(1.0);
+                let n = match dict.get("N") {
+                    None | Some(PdfObject::Null) => 1.0,
+                    Some(obj) => state.parameter(obj, resolve)?.as_f64().ok()?,
+                };
                 if !n.is_finite() {
                     return None;
                 }
@@ -281,16 +330,8 @@ impl PdfFunction {
                 if domain.len() != 1 {
                     return None;
                 }
-                let funcs_obj = dict.get("Functions")?;
-                let resolved_funcs;
-                let funcs_arr: &[PdfObject] = match funcs_obj {
-                    PdfObject::Array(a) => a,
-                    PdfObject::Ref(id) => {
-                        (resolved_funcs, _) = resolve(*id)?;
-                        resolved_funcs.as_array().ok()?
-                    }
-                    _ => return None,
-                };
+                let funcs_obj = state.parameter(dict.get("Functions")?, resolve)?;
+                let funcs_arr = funcs_obj.as_array().ok()?;
                 if funcs_arr.is_empty() || funcs_arr.len() > MAX_FUNCTION_COMPONENTS {
                     return None;
                 }
@@ -299,7 +340,7 @@ impl PdfFunction {
                     functions.push(Self::parse_sub_function(f, resolve, state, depth + 1)?);
                 }
                 let mut bounds = match dict.get("Bounds") {
-                    Some(obj) => numbers(obj)?,
+                    Some(obj) => state.numbers(obj, resolve)?,
                     None => Vec::new(),
                 };
                 if bounds.len() + 1 != functions.len() {
@@ -316,7 +357,7 @@ impl PdfFunction {
                 for bound in &mut bounds {
                     *bound = bound.clamp(domain_min, domain_max);
                 }
-                let encode = number_pairs(dict.get("Encode")?)?;
+                let encode = state.number_pairs(dict.get("Encode")?, resolve)?;
                 if encode.len() != functions.len() {
                     return None;
                 }
@@ -1284,30 +1325,6 @@ fn ps_count(value: f64) -> Option<usize> {
 // helpers
 // ---------------------------------------------------------------------------
 
-fn numbers(obj: &PdfObject) -> Option<Vec<f64>> {
-    let arr = obj.as_array().ok()?;
-    if arr.len() > MAX_FUNCTION_COMPONENTS * 2 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(arr.len());
-    for v in arr {
-        let value = v.as_f64().ok()?;
-        if !value.is_finite() {
-            return None;
-        }
-        out.push(value);
-    }
-    Some(out)
-}
-
-fn number_pairs(obj: &PdfObject) -> Option<Vec<[f64; 2]>> {
-    let nums = numbers(obj)?;
-    if nums.len() % 2 != 0 {
-        return None;
-    }
-    Some(nums.chunks(2).map(|c| [c[0], c[1]]).collect())
-}
-
 fn ordered_pairs(pairs: &[[f64; 2]]) -> bool {
     pairs.iter().all(|[min, max]| min <= max)
 }
@@ -1362,6 +1379,105 @@ mod tests {
             PdfObject::Name(zpdf_core::PdfName::new("FlateDecode")),
         );
         assert!(parse(child).is_none());
+    }
+
+    #[test]
+    fn indirect_exponential_parameters_preserve_tint_polarity() {
+        let d = dict(vec![
+            ("FunctionType", PdfObject::Integer(2)),
+            ("Domain", arr(&[0.0, 1.0])),
+            ("C0", PdfObject::Ref(ObjectId(5, 0))),
+            ("C1", PdfObject::Ref(ObjectId(6, 0))),
+            ("N", PdfObject::Ref(ObjectId(7, 0))),
+        ]);
+        let mut resolve = |id: ObjectId| match id.0 {
+            5 => Some((arr(&[1.0]), None)),
+            6 => Some((arr(&[0.0]), None)),
+            7 => Some((PdfObject::Integer(2), None)),
+            _ => None,
+        };
+        let f = PdfFunction::parse(&d, None, &mut resolve).unwrap();
+        assert_eq!(f.eval(&[0.5]), Some(vec![0.75]));
+        assert_eq!(f.eval(&[0.0]), Some(vec![1.0]));
+        assert_eq!(f.eval(&[1.0]), Some(vec![0.0]));
+    }
+
+    #[test]
+    fn indirect_parameters_obey_parse_limits() {
+        let reference = PdfObject::Ref(ObjectId(1, 0));
+        let d = dict(vec![
+            ("FunctionType", PdfObject::Integer(2)),
+            ("Domain", arr(&[0.0, 1.0])),
+            ("C0", reference.clone()),
+            ("N", PdfObject::Integer(1)),
+        ]);
+        // Don't substitute a default endpoint for a cycle or follow any
+        // elements of an oversized array.
+        for value in [
+            reference.clone(),
+            PdfObject::Array(vec![reference.clone(); 2 * MAX_FUNCTION_COMPONENTS + 1]),
+        ] {
+            let mut calls = 0;
+            assert!(PdfFunction::parse(&d, None, &mut |_| {
+                calls += 1;
+                Some((value.clone(), None))
+            })
+            .is_none());
+            assert_eq!(calls, 1);
+        }
+        let mut state = ParseState::new();
+        state.nodes = 1; // The function itself consumes the only remaining node.
+        assert!(
+            PdfFunction::parse_depth(&d, None, &mut |_| unreachable!(), &mut state, 0).is_none()
+        );
+    }
+
+    #[test]
+    fn indirect_stitching_arrays_and_numeric_elements() {
+        let d = dict(vec![
+            ("FunctionType", PdfObject::Integer(3)),
+            ("Domain", PdfObject::Ref(ObjectId(1, 0))),
+            ("Functions", PdfObject::Array(vec![ramp(), ramp()])),
+            (
+                "Bounds",
+                PdfObject::Array(vec![PdfObject::Ref(ObjectId(2, 0))]),
+            ),
+            ("Encode", PdfObject::Ref(ObjectId(3, 0))),
+        ]);
+        let mut resolve = |id: ObjectId| match id.0 {
+            1 => Some((arr(&[0.0, 1.0]), None)),
+            2 => Some((PdfObject::Real(0.25), None)),
+            3 => Some((arr(&[0.0, 1.0, 1.0, 0.0]), None)),
+            _ => None,
+        };
+        let f = PdfFunction::parse(&d, None, &mut resolve).unwrap();
+        assert_eq!(f.stitching_bounds(), vec![0.25]);
+        assert_eq!(f.eval(&[0.625]), Some(vec![0.5]));
+    }
+
+    #[test]
+    fn indirect_sampled_and_calculator_parameters() {
+        let mut resolve = |id: ObjectId| match id.0 {
+            1 => Some((arr(&[0.0, 1.0]), None)),
+            2 => Some((PdfObject::Integer(8), None)),
+            3 => Some((PdfObject::Array(vec![PdfObject::Integer(2)]), None)),
+            _ => None,
+        };
+        let mut d = dict(vec![
+            ("FunctionType", PdfObject::Integer(0)),
+            ("Domain", arr(&[0.0, 1.0])),
+            ("Range", PdfObject::Ref(ObjectId(1, 0))),
+            ("BitsPerSample", PdfObject::Ref(ObjectId(2, 0))),
+            ("Size", PdfObject::Ref(ObjectId(3, 0))),
+        ]);
+        let f = PdfFunction::parse(&d, Some(&[255, 0]), &mut resolve).unwrap();
+        assert_eq!(f.eval(&[0.25]), Some(vec![0.75]));
+        d.insert(
+            zpdf_core::PdfName::new("FunctionType"),
+            PdfObject::Integer(4),
+        );
+        let f = PdfFunction::parse(&d, Some(b"{ 1 exch sub }"), &mut resolve).unwrap();
+        assert_eq!(f.eval(&[0.25]), Some(vec![0.75]));
     }
 
     #[test]
