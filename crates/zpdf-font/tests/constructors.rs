@@ -64,6 +64,31 @@ fn type1_differences_without_character_meaning_keep_the_builtin_glyph() {
 }
 
 #[test]
+fn embedded_truetype_honors_missing_width_outside_pdf_widths() {
+    let mut font = LoadedFont::new_with_data(
+        PdfFontType::TrueType,
+        "ZpdfCoveragePrimary".into(),
+        include_bytes!("fixtures/coverage-primary.ttf").to_vec(),
+        CidWidths::new(375.0),
+    );
+    let advance = |font: &LoadedFont, code: u16| {
+        font.simple_glyph_advance(code, font.code_to_gid(code).unwrap())
+    };
+    // Without PDF widths, the embedded hmtx supplies the advance.
+    assert_eq!(advance(&font, 65), 1000.0);
+
+    // /FirstChar 66 /LastChar 66 /Widths [750] and a font descriptor.
+    for missing in [375.0, 0.0] {
+        font.cid_widths = CidWidths::new(missing);
+        font.cid_widths.set_authoritative_default(true);
+        font.cid_widths.set(66, 750.0);
+        assert_eq!(advance(&font, 66), 750.0);
+        assert_eq!(advance(&font, 65), missing);
+        assert_eq!(advance(&font, 67), missing);
+    }
+}
+
+#[test]
 fn malformed_program_preserves_pdf_widths_without_inventing_glyphs() {
     let mut widths = CidWidths::new(600.0);
     widths.set(65, 750.0);
