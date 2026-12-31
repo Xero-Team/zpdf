@@ -386,6 +386,34 @@ fn svg_reuses_gradient_and_glyph_definitions_on_the_same_page() {
 }
 
 #[test]
+fn soft_mask_multiply_sees_the_correct_initial_backdrop() {
+    // White multiplied over the default black luminosity backdrop hides the
+    // left half. An alpha mask starts transparent and records coverage there.
+    // Normal white reveals the next quarter. The last quarter is unpainted.
+    for kind in ["Luminosity", "Alpha"] {
+        let pdf = assemble(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+              /Resources << /ExtGState << /GS 5 0 R >> >> >>"
+                .to_vec(),
+            stream_obj("", b"/GS gs 0 g 0 0 200 200 re f"),
+            format!("<< /Type /ExtGState /SMask << /S /{kind} /G 6 0 R >> >>").into_bytes(),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 200] \
+                 /Group << /S /Transparency /CS /DeviceGray /I false >> \
+                 /Resources << /ExtGState << /Mul << /BM /Multiply >> >> >>",
+                b"1 g q /Mul gs 0 0 100 200 re f Q 100 0 50 200 re f",
+            ),
+        ]);
+        let svg = export_svg(pdf.clone());
+        assert!(svg.contains("<mask ") && svg.contains("mix-blend-mode:multiply"));
+        let diff = compare_svg_vs_cpu(kind, pdf);
+        assert!(diff < 0.1, "{kind}: {diff:.3}% differing pixels");
+    }
+}
+
+#[test]
 fn repeated_shading_fills_share_one_svg_gradient_definition() {
     use std::fmt::Write;
     use zpdf::display_list::{Paint, RenderCommand};
