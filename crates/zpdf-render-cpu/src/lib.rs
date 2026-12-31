@@ -4724,6 +4724,14 @@ impl<'a> CpuRenderer<'a> {
         self.render_glyph_run_with_alpha(run, run.alpha)
     }
 
+    // A path made only of open, single-point subpaths covers nothing,
+    // even with round caps (ISO 32000-1 §§8.5.3.2–8.5.4). tiny-skia
+    // returns no path for these moves, just as it does for invalid input.
+    fn clip_has_only_moves(path: &Path) -> bool {
+        path.iter()
+            .all(|e| matches!(e, PathElement::MoveTo(p) if p.x.is_finite() && p.y.is_finite()))
+    }
+
     fn push_clip(&mut self, path: &Path, rule: &FillRule) {
         let t = self.tick();
         let Some(pixmap) = self.pixmap.as_ref() else {
@@ -4741,7 +4749,7 @@ impl<'a> CpuRenderer<'a> {
         }
 
         let skia_path = self.build_skia_path(path);
-        if skia_path.is_none() && !path.is_empty() {
+        if skia_path.is_none() && !Self::clip_has_only_moves(path) {
             // A non-finite/out-of-range clip path: keep push/pop balanced.
             self.clip_stack.push(ClipFrame::Skipped);
             return self.tock(t, |s| &mut s.clip_ns);
@@ -4963,6 +4971,10 @@ impl<'a> CpuRenderer<'a> {
 
         if self.clip_pixel_spent >= MAX_CLIP_PIXEL_WORK {
             self.clip_stack.push(ClipFrame::Skipped);
+            return;
+        }
+        if Self::clip_has_only_moves(path) {
+            self.push_clip(&Path::new(), &FillRule::NonZero);
             return;
         }
         let anisotropic = glyph_to_page.is_some()
@@ -6007,7 +6019,7 @@ impl<'a> CpuRenderer<'a> {
                 RenderCommand::PushClip { path, .. } => {
                     let next_extent = if let Some(sp) = self.build_skia_path(path) {
                         Some(Self::drawn_extent(sp.bounds(), 1.0, w, h))
-                    } else if path.is_empty() {
+                    } else if Self::clip_has_only_moves(path) {
                         Some(PaintedBounds {
                             x0: 0,
                             y0: 0,
@@ -6043,9 +6055,10 @@ impl<'a> CpuRenderer<'a> {
                     }
                 }
                 RenderCommand::PushClipStroke { path, style } => {
-                    // Transformed clip geometry can be rejected independently
-                    // of the centerline. Keep its original drawing window.
-                    if style.linear_transform().is_some() {
+                    // Transformed clips can fail independently of the centerline.
+                    // Move-only clips use a fill mask without stroke scratch.
+                    // Keep the original window for both budget decisions.
+                    if style.linear_transform().is_some() || Self::clip_has_only_moves(path) {
                         return None;
                     }
                     let mut installed = false;
@@ -12766,6 +12779,41 @@ mod tests {
             corner[0] > 200 && corner[1] > 200,
             "corner white, got {corner:?}"
         );
+    }
+
+    #[test]
+    fn move_only_clip_hides_paint_until_restore() {
+        for clip in ["4 4 m W", "1 1 m 4 4 m W*"] {
+            let content = format!(
+                "q 0 0 8 16 re W n q {clip} n 0 0 16 16 re f Q \
+                 1 0 0 rg 0 0 16 4 re f Q"
+            );
+            let dl =
+                zpdf_content::interpreter::ContentInterpreter::new(Rect::new(0.0, 0.0, 16.0, 16.0))
+                    .interpret(content.as_bytes());
+            let page = render(&dl, 1.0);
+            assert_eq!(px(&page, 4, 8), [255; 4], "{clip}");
+            assert_eq!(px(&page, 4, 14), [255, 0, 0, 255], "{clip}");
+            assert_eq!(px(&page, 12, 14), [255; 4], "{clip}");
+        }
+    }
+
+    #[test]
+    fn move_only_stroke_clip_has_no_round_cap() {
+        let mut path = Path::new();
+        path.move_to(Point::new(4.0, 4.0));
+        let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 8.0, 8.0));
+        dl.push(RenderCommand::PushClipStroke {
+            path,
+            style: StrokeStyle {
+                width: 4.0,
+                cap: LineCap::Round,
+                ..Default::default()
+            },
+        });
+        dl.push(fill_cmd(0.0, 0.0, 8.0, 8.0));
+        dl.push(RenderCommand::PopClip);
+        assert!(render(&dl, 1.0).data.iter().all(|&byte| byte == 255));
     }
 
     #[test]
