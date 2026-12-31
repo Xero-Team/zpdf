@@ -251,8 +251,7 @@ fn fix_rtl_line(line: &str) -> String {
     if !line.chars().any(is_rtl_char) {
         return line.to_string();
     }
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len());
+    let mut chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         if is_rtl_char(chars[i]) {
@@ -269,16 +268,50 @@ fn fix_rtl_line(line: &str) -> String {
                 }
                 j += 1;
             }
-            for &c in chars[i..=end].iter().rev() {
-                out.push(c);
-            }
+            reverse_rtl_run(&mut chars[i..=end]);
             i = end + 1;
         } else {
-            out.push(chars[i]);
             i += 1;
         }
     }
-    out
+    chars.into_iter().collect()
+}
+
+/// Numbers read left-to-right within an RTL run (Unicode UAX #9).
+/// Restore each number's internal order after moving it with the run.
+fn reverse_rtl_run(run: &mut [char]) {
+    run.reverse();
+    let mut i = 0;
+    while i < run.len() {
+        if !run[i].is_numeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < run.len() {
+            if run[i].is_numeric() {
+                i += 1;
+            } else if matches!(
+                run[i],
+                '.' | ','
+                    | ':'
+                    | '/'
+                    | '\u{00A0}'
+                    | '\u{202F}'
+                    | '\u{060C}'
+                    | '\u{066B}'
+                    | '\u{066C}'
+            ) && run.get(i + 1).is_some_and(|c| c.is_numeric())
+            {
+                // A separator belongs to the number only between digits.
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        run[start..i].reverse();
+    }
 }
 
 /// Cluster spans into baseline rows (top-to-bottom), grouping y within ~0.6·unit.
@@ -996,6 +1029,29 @@ mod tests {
         assert!(!text.contains("nan") && !text.contains("inf") && !text.contains("far"));
         assert!(crate::search::search_spans(&spans, "nan", false).is_empty());
         assert!(crate::search::search_spans(&spans, "far", false).is_empty());
+    }
+
+    #[test]
+    fn rtl_numbers_preserve_amounts_and_reorder_separate_groups() {
+        // Visual order from left to right: bet, two amounts, aleph.
+        let visual = "A \u{05D1} 1,234.56 78 \u{05D0} Z";
+        let spans = vec![span(visual, 10.0, 700.0, 12.0)];
+        assert_eq!(
+            spans_to_text(spans, 2.0),
+            "A \u{05D0} 78 1,234.56 \u{05D1} Z"
+        );
+    }
+
+    #[test]
+    fn rtl_numbers_preserve_arabic_indic_digits() {
+        for (visual, expected) in [
+            ("١٢٣", "١٢٣"),
+            ("۴۵۶", "۴۵۶"),
+            ("\u{0628} ١٬٢٣٤٫٥٦ \u{0627}", "\u{0627} ١٬٢٣٤٫٥٦ \u{0628}"),
+        ] {
+            let spans = vec![span(visual, 10.0, 700.0, 12.0)];
+            assert_eq!(spans_to_text(spans, 2.0), expected);
+        }
     }
 
     #[test]
