@@ -242,6 +242,37 @@ fn same_file_aliases_are_rejected_across_commands() {
 }
 
 #[test]
+fn missing_page_selector_values_never_publish_default_outputs() {
+    let pdf = make_text_pdf(2, 0);
+    for (command, selector, default_output) in [
+        ("split", "--pages", "doc-1.pdf"),
+        ("export-svg", "-p", "doc.svg"),
+        ("export-svg", "--pages", "doc.svg"),
+        ("export-pptx", "-p", "doc.pptx"),
+        ("export-pptx", "--pages", "doc.pptx"),
+    ] {
+        let dir = TempDir::new("missing-page-value");
+        fs::write(dir.path().join("doc.pdf"), &pdf).unwrap();
+        let existing = dir.path().join(default_output);
+        fs::write(&existing, b"keep").unwrap();
+        let result = zpdf()
+            .current_dir(dir.path())
+            .args([command, "doc.pdf", "--force", selector])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "{command} {selector}: {stderr}"
+        );
+        assert!(stderr.contains(selector), "{stderr}");
+        assert_eq!(fs::read(existing).unwrap(), b"keep");
+        assert!(!dir.path().join("doc-2.pdf").exists());
+    }
+}
+
+#[test]
 fn derived_output_paths_refuse_overwrite_without_force_and_succeed_with_force() {
     let dir = TempDir::new("derived-overwrite");
     let input = dir.path().join("doc.pdf");
