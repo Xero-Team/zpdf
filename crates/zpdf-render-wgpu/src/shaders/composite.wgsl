@@ -181,17 +181,17 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     // element's coverage·opacity; the element's own RGB is unused. A transparent
     // backdrop is white paper (no ink), so retained colorants stay 0.
     if (mode.id == OVERPRINT_MODE) {
+        if (as_ <= 0.0) { return d; }
         var paper = vec3<f32>(1.0);
         if (ab > 0.0) { paper = cb; }
         let bd = rgb_to_cmyk_naive(paper);
-        let act = mode.op_active;
-        let tc = select(bd.x, mode.op_cmyk.x, (act & 1u) != 0u);
-        let tm = select(bd.y, mode.op_cmyk.y, (act & 2u) != 0u);
-        let ty = select(bd.z, mode.op_cmyk.z, (act & 4u) != 0u);
-        let tk = select(bd.w, mode.op_cmyk.w, (act & 8u) != 0u);
-        let res = bd + as_ * (vec4<f32>(tc, tm, ty, tk) - bd);
-        let rgb = cmyk_to_rgb_naive(res);
+        // ISO 32000-1 §§11.3.3, 11.7.4.3: only existing backdrop ink
+        // contributes to inactive plates, even when output alpha increases.
         let ao = ab + as_ * (1.0 - ab);
+        let painted = bd + (as_ / ao) * (mode.op_cmyk - bd);
+        let retained = bd * (ab / ao);
+        let mask = vec4<u32>(mode.op_active) & vec4<u32>(1u, 2u, 4u, 8u);
+        let rgb = cmyk_to_rgb_naive(select(retained, painted, mask != vec4<u32>(0u)));
         return vec4<f32>(rgb * ao, ao);
     }
 

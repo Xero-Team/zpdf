@@ -9,7 +9,7 @@
 #![cfg(all(feature = "cpu-render", feature = "gpu-render"))]
 
 use zpdf::display_list::{
-    Color, DisplayList, FillRule, Overprint, Paint, Path, RenderCommand, StrokeStyle,
+    BlendMode, Color, DisplayList, FillRule, Overprint, Paint, Path, RenderCommand, StrokeStyle,
 };
 use zpdf::{Rect, RenderBackend};
 
@@ -208,6 +208,46 @@ fn gpu_matches_cpu_partial_alpha() {
         )],
     );
     assert_match("partial_alpha", &dl);
+}
+
+/// An isolated group starts transparent. Exercise both the first mark (K)
+/// and a partially covered backdrop (cyan over half-opaque yellow).
+#[test]
+fn gpu_matches_cpu_overprint_in_isolated_group() {
+    let dl = page_with(
+        Color::rgb(1.0, 0.0, 1.0),
+        vec![
+            RenderCommand::PushBlendGroup {
+                blend_mode: BlendMode::Normal,
+                isolated: true,
+                knockout: false,
+                bounds: page(),
+                alpha: 1.0,
+                mask: None,
+            },
+            op_fill(
+                0.0,
+                0.0,
+                100.0,
+                200.0,
+                [0.0, 0.0, 0.0, 1.0],
+                Overprint::K,
+                0.5,
+            ),
+            fill(100.0, 0.0, 200.0, 200.0, Color::rgba(1.0, 1.0, 0.0, 0.5)),
+            op_fill(
+                100.0,
+                0.0,
+                200.0,
+                200.0,
+                [1.0, 0.0, 0.0, 0.0],
+                Overprint::C,
+                0.5,
+            ),
+            RenderCommand::PopBlendGroup,
+        ],
+    );
+    assert_match("isolated_group", &dl);
 }
 
 /// A multi-colorant DeviceN-style overprint (C+Y active) over a magenta page.

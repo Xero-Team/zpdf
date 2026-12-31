@@ -11148,11 +11148,8 @@ fn paint_overprint(cmd: &RenderCommand) -> Option<Overprint> {
 
 /// Merge an overprinting element onto the canvas in naïve subtractive CMYK.
 /// `canvas`/`elem` are premultiplied RGBA8; `elem`'s alpha is the element's
-/// coverage·opacity. For each covered pixel the backdrop is decomposed into
-/// colorants, the `active` channels are taken from `op.cmyk` (others kept), the
-/// result recomposed to RGB, and written back premultiplied. A colorant the
-/// element does not paint round-trips exactly (rgb→cmyk→rgb is the identity for
-/// the naïve model), so the backdrop is undisturbed where the element is silent.
+/// coverage·opacity. Composite the colorants in CMYK, then convert the
+/// straight result to RGB and premultiply by the output alpha.
 fn overprint_merge(canvas: &mut [u8], elem: &[u8], op: &Overprint) {
     for (c, e) in canvas
         .as_chunks_mut::<4>()
@@ -11178,17 +11175,21 @@ fn overprint_merge(canvas: &mut [u8], elem: &[u8], op: &Overprint) {
         };
         let (bc, bm, by, bk) = zpdf_core::rgb_to_cmyk_naive(br, bg, bb);
         let bd = [bc, bm, by, bk];
+        // ISO 32000-1 §§11.3.3, 11.7.4.3: active components use source-over.
+        // Inactive components retain only the backdrop's ink, even when
+        // the source increases the pixel's alpha. Here a > 0, so out_a > 0.
+        let out_a = ba + a * (1.0 - ba);
+        let source_weight = a / out_a;
+        let retained_weight = ba / out_a;
         let mut res = [0f64; 4];
         for i in 0..4 {
-            let tgt = if op.active & (1 << i) != 0 {
-                unit(op.cmyk[i]) as f64
+            res[i] = if op.paints(i) {
+                bd[i] + source_weight * (unit(op.cmyk[i]) as f64 - bd[i])
             } else {
-                bd[i]
+                bd[i] * retained_weight
             };
-            res[i] = bd[i] + a * (tgt - bd[i]);
         }
         let (rr, rg, rb) = zpdf_core::cmyk_to_rgb_naive(res[0], res[1], res[2], res[3]);
-        let out_a = ba + a * (1.0 - ba);
         let enc = |v: f64| (v * out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         c[0] = enc(rr);
         c[1] = enc(rg);
@@ -11640,6 +11641,40 @@ mod tests {
             })
             .unwrap();
         renderer
+    }
+
+    #[test]
+    fn overprint_composites_cyan_once_over_translucent_yellow() {
+        let cyan = RenderCommand::FillPath {
+            path: rect_path(0.0, 0.0, 1.0, 1.0),
+            rule: FillRule::NonZero,
+            paint: Paint::Solid(Color::rgb(0.0, 1.0, 1.0)),
+            alpha: 0.5,
+            overprint: Some(Overprint {
+                cmyk: [1.0, 0.0, 0.0, 0.0],
+                active: Overprint::C,
+            }),
+        };
+        // Premultiplied cyan ink is 128. Only the existing backdrop
+        // contributes yellow ink, including where the two paints overlap.
+        for (alpha, expected) in [
+            (0.0, [0, 128, 128, 128]),
+            (0.5, [64, 192, 64, 192]),
+            (1.0, [127, 255, 0, 255]),
+        ] {
+            let mut renderer = transparent_pixel_renderer();
+            renderer
+                .execute(&solid_rect(
+                    Color::rgba(1.0, 1.0, 0.0, alpha),
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                ))
+                .unwrap();
+            renderer.execute(&cyan).unwrap();
+            assert_eq!(px(&renderer.end_page().unwrap(), 0, 0), expected, "{alpha}");
+        }
     }
 
     #[test]
