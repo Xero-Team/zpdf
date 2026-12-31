@@ -302,9 +302,11 @@ only by excluded pages.
 pages, including inherited field attributes and default appearance resources.
 Widgets belonging only to excluded pages are removed. Document-wide XFA
 packets and calculation-order arrays are not copied into an extracted subset.
-When the source trailer carries an `/Info` dictionary (indirect or direct),
-`extract_pages` copies it into the extracted trailer so document metadata
-(`/Title`, `/Author`, `/Creator`, `/Producer`, dates, etc.) is preserved.
+
+`extract_pages` preserves readable scalar fields from a direct or indirect
+trailer `/Info` dictionary, including dates, custom strings, and `/Trapped`.
+It skips broken references and composite values. Page-tree nodes cannot
+become the extracted document's information dictionary.
 
 For Unicode form filling and stamps, register suitable TTF/OTF faces with a
 `FontProvider` and call `writer.set_font_provider(Arc::new(provider))`.
