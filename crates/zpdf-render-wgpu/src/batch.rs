@@ -12,7 +12,7 @@
 //! calls with one covering their concatenation draws the exact same triangles
 //! in the exact same order — bit-identical output, not an approximation.
 
-use crate::record::{ImageKey, MeshRange, PageOp};
+use crate::record::{ImageTexture, MeshRange, PageOp};
 
 /// The state a `Draw`/`Image`/`StampClip` op renders under. Two adjacent ops
 /// with an equal key (and contiguous ranges) are merge-eligible. `Other`
@@ -21,11 +21,11 @@ use crate::record::{ImageKey, MeshRange, PageOp};
 /// this bucket (`batch_ops` never attempts to merge an `Other`-keyed op).
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum BatchKey {
-    Draw(u32),                  // clip_ref
-    Image(ImageKey, u32, bool), // image_id, clip_ref, interpolate
-    Tile(u32, u32),             // tile_id, clip_ref
-    Glyph(u32),                 // clip_ref — a page has exactly one atlas, no id needed
-    StampClip(u32),             // ref_value
+    Draw(u32),                      // clip_ref
+    Image(ImageTexture, u32, bool), // texture, clip_ref, interpolate
+    Tile(u32, u32),                 // tile_id, clip_ref
+    Glyph(u32),                     // clip_ref — a page has exactly one atlas, no id needed
+    StampClip(u32),                 // ref_value
     Other,
 }
 
@@ -33,11 +33,11 @@ fn key_of(op: &PageOp) -> BatchKey {
     match op {
         PageOp::Draw { clip_ref, .. } => BatchKey::Draw(*clip_ref),
         PageOp::Image {
-            image_id,
+            texture,
             clip_ref,
             interpolate,
             ..
-        } => BatchKey::Image(*image_id, *clip_ref, *interpolate),
+        } => BatchKey::Image(*texture, *clip_ref, *interpolate),
         PageOp::Tile {
             tile_id, clip_ref, ..
         } => BatchKey::Tile(*tile_id, *clip_ref),
@@ -74,21 +74,17 @@ fn try_merge(op: &mut PageOp, next: &PageOp) -> bool {
         (
             PageOp::Image {
                 range,
-                image_id,
+                texture,
                 clip_ref,
                 interpolate,
             },
             PageOp::Image {
                 range: r2,
-                image_id: i2,
+                texture: i2,
                 clip_ref: c2,
                 interpolate: interp2,
             },
-        ) if image_id == i2
-            && clip_ref == c2
-            && interpolate == interp2
-            && contiguous(range, r2) =>
-        {
+        ) if texture == i2 && clip_ref == c2 && interpolate == interp2 && contiguous(range, r2) => {
             range.index_count += r2.index_count;
             true
         }
@@ -169,14 +165,17 @@ mod tests {
         }
     }
 
-    fn image(first_index: u32, index_count: u32, image_id: u32, clip_ref: u32) -> PageOp {
+    fn image(first_index: u32, index_count: u32, texture: u32, clip_ref: u32) -> PageOp {
         PageOp::Image {
             range: MeshRange {
                 first_index,
                 index_count,
                 base_vertex: 0,
             },
-            image_id: ImageKey::Cache(image_id),
+            texture: ImageTexture {
+                source: crate::record::ImageKey::Cache(texture),
+                size: (1, 1),
+            },
             clip_ref,
             interpolate: false,
         }
@@ -261,7 +260,7 @@ mod tests {
     fn image_ops_only_merge_with_matching_image_id() {
         let ops = vec![image(0, 6, 1, 0), image(6, 6, 2, 0), image(12, 6, 1, 0)];
         let out = batch_ops(ops);
-        // First two differ by image_id (no merge); third also differs from the
+        // First two differ by texture (no merge); third also differs from the
         // (now-current) second, so nothing merges here — all three distinct.
         assert_eq!(out.len(), 3);
     }
@@ -272,11 +271,9 @@ mod tests {
         let out = batch_ops(ops);
         assert_eq!(out.len(), 1);
         match &out[0] {
-            PageOp::Image {
-                range, image_id, ..
-            } => {
+            PageOp::Image { range, texture, .. } => {
                 assert_eq!(range.index_count, 12);
-                assert_eq!(*image_id, ImageKey::Cache(5));
+                assert_eq!(texture.source, crate::record::ImageKey::Cache(5));
             }
             _ => panic!("expected Image"),
         }
