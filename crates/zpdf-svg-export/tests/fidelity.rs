@@ -519,6 +519,22 @@ fn repeated_images_and_masks_are_defined_once() {
 }
 
 #[test]
+fn downscaled_image_keeps_its_full_extent_after_rotation() {
+    // Rounding the per-sample scale to 0.011 shortens this 188 pt image by
+    // almost 8 pt. Rotation puts the same scale in the off-diagonal entry.
+    let row = inline_img(16_384, 1, &vec![0; 16_384 * 3]);
+    for matrix in ["188 0 0 160 6 20", "0 188 -160 0 180 6"] {
+        let mut content = format!("q {matrix} cm ").into_bytes();
+        content.extend_from_slice(&row);
+        content.extend_from_slice(b" Q");
+        let pdf = simple_pdf(&content);
+        assert!(export_svg(pdf.clone()).contains("<image "));
+        let diff = compare_svg_vs_cpu("downscaled_image", pdf);
+        assert!(diff < 0.1, "{matrix}: {diff:.3}% differing pixels");
+    }
+}
+
+#[test]
 fn magnified_image_interpolate_sets_svg_pixelated_rendering() {
     let checker = [0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0];
     let mut default_content = b"q 80 0 0 80 10 60 cm ".to_vec();
