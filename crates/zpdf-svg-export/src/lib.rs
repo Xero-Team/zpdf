@@ -5185,10 +5185,10 @@ impl<'a> SvgWriter<'a> {
             self.stroke_mask.take(),
             self.clip_bounds.take(),
         );
-        // /BC backdrop: areas the mask group leaves unpainted read as this
-        // luminosity. SVG masks default to black (fully masked), so only a
-        // non-zero backdrop needs painting.
-        if mask.kind == SoftMaskKind::Luminosity && mask.backdrop_luma > 0.0 {
+        // Luminosity masks composite over opaque /BC, even when it is black.
+        // A transparent backdrop would change blends such as Multiply inside
+        // a non-isolated mask group. Alpha masks start transparent.
+        if mask.kind == SoftMaskKind::Luminosity {
             let luma = Color::gray(mask.backdrop_luma.clamp(0.0, 1.0));
             self.out.push_str("<rect x=\"0\" y=\"0\" width=\"");
             push_num(&mut self.out, self.page_width);
