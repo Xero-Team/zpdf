@@ -288,40 +288,62 @@ fn decode_tiff_predictor(
     bpc: usize,
     columns: usize,
 ) -> Result<Vec<u8>> {
-    // M4 Fix: Validate parameters before processing
-    // TIFF predictor (Predictor 2) in PDF spec only supports BPC=8
-    if bpc != 8 {
-        // Not an error per spec - just means predictor doesn't apply
+    // ISO 32000-1 §7.4.4. Keep the lenient pass-through for other depths.
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
         return Ok(compact_predictor_output(data));
     }
 
-    // M4 Fix: Explicit validation that parameters are non-zero
     if colors == 0 || columns == 0 {
         return Err(Error::StreamDecode(
             "TIFF predictor: colors and columns must be non-zero".into(),
         ));
     }
 
-    // Check for overflow in row_bytes calculation
-    let row_bytes = columns
+    let row_samples = columns
         .checked_mul(colors)
         .ok_or_else(|| Error::StreamDecode("TIFF predictor: columns * colors overflow".into()))?;
+    let row_bytes = row_samples
+        .checked_mul(bpc)
+        .ok_or_else(|| Error::StreamDecode("TIFF predictor: row bit count overflow".into()))?
+        .div_ceil(8);
 
     // Invalid row sizes must fail before allocating another sample buffer.
     let mut data = compact_predictor_output(data);
 
-    // M4 Fix: Validate data length is consistent with parameters
-    // Data should be a multiple of row_bytes (though we handle partial rows gracefully)
-    if data.is_empty() {
-        return Ok(data);
-    }
-
-    // ISO 32000-1 7.4.4.2: horizontal differencing only needs earlier samples
-    // in this row. Reconstruct the owned filter output in place.
-    for row_start in (0..data.len()).step_by(row_bytes) {
-        let row_end = (row_start + row_bytes).min(data.len());
-        for i in (row_start + colors)..row_end {
-            data[i] = data[i].wrapping_add(data[i - colors]);
+    // Each difference is relative to the same component of the preceding
+    // pixel. Only complete samples in the current row participate.
+    for row in data.chunks_mut(row_bytes) {
+        match bpc {
+            8 => {
+                for i in colors..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - colors]);
+                }
+            }
+            16 => {
+                let (samples, _) = row.as_chunks_mut::<2>();
+                for i in colors..samples.len() {
+                    let left = u16::from_be_bytes(samples[i - colors]);
+                    samples[i] = u16::from_be_bytes(samples[i])
+                        .wrapping_add(left)
+                        .to_be_bytes();
+                }
+            }
+            _ => {
+                // Packed samples are MSB first. Leave the low padding bits
+                // of the last byte untouched, even when they fit a sample.
+                let per_byte = 8 / bpc;
+                let mask = (1u8 << bpc) - 1;
+                let shift = |i: usize| 8 - (i % per_byte + 1) * bpc;
+                let count = row_samples.min(row.len().saturating_mul(per_byte));
+                for i in colors..count {
+                    let prev = i - colors;
+                    let left = (row[prev / per_byte] >> shift(prev)) & mask;
+                    let byte = &mut row[i / per_byte];
+                    let bit = shift(i);
+                    let delta = (*byte >> bit) & mask;
+                    *byte = (*byte & !(mask << bit)) | (((delta + left) & mask) << bit);
+                }
+            }
         }
     }
     Ok(data)
@@ -1786,6 +1808,60 @@ mod tests {
     }
 
     #[test]
+    fn tiff_predictor_reconstructs_packed_and_16_bit_samples() {
+        // Each row restarts prediction. Low padding bits are not samples.
+        let check = |bpc, colors, columns, encoded: &[u8], expected: &[u8]| {
+            let mut params = PdfDict::new();
+            for (key, value) in [
+                ("Predictor", 2),
+                ("BitsPerComponent", bpc),
+                ("Colors", colors),
+                ("Columns", columns),
+            ] {
+                params.insert(PdfName::new(key), PdfObject::Integer(value));
+            }
+            for (filter, data) in [
+                ("FlateDecode", zlib(encoded)),
+                ("LZWDecode", weezl_encode(encoded, 1)),
+            ] {
+                let mut dict = PdfDict::new();
+                dict.insert(
+                    PdfName::new("Filter"),
+                    PdfObject::Name(PdfName::new(filter)),
+                );
+                dict.insert(PdfName::new("DecodeParms"), PdfObject::Dict(params.clone()));
+                let limit = encoded.len() as u64;
+                assert_eq!(
+                    decode_stream_with_limits(&data, &dict, &limits_with_budget(limit)).unwrap(),
+                    expected,
+                    "{filter}, {bpc} bits"
+                );
+                assert!(
+                    decode_stream_with_limits(&data, &dict, &limits_with_budget(limit - 1))
+                        .is_err()
+                );
+            }
+        };
+        check(1, 1, 5, &[0xdd, 0x63], &[0x95, 0x43]);
+        check(2, 2, 3, &[0xdb, 0x6f], &[0xd4, 0xaf]);
+        check(
+            4,
+            3,
+            3,
+            &[0xf0, 0x72, 0xfa, 0xf2, 0xe5],
+            &[0xf0, 0x71, 0xf1, 0x01, 0xf5],
+        );
+        // Carry across the low byte, wrap at 65536, and retain a partial final row.
+        check(
+            16,
+            2,
+            2,
+            &[0, 255, 255, 254, 0, 2, 0, 3, 0, 1, 0, 2, 0, 3, 7],
+            &[0, 255, 255, 254, 1, 1, 0, 1, 0, 1, 0, 2, 0, 4, 7],
+        );
+    }
+
+    #[test]
     fn tiff_predictor_basic() {
         // 3 colors (RGB), 8bpc, 2 columns → row = 6 bytes
         // [R0,G0,B0, dR1,dG1,dB1] → [R0,G0,B0, R0+dR1, G0+dG1, B0+dB1]
@@ -1801,12 +1877,17 @@ mod tests {
         let output = decode_tiff_predictor(data, 3, 8, 2).unwrap();
         assert_eq!(output.as_ptr(), pointer, "must reuse the filter output");
         assert_eq!(output, [250, 10, 20, 4, 4, 4, 1, 2, 3, 5]);
-        for bpc in [1, 4, 16] {
+        for (bpc, expected) in [
+            (1, [0xe6, 0x0a, 0x14]),
+            (2, [0xf9, 0xea, 0x14]),
+            (4, [0xfa, 0x09, 0xb4]),
+            (16, [250, 10, 20]),
+        ] {
             let data = vec![250, 10, 20];
             let pointer = data.as_ptr();
             let output = decode_tiff_predictor(data, 3, bpc, 2).unwrap();
             assert_eq!(output.as_ptr(), pointer);
-            assert_eq!(output, [250, 10, 20]);
+            assert_eq!(output, expected);
         }
         assert!(decode_tiff_predictor(Vec::new(), 1, 8, 1)
             .unwrap()
@@ -1814,6 +1895,7 @@ mod tests {
         assert!(decode_tiff_predictor(vec![1], 0, 8, 1).is_err());
         assert!(decode_tiff_predictor(vec![1], 1, 8, 0).is_err());
         assert!(decode_tiff_predictor(vec![1], usize::MAX, 8, 2).is_err());
+        assert!(decode_tiff_predictor(vec![1], 1, 16, usize::MAX).is_err());
     }
 
     #[test]
@@ -1874,22 +1956,22 @@ mod tests {
 
     #[test]
     fn tiff_predictor_compacts_overallocated_samples_including_noop_paths() {
-        for bpc in [1, 4, 8, 16] {
+        for (bpc, expected) in [
+            (1, [0xba, 0x0a, 0x14]),
+            (2, [0xe2, 0x0a, 0x18]),
+            (4, [0xf9, 0x9a, 0x15]),
+            (8, [250, 4, 24]),
+            (12, [250, 10, 20]),
+            (16, [250, 10, 20]),
+        ] {
             let mut data = Vec::with_capacity(64);
             data.extend_from_slice(&[250, 10, 20]);
             let output = decode_tiff_predictor(data, 1, bpc, 3).unwrap();
-            assert_eq!(
-                output,
-                if bpc == 8 {
-                    [250, 4, 24]
-                } else {
-                    [250, 10, 20]
-                }
-            );
+            assert_eq!(output, expected);
             assert_eq!(output.capacity(), output.len());
         }
         // Unsupported bit depths remain no-ops even with invalid row sizes.
-        let output = decode_tiff_predictor(vec![1], 0, 4, 0).unwrap();
+        let output = decode_tiff_predictor(vec![1], 0, 12, 0).unwrap();
         assert_eq!(output, [1]);
         let empty = decode_tiff_predictor(Vec::with_capacity(64), 1, 8, 1).unwrap();
         assert_eq!(empty.capacity(), 0);
