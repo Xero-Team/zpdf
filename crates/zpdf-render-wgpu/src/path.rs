@@ -264,8 +264,9 @@ fn dash_lyon_path(
     let mut any = false;
     for polyline in &polylines {
         for run in zpdf_render::dash::dash_polyline(polyline, &scaled, phase) {
-            // Skip zero-length runs (dots): lyon emits no geometry for them.
-            if run.len() < 2 || run.iter().all(|p| *p == run[0]) {
+            // Coincident endpoints are intentional: lyon applies the stroke
+            // caps to zero-length dashes (PDF 8.4.3.6), producing round dots.
+            if run.len() < 2 {
                 continue;
             }
             b.begin(lyon::math::point(run[0][0], run[0][1]));
@@ -702,6 +703,32 @@ mod tests {
                 .any(|v| v.pos[0] > 4.01 && v.pos[0] < 7.99),
             "no vertices inside the off interval"
         );
+    }
+
+    #[test]
+    fn zero_length_dashes_keep_round_caps_under_anisotropic_scaling() {
+        let mut path = DlPath::new();
+        path.move_to(Point::new(5.0, 10.0));
+        path.line_to(Point::new(30.0, 10.0));
+        let mut style = StrokeStyle {
+            width: 4.0,
+            cap: LineCap::Round,
+            dash: Some(zpdf_display_list::DashPattern {
+                array: vec![0.0, 10.0],
+                phase: 0.0,
+            }),
+            ..Default::default()
+        };
+        let ctm = zpdf_core::Matrix::scale(2.0, 1.0);
+        let mesh = stroke_mesh_transformed(&path, &style, [1.0; 4], &ctm, &map())
+            .expect("round caps should form three dots");
+        for x in [10.0, 30.0, 50.0] {
+            for edge in [x - 4.0, x + 4.0] {
+                assert!(mesh.vertices.iter().any(|v| (v.pos[0] - edge).abs() < 0.15));
+            }
+        }
+        style.cap = LineCap::Butt;
+        assert!(stroke_mesh_transformed(&path, &style, [1.0; 4], &ctm, &map()).is_none());
     }
 
     #[test]
