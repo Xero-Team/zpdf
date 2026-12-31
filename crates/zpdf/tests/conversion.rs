@@ -445,3 +445,48 @@ fn text_only_conversion_skips_type3_charproc_operators_under_small_operator_limi
         "rich mode should hit the tight operator limit when replaying vector-heavy CharProcs"
     );
 }
+
+#[test]
+fn rich_conversion_preserves_images_in_scaled_pattern_coordinates() {
+    // A 20,000,000-unit cell maps to a 10 pt square, repeated twice.
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 10] \
+          /Resources << /Pattern << /P 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream("", b"/Pattern cs /P scn 0 0 20 10 re f"),
+        stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [0 0 20000000 20000000] /XStep 20000000 /YStep 20000000 \
+             /Matrix [0.0000005 0 0 0.0000005 0 0] \
+             /Resources << /XObject << /Im 6 0 R >> >>",
+            b"20000000 0 0 20000000 0 0 cm /Im Do",
+        ),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+             /ColorSpace /DeviceRGB /BitsPerComponent 8",
+            &[0, 200, 50],
+        ),
+    ]);
+    let doc = PdfDocument::open(pdf).unwrap();
+    let rich = convert_pdf(
+        &doc,
+        &[0],
+        ConversionOptions {
+            mode: ConversionMode::Rich,
+            use_structure: false,
+        },
+    )
+    .unwrap();
+    let images = &rich.pages[0].images;
+    assert_eq!(images.len(), 1);
+    let placements = &images[0].placements;
+    assert_eq!(placements.len(), 2);
+    for (placement, x) in placements.iter().zip([0.0, 10.0]) {
+        assert_eq!(
+            placement.transform,
+            zpdf::Matrix::new(10.0, 0.0, 0.0, 10.0, x, 0.0)
+        );
+    }
+}

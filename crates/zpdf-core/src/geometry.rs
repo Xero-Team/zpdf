@@ -136,19 +136,53 @@ impl Matrix {
         if !self.is_finite() {
             return None;
         }
+        if let Some(inverse) = self.inverse_at_current_scale() {
+            return Some(inverse);
+        }
+
+        // A small determinant can just reflect the choice of pattern units.
+        // Normalize the columns before testing for near-parallel axes, then
+        // undo that scaling on the inverse rows, including the translation.
+        let sx = self.a.abs().max(self.b.abs());
+        let sy = self.c.abs().max(self.d.abs());
+        if sx == 0.0 || sy == 0.0 {
+            return None;
+        }
+        let scaled = Self::new(
+            self.a / sx,
+            self.b / sx,
+            self.c / sy,
+            self.d / sy,
+            self.e,
+            self.f,
+        );
+        let inv = scaled.inverse_at_current_scale()?;
+        let result = Self::new(
+            inv.a / sx,
+            inv.b / sy,
+            inv.c / sx,
+            inv.d / sy,
+            inv.e / sx,
+            inv.f / sy,
+        );
+        result.is_finite().then_some(result)
+    }
+
+    fn inverse_at_current_scale(&self) -> Option<Self> {
         let det = self.determinant();
         if !det.is_finite() || det.abs() < 1e-12 {
             return None;
         }
         let inv_det = 1.0 / det;
-        Some(Self {
+        let result = Self {
             a: self.d * inv_det,
             b: -self.b * inv_det,
             c: -self.c * inv_det,
             d: self.a * inv_det,
             e: (self.c * self.f - self.e * self.d) * inv_det,
             f: (self.e * self.b - self.a * self.f) * inv_det,
-        })
+        };
+        result.is_finite().then_some(result)
     }
 }
 
@@ -179,6 +213,24 @@ mod tests {
         assert!((result.a - id.a).abs() < 1e-10);
         assert!((result.d - id.d).abs() < 1e-10);
         assert!((result.e - id.e).abs() < 1e-10);
+    }
+
+    #[test]
+    fn inverse_handles_small_rotated_axes_and_translation() {
+        let m = Matrix::new(0.0, 5e-7, -2e-7, 0.0, 10.0, -4.0);
+        let p = Point::new(2e6, 5e6);
+        let roundtrip = p.transform(&m).transform(&m.inverse().unwrap());
+        assert!((roundtrip.x - p.x).abs() < 1e-8);
+        assert!((roundtrip.y - p.y).abs() < 1e-8);
+    }
+
+    #[test]
+    fn inverse_rejects_degenerate_or_unrepresentable_transforms() {
+        assert!(Matrix::scale(0.0, 1.0).inverse().is_none());
+        assert!(Matrix::new(1e-7, 2e-7, 2e-7, 4e-7, 0.0, 0.0)
+            .inverse()
+            .is_none());
+        assert!(Matrix::scale(1e-310, 1.0).inverse().is_none());
     }
 
     #[test]
