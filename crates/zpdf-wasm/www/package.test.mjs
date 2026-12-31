@@ -104,6 +104,93 @@ test("packaged reader renders and loads raw/compressed fonts", () => {
   } finally { pdf.free(); }
 });
 
+// Each of these used to select a real page after conversion to a wasm32 integer.
+const invalidPageIndices = [
+  NaN, Infinity, -Infinity, 1.5, -0.5, -(2 ** 32), 2 ** 32, 2 ** 32 + 1,
+  "1", null, undefined, false, [0], { valueOf: () => 0 },
+];
+
+test("packaged reader rejects invalid page indices before looking up a page", () => {
+  const pdf = bindings.Pdf.open(fixture());
+  try {
+    for (const index of invalidPageIndices) {
+      assert.throws(() => pdf.page_size(index), /page index/i);
+      assert.throws(() => pdf.page_text(index), /page index/i);
+      assert.throws(() => pdf.page_svg(index), /page index/i);
+      assert.throws(() => pdf.render_page(index, 1).free(), /page index/i);
+    }
+    for (const index of [-1, pdf.page_count, 2 ** 32 - 1]) {
+      assert.throws(() => pdf.page_size(index), /page index/i);
+    }
+    assert.deepEqual(Array.from(pdf.page_size(2)), [300, 200]);
+  } finally { pdf.free(); }
+});
+
+test("packaged editor rejects invalid page indices without changing pending edits", () => {
+  const editor = bindings.PdfEditor.open(fixture());
+  try {
+    editor.set_title("Pending");
+    editor.rotate_page(2, 90);
+    const before = editor.save();
+    for (const index of invalidPageIndices) {
+      assert.throws(() => editor.redact(index, [0, 0, 120, 80], null), /page index/i);
+      assert.throws(() => editor.rotate_page(index, 90), /page index/i);
+    }
+    const rect = [10, 10, 30, 30], rgb = [1, 0, 0];
+    for (const method of ["add_highlight", "add_underline", "add_strikeout", "add_squiggly"]) {
+      assert.throws(() => editor[method](NaN, ...rect, ...rgb), /page index/i);
+    }
+    for (const method of ["add_square", "add_circle"]) {
+      assert.throws(() => editor[method](1.5, ...rect, ...rgb, ...rgb, 1), /page index/i);
+    }
+    assert.throws(() => editor.add_line(-0.5, ...rect, ...rgb, 1), /page index/i);
+    assert.throws(() => editor.add_note(NaN, 10, 10, "Note"), /page index/i);
+    assert.throws(() => editor.add_freetext(2 ** 32, ...rect, "Text"), /page index/i);
+    assert.throws(() => editor.stamp_text(NaN, "Stamp", 10, 10, "Helvetica", 12, ...rgb), /page index/i);
+    assert.throws(() => editor.stamp_image_rgba(1.5, new Uint8Array(4), 1, 1, ...rect), /page index/i);
+    assert.deepEqual(editor.save(), before);
+    const saved = bindings.Pdf.open(editor.save());
+    try {
+      assert.equal(saved.title, "Pending");
+      assert.match(saved.page_text(0), /HELLO/);
+      assert.deepEqual(Array.from(saved.page_size(2)), [200, 300]);
+    } finally { saved.free(); }
+  } finally { editor.free(); }
+});
+
+test("packaged page lists reject invalid page indices atomically", () => {
+  const bytes = fixture();
+  const editor = bindings.PdfEditor.open(bytes);
+  try {
+    editor.reorder_pages([2, 0, 1]);
+    const before = editor.save();
+    for (const index of invalidPageIndices) {
+      assert.throws(() => editor.delete_pages([2, index]), /page index/i);
+      assert.throws(() => editor.reorder_pages([2, index, 1]), /page index/i);
+      assert.throws(() => bindings.split_pages(bytes, [2, index]), /page index/i);
+    }
+    const unreadable = [0, 1];
+    Object.defineProperty(unreadable, 1, { get() { throw new Error("unreadable"); } });
+    for (const pages of [
+      [1, , 0], [0, -1], [0, 3], new Uint32Array([0, 0xffffffff]),
+      new Float64Array([0, 1.5]), unreadable, null, 0, "01", { 0: 1, length: 1 },
+    ]) {
+      assert.throws(() => editor.delete_pages(pages), /page (index|position)/i);
+      assert.throws(() => editor.reorder_pages(pages), /page (index|position)/i);
+      assert.throws(() => bindings.split_pages(bytes, pages), /page index/i);
+    }
+    assert.equal(editor.page_count, 3);
+    assert.deepEqual(editor.save(), before);
+    editor.delete_pages([2]);
+    const split = bindings.Pdf.open(bindings.split_pages(editor.save(), [1, 0]));
+    try {
+      assert.equal(split.page_count, 2);
+      assert.match(split.page_text(0), /HELLO/);
+      assert.deepEqual(Array.from(split.page_size(1)), [300, 200]);
+    } finally { split.free(); }
+  } finally { editor.free(); }
+});
+
 test("packaged reader/editor own input after the caller reuses its buffer", () => {
   for (const passwordEntry of [false, true]) {
     const input = fixture();
