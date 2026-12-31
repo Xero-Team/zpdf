@@ -7732,11 +7732,17 @@ impl<'a> SvgWriter<'a> {
             let _ = write!(self.out, "<g{placement}>");
         }
         let _ = write!(self.out, "<use href=\"#i{id}\" transform=\"matrix(");
-        for (i, v) in m.iter().enumerate() {
+        for (i, &v) in m.iter().enumerate() {
             if i > 0 {
                 self.out.push(' ');
             }
-            push_num(&mut self.out, *v);
+            // The linear terms multiply source pixel coordinates. Rounding
+            // them to page precision can shift the far edge by several points.
+            if i < 4 {
+                push_matrix_num(&mut self.out, v);
+            } else {
+                push_num(&mut self.out, v);
+            }
         }
         self.out.push_str(")\"");
         push_opacity(&mut self.out, "opacity", alpha);
