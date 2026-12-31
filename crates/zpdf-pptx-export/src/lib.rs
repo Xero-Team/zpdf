@@ -4361,11 +4361,13 @@ impl<'a> SlideConverter<'a> {
             _ => None,
         };
 
-        // DrawingML line widths are scalar. Preserve a transformed pen as
-        // editable custom geometry, bypassing shape recognition so inner
-        // contours and disjoint dash runs survive. A PDF hairline keeps the
-        // native minimum line width after its centerline has been dashed.
-        if style.linear_transform().is_some() {
+        // Native lines carry a scalar width and no PDF dash phase. Bake
+        // transformed pens and active dashes into editable geometry before
+        // line recognition. Hairlines keep the minimum native stroke width.
+        let has_dash = style.dash.as_ref().is_some_and(|dash| {
+            dash.phase.is_finite() && !zpdf_render::dash::is_degenerate(&dash.array)
+        });
+        if style.linear_transform().is_some() || has_dash {
             let resolution = MAX_MASK_RASTER_SCALE as f32;
             let (geometry, fill_rgb, stroke_rgb) = if style.width > 0.0 {
                 let Some(outline) =
@@ -23900,6 +23902,66 @@ mod export_tests {
                     (span - expected).abs() < 0.01,
                     "span={span}, expected={expected}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_dashed_strokes_keep_phase_and_gaps_in_drawingml() {
+        use zpdf_core::Point;
+        use zpdf_display_list::{DashPattern, Path, StrokeStyle};
+
+        for width in [4.0, 0.0] {
+            let mut dl = DisplayList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut path = Path::new();
+            path.move_to(Point::new(10.0, 50.0));
+            path.line_to(Point::new(46.0, 50.0));
+            dl.push(RenderCommand::StrokePath {
+                path,
+                style: StrokeStyle {
+                    width,
+                    dash: Some(DashPattern {
+                        array: vec![6.0, 4.0],
+                        phase: 2.0,
+                    }),
+                    ..Default::default()
+                },
+                paint: Paint::Solid(Color::rgb(1.0, 0.0, 0.0)),
+                alpha: 0.5,
+                overprint: None,
+            });
+            let slide = display_list_to_slide(
+                &dl,
+                0,
+                &FontCache::new(),
+                &ImageCache::new(),
+                &ConversionOptions::default(),
+            )
+            .unwrap();
+            let bytes = PptxWriter::new(PptxPresentation {
+                slides: vec![slide],
+                width_emu: pt_to_emu(100.0),
+                height_emu: pt_to_emu(100.0),
+            })
+            .write_to_bytes()
+            .unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let xml = String::from_utf8(zip_entry(&mut archive, "ppt/slides/slide1.xml")).unwrap();
+
+            // The 2 pt phase shortens the first dash. Each subsequent dash
+            // starts after a 4 pt gap, measured from the shape's left edge.
+            assert_eq!(xml.matches("<a:moveTo>").count(), 4, "{xml}");
+            for x in [0, 4, 8, 14, 18, 24, 28, 34] {
+                assert!(
+                    xml.contains(&format!(r#"<a:pt x="{}""#, x * 12_700)),
+                    "{xml}"
+                );
+            }
+            assert!(xml.contains(r#"<a:srgbClr val="FF0000"><a:alpha val="50000"/>"#));
+            if width == 0.0 {
+                assert!(xml.contains(r#"<a:ln w="3175">"#));
+            } else {
+                assert!(xml.contains(r#"cy="50800""#));
             }
         }
     }
