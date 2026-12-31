@@ -447,6 +447,32 @@ fn repeated_shading_fills_share_one_svg_gradient_definition() {
 }
 
 #[test]
+fn tiling_pattern_preserves_a_narrow_axis_after_normalization() {
+    // A 50,000-unit step at 0.0004 scale gives a 20 pt period. The mark
+    // covers half the cell, so collapsing that axis loses half the page.
+    for matrix in ["0.0004 0 0 1 0 0", "0 0.0004 -1 0 200 0"] {
+        let pdf = assemble(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+              /Resources << /Pattern << /P 5 0 R >> >> >>"
+                .to_vec(),
+            stream_obj("", b"/Pattern cs /P scn 0 0 200 200 re f"),
+            stream_obj(
+                &format!(
+                    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                     /BBox [0 0 50000 20] /XStep 50000 /YStep 20 /Matrix [{matrix}] /Resources << >>"
+                ),
+                b"1 0 0 rg 0 0 25000 20 re f",
+            ),
+        ]);
+        assert!(export_svg(pdf.clone()).contains("<pattern "));
+        let diff = compare_svg_vs_cpu("narrow_pattern_axis", pdf);
+        assert!(diff < 0.1, "{matrix}: {diff:.3}% differing pixels");
+    }
+}
+
+#[test]
 fn shading_background_and_image_share_one_svg_stroke_mask() {
     for (state, expected, masks) in [("", 0, 1), ("/Half gs", 127, 2)] {
         let content = format!("{state} /Pattern CS /P SCN 8 w 20 20 m 180 180 l S");

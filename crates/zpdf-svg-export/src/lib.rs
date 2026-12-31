@@ -1328,25 +1328,45 @@ impl<'a> SvgWriter<'a> {
     }
 
     fn write_pattern_def(&mut self, id: u32, g: &TilingPatternGeometry, body: &str) {
+        // Put axis compression in the viewport. This keeps the repeat period
+        // visible to rasterizers even when a narrow axis is rotated, while
+        // the viewBox retains the cell's original coordinates and pen widths.
+        let m = g.matrix;
+        let compression = |x: f64, y: f64| {
+            let s = x.hypot(y);
+            if s > 0.0 && s < 1.0 {
+                s
+            } else {
+                1.0
+            }
+        };
+        let sx = compression(m.a, m.b);
+        let sy = compression(m.c, m.d);
         let _ = write!(
             self.defs,
-            "<pattern id=\"p{id}\" patternUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\""
+            "<pattern id=\"p{id}\" patternUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"",
+            g.tile_w * sx,
+            g.tile_h * sy
         );
-        push_num(&mut self.defs, g.tile_w);
-        self.defs.push_str("\" height=\"");
-        push_num(&mut self.defs, g.tile_h);
-        self.defs.push_str("\" patternTransform=\"matrix(");
-        push_num(&mut self.defs, g.matrix.a);
+        if sx != 1.0 || sy != 1.0 {
+            let _ = write!(
+                self.defs,
+                " viewBox=\"0 0 {} {}\" preserveAspectRatio=\"none\"",
+                g.tile_w, g.tile_h
+            );
+        }
+        self.defs.push_str(" patternTransform=\"matrix(");
+        push_matrix_num(&mut self.defs, m.a / sx);
         self.defs.push(' ');
-        push_num(&mut self.defs, g.matrix.b);
+        push_matrix_num(&mut self.defs, m.b / sx);
         self.defs.push(' ');
-        push_num(&mut self.defs, g.matrix.c);
+        push_matrix_num(&mut self.defs, m.c / sy);
         self.defs.push(' ');
-        push_num(&mut self.defs, g.matrix.d);
+        push_matrix_num(&mut self.defs, m.d / sy);
         self.defs.push(' ');
-        push_num(&mut self.defs, g.matrix.e);
+        push_num(&mut self.defs, m.e);
         self.defs.push(' ');
-        push_num(&mut self.defs, g.matrix.f);
+        push_num(&mut self.defs, m.f);
         self.defs.push_str(")\">\n");
         self.defs.push_str(body);
         self.defs.push_str("</pattern>\n");
