@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Writer (`zpdf-writer`)
+
+- **Preserve and prune `/Outlines` bookmarks in `extract_pages` (#272):**
+  - Retain outline items whose destinations or actions target selected pages (plus external actions and surviving promoted `/Next` chains) along with their ancestor items so extracted subsets keep navigable bookmark hierarchies.
+  - Strip excluded or unresolvable `/Dest` and `/A` entries on kept ancestor headings, drop `/SE` structure-element references, normalize named destinations to explicit destinations, and rebuild `/First`, `/Last`, `/Prev`, `/Next`, `/Parent`, and open/closed `/Count` per ISO 32000-1 §12.3.3 with bounded cycle-safe traversal.
+
 ## 0.26.0 — Production writer export parity, iOS/platform font fallback, CLI/viewer safety, and fuzz hardening
 
 Released 2026-12-30.

@@ -288,6 +288,259 @@ fn explicit_dest_targets_excluded(
     matches!(arr.first(), Some(PdfObject::Ref(page_id)) if id_map.is_excluded_page(source, *page_id))
 }
 
+fn explicit_dest_targets_selected(
+    source: &PdfFile,
+    arr: &[PdfObject],
+    id_map: &mut ObjectIdMap,
+) -> bool {
+    matches!(
+        arr.first(),
+        Some(PdfObject::Ref(page_id))
+            if matches!(
+                id_map.classify_page_ref(source, *page_id),
+                PageRefKind::SelectedPage(_)
+            )
+    )
+}
+
+fn classify_outline_dest(
+    source: &PdfFile,
+    obj: &PdfObject,
+    id_map: &mut ObjectIdMap,
+) -> LocalDestOutcome {
+    let mut visited_refs = HashSet::new();
+    let mut current = obj.clone();
+    for _ in 0..MAX_DEST_STEPS {
+        match current {
+            PdfObject::Name(n) => {
+                return classify_outline_named_dest(source, n.as_str().as_bytes(), id_map);
+            }
+            PdfObject::String(s) => {
+                return classify_outline_named_dest(source, s.as_bytes(), id_map);
+            }
+            PdfObject::Array(arr) => {
+                return if explicit_dest_targets_selected(source, &arr, id_map) {
+                    LocalDestOutcome::KeepOriginal
+                } else {
+                    LocalDestOutcome::Excluded
+                };
+            }
+            PdfObject::Dict(d) => match d.get("D").cloned() {
+                Some(inner) => current = inner,
+                None => return LocalDestOutcome::Excluded,
+            },
+            PdfObject::Ref(id) => {
+                if !visited_refs.insert(id) {
+                    return LocalDestOutcome::Excluded;
+                }
+                match source.resolve_unfollowed(id) {
+                    Ok(next) => current = next,
+                    Err(_) => return LocalDestOutcome::Excluded,
+                }
+            }
+            _ => return LocalDestOutcome::Excluded,
+        }
+    }
+    LocalDestOutcome::Excluded
+}
+
+fn classify_outline_named_dest(
+    source: &PdfFile,
+    name: &[u8],
+    id_map: &mut ObjectIdMap,
+) -> LocalDestOutcome {
+    let Some(names) = id_map.named_dests.as_ref() else {
+        return LocalDestOutcome::Excluded;
+    };
+    let Some(resolved) = names.get(name).cloned() else {
+        return LocalDestOutcome::Excluded;
+    };
+    if let PdfObject::Array(arr) = &resolved {
+        if explicit_dest_targets_selected(source, arr, id_map) {
+            return LocalDestOutcome::Replace(resolved);
+        }
+    }
+    LocalDestOutcome::Excluded
+}
+
+fn outline_action_dict_is_usable(
+    source: &PdfFile,
+    action_obj: &PdfObject,
+    id_map: &mut ObjectIdMap,
+) -> bool {
+    let dict_arc;
+    let dict = match action_obj {
+        PdfObject::Dict(d) => d,
+        PdfObject::Ref(id) => {
+            let Ok(resolved) = source.resolve_shared(*id) else {
+                return false;
+            };
+            dict_arc = resolved;
+            match dict_arc.as_ref() {
+                PdfObject::Dict(d) => d,
+                _ => return false,
+            }
+        }
+        _ => return false,
+    };
+    if resolve_name_value(source, dict.get("S")).as_deref() == Some("GoTo") {
+        return dict.get("D").is_some_and(|d| {
+            !matches!(
+                classify_outline_dest(source, d, id_map),
+                LocalDestOutcome::Excluded
+            )
+        });
+    }
+    is_action_dict(source, dict)
+}
+
+/// Whether an outline item dictionary carries a surviving navigation target
+/// (a `/Dest` resolving to a selected page, or an `/A` action whose `/GoTo`
+/// targets a selected page or survives via a non-`/GoTo` / promoted `/Next`
+/// action).
+pub(crate) fn outline_has_surviving_target(
+    source: &PdfFile,
+    item_id: ObjectId,
+    dict: &PdfDict,
+    id_map: &mut ObjectIdMap,
+) -> Result<bool> {
+    if let Some(dest) = dict.get("Dest") {
+        if !matches!(
+            classify_outline_dest(source, dest, id_map),
+            LocalDestOutcome::Excluded
+        ) {
+            return Ok(true);
+        }
+    }
+    if let Some(action) = dict.get("A") {
+        let mut active_guards = HashSet::from([item_id]);
+        let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
+        match sanitize_single_action(source, action, id_map, &mut active_guards, &mut budget, 0)? {
+            ActionOutcome::Pruned => {}
+            ActionOutcome::Replace(_) => return Ok(true),
+            ActionOutcome::KeepOriginal => {
+                if outline_action_dict_is_usable(source, action, id_map) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Remap a single outline item dictionary for page extraction.
+///
+/// Structural outline links (`/Parent`, `/Prev`, `/Next`, `/First`, `/Last`,
+/// `/Count`) and `/SE` (structure element references) are stripped at the top
+/// level only so nested `/A` action `/Next` chains remain intact. `/Dest` is
+/// unconditionally treated as a local destination (even when `/Parent` is
+/// absent in a malformed source), and excluded or unresolvable `/Dest` / `/A`
+/// entries are omitted so ancestor items remain valid headings without dead
+/// targets.
+pub(crate) fn remap_outline_item(
+    item_id: ObjectId,
+    dict: &PdfDict,
+    source_file: &PdfFile,
+    writer: &mut IncrementalWriter,
+    id_map: &mut ObjectIdMap,
+) -> Result<PdfDict> {
+    let mut out = PdfDict::new();
+    let mut active_guards = HashSet::from([item_id]);
+    let mut work = Vec::new();
+
+    for (k, v) in &dict.0 {
+        let key = k.as_str();
+        if matches!(
+            key,
+            "Parent" | "Prev" | "Next" | "First" | "Last" | "Count" | "SE"
+        ) {
+            continue;
+        }
+
+        if key == "Dest" {
+            match classify_outline_dest(source_file, v, id_map) {
+                LocalDestOutcome::Excluded => continue,
+                LocalDestOutcome::Replace(replacement) => {
+                    out.insert(
+                        k.clone(),
+                        remap(
+                            &replacement,
+                            source_file,
+                            writer,
+                            id_map,
+                            &[],
+                            &mut active_guards,
+                            &mut work,
+                        )?,
+                    );
+                    continue;
+                }
+                LocalDestOutcome::KeepOriginal => {}
+            }
+        }
+
+        if key == "A" && id_map.page_filter.is_some() {
+            let mut budget = MAX_EXCLUDED_ACTION_EXPANSIONS;
+            match sanitize_single_action(
+                source_file,
+                v,
+                id_map,
+                &mut active_guards,
+                &mut budget,
+                0,
+            )? {
+                ActionOutcome::Pruned => continue,
+                ActionOutcome::Replace(sequence) => {
+                    let action = remap_action_sequence(
+                        sequence,
+                        source_file,
+                        writer,
+                        id_map,
+                        &[],
+                        &mut active_guards,
+                        &mut work,
+                    )?;
+                    out.insert(k.clone(), action);
+                    continue;
+                }
+                ActionOutcome::KeepOriginal => {
+                    if !outline_action_dict_is_usable(source_file, v, id_map) {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let PdfObject::Ref(r) = v {
+            match id_map.classify_page_ref(source_file, *r) {
+                PageRefKind::ExcludedPage => continue,
+                PageRefKind::SelectedPage(target) => {
+                    let dest = queue_object(target, writer, id_map, &mut work)?;
+                    out.insert(k.clone(), PdfObject::Ref(dest));
+                    continue;
+                }
+                PageRefKind::Normal => {}
+            }
+        }
+
+        out.insert(
+            k.clone(),
+            remap(
+                v,
+                source_file,
+                writer,
+                id_map,
+                &[],
+                &mut active_guards,
+                &mut work,
+            )?,
+        );
+    }
+
+    drain_work(&mut work, source_file, writer, id_map, &[])?;
+    Ok(out)
+}
+
 fn is_excluded_goto_action(source: &PdfFile, dict: &PdfDict, id_map: &mut ObjectIdMap) -> bool {
     if resolve_name_value(source, dict.get("S")).as_deref() != Some("GoTo") {
         return false;
