@@ -534,6 +534,37 @@ fn shared_ligature_face() -> Vec<u8> {
 }
 
 #[test]
+fn scalar_text_preserves_distinct_characters_sharing_one_glyph() {
+    // Micro sign and Greek small mu often share an outline in real fonts.
+    let face = build_test_face(
+        "SharedMu",
+        &[(0x41, 1), (0x00b5, 2), (0x03bc, 2)],
+        1000,
+        600,
+        None,
+    );
+    let mut builder = DocumentBuilder::new();
+    let font = builder.embed_composite_font(face).unwrap();
+    let texts = ["AµA", "μAµµμA", "µμ"];
+    for text in texts {
+        let page = builder.add_page(300.0, 100.0);
+        builder
+            .add_text_embedded(page, text, 10.0, 50.0, font, 20.0, (0.0, 0.0, 0.0))
+            .unwrap();
+    }
+    let pdf = builder.build().unwrap();
+    for (index, expected) in texts.iter().enumerate() {
+        let (glyphs, text) = inspect_page(&pdf, index);
+        assert_eq!(text, *expected, "page {index}");
+        assert_eq!(glyphs.len(), expected.chars().count());
+        for (i, (&(gid, x, _), ch)) in glyphs.iter().zip(expected.chars()).enumerate() {
+            assert_eq!(gid, if ch == 'A' { 1 } else { 2 });
+            assert!((x - (10.0 + i as f64 * 12.0)).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
 fn one_ligature_gid_preserves_each_source_on_every_page() {
     let texts = ["fi", "ﬁ", "ﬁfifiﬁ"];
     let pdf = shaped_pages(vec![shared_ligature_face()], &texts);

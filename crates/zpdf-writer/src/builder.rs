@@ -605,6 +605,7 @@ struct PreparedCompositeFont {
     scalars: HashMap<char, u16>,
     shaped: HashMap<u16, ShapedCode>,
     unicode: HashMap<u16, String>,
+    has_shared_codes: bool,
     remapped_subset: Option<crate::cff::RemappedCffSubset>,
 }
 
@@ -2963,8 +2964,8 @@ impl DocumentBuilder {
     }
 
     /// Plan page codes and /ToUnicode across all pages of each composite
-    /// font. Scalar text gets priority because only shaped runs can emit
-    /// per-cluster /ActualText when two sources share a code.
+    /// font. Prefer scalar mappings to shaped clusters. Both paths supply
+    /// /ActualText when the chosen mapping differs from the source.
     fn build_composite_glyph_maps(&self) -> Result<HashMap<u32, PreparedCompositeFont>> {
         let mut out = HashMap::new();
         for (idx, font) in self.embedded_fonts.iter().enumerate() {
@@ -3047,7 +3048,8 @@ impl DocumentBuilder {
                                 CidEncoding::Predefined(_) => u16::try_from(ch as u32).unwrap_or(0),
                             };
                             map.scalars.insert(ch, code);
-                            map.unicode.insert(code, ch.to_string());
+                            let previous = map.unicode.insert(code, ch.to_string());
+                            map.has_shared_codes |= previous.is_some();
                         }
                     }
                     PageItem::ShapedText {
@@ -3149,12 +3151,7 @@ impl DocumentBuilder {
                         // WMode already selects the advance axis. Keep glyphs
                         // upright in both horizontal and vertical writing.
                         ops.extend_from_slice(format!("1 0 0 1 {} {} Tm\n", x, y).as_bytes());
-                        ops.extend_from_slice(b"<");
-                        for ch in text.chars() {
-                            let code = gmap.scalars.get(&ch).copied().unwrap_or(0);
-                            ops.extend_from_slice(format!("{code:04X}").as_bytes());
-                        }
-                        ops.extend_from_slice(b"> Tj\n");
+                        write_scalar_text(&mut ops, text, gmap)?;
                     } else {
                         ops.extend_from_slice(format!("1 0 0 1 {} {} Tm\n", x, y).as_bytes());
                         ops.extend_from_slice(b"(");
@@ -3373,6 +3370,42 @@ fn validate_tag_role(tag: &TagSpec) -> Result<()> {
     Ok(())
 }
 
+fn begin_actual_text(ops: &mut Vec<u8>, text: &str) -> Result<()> {
+    ops.extend_from_slice(b"/Span << /ActualText ");
+    crate::serialize::serialize_object_body(ops, &PdfObject::String(encode_text_string(text)))
+        .map_err(zpdf_core::Error::Io)?;
+    ops.extend_from_slice(b" >> BDC\n");
+    Ok(())
+}
+
+/// A single /ToUnicode entry cannot distinguish scalars sharing one glyph.
+/// Keep ordinary codes together and supply replacement text only for the
+/// conflicting occurrences (ISO 32000-1 §§9.10.3, 14.9.4).
+fn write_scalar_text(ops: &mut Vec<u8>, text: &str, map: &PreparedCompositeFont) -> Result<()> {
+    let mut open = false;
+    for ch in text.chars() {
+        let code = map.scalars[&ch];
+        if map.has_shared_codes && !map.unicode[&code].chars().eq([ch]) {
+            if open {
+                ops.extend_from_slice(b"> Tj\n");
+                open = false;
+            }
+            begin_actual_text(ops, ch.encode_utf8(&mut [0; 4]))?;
+            ops.extend_from_slice(format!("<{code:04X}> Tj\nEMC\n").as_bytes());
+            continue;
+        }
+        if !open {
+            ops.push(b'<');
+            open = true;
+        }
+        ops.extend_from_slice(format!("{code:04X}").as_bytes());
+    }
+    if open {
+        ops.extend_from_slice(b"> Tj\n");
+    }
+    Ok(())
+}
+
 /// Write one compact TJ array per baseline. Only clusters whose source
 /// cannot be represented by the font's ToUnicode mapping need ActualText.
 fn write_shaped_text(
@@ -3396,13 +3429,7 @@ fn write_shaped_text(
             if cursor.take().is_some() {
                 ops.extend_from_slice(b">] TJ\n");
             }
-            ops.extend_from_slice(b"/Span << /ActualText ");
-            crate::serialize::serialize_object_body(
-                ops,
-                &PdfObject::String(encode_text_string(&first.unicode)),
-            )
-            .map_err(zpdf_core::Error::Io)?;
-            ops.extend_from_slice(b" >> BDC\n");
+            begin_actual_text(ops, &first.unicode)?;
         }
         for glyph in cluster {
             let (x, y) = match cursor {
