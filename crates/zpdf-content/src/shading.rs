@@ -496,7 +496,7 @@ impl ShadingDef {
             ..
         } = &self.kind
         {
-            let Some(inv) = function_inverse(&self.to_page.concat(matrix)) else {
+            let Some(inv) = shading_inverse(&self.to_page.concat(matrix)) else {
                 return Err(RasterError::Singular);
             };
             loop {
@@ -673,7 +673,8 @@ impl ShadingDef {
                 let (x0, y0, x1, y1) = (*x0, *y0, *x1, *y1);
                 let (dx, dy) = (x1 - x0, y1 - y0);
                 let len2 = dx * dx + dy * dy;
-                if len2 < f64::EPSILON {
+                // A short axis can span the whole page after the CTM.
+                if len2 == 0.0 || !len2.is_finite() {
                     return None;
                 }
                 let t = ((x - x0) * dx + (y - y0) * dy) / len2;
@@ -692,15 +693,18 @@ impl ShadingDef {
                 // r(s) = r0 + s·(r1-r0) for the largest valid s (per spec).
                 let (cdx, cdy, dr) = (x1 - x0, y1 - y0, r1 - r0);
                 let (px, py) = (x - x0, y - y0);
-                let a = cdx * cdx + cdy * cdy - dr * dr;
+                let distance2 = cdx * cdx + cdy * cdy;
+                let a = distance2 - dr * dr;
                 let b = px * cdx + py * cdy + r0 * dr;
                 let c = px * px + py * py - r0 * r0;
                 // Per spec: the LARGEST s inside the (possibly extended)
                 // domain wins — so try the larger root through the extend
                 // test first, but fall back to the smaller in-domain root
                 // before giving up (decentered gradients with extend off).
-                let roots: [Option<f64>; 2] = if a.abs() < 1e-9 {
-                    if b.abs() < 1e-12 {
+                // Test for a linear cone relative to the squared lengths.
+                // Absolute cutoffs discard valid circles in small shading units.
+                let roots: [Option<f64>; 2] = if a.abs() <= f64::EPSILON * (distance2 + dr * dr) {
+                    if b == 0.0 {
                         return None;
                     }
                     [Some(c / (2.0 * b)), None]
@@ -709,9 +713,10 @@ impl ShadingDef {
                     if disc < 0.0 {
                         return None;
                     }
-                    let sq = disc.sqrt();
-                    let s1 = (b + sq) / a;
-                    let s2 = (b - sq) / a;
+                    // Avoid cancellation in the smaller root near a linear cone.
+                    let q = b + disc.sqrt().copysign(b);
+                    let s1 = q / a;
+                    let s2 = if q == 0.0 { s1 } else { c / q };
                     [Some(s1.max(s2)), Some(s1.min(s2))]
                 };
                 for s in roots.into_iter().flatten() {
@@ -836,7 +841,7 @@ fn rasterize_checked(
             &mut check,
         )?,
         _ => {
-            let inv = def.to_page.inverse().ok_or(RasterError::Singular)?;
+            let inv = shading_inverse(&def.to_page).ok_or(RasterError::Singular)?;
             let mut buf = vec![0u8; len];
             rasterize_gradient(&mut buf, def, inv, region, w, h, &mut check)?;
             buf
@@ -881,10 +886,10 @@ fn rasterize_gradient(
     Ok(())
 }
 
-/// A large /Domain can have a tiny but well-conditioned /Matrix. Test
+/// A large domain or ramp can have a tiny but well-conditioned transform. Test
 /// singularity on unit-length columns, then undo that scaling on the rows
 /// of the inverse, including its translation.
-fn function_inverse(m: &Matrix) -> Option<Matrix> {
+fn shading_inverse(m: &Matrix) -> Option<Matrix> {
     let sx = m.a.hypot(m.b);
     let sy = m.c.hypot(m.d);
     if sx == 0.0 || sy == 0.0 {
@@ -917,7 +922,7 @@ fn rasterize_function(
     if !domain.iter().all(|v| v.is_finite()) || domain[1] <= domain[0] || domain[3] <= domain[2] {
         return Err(RasterError::Singular);
     }
-    let inv = function_inverse(domain_to_page).ok_or(RasterError::Singular)?;
+    let inv = shading_inverse(domain_to_page).ok_or(RasterError::Singular)?;
     let inputs = sampler.checked_inputs(domain, inv, region, w, h, check)?;
     let mut buf = vec![0u8; rgba_len(w, h).ok_or(RasterError::Limit)?];
     let (rw, rh) = (region.width(), region.height());
@@ -1573,6 +1578,67 @@ mod tests {
             (false, true),
         );
         assert_eq!(d_ext.param_at(11.0, 0.0), Some(1.0));
+    }
+
+    fn check_scaled_ramp(kind: ShadingKind, scale: f64) {
+        let mut def = ramp_def(kind, (false, false));
+        def.to_page = Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0);
+        // Page-space ramp ends at x=10. Sample at 2.5, 7.5 and 12.5.
+        let region = Rect::new(0.0, -0.5, 15.0, 0.5);
+        assert!(def.as_gradient_paint(region).is_none());
+        assert_eq!(
+            rasterize(&def, region, 3, 1).as_deref(),
+            Some([64, 64, 64, 255, 191, 191, 191, 255, 0, 0, 0, 0].as_slice())
+        );
+    }
+
+    #[test]
+    fn raster_scale_preserves_short_axial_ramps() {
+        check_scaled_ramp(
+            ShadingKind::Axial {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1e-8,
+                y1: 0.0,
+            },
+            1e9,
+        );
+    }
+
+    #[test]
+    fn raster_scale_preserves_small_radial_circles() {
+        // Concentric, tangent and nearly tangent circles. In the last
+        // case the larger root is outside the unextended ramp.
+        for (x1, r1, scale) in [
+            (0.0, 1e-5, 1e6),
+            (5e-8, 5e-8, 1e8),
+            (5.0 + 1e-13, 5.0 - 1e-13, 1.0),
+        ] {
+            check_scaled_ramp(
+                ShadingKind::Radial {
+                    x0: 0.0,
+                    y0: 0.0,
+                    r0: 0.0,
+                    x1,
+                    y1: 0.0,
+                    r1,
+                },
+                scale,
+            );
+        }
+    }
+
+    #[test]
+    fn raster_scale_accepts_small_well_conditioned_transforms() {
+        check_scaled_ramp(
+            ShadingKind::Axial {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1e9,
+                y1: 0.0,
+            },
+            1e-8,
+        );
     }
 
     #[test]
